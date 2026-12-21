@@ -1109,13 +1109,34 @@ impl DesktopEngine {
             (raw, hash)
         };
 
+        if !raw.display_bounds.is_finite() {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "backend returned non-finite screenshot bounds",
+            ));
+        }
+
         let unchanged = params
             .if_changed_since
             .as_deref()
             .is_some_and(|prev| prev == hash);
 
         let display_shot_idx = match &params.target {
-            ScreenshotTarget::Display { index } => Some(index.unwrap_or(0)),
+            ScreenshotTarget::Display { index: Some(idx) } => Some(*idx),
+            ScreenshotTarget::Display { index: None } => {
+                let main_idx = self
+                    .backend
+                    .displays()
+                    .ok()
+                    .and_then(|ds| {
+                        ds.iter()
+                            .find(|d| d.main)
+                            .or_else(|| ds.first())
+                            .map(|d| d.index)
+                    })
+                    .unwrap_or(0);
+                Some(main_idx)
+            }
             ScreenshotTarget::Window { .. }
             | ScreenshotTarget::App { .. }
             | ScreenshotTarget::Region { .. } => None,
@@ -1184,17 +1205,27 @@ impl DesktopEngine {
             }
             Target::Point { x, y, display } => {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let shot = match display {
-                    Some(idx) => st.shots_by_display.get(idx),
-                    None => st.last_shot.as_ref(),
-                };
-                if let Some(shot) = shot {
+                if let Some(idx) = display {
+                    let shot = st.shots_by_display.get(idx).ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::InvalidInput,
+                            format!("no cached screenshot for display {idx}"),
+                            format!(
+                                "Take a display {idx} screenshot first, or omit display to use the latest screenshot."
+                            ),
+                        )
+                    })?;
                     let pt =
                         screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;
                     return Ok((pt, None));
                 }
-                // Fallback: if coordinates are direct display points (e.g. from snapshot bounds),
-                // validate finiteness and pass through directly.
+                if let Some(shot) = st.last_shot.as_ref() {
+                    let pt =
+                        screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;
+                    return Ok((pt, None));
+                }
+                // Fallback: if no screenshot has been taken yet and coordinates are direct display
+                // points (e.g. from snapshot bounds), validate finiteness and pass through directly.
                 if !x.is_finite() || !y.is_finite() {
                     return Err(RpcError::new(
                         ErrorCode::InvalidInput,

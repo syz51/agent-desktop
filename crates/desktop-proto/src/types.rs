@@ -34,6 +34,12 @@ pub fn screenshot_to_global(
     x: f64,
     y: f64,
 ) -> Result<Point, RpcError> {
+    if display_bounds.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "screenshot bounds must be finite and non-empty",
+        ));
+    }
     if shot_w == 0 || shot_h == 0 {
         return Err(RpcError::new(
             ErrorCode::InvalidInput,
@@ -1457,5 +1463,28 @@ mod tests {
         };
         assert!(zero.is_finite());
         assert!(zero.is_empty());
+
+        // screenshot_to_global must reject non-finite or empty display_bounds.
+        assert_eq!(
+            screenshot_to_global(zero, 100, 100, 10.0, 10.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            screenshot_to_global(
+                Rect {
+                    x: f64::NAN,
+                    ..valid
+                },
+                100,
+                100,
+                10.0,
+                10.0
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidInput
+        );
     }
 }

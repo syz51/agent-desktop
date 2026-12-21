@@ -3754,6 +3754,81 @@ mod tests {
             )
             .unwrap();
 
+        // 6. App screenshot and post-action act(after=screenshot) also update last_shot without
+        //    clobbering shots_by_display[0].
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::App {
+                        app: "Notes".into(),
+                    },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Point {
+                            x: 100.0,
+                            y: 75.0,
+                            display: None,
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                    }],
+                    after: PostAction::Screenshot,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap();
+        // Explicit uncaptured display: Some(1) must error instead of falling through to raw coords.
+        let uncaptured_act = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Point {
+                            x: 50.0,
+                            y: 50.0,
+                            display: Some(1),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => r,
+            _ => unreachable!(),
+        };
+        assert_eq!(uncaptured_act.completed, 0);
+        let uncaptured_err = uncaptured_act
+            .error
+            .expect("expected InvalidInput error for uncaptured display");
+        assert_eq!(uncaptured_err.code, ErrorCode::InvalidInput);
+        assert!(uncaptured_err.message.contains("display 1"));
+
         let pts = backend.state.lock().unwrap().click_points.clone();
         assert_eq!(
             pts,
@@ -3768,6 +3843,7 @@ mod tests {
                     x: 1300.0,
                     y: 800.0
                 },
+                Point { x: 300.0, y: 230.0 },
             ]
         );
     }

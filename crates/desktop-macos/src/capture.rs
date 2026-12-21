@@ -604,10 +604,13 @@ fn capture_window_filter(
         (bounds.height * scale).round() as u32,
     );
     // `desktopIndependentWindow` captures occluded/background windows cleanly without focusing!
+    // SAFETY: `sc_win` is a valid retained SCWindow from `SCShareableContent`.
     let filter = unsafe {
         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &sc_win)
     };
+    // SAFETY: `SCStreamConfiguration::new` allocates a default configuration object.
     let cfg = unsafe { SCStreamConfiguration::new() };
+    // SAFETY: `cfg` is a valid retained `SCStreamConfiguration` with positive `w`/`h`.
     unsafe {
         cfg.setWidth(w as usize);
         cfg.setHeight(h as usize);
