@@ -269,12 +269,13 @@ impl AxElement {
                 return None;
             }
         }
-        Some(Rect {
+        let rect = Rect {
             x: pt.x,
             y: pt.y,
             width: sz.width,
             height: sz.height,
-        })
+        };
+        rect.is_finite().then_some(rect)
     }
 
     pub fn action_names(&self) -> Vec<String> {
@@ -433,12 +434,13 @@ unsafe fn unpack_ax_bounds(pos_val: CFTypeRef, size_val: CFTypeRef) -> Option<Re
             return None;
         }
     }
-    Some(Rect {
+    let rect = Rect {
         x: pt.x,
         y: pt.y,
         width: sz.width,
         height: sz.height,
-    })
+    };
+    rect.is_finite().then_some(rect)
 }
 
 /// Event-driven wait for an accessibility notification on `pid` (or the frontmost app),

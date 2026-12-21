@@ -66,14 +66,19 @@ pub fn displays() -> Result<Vec<DisplayInfo>, RpcError> {
     }
 
     let mut out = Vec::with_capacity(ids.len());
-    for (idx, id) in ids.into_iter().enumerate() {
+    for id in ids {
         // SAFETY: `id` is an active display ID from CoreGraphics.
         let bounds = unsafe { ffi::CGDisplayBounds(id) };
+        // SAFETY: `id` is an active display ID from CoreGraphics.
         let main = unsafe { ffi::CGDisplayIsMain(id) } != 0;
+        // SAFETY: `id` is an active display ID from CoreGraphics; returned mode is +1 owned.
         let mode = unsafe { ffi::CGDisplayCopyDisplayMode(id) };
         let (pw, ph) = if !mode.is_null() {
+            // SAFETY: `mode` is a non-null CGDisplayModeRef returned above.
             let pw = unsafe { ffi::CGDisplayModeGetPixelWidth(mode) } as u32;
+            // SAFETY: `mode` is a non-null CGDisplayModeRef returned above.
             let ph = unsafe { ffi::CGDisplayModeGetPixelHeight(mode) } as u32;
+            // SAFETY: `mode` is owned and released exactly once here.
             unsafe { ffi::CGDisplayModeRelease(mode) };
             (pw, ph)
         } else {
@@ -82,27 +87,45 @@ pub fn displays() -> Result<Vec<DisplayInfo>, RpcError> {
                 bounds.size.height.max(1.0) as u32,
             )
         };
-        let scale = if bounds.size.width > 0.0 {
-            f64::from(pw) / bounds.size.width
-        } else {
-            1.0
+        let rect = Rect {
+            x: bounds.origin.x,
+            y: bounds.origin.y,
+            width: bounds.size.width,
+            height: bounds.size.height,
         };
-        out.push(DisplayInfo {
-            index: idx as u32,
-            id,
-            main,
-            bounds: Rect {
-                x: bounds.origin.x,
-                y: bounds.origin.y,
-                width: bounds.size.width,
-                height: bounds.size.height,
-            },
-            pixel_width: pw,
-            pixel_height: ph,
-            scale,
-        });
+        if let Some(info) = build_display_info(out.len() as u32, id, main, rect, pw, ph) {
+            out.push(info);
+        }
     }
     Ok(out)
+}
+
+fn build_display_info(
+    index: u32,
+    id: u32,
+    main: bool,
+    bounds: Rect,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Option<DisplayInfo> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let scale = if bounds.width > 0.0 {
+        let s = f64::from(pixel_width) / bounds.width;
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    } else {
+        1.0
+    };
+    Some(DisplayInfo {
+        index,
+        id,
+        main,
+        bounds,
+        pixel_width,
+        pixel_height,
+        scale,
+    })
 }
 
 pub fn app_info_from_running(app: &NSRunningApplication) -> AppInfo {
@@ -405,8 +428,9 @@ pub fn windows_with_displays(
         {
             continue;
         }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let alpha = unsafe { cf_to_f64(cf_dict_get(dict, "kCGWindowAlpha")) }.unwrap_or(1.0);
-        if alpha <= 0.0 {
+        if !alpha.is_finite() || alpha <= 0.0 {
             continue;
         }
         let layer = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowLayer")) }.unwrap_or(0) as i32;
@@ -914,5 +938,45 @@ mod tests {
             popup_hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
             Some("com.google.Chrome")
         );
+    }
+
+    #[test]
+    fn build_display_info_skips_non_finite_and_keeps_indices_dense() {
+        let raw = [
+            (
+                10,
+                false,
+                Rect {
+                    x: f64::INFINITY,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                },
+                0,
+                0,
+            ),
+            (
+                20,
+                true,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1728.0,
+                    height: 1117.0,
+                },
+                3456,
+                2234,
+            ),
+        ];
+        let mut out = Vec::new();
+        for (id, main, bounds, pw, ph) in raw {
+            if let Some(info) = build_display_info(out.len() as u32, id, main, bounds, pw, ph) {
+                out.push(info);
+            }
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].index, 0);
+        assert_eq!(out[0].id, 20);
+        assert_eq!(out[0].scale, 2.0);
     }
 }

@@ -574,11 +574,24 @@ fn capture_window_filter(
 
     // SAFETY: `frame` is a read-only property on valid SCWindow.
     let frame = unsafe { sc_win.frame() };
-    let bounds = Rect {
+    let raw_bounds = Rect {
         x: frame.origin.x,
         y: frame.origin.y,
-        width: frame.size.width.max(1.0),
-        height: frame.size.height.max(1.0),
+        width: frame.size.width,
+        height: frame.size.height,
+    };
+    if !raw_bounds.is_finite() {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!("window w{window_id} reported non-finite ScreenCaptureKit bounds"),
+            "Retry with a display screenshot or re-check list_windows.",
+        ));
+    }
+    let bounds = Rect {
+        x: raw_bounds.x,
+        y: raw_bounds.y,
+        width: raw_bounds.width.max(1.0),
+        height: raw_bounds.height.max(1.0),
     };
     let center = bounds.center();
     let scale = displays
@@ -591,10 +604,13 @@ fn capture_window_filter(
         (bounds.height * scale).round() as u32,
     );
     // `desktopIndependentWindow` captures occluded/background windows cleanly without focusing!
+    // SAFETY: `sc_win` is a valid retained SCWindow from `SCShareableContent`.
     let filter = unsafe {
         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &sc_win)
     };
+    // SAFETY: `SCStreamConfiguration::new` allocates a default configuration object.
     let cfg = unsafe { SCStreamConfiguration::new() };
+    // SAFETY: `cfg` is a valid retained `SCStreamConfiguration` with positive `w`/`h`.
     unsafe {
         cfg.setWidth(w as usize);
         cfg.setHeight(h as usize);

@@ -42,6 +42,9 @@ pub struct MockState {
     pub ref_requires_focus: bool,
     pub ref_gone: bool,
     pub stop_on_drag: bool,
+    pub non_finite_snapshot_bounds: bool,
+    pub window_capture_size: Option<(u32, u32)>,
+    pub click_points: Vec<Point>,
 }
 
 pub struct MockBackend {
@@ -303,6 +306,7 @@ impl PlatformBackend for MockBackend {
         st.snapshot_seq += 1;
         let seq = st.snapshot_seq;
         let gone = st.ref_gone;
+        let non_finite = st.non_finite_snapshot_bounds;
         drop(st);
 
         let target_win = if let Some(wid) = params.window_id {
@@ -366,7 +370,7 @@ impl PlatformBackend for MockBackend {
             });
         }
 
-        Ok(Snapshot {
+        let mut snap = Snapshot {
             snapshot_id: format!("s{seq}"),
             app: target_win.app,
             window_id: Some(target_win.id),
@@ -390,7 +394,30 @@ impl PlatformBackend for MockBackend {
                 actions: vec![],
                 children,
             },
-        })
+        };
+        if non_finite {
+            snap.window_bounds = Some(Rect {
+                x: f64::INFINITY,
+                y: f64::INFINITY,
+                width: 0.0,
+                height: 0.0,
+            });
+            snap.root.bounds = Some(Rect {
+                x: 0.0,
+                y: f64::NAN,
+                width: 100.0,
+                height: 100.0,
+            });
+            if let Some(child) = snap.root.children.first_mut() {
+                child.bounds = Some(Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: f64::INFINITY,
+                    height: 30.0,
+                });
+            }
+        }
+        Ok(snap)
     }
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
@@ -428,33 +455,87 @@ impl PlatformBackend for MockBackend {
             .push((target.clone(), !annotate.is_empty()));
         let bytes = st.screenshot_bytes.clone();
         let visual_sig = st.visual_sig;
+        let win_capture_size = st.window_capture_size;
         drop(st);
-        match target {
-            ScreenshotTarget::Window { window_id }
-                if !all_wins.iter().any(|w| w.id == *window_id) =>
-            {
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("window w{window_id} not found"),
-                ));
+        let (width, height, display_bounds) = match target {
+            ScreenshotTarget::Window { window_id } => {
+                let win = all_wins
+                    .iter()
+                    .find(|w| w.id == *window_id)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("window w{window_id} not found"),
+                        )
+                    })?;
+                if let Some((w, h)) = win_capture_size {
+                    (w, h, win.bounds)
+                } else {
+                    (
+                        1440,
+                        900,
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1440.0,
+                            height: 900.0,
+                        },
+                    )
+                }
             }
-            ScreenshotTarget::App { app } if best_matching_window(&all_wins, app).is_none() => {
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("no visible window found for app {app:?}"),
-                ));
+            ScreenshotTarget::App { app } => {
+                let win = best_matching_window(&all_wins, app).ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("no visible window found for app {app:?}"),
+                    )
+                })?;
+                if let Some((w, h)) = win_capture_size {
+                    (w, h, win.bounds)
+                } else {
+                    (
+                        1440,
+                        900,
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1440.0,
+                            height: 900.0,
+                        },
+                    )
+                }
             }
-            _ => {}
-        }
+            ScreenshotTarget::Region {
+                x,
+                y,
+                width: rw,
+                height: rh,
+                ..
+            } if win_capture_size.is_some() => (
+                rw.round().max(1.0) as u32,
+                rh.round().max(1.0) as u32,
+                Rect {
+                    x: *x,
+                    y: *y,
+                    width: *rw,
+                    height: *rh,
+                },
+            ),
+            _ => (
+                1440,
+                900,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+            ),
+        };
         Ok(RawScreenshot {
-            width: 1440,
-            height: 900,
-            display_bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 1440.0,
-                height: 900.0,
-            },
+            width,
+            height,
+            display_bounds,
             mime_type: format.mime_type().into(),
             bytes,
             visual_sig,
@@ -521,10 +602,9 @@ impl PlatformBackend for MockBackend {
         _mods: Modifiers,
         _focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        self.state
-            .lock()
-            .unwrap()
-            .actions_log
+        let mut st = self.state.lock().unwrap();
+        st.click_points.push(point);
+        st.actions_log
             .push(format!("click_pt:{:.0},{:.0}", point.x, point.y));
         Ok(StepExecInfo {
             detail: format!("clicked ({:.0}, {:.0})", point.x, point.y),
@@ -3509,5 +3589,262 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count_events(&sid4, "session_end"), 1);
+    }
+
+    #[test]
+    fn capture_snapshot_strips_non_finite_bounds_so_rpc_json_roundtrips() {
+        let (engine, backend, _, _tmp) = make_engine();
+        backend.state.lock().unwrap().non_finite_snapshot_bounds = true;
+
+        let res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    include_bounds: true,
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap();
+        let snap = match &res {
+            RpcResult::Snapshot(s) => s,
+            _ => unreachable!(),
+        };
+        assert!(snap.window_bounds.is_none());
+        assert!(snap.root.bounds.is_none());
+        assert!(snap.root.children[0].bounds.is_none());
+        // Valid sibling bounds remain intact.
+        assert!(snap.root.children[1].bounds.is_some());
+
+        // Full RpcResponse must serialize without JSON null f64 fields and deserialize cleanly.
+        let wire = serde_json::to_string(&desktop_proto::RpcResponse::ok(1, res)).unwrap();
+        let decoded: desktop_proto::RpcResponse = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.into_result().is_ok());
+    }
+
+    #[test]
+    fn window_and_region_screenshots_do_not_clobber_per_display_cache() {
+        let (engine, backend, _, _tmp) = make_engine();
+        // Display 0 is 1440x900 @ [0,0 1440x900]; sample window w101 is [100,80 800x600],
+        // rendered as a 400x300 window screenshot (2:1 scale from image px to window points).
+        backend.state.lock().unwrap().window_capture_size = Some((400, 300));
+
+        // 1. Take a full display-0 screenshot (populates shots_by_display[0] and last_shot).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: Some(0) },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+
+        // 2. Take a window screenshot (updates last_shot ONLY; must NOT overwrite display 0).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+
+        // 3. Click with display: None -> maps against last_shot (window 400x300 @ [100,80 800x600]).
+        //    (200, 150) is center of 400x300 -> global (100 + 400, 80 + 300) = (500, 380).
+        // 4. Click with display: Some(0) -> maps against preserved display 0 (1440x900 @ [0,0]).
+        //    (1200, 700) would have been OOB on the 400x300 window shot, and must map to (1200, 700)!
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 200.0,
+                                y: 150.0,
+                                display: None,
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                        },
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 1200.0,
+                                y: 700.0,
+                                display: Some(0),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                        },
+                    ],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap();
+
+        // 5. Region screenshot also updates last_shot without overwriting display 0.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Region {
+                        x: 50.0,
+                        y: 40.0,
+                        width: 200.0,
+                        height: 100.0,
+                        display: Some(0),
+                    },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 10.0,
+                                y: 20.0,
+                                display: None,
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                        },
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 1300.0,
+                                y: 800.0,
+                                display: Some(0),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                        },
+                    ],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap();
+
+        // 6. App screenshot and post-action act(after=screenshot) also update last_shot without
+        //    clobbering shots_by_display[0].
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::App {
+                        app: "Notes".into(),
+                    },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Point {
+                            x: 100.0,
+                            y: 75.0,
+                            display: None,
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                    }],
+                    after: PostAction::Screenshot,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap();
+        // Explicit uncaptured display: Some(1) must error instead of falling through to raw coords.
+        let uncaptured_act = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Point {
+                            x: 50.0,
+                            y: 50.0,
+                            display: Some(1),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => r,
+            _ => unreachable!(),
+        };
+        assert_eq!(uncaptured_act.completed, 0);
+        let uncaptured_err = uncaptured_act
+            .error
+            .expect("expected InvalidInput error for uncaptured display");
+        assert_eq!(uncaptured_err.code, ErrorCode::InvalidInput);
+        assert!(uncaptured_err.message.contains("display 1"));
+
+        let pts = backend.state.lock().unwrap().click_points.clone();
+        assert_eq!(
+            pts,
+            vec![
+                Point { x: 500.0, y: 380.0 },
+                Point {
+                    x: 1200.0,
+                    y: 700.0
+                },
+                Point { x: 60.0, y: 60.0 },
+                Point {
+                    x: 1300.0,
+                    y: 800.0
+                },
+                Point { x: 300.0, y: 230.0 },
+            ]
+        );
     }
 }
