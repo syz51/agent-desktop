@@ -645,6 +645,14 @@ impl PlatformBackend for LinuxBackend {
             }
         }
 
+        if method == TextMethod::Ax {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "method=\"ax\" requires a target ref_id on Linux",
+                "Pass ref_id from snapshot or use method=\"auto\", \"type\", or \"paste\".",
+            ));
+        }
+
         self.ensure_hid_allowed_in_focus_mode("text entry", focus_mode)?;
 
         if self.session.is_wayland() && self.session.x11_display().is_none() {
@@ -962,12 +970,39 @@ mod x11_cache_tests {
     }
 
     fn backend_with_session(session: SessionKind) -> LinuxBackend {
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "@e1".into(),
+            atspi::AtSpiRefEntry {
+                ref_id: "@e1".into(),
+                bus_name: String::new(),
+                object_path: String::new(),
+                app: AppInfo {
+                    name: "TestApp".into(),
+                    bundle_id: None,
+                    pid: Some(100),
+                    path: None,
+                    running: true,
+                },
+                window_id: Some(1),
+                bounds: Some(Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 30.0,
+                }),
+                actions: vec![],
+                is_password: false,
+            },
+        );
+        refs.insert("s1", entries);
         LinuxBackend {
             session,
             x11_session: Mutex::new(None),
             managed_xvfb: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
-            refs: LinuxRefStore::new(),
+            refs,
         }
     }
 
@@ -1041,6 +1076,8 @@ mod x11_cache_tests {
                 (None, TextMethod::Auto),
                 (None, TextMethod::Type),
                 (None, TextMethod::Paste),
+                (Some("@e1"), TextMethod::Auto),
+                (Some("@e1"), TextMethod::Ax),
                 (Some("@e1"), TextMethod::Type),
                 (Some("@e1"), TextMethod::Paste),
             ] {
@@ -1053,6 +1090,21 @@ mod x11_cache_tests {
                     "session={session:?} ref_id={ref_id:?} method={method:?}"
                 );
             }
+            assert_eq!(
+                backend
+                    .set_text(
+                        None,
+                        "hello",
+                        false,
+                        false,
+                        TextMethod::Ax,
+                        FocusMode::Background
+                    )
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidInput,
+                "ref-less method=ax must reject before HID fallback"
+            );
         }
 
         // HeadlessXvfb is an isolated virtual desktop: FocusMode::Background must pass the HID guard.
@@ -1066,7 +1118,8 @@ mod x11_cache_tests {
             );
         }
         // Calling through the trait on an unconnected HeadlessXvfb display reaches X11 connect
-        // (BackendError) rather than failing the FocusMode::Background guard (RequiresFocus).
+        // (BackendError) rather than failing the FocusMode::Background guard (RequiresFocus),
+        // while explicit method=ax still rejects when AT-SPI is unavailable or ref_id is None.
         let xvfb_backend = backend_with_session(xvfb);
         assert_eq!(
             xvfb_backend
@@ -1101,6 +1154,48 @@ mod x11_cache_tests {
                 .unwrap_err()
                 .code,
             ErrorCode::BackendError
+        );
+        assert_eq!(
+            xvfb_backend
+                .set_text(
+                    Some("@e1"),
+                    "hello",
+                    false,
+                    false,
+                    TextMethod::Auto,
+                    FocusMode::Background
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BackendError
+        );
+        assert_eq!(
+            xvfb_backend
+                .set_text(
+                    Some("@e1"),
+                    "hello",
+                    false,
+                    false,
+                    TextMethod::Ax,
+                    FocusMode::Background
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        assert_eq!(
+            xvfb_backend
+                .set_text(
+                    None,
+                    "hello",
+                    false,
+                    false,
+                    TextMethod::Ax,
+                    FocusMode::Background
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
         );
     }
 }

@@ -850,7 +850,7 @@ pub fn press_key_combo(
         combo,
         repeat,
         focus_mode,
-        windows::frontmost_pid(),
+        windows::frontmost_pid,
         |pid| {
             let src = event_source()?;
             let code = combo.key.macos_keycode();
@@ -876,21 +876,23 @@ pub fn press_key_combo(
     )
 }
 
-fn press_key_combo_with<FPostPid, FPostRaw>(
+fn press_key_combo_with<FPid, FPostPid, FPostRaw>(
     combo: KeyCombo,
     repeat: u8,
     focus_mode: FocusMode,
-    frontmost_pid: Option<i32>,
+    frontmost_pid: FPid,
     post_to_pid: FPostPid,
     post_raw: FPostRaw,
 ) -> Result<StepExecInfo, RpcError>
 where
+    FPid: FnOnce() -> Option<i32>,
     FPostPid: FnOnce(i32) -> Result<(), RpcError>,
     FPostRaw: FnOnce() -> Result<(), RpcError>,
 {
     if focus_mode == FocusMode::Background {
-        // Attempt `CGEventPostToPid` to focused app if known, otherwise fail closed with RequiresFocus.
-        let Some(pid) = frontmost_pid else {
+        // Attempt `CGEventPostToPid` to focused app if a valid positive PID is known, otherwise
+        // fail closed with RequiresFocus.
+        let Some(pid) = frontmost_pid().filter(|&pid| pid > 0) else {
             return Err(RpcError::with_next(
                 ErrorCode::RequiresFocus,
                 "cannot post background key event without an active target application PID",
@@ -1030,34 +1032,39 @@ mod tests {
             modifiers: Modifiers::default(),
         };
 
-        // Background + no frontmost PID must fail closed with RequiresFocus and never post global HID.
+        // Background + missing or non-positive PID must fail closed with RequiresFocus and never
+        // post global HID or invoke CGEventPostToPid.
+        for bad_pid in [None, Some(0), Some(-1)] {
+            let mut posted_pid = None;
+            let mut posted_raw = false;
+            let err = press_key_combo_with(
+                combo,
+                1,
+                FocusMode::Background,
+                || bad_pid,
+                |pid| {
+                    posted_pid = Some(pid);
+                    Ok(())
+                },
+                || {
+                    posted_raw = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+            assert_eq!(posted_pid, None);
+            assert!(!posted_raw);
+        }
+
+        // Background + known positive frontmost PID posts directly to that PID without raw HID.
         let mut posted_pid = None;
         let mut posted_raw = false;
-        let err = press_key_combo_with(
-            combo,
-            1,
-            FocusMode::Background,
-            None,
-            |pid| {
-                posted_pid = Some(pid);
-                Ok(())
-            },
-            || {
-                posted_raw = true;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::RequiresFocus);
-        assert_eq!(posted_pid, None);
-        assert!(!posted_raw);
-
-        // Background + known frontmost PID posts directly to that PID without falling back to raw HID.
         let info = press_key_combo_with(
             combo,
             2,
             FocusMode::Background,
-            Some(4242),
+            || Some(4242),
             |pid| {
                 posted_pid = Some(pid);
                 Ok(())
@@ -1072,12 +1079,16 @@ mod tests {
         assert_eq!(posted_pid, Some(4242));
         assert!(!posted_raw);
 
-        // Auto / Foreground modes use raw global HID even when frontmost PID is None.
+        // Auto / Foreground modes use raw global HID and do not query frontmost_pid eagerly.
+        let mut pid_queried = false;
         let auto_info = press_key_combo_with(
             combo,
             1,
             FocusMode::Auto,
-            None,
+            || {
+                pid_queried = true;
+                None
+            },
             |_| unreachable!("auto mode should not use background post_to_pid"),
             || {
                 posted_raw = true;
@@ -1086,6 +1097,7 @@ mod tests {
         )
         .unwrap();
         assert!(!auto_info.used_background);
+        assert!(!pid_queried);
         assert!(posted_raw);
     }
 }
