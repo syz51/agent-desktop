@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use desktop_core::{AnnotateBox, RawScreenshot, StepExecInfo};
 use desktop_proto::{
-    ErrorCode, ImageFormat, KeyCode, KeyCombo, MouseButton, Point, Rect, RpcError,
-    ScreenshotTarget, ScrollDirection,
+    ErrorCode, ImageFormat, KeyCode, KeyCombo, Modifiers, MouseButton, Point, Rect, RpcError,
+    ScreenshotTarget, ScrollDirection, TextMethod,
 };
 use uuid::Uuid;
 use zbus::{Connection, OwnedObjectPath, Variant};
@@ -294,7 +296,7 @@ fn portal_screenshot_bytes() -> Result<Vec<u8>, RpcError> {
 
 pub fn read_wayland_clipboard() -> Result<String, RpcError> {
     let out = Command::new("wl-paste")
-        .arg("--no-newline")
+        .args(["--no-newline", "--type", "text/plain"])
         .output()
         .map_err(|e| {
             RpcError::with_next(
@@ -306,7 +308,7 @@ pub fn read_wayland_clipboard() -> Result<String, RpcError> {
     if !out.status.success() {
         return Err(RpcError::new(
             ErrorCode::BackendError,
-            "wl-paste returned non-zero status (clipboard may be empty)",
+            "wl-paste returned non-zero status (clipboard may be empty or non-text)",
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -314,6 +316,7 @@ pub fn read_wayland_clipboard() -> Result<String, RpcError> {
 
 pub fn write_wayland_clipboard(text: &str) -> Result<(), RpcError> {
     let mut child = Command::new("wl-copy")
+        .args(["--type", "text/plain;charset=utf-8"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -325,9 +328,12 @@ pub fn write_wayland_clipboard(text: &str) -> Result<(), RpcError> {
                 "Install wl-clipboard (`sudo apt install wl-clipboard`).",
             )
         })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())
+    } else {
+        Ok(())
+    };
+    // Always reap the child process even if stdin write fails (e.g. BrokenPipe on early exit).
     let status = child
         .wait()
         .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("wl-copy wait: {e}")))?;
@@ -335,6 +341,35 @@ pub fn write_wayland_clipboard(text: &str) -> Result<(), RpcError> {
         return Err(RpcError::new(
             ErrorCode::BackendError,
             "wl-copy exited with non-zero status",
+        ));
+    }
+    write_res.map_err(|e| {
+        RpcError::new(
+            ErrorCode::BackendError,
+            format!("wl-copy write failed: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+pub fn clear_wayland_clipboard() -> Result<(), RpcError> {
+    let status = Command::new("wl-copy")
+        .arg("--clear")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("wl-copy --clear failed: {e}"),
+                "Install wl-clipboard (`sudo apt install wl-clipboard`).",
+            )
+        })?;
+    if !status.success() {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            "wl-copy --clear exited with non-zero status",
         ));
     }
     Ok(())
@@ -462,6 +497,147 @@ pub fn wayland_type_text(text: &str) -> Result<StepExecInfo, RpcError> {
         "pure Wayland text typing requires wtype or ydotool (or AT-SPI2 EditableText)",
         "Install wtype or ydotool, pass a ref with EditableText support, or run `desktopd --xvfb`.",
     ))
+}
+
+fn sleep_abortable(stop: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
+    let deadline = Instant::now() + dur;
+    loop {
+        crate::check_stop_flag(stop)?;
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(10));
+        std::thread::sleep(step);
+    }
+}
+
+/// Save clipboard, write `text` via `wl-copy`, send `Ctrl+V` via `wtype`, and restore or clear clipboard.
+pub fn wayland_paste_text(stop: &AtomicBool, text: &str) -> Result<StepExecInfo, RpcError> {
+    crate::check_stop_flag(stop)?;
+    if !command_exists("wl-copy") {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "pure Wayland clipboard paste requires wl-copy (wl-clipboard)",
+            "Install wl-clipboard (`sudo apt install wl-clipboard`), use method=\"type\", or run `desktopd --xvfb`.",
+        ));
+    }
+    if !command_exists("wtype") {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "pure Wayland clipboard paste requires wtype to send Ctrl+V",
+            "Install wtype, use method=\"type\", or run `desktopd --xvfb`.",
+        ));
+    }
+    wayland_paste_text_with(
+        stop,
+        text,
+        || {
+            if command_exists("wl-paste") {
+                read_wayland_clipboard().ok()
+            } else {
+                None
+            }
+        },
+        write_wayland_clipboard,
+        clear_wayland_clipboard,
+        |combo| wayland_key_combo(combo, 1).map(|_| ()),
+        |dur| sleep_abortable(stop, dur),
+    )
+}
+
+fn wayland_paste_text_with<FRead, FWrite, FClear, FPaste, FSettle>(
+    stop: &AtomicBool,
+    text: &str,
+    read_clip: FRead,
+    mut write_clip: FWrite,
+    clear_clip: FClear,
+    send_paste_combo: FPaste,
+    mut settle: FSettle,
+) -> Result<StepExecInfo, RpcError>
+where
+    FRead: FnOnce() -> Option<String>,
+    FWrite: FnMut(&str) -> Result<(), RpcError>,
+    FClear: FnOnce() -> Result<(), RpcError>,
+    FPaste: FnOnce(KeyCombo) -> Result<(), RpcError>,
+    FSettle: FnMut(Duration) -> Result<(), RpcError>,
+{
+    crate::check_stop_flag(stop)?;
+    let prev = read_clip();
+    write_clip(text)?;
+    let paste_res = (|| -> Result<(), RpcError> {
+        settle(Duration::from_millis(20))?;
+        send_paste_combo(KeyCombo {
+            key: KeyCode::V,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        })?;
+        settle(Duration::from_millis(45))?;
+        Ok(())
+    })();
+    if let Some(old) = prev {
+        let _ = write_clip(&old);
+    } else {
+        let _ = clear_clip();
+    }
+    paste_res?;
+    Ok(StepExecInfo {
+        detail: format!("wl-clipboard pasted {} chars", text.chars().count()),
+        used_background: false,
+    })
+}
+
+/// Enter text on a pure Wayland session respecting `TextMethod` (`Type`, `Paste`, or `Auto`).
+pub fn wayland_enter_text(
+    stop: &AtomicBool,
+    text: &str,
+    method: TextMethod,
+) -> Result<StepExecInfo, RpcError> {
+    wayland_enter_text_with(
+        stop,
+        text,
+        method,
+        || wayland_type_text(text),
+        || wayland_paste_text(stop, text),
+    )
+}
+
+fn wayland_enter_text_with<FType, FPaste>(
+    stop: &AtomicBool,
+    text: &str,
+    method: TextMethod,
+    type_text: FType,
+    paste_text: FPaste,
+) -> Result<StepExecInfo, RpcError>
+where
+    FType: FnOnce() -> Result<StepExecInfo, RpcError>,
+    FPaste: FnOnce() -> Result<StepExecInfo, RpcError>,
+{
+    crate::check_stop_flag(stop)?;
+    let is_short_single_line_ascii =
+        text.len() <= 16 && text.is_ascii() && !text.contains('\n') && !text.contains('\r');
+    match method {
+        TextMethod::Type => type_text(),
+        TextMethod::Paste => paste_text(),
+        TextMethod::Auto | TextMethod::Ax => {
+            if is_short_single_line_ascii {
+                type_text()
+            } else {
+                match paste_text() {
+                    Ok(info) => Ok(info),
+                    Err(err) if err.code == ErrorCode::StoppedByUser => Err(err),
+                    Err(_) => {
+                        crate::check_stop_flag(stop)?;
+                        type_text()
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Exact XKB keysym names accepted by `wtype -k <name>`.
@@ -639,5 +815,258 @@ mod tests {
             decode_file_uri("file://localhost/tmp/caf%C3%A9.png"),
             "/tmp/café.png"
         );
+    }
+
+    #[test]
+    fn sleep_abortable_returns_stopped_immediately_when_stop_latched() {
+        let stopped = AtomicBool::new(true);
+        let t0 = Instant::now();
+        let err = sleep_abortable(&stopped, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        let running = AtomicBool::new(false);
+        sleep_abortable(&running, Duration::from_millis(5)).unwrap();
+    }
+
+    #[test]
+    fn wayland_paste_saves_pastes_and_restores_clipboard_even_on_error_or_stop() {
+        use std::sync::atomic::Ordering;
+
+        let stop = AtomicBool::new(false);
+        let log = std::cell::RefCell::new(Vec::new());
+
+        // 1. Happy path: reads previous clipboard, writes text, settles, sends Ctrl+V, settles, restores.
+        let info = wayland_paste_text_with(
+            &stop,
+            "hello café",
+            || {
+                log.borrow_mut().push("read".into());
+                Some("previous".into())
+            },
+            |s| {
+                log.borrow_mut().push(format!("write({s})"));
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("clear".into());
+                Ok(())
+            },
+            |combo| {
+                assert_eq!(combo.key, KeyCode::V);
+                assert!(combo.modifiers.ctrl);
+                log.borrow_mut().push("ctrl+v".into());
+                Ok(())
+            },
+            |dur| {
+                log.borrow_mut()
+                    .push(format!("sleep({}ms)", dur.as_millis()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(info.detail, "wl-clipboard pasted 10 chars");
+        assert!(!info.used_background);
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                "read",
+                "write(hello café)",
+                "sleep(20ms)",
+                "ctrl+v",
+                "sleep(45ms)",
+                "write(previous)",
+            ]
+        );
+
+        // 2. Empty/non-text prior clipboard clears pasted text via wl-copy --clear instead of
+        //    leaving sensitive text lingering on the clipboard.
+        let mut cleared = false;
+        let info_empty = wayland_paste_text_with(
+            &stop,
+            "s3cr3t",
+            || None,
+            |_| Ok(()),
+            || {
+                cleared = true;
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(info_empty.detail, "wl-clipboard pasted 6 chars");
+        assert!(cleared);
+
+        // 3. Ctrl+V error still restores previous clipboard before propagating Err.
+        let writes = std::cell::RefCell::new(Vec::new());
+        let err = wayland_paste_text_with(
+            &stop,
+            "new",
+            || Some("orig".into()),
+            |s| {
+                writes.borrow_mut().push(s.to_string());
+                Ok(())
+            },
+            || unreachable!("should restore previous text, not clear"),
+            |_| Err(RpcError::new(ErrorCode::BackendError, "wtype failed")),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert_eq!(writes.into_inner(), vec!["new", "orig"]);
+
+        // 4. Stop latched before paste never touches clipboard.
+        let stopped = AtomicBool::new(true);
+        let err = wayland_paste_text_with(
+            &stopped,
+            "new",
+            || unreachable!("must not read clipboard when stopped"),
+            |_| unreachable!("must not write clipboard when stopped"),
+            || unreachable!("must not clear clipboard when stopped"),
+            |_| unreachable!("must not send Ctrl+V when stopped"),
+            |_| unreachable!("must not sleep when stopped"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 5. Stop latched during pre-paste settle aborts before Ctrl+V and still restores clipboard.
+        let mid_stop = AtomicBool::new(false);
+        let writes_mid = std::cell::RefCell::new(Vec::new());
+        let err = wayland_paste_text_with(
+            &mid_stop,
+            "new",
+            || Some("orig".into()),
+            |s| {
+                writes_mid.borrow_mut().push(s.to_string());
+                Ok(())
+            },
+            || unreachable!("should restore previous text, not clear"),
+            |_| unreachable!("must not send Ctrl+V after stop"),
+            |_| {
+                mid_stop.store(true, Ordering::Release);
+                Err(RpcError::new(ErrorCode::StoppedByUser, "stopped"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(writes_mid.into_inner(), vec!["new", "orig"]);
+    }
+
+    #[test]
+    fn wayland_enter_text_dispatches_type_paste_and_auto_cleanly() {
+        use std::sync::atomic::Ordering;
+
+        let stop = AtomicBool::new(false);
+        let mk = |label: &str| {
+            Ok(StepExecInfo {
+                detail: label.into(),
+                used_background: false,
+            })
+        };
+
+        // 0. Pre-latched stop aborts immediately before type or paste.
+        let stopped = AtomicBool::new(true);
+        let err = wayland_enter_text_with(
+            &stopped,
+            "hi",
+            TextMethod::Type,
+            || unreachable!("must not type when stop is latched"),
+            || unreachable!("must not paste when stop is latched"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 1. Explicit Type never invokes paste, even for long/non-ASCII/multiline text.
+        let info = wayland_enter_text_with(
+            &stop,
+            "long multiline\n🚀 text exceeding sixteen bytes",
+            TextMethod::Type,
+            || mk("typed"),
+            || unreachable!("Type must not paste"),
+        )
+        .unwrap();
+        assert_eq!(info.detail, "typed");
+
+        // 2. Explicit Paste invokes paste and propagates errors without falling back to type.
+        let info = wayland_enter_text_with(
+            &stop,
+            "hi",
+            TextMethod::Paste,
+            || unreachable!("Paste must not type"),
+            || mk("pasted"),
+        )
+        .unwrap();
+        assert_eq!(info.detail, "pasted");
+
+        let err = wayland_enter_text_with(
+            &stop,
+            "hi",
+            TextMethod::Paste,
+            || unreachable!("Paste must not fall back to type"),
+            || Err(RpcError::new(ErrorCode::BackendError, "wl-copy missing")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        // 3. Auto uses type for short single-line ASCII and paste for long/multiline/Unicode text.
+        let short_auto = wayland_enter_text_with(
+            &stop,
+            "hello world",
+            TextMethod::Auto,
+            || mk("typed"),
+            || unreachable!("short single-line ASCII Auto should type"),
+        )
+        .unwrap();
+        assert_eq!(short_auto.detail, "typed");
+
+        for text in ["line1\nline2", "café", "more than sixteen ascii chars"] {
+            let pasted_auto = wayland_enter_text_with(
+                &stop,
+                text,
+                TextMethod::Auto,
+                || unreachable!("paste succeeded; should not type"),
+                || mk("pasted"),
+            )
+            .unwrap();
+            assert_eq!(pasted_auto.detail, "pasted");
+
+            // Auto falls back to type on BackendError when paste tools are unavailable.
+            let fallback_auto = wayland_enter_text_with(
+                &stop,
+                text,
+                TextMethod::Auto,
+                || mk("typed-fallback"),
+                || Err(RpcError::new(ErrorCode::BackendError, "wl-copy missing")),
+            )
+            .unwrap();
+            assert_eq!(fallback_auto.detail, "typed-fallback");
+
+            // Auto propagates StoppedByUser immediately instead of falling back to type.
+            let stopped_auto = wayland_enter_text_with(
+                &stop,
+                text,
+                TextMethod::Auto,
+                || unreachable!("must not fall back to type after user stop"),
+                || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+            )
+            .unwrap_err();
+            assert_eq!(stopped_auto.code, ErrorCode::StoppedByUser);
+
+            // Auto re-checks stop after a concurrent BackendError before falling back to type.
+            let concurrent_stop = AtomicBool::new(false);
+            let concurrent_err = wayland_enter_text_with(
+                &concurrent_stop,
+                text,
+                TextMethod::Auto,
+                || unreachable!("must not fall back to type after concurrent stop"),
+                || {
+                    concurrent_stop.store(true, Ordering::Release);
+                    Err(RpcError::new(ErrorCode::BackendError, "wl-copy failed"))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(concurrent_err.code, ErrorCode::StoppedByUser);
+        }
     }
 }

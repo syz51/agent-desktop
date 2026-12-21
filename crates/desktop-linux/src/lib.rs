@@ -673,7 +673,7 @@ impl PlatformBackend for LinuxBackend {
                     Ok(())
                 },
                 |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
-                || wayland::wayland_type_text(text),
+                || wayland::wayland_enter_text(&self.stop_flag, text, method),
             );
         }
 
@@ -804,7 +804,7 @@ fn ensure_hid_allowed_in_focus_mode(
     Ok(())
 }
 
-fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
+pub(crate) fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
     if stop.load(Ordering::Acquire) {
         return Err(RpcError::new(
             ErrorCode::StoppedByUser,
