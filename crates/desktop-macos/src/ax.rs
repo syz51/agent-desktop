@@ -1362,8 +1362,13 @@ pub fn invoke_menu(app_query: &str, path: &[String]) -> Result<String, RpcError>
     Ok(format!("invoked {} in {}", path.join(" > "), app.name))
 }
 
-/// Bounded BFS node cap when locating a text/selection target inside a specific AX window.
+/// Bounded BFS node cap and wall-clock budget when locating a text/selection target inside a
+/// specific AX window.
 const WINDOW_READ_TEXT_MAX_NODES: usize = 120;
+const WINDOW_READ_TEXT_BUDGET: Duration = Duration::from_millis(500);
+/// Maximum combined center + dimension delta (points) when matching a CGWindowInfo to an AXWindow
+/// by bounds without a matching title.
+const WINDOW_BOUNDS_MATCH_TOLERANCE: f64 = 24.0;
 
 /// Read text directly from an AX element, window, focused selection, or system clipboard.
 pub fn read_text(
@@ -1446,42 +1451,83 @@ fn ax_elements_equal(a: &AxElement, b: &AxElement) -> bool {
 
 fn pick_ax_window_for_info(app_el: &AxElement, win: &WindowInfo) -> Option<AxElement> {
     let candidates = app_el.element_array_attr("AXWindows");
+    pick_ax_window_for_info_with(
+        candidates,
+        &win.title,
+        win.bounds,
+        |w| {
+            w.set_timeout(0.5);
+            w.string_attr("AXTitle")
+        },
+        AxElement::bounds,
+    )
+}
+
+fn bounds_distance(a: Rect, b: Rect) -> f64 {
+    let ca = a.center();
+    let cb = b.center();
+    (ca.x - cb.x).hypot(ca.y - cb.y) + (a.width - b.width).abs() + (a.height - b.height).abs()
+}
+
+fn pick_ax_window_for_info_with<W>(
+    candidates: Vec<W>,
+    target_title: &str,
+    target_bounds: Rect,
+    mut title_of: impl FnMut(&W) -> Option<String>,
+    mut bounds_of: impl FnMut(&W) -> Option<Rect>,
+) -> Option<W> {
     if candidates.is_empty() {
         return None;
     }
-    let title_matches: Vec<AxElement> = if !win.title.is_empty() {
-        candidates
-            .iter()
-            .filter(|w| w.string_attr("AXTitle").as_deref() == Some(win.title.as_str()))
-            .cloned()
-            .collect()
+
+    let mut exact_title_matches = Vec::new();
+    let mut others = Vec::new();
+    if !target_title.is_empty() {
+        for cand in candidates {
+            if title_of(&cand).as_deref() == Some(target_title) {
+                exact_title_matches.push(cand);
+            } else {
+                others.push(cand);
+            }
+        }
     } else {
-        Vec::new()
-    };
-    let pool = if !title_matches.is_empty() {
-        title_matches
-    } else {
-        candidates
-    };
-    if pool.len() == 1 {
-        return pool.into_iter().next();
+        others = candidates;
     }
-    // Disambiguate multiple windows by closest bounding-box match to `win.bounds`.
-    let target_center = win.bounds.center();
-    pool.into_iter().min_by(|a, b| {
-        let dist = |el: &AxElement| -> f64 {
-            el.bounds()
-                .filter(|r| r.is_finite())
-                .map(|r| {
-                    let c = r.center();
-                    (c.x - target_center.x).hypot(c.y - target_center.y)
-                        + (r.width - win.bounds.width).abs()
-                        + (r.height - win.bounds.height).abs()
-                })
-                .unwrap_or(f64::INFINITY)
-        };
-        dist(a).total_cmp(&dist(b))
-    })
+
+    if !exact_title_matches.is_empty() {
+        if exact_title_matches.len() == 1 {
+            return exact_title_matches.into_iter().next();
+        }
+        if !target_bounds.is_finite() {
+            return exact_title_matches.into_iter().next();
+        }
+        return exact_title_matches
+            .into_iter()
+            .map(|w| {
+                let dist = bounds_of(&w)
+                    .filter(|r| r.is_finite())
+                    .map(|r| bounds_distance(r, target_bounds))
+                    .unwrap_or(f64::INFINITY);
+                (w, dist)
+            })
+            .min_by(|(_, da), (_, db)| da.total_cmp(db))
+            .map(|(w, _)| w);
+    }
+
+    // No exact title match (e.g. untitled window, no Screen Recording title, or title drift):
+    // require a finite bounds match within tolerance so we never silently read a different window.
+    if !target_bounds.is_finite() {
+        return None;
+    }
+    others
+        .into_iter()
+        .filter_map(|w| {
+            let rect = bounds_of(&w).filter(|r| r.is_finite())?;
+            let dist = bounds_distance(rect, target_bounds);
+            (dist <= WINDOW_BOUNDS_MATCH_TOLERANCE).then_some((w, dist))
+        })
+        .min_by(|(_, da), (_, db)| da.total_cmp(db))
+        .map(|(w, _)| w)
 }
 
 fn resolve_window_read_element(wid: u32, mode: ReadTextMode) -> Result<AxElement, RpcError> {
@@ -1502,7 +1548,6 @@ fn resolve_window_read_element(wid: u32, mode: ReadTextMode) -> Result<AxElement
         )
     })?;
     let app_el = AxElement::application(pid as i32);
-    app_el.set_timeout(0.5);
     let ax_win = pick_ax_window_for_info(&app_el, &win).ok_or_else(|| {
         RpcError::with_next(
             ErrorCode::NotFound,
@@ -1510,7 +1555,12 @@ fn resolve_window_read_element(wid: u32, mode: ReadTextMode) -> Result<AxElement
             "The window may be minimized or on another Space.",
         )
     })?;
+    ax_win.set_timeout(0.5);
     let app_focused = app_el.element_attr("AXFocusedUIElement");
+    if let Some(ref focused) = app_focused {
+        focused.set_timeout(0.5);
+    }
+    let deadline = Instant::now() + WINDOW_READ_TEXT_BUDGET;
     Ok(select_window_read_target_with(
         ax_win,
         app_focused,
@@ -1526,7 +1576,14 @@ fn resolve_window_read_element(wid: u32, mode: ReadTextMode) -> Result<AxElement
         |el| el.bool_attr("AXFocused").unwrap_or(false),
         |el| el.string_attr("AXValue"),
         |el| el.string_attr("AXSelectedText"),
-        |el| el.element_array_attr("AXChildren"),
+        |el| {
+            let children = el.element_array_attr("AXChildren");
+            for c in &children {
+                c.set_timeout(0.5);
+            }
+            children
+        },
+        || Instant::now() >= deadline,
     ))
 }
 
@@ -1542,6 +1599,7 @@ fn select_window_read_target_with<N: Clone>(
     mut value_of: impl FnMut(&N) -> Option<String>,
     mut selected_text_of: impl FnMut(&N) -> Option<String>,
     mut children_of: impl FnMut(&N) -> Vec<N>,
+    mut is_past_deadline: impl FnMut() -> bool,
 ) -> N {
     if let Some(focused) = app_focused
         && belongs_to_window(&focused, &ax_win)
@@ -1555,7 +1613,7 @@ fn select_window_read_target_with<N: Clone>(
     let mut first_text_candidate: Option<N> = None;
 
     while let Some(node) = queue.pop_front() {
-        if visited >= WINDOW_READ_TEXT_MAX_NODES {
+        if visited >= WINDOW_READ_TEXT_MAX_NODES || is_past_deadline() {
             break;
         }
         visited += 1;
@@ -1563,11 +1621,14 @@ fn select_window_read_target_with<N: Clone>(
         if visited > 1 {
             match mode {
                 ReadTextMode::Selection => {
-                    let is_secure = subrole_of(&node).as_deref() == Some("AXSecureTextField")
-                        || role_of(&node) == "AXSecureTextField";
-                    if selected_text_of(&node).is_some_and(|s| !s.is_empty())
-                        || (is_secure && is_focused(&node))
-                    {
+                    if is_focused(&node) {
+                        let is_secure = subrole_of(&node).as_deref() == Some("AXSecureTextField")
+                            || role_of(&node) == "AXSecureTextField";
+                        if is_secure {
+                            return node;
+                        }
+                    }
+                    if selected_text_of(&node).is_some_and(|s| !s.is_empty()) {
                         return node;
                     }
                 }
@@ -1594,6 +1655,9 @@ fn select_window_read_target_with<N: Clone>(
             }
         }
 
+        if visited >= WINDOW_READ_TEXT_MAX_NODES || is_past_deadline() {
+            break;
+        }
         for child in children_of(&node) {
             queue.push_back(child);
         }
@@ -1993,29 +2057,39 @@ mod tests {
             target_win.clone(),
             Some(other_win_focused.clone()),
             ReadTextMode::Value,
-            |el, w| el.win_id == w.win_id,
+            |el, w| el.id != w.id && el.win_id == w.win_id,
             |el| el.role.into(),
             |el| el.subrole.map(str::to_string),
             |el| el.focused,
             |el| el.value.map(str::to_string),
             |el| el.selected.map(str::to_string),
             |el| el.children.clone(),
+            || false,
         );
         assert_eq!(picked_val.id, "w1-field");
 
+        let mut role_calls_unfocused = 0usize;
         let picked_sel = select_window_read_target_with(
             target_win.clone(),
             Some(other_win_focused),
             ReadTextMode::Selection,
-            |el, w| el.win_id == w.win_id,
-            |el| el.role.into(),
+            |el, w| el.id != w.id && el.win_id == w.win_id,
+            |el| {
+                role_calls_unfocused += 1;
+                el.role.into()
+            },
             |el| el.subrole.map(str::to_string),
             |el| el.focused,
             |el| el.value.map(str::to_string),
             |el| el.selected.map(str::to_string),
             |el| el.children.clone(),
+            || false,
         );
         assert_eq!(picked_sel.id, "w1-field");
+        assert_eq!(
+            role_calls_unfocused, 0,
+            "unfocused nodes in Selection mode should not trigger AXRole IPCs"
+        );
 
         // 2. Focused element belongs to the target window (`w1`) -> returns it directly.
         let mut in_win_focused = target_field;
@@ -2032,6 +2106,7 @@ mod tests {
             |el| el.value.map(str::to_string),
             |el| el.selected.map(str::to_string),
             |el| el.children.clone(),
+            || false,
         );
         assert_eq!(picked_in_win.id, "w1-focused");
 
@@ -2039,7 +2114,7 @@ mod tests {
         //    short-circuiting on the container window.
         let picked_from_win_self_focus = select_window_read_target_with(
             target_win.clone(),
-            Some(target_win),
+            Some(target_win.clone()),
             ReadTextMode::Value,
             |el, w| el.id != w.id && el.win_id == w.win_id,
             |el| el.role.into(),
@@ -2048,11 +2123,13 @@ mod tests {
             |el| el.value.map(str::to_string),
             |el| el.selected.map(str::to_string),
             |el| el.children.clone(),
+            || false,
         );
         assert_eq!(picked_from_win_self_focus.id, "w1-field");
 
-        // 4. Focused secure text field inside the window is picked in Selection mode, and
-        //    extract_read_text redacts passwords in both Value and Selection modes.
+        // 4. Focused secure text field inside the window is picked in Selection mode without
+        //    probing AXSelectedText over IPC, and extract_read_text redacts passwords in both
+        //    Value and Selection modes.
         let secure_field = FakeAx {
             id: "w1-password",
             win_id: "w1",
@@ -2073,6 +2150,7 @@ mod tests {
             selected: None,
             children: vec![secure_field],
         };
+        let mut selected_text_calls = 0usize;
         let picked_secure = select_window_read_target_with(
             secure_win,
             None,
@@ -2082,10 +2160,40 @@ mod tests {
             |el| el.subrole.map(str::to_string),
             |el| el.focused,
             |el| el.value.map(str::to_string),
-            |el| el.selected.map(str::to_string),
+            |el| {
+                selected_text_calls += 1;
+                el.selected.map(str::to_string)
+            },
             |el| el.children.clone(),
+            || false,
         );
         assert_eq!(picked_secure.id, "w1-password");
+        assert_eq!(
+            selected_text_calls, 0,
+            "focused secure field should return before querying AXSelectedText"
+        );
+
+        // 5. Wall-clock deadline immediately halts BFS and falls back to ax_win without
+        //    fetching children.
+        let mut children_calls = 0usize;
+        let picked_timeout = select_window_read_target_with(
+            target_win,
+            None,
+            ReadTextMode::Value,
+            |el, w| el.id != w.id && el.win_id == w.win_id,
+            |el| el.role.into(),
+            |el| el.subrole.map(str::to_string),
+            |el| el.focused,
+            |el| el.value.map(str::to_string),
+            |el| el.selected.map(str::to_string),
+            |el| {
+                children_calls += 1;
+                el.children.clone()
+            },
+            || true,
+        );
+        assert_eq!(picked_timeout.id, "w1");
+        assert_eq!(children_calls, 0);
 
         assert_eq!(
             extract_read_text(
@@ -2117,5 +2225,145 @@ mod tests {
             ),
             "hello"
         );
+    }
+
+    #[test]
+    fn pick_ax_window_for_info_matches_title_disambiguates_bounds_and_fails_closed() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct FakeWin {
+            id: &'static str,
+            title: Option<&'static str>,
+            bounds: Option<Rect>,
+        }
+
+        let r_a = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let r_b = Rect {
+            x: 800.0,
+            y: 100.0,
+            width: 900.0,
+            height: 700.0,
+        };
+
+        // 1. Exact title match wins even when another window is present.
+        let picked = pick_ax_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "other",
+                    title: Some("Private"),
+                    bounds: Some(r_b),
+                },
+                FakeWin {
+                    id: "draft",
+                    title: Some("Draft"),
+                    bounds: Some(r_a),
+                },
+            ],
+            "Draft",
+            r_a,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(picked.unwrap().id, "draft");
+
+        // 2. Duplicate titles disambiguate by closest finite bounds (querying bounds once each).
+        let mut bounds_queries = 0usize;
+        let picked_dup = pick_ax_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "dup-far",
+                    title: Some("Untitled"),
+                    bounds: Some(r_b),
+                },
+                FakeWin {
+                    id: "dup-missing",
+                    title: Some("Untitled"),
+                    bounds: None,
+                },
+                FakeWin {
+                    id: "dup-near",
+                    title: Some("Untitled"),
+                    bounds: Some(Rect {
+                        x: 2.0,
+                        y: 1.0,
+                        width: 400.0,
+                        height: 300.0,
+                    }),
+                },
+            ],
+            "Untitled",
+            r_a,
+            |w| w.title.map(str::to_string),
+            |w| {
+                bounds_queries += 1;
+                w.bounds
+            },
+        );
+        assert_eq!(picked_dup.unwrap().id, "dup-near");
+        assert_eq!(bounds_queries, 3);
+
+        // 3. Empty CGWindow title matches by bounds within tolerance (e.g. without Screen Recording).
+        let picked_empty_title = pick_ax_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "far",
+                    title: Some("Private"),
+                    bounds: Some(r_b),
+                },
+                FakeWin {
+                    id: "near",
+                    title: Some("Draft"),
+                    bounds: Some(Rect {
+                        x: 4.0,
+                        y: 2.0,
+                        width: 400.0,
+                        height: 300.0,
+                    }),
+                },
+            ],
+            "",
+            r_a,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(picked_empty_title.unwrap().id, "near");
+
+        // 4. Unrelated AXWindow with mismatched title AND bounds must return None (fail closed),
+        //    never silently read from another window of the same app.
+        let missing = pick_ax_window_for_info_with(
+            vec![FakeWin {
+                id: "private",
+                title: Some("Private"),
+                bounds: Some(r_b),
+            }],
+            "Draft",
+            r_a,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert!(missing.is_none());
+
+        // 5. Non-finite target or candidate bounds without a title match fails closed.
+        let non_finite = pick_ax_window_for_info_with(
+            vec![FakeWin {
+                id: "nan-win",
+                title: Some("Other"),
+                bounds: Some(Rect {
+                    x: f64::NAN,
+                    y: 0.0,
+                    width: 400.0,
+                    height: 300.0,
+                }),
+            }],
+            "",
+            r_a,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert!(non_finite.is_none());
     }
 }
