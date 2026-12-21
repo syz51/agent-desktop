@@ -457,6 +457,67 @@ pub fn windows_with_displays(
     Ok(out)
 }
 
+/// macOS system shell daemons that maintain click-through full-screen or status-level
+/// overlay windows (`layer != 0`) which should not intercept `app_at_point` hit-testing
+/// for normal application windows underneath them.
+const SYSTEM_OVERLAY_BUNDLES: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.notificationcenterui",
+    "com.apple.WindowManager",
+    "com.apple.controlcenter",
+    "com.apple.systemuiserver",
+    "com.apple.wallpaper.agent",
+];
+
+#[derive(Debug, Clone)]
+struct HitTestEntry {
+    rect: Rect,
+    layer: i32,
+    alpha: f64,
+    pid: i32,
+}
+
+fn should_skip_hit_test_entry(entry: &HitTestEntry, own_pid: i32) -> bool {
+    !entry.alpha.is_finite()
+        || entry.alpha <= 0.0
+        || entry.pid <= 0
+        || entry.pid == own_pid
+        || entry.layer < 0
+        || entry.rect.is_empty()
+}
+
+fn should_skip_hit_test_app(layer: i32, bundle_id: Option<&str>) -> bool {
+    match bundle_id {
+        // Dock owns full-screen wallpaper/backdrop layers and never hosts user document windows.
+        Some("com.apple.dock") => true,
+        Some(bid) if layer != 0 => SYSTEM_OVERLAY_BUNDLES.contains(&bid),
+        _ => false,
+    }
+}
+
+fn select_hit_test_app<F>(
+    entries: impl IntoIterator<Item = HitTestEntry>,
+    point: Point,
+    own_pid: i32,
+    mut resolve_app: F,
+) -> Option<AppInfo>
+where
+    F: FnMut(i32) -> Option<AppInfo>,
+{
+    for entry in entries {
+        if should_skip_hit_test_entry(&entry, own_pid) || !entry.rect.contains(point) {
+            continue;
+        }
+        if let Some(app) = resolve_app(entry.pid) {
+            if should_skip_hit_test_app(entry.layer, app.bundle_id.as_deref()) {
+                continue;
+            }
+            return Some(app);
+        }
+    }
+    None
+}
+
 pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
     // SAFETY: CoreGraphics returns an owned CFArray of on-screen windows front-to-back.
     let list_raw = unsafe {
@@ -468,42 +529,51 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
     let Some(list) = (unsafe { CfOwned::from_owned(list_raw) }) else {
         return Ok(frontmost_app());
     };
+    let own_pid = std::process::id() as i32;
+    // SAFETY: `list` is a valid CFArrayRef owned by `CfOwned`.
     let count = unsafe { ffi::CFArrayGetCount(list.as_ptr()) };
+    let mut entries = Vec::with_capacity(count.max(0) as usize);
     for i in 0..count {
+        // SAFETY: `i < count` is within bounds of `list`.
         let dict = unsafe { ffi::CFArrayGetValueAtIndex(list.as_ptr(), i) };
         if dict.is_null() {
             continue;
         }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let alpha = unsafe { cf_to_f64(cf_dict_get(dict, "kCGWindowAlpha")) }.unwrap_or(1.0);
-        if alpha <= 0.0 {
-            continue;
-        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let layer = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowLayer")) }.unwrap_or(0) as i32;
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let pid = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowOwnerPID")) }.unwrap_or(-1) as i32;
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let bounds_dict = unsafe { cf_dict_get(dict, "kCGWindowBounds") };
         let mut cg_rect = CGRect::default();
+        // SAFETY: `bounds_dict` is checked non-null before passing to CoreGraphics.
         if bounds_dict.is_null()
             || !unsafe { ffi::CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
         {
             continue;
         }
-        let rect = Rect {
-            x: cg_rect.origin.x,
-            y: cg_rect.origin.y,
-            width: cg_rect.size.width,
-            height: cg_rect.size.height,
-        };
-        if !rect.contains(point) {
-            continue;
-        }
-        let pid = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowOwnerPID")) }.unwrap_or(-1) as i32;
-        if let Some(app) = running_app_for_pid(pid) {
-            // Pass through transparent full-screen Dock wallpaper/backdrop layers.
-            if app.bundle_id.as_deref() == Some("com.apple.dock") {
-                continue;
-            }
-            return Ok(Some(app));
-        }
+        entries.push(HitTestEntry {
+            rect: Rect {
+                x: cg_rect.origin.x,
+                y: cg_rect.origin.y,
+                width: cg_rect.size.width,
+                height: cg_rect.size.height,
+            },
+            layer,
+            alpha,
+            pid,
+        });
     }
-    Ok(frontmost_app())
+    let mut pid_apps: HashMap<i32, Option<AppInfo>> = HashMap::new();
+    let hit = select_hit_test_app(entries, point, own_pid, |pid| {
+        pid_apps
+            .entry(pid)
+            .or_insert_with(|| running_app_for_pid(pid))
+            .clone()
+    });
+    Ok(hit.or_else(frontmost_app))
 }
 
 pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
@@ -631,5 +701,185 @@ mod tests {
 
         // Empty query returns None.
         assert!(select_best_app_candidate(Vec::<(AppInfo, u8)>::new(), "").is_none());
+    }
+
+    fn mock_app(name: &str, bundle_id: &str, pid: u32) -> AppInfo {
+        AppInfo {
+            name: name.into(),
+            bundle_id: Some(bundle_id.into()),
+            pid: Some(pid),
+            path: None,
+            running: true,
+        }
+    }
+
+    #[test]
+    fn hit_test_skips_notification_center_system_overlays_and_own_stop_panel() {
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let browser_rect = Rect {
+            x: 225.0,
+            y: 30.0,
+            width: 1470.0,
+            height: 833.0,
+        };
+        let own_pid = 999;
+        let apps: HashMap<i32, AppInfo> = HashMap::from([
+            (own_pid, mock_app("desktopd", "com.syz.agent-desktop", 999)),
+            (
+                10,
+                mock_app("Notification Center", "com.apple.notificationcenterui", 10),
+            ),
+            (11, mock_app("Dock", "com.apple.dock", 11)),
+            (12, mock_app("WindowManager", "com.apple.WindowManager", 12)),
+            (
+                13,
+                mock_app("Control Center", "com.apple.controlcenter", 13),
+            ),
+            (
+                14,
+                mock_app("SystemUIServer", "com.apple.systemuiserver", 14),
+            ),
+            (20, mock_app("Helium", "net.imput.helium", 20)),
+        ]);
+
+        let entries = vec![
+            // Own AgentDesktop Stop pill at NSStatusWindowLevel (25).
+            HitTestEntry {
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: own_pid,
+            },
+            // Invisible full-screen Notification Center overlay at non-zero layer.
+            HitTestEntry {
+                rect: full,
+                layer: 20,
+                alpha: 1.0,
+                pid: 10,
+            },
+            // Dock backdrop, WindowManager, Control Center, SystemUIServer overlays.
+            HitTestEntry {
+                rect: full,
+                layer: 20,
+                alpha: 1.0,
+                pid: 11,
+            },
+            HitTestEntry {
+                rect: full,
+                layer: 19,
+                alpha: 1.0,
+                pid: 12,
+            },
+            HitTestEntry {
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: 13,
+            },
+            HitTestEntry {
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: 14,
+            },
+            // Transparent helper window.
+            HitTestEntry {
+                rect: full,
+                layer: 0,
+                alpha: 0.0,
+                pid: 10,
+            },
+            // Real browser window underneath.
+            HitTestEntry {
+                rect: browser_rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 20,
+            },
+        ];
+
+        let hit = select_hit_test_app(entries, Point { x: 840.0, y: 385.0 }, own_pid, |pid| {
+            apps.get(&pid).cloned()
+        });
+        assert_eq!(
+            hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
+            Some("net.imput.helium")
+        );
+    }
+
+    #[test]
+    fn hit_test_skips_negative_layer_desktop_widgets_and_keeps_app_floating_panels() {
+        let rect = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 600.0,
+            height: 400.0,
+        };
+        let apps: HashMap<i32, AppInfo> = HashMap::from([
+            (
+                10,
+                mock_app("Notification Center", "com.apple.notificationcenterui", 10),
+            ),
+            (30, mock_app("1Password", "com.1password.1password", 30)),
+            (40, mock_app("Google Chrome", "com.google.Chrome", 40)),
+        ]);
+
+        // Negative-layer desktop widget should be skipped (returns None when no normal window matches).
+        let widget_only = vec![HitTestEntry {
+            rect,
+            layer: -2_147_483_601,
+            alpha: 1.0,
+            pid: 10,
+        }];
+        assert!(
+            select_hit_test_app(widget_only, Point { x: 200.0, y: 200.0 }, 999, |pid| {
+                apps.get(&pid).cloned()
+            })
+            .is_none()
+        );
+
+        // Real third-party floating panel (layer=3) or popup menu (layer=101) MUST still be
+        // detected so deny_apps / confirm_apps / session app scope protect it.
+        let with_floating = vec![
+            HitTestEntry {
+                rect,
+                layer: 3,
+                alpha: 1.0,
+                pid: 30,
+            },
+            HitTestEntry {
+                rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+            },
+        ];
+        let hit = select_hit_test_app(with_floating, Point { x: 200.0, y: 200.0 }, 999, |pid| {
+            apps.get(&pid).cloned()
+        });
+        assert_eq!(
+            hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
+            Some("com.1password.1password")
+        );
+
+        // App popup menu (kCGPopUpMenuWindowLevel = 101) is also preserved.
+        let with_popup = vec![HitTestEntry {
+            rect,
+            layer: 101,
+            alpha: 1.0,
+            pid: 40,
+        }];
+        let popup_hit = select_hit_test_app(with_popup, Point { x: 200.0, y: 200.0 }, 999, |pid| {
+            apps.get(&pid).cloned()
+        });
+        assert_eq!(
+            popup_hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
+            Some("com.google.Chrome")
+        );
     }
 }
