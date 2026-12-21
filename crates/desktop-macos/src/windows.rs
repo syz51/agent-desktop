@@ -82,8 +82,18 @@ pub fn displays() -> Result<Vec<DisplayInfo>, RpcError> {
                 bounds.size.height.max(1.0) as u32,
             )
         };
-        let scale = if bounds.size.width > 0.0 {
-            f64::from(pw) / bounds.size.width
+        let rect = Rect {
+            x: bounds.origin.x,
+            y: bounds.origin.y,
+            width: bounds.size.width,
+            height: bounds.size.height,
+        };
+        if rect.is_empty() {
+            continue;
+        }
+        let scale = if rect.width > 0.0 {
+            let s = f64::from(pw) / rect.width;
+            if s.is_finite() && s > 0.0 { s } else { 1.0 }
         } else {
             1.0
         };
@@ -91,12 +101,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>, RpcError> {
             index: idx as u32,
             id,
             main,
-            bounds: Rect {
-                x: bounds.origin.x,
-                y: bounds.origin.y,
-                width: bounds.size.width,
-                height: bounds.size.height,
-            },
+            bounds: rect,
             pixel_width: pw,
             pixel_height: ph,
             scale,

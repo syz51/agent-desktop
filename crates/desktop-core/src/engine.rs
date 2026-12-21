@@ -149,7 +149,7 @@ struct EngineState {
     phase: SessionPhase,
     last_snapshot: Option<Snapshot>,
     shots_by_display: HashMap<u32, CachedShot>,
-    last_display: Option<u32>,
+    last_shot: Option<CachedShot>,
     last_shot_hash: Option<String>,
     frame_ring: FrameRing,
 }
@@ -989,7 +989,8 @@ impl DesktopEngine {
         params: &SnapshotParams,
         policy: &PolicyConfig,
     ) -> Result<Snapshot, RpcError> {
-        let snap = self.backend.snapshot(params, policy.redact_passwords)?;
+        let mut snap = self.backend.snapshot(params, policy.redact_passwords)?;
+        sanitize_snapshot_bounds(&mut snap);
         self.ensure_app_allowed(&snap.app, policy)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_snapshot = Some(snap.clone());
@@ -1113,10 +1114,11 @@ impl DesktopEngine {
             .as_deref()
             .is_some_and(|prev| prev == hash);
 
-        let display_idx = match &params.target {
-            ScreenshotTarget::Display { index } => index.unwrap_or(0),
-            ScreenshotTarget::Region { display, .. } => display.unwrap_or(0),
-            _ => 0,
+        let display_shot_idx = match &params.target {
+            ScreenshotTarget::Display { index } => Some(index.unwrap_or(0)),
+            ScreenshotTarget::Window { .. }
+            | ScreenshotTarget::App { .. }
+            | ScreenshotTarget::Region { .. } => None,
         };
 
         let sticky_update = match &params.target {
@@ -1127,15 +1129,15 @@ impl DesktopEngine {
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.shots_by_display.insert(
-                display_idx,
-                CachedShot {
-                    width: raw.width,
-                    height: raw.height,
-                    display_bounds: raw.display_bounds,
-                },
-            );
-            st.last_display = Some(display_idx);
+            let cached_shot = CachedShot {
+                width: raw.width,
+                height: raw.height,
+                display_bounds: raw.display_bounds,
+            };
+            if let Some(display_idx) = display_shot_idx {
+                st.shots_by_display.insert(display_idx, cached_shot.clone());
+            }
+            st.last_shot = Some(cached_shot);
             st.last_shot_hash = Some(hash.clone());
             if let Some(lease) = st.phase.active_lease_mut() {
                 lease.sticky_screenshot_target = sticky_update;
@@ -1182,10 +1184,11 @@ impl DesktopEngine {
             }
             Target::Point { x, y, display } => {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let idx = display.or(st.last_display);
-                if let Some(idx) = idx
-                    && let Some(shot) = st.shots_by_display.get(&idx)
-                {
+                let shot = match display {
+                    Some(idx) => st.shots_by_display.get(idx),
+                    None => st.last_shot.as_ref(),
+                };
+                if let Some(shot) = shot {
                     let pt =
                         screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;
                     return Ok((pt, None));
@@ -2045,6 +2048,18 @@ fn step_op_name(step: &ActionStep) -> &'static str {
         ActionStep::Sleep { .. } => "sleep",
         ActionStep::SessionEnd => "session_end",
     }
+}
+
+fn sanitize_node_bounds(node: &mut desktop_proto::UiNode) {
+    node.bounds = node.bounds.filter(Rect::is_finite);
+    for child in &mut node.children {
+        sanitize_node_bounds(child);
+    }
+}
+
+fn sanitize_snapshot_bounds(snap: &mut Snapshot) {
+    snap.window_bounds = snap.window_bounds.filter(Rect::is_finite);
+    sanitize_node_bounds(&mut snap.root);
 }
 
 fn short_sha256(bytes: &[u8]) -> String {

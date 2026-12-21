@@ -509,7 +509,7 @@ pub fn tools() -> Vec<Tool> {
         "type": "object",
         "required": ["op"],
         "description": concat!(
-            "T=ref|(x,y,display?)(px); ",
+            "T=ref|(x,y,display?)(last-shot|display px); ",
             "click{T,button?,count?,modifiers?,mode?:auto|semantic|pointer}|",
             "hover{T}|",
             "drag{from:T,to:T,modifiers?}|",

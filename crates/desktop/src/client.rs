@@ -485,10 +485,19 @@ impl DesktopClient {
             ));
         }
 
-        let rpc_resp: RpcResponse = resp.json().await.map_err(|err| {
+        let bytes = resp.bytes().await.map_err(|err| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("read RPC response body from {alias:?}: {err}"),
+            )
+        })?;
+        let rpc_resp: RpcResponse = serde_json::from_slice(&bytes).map_err(|err| {
             RpcError::new(
                 ErrorCode::Internal,
-                format!("decode RPC response from {alias:?}: {err}"),
+                format!(
+                    "decode RPC response from {alias:?} ({} bytes): {err}",
+                    bytes.len()
+                ),
             )
         })?;
         let result = rpc_resp.into_result()?;

@@ -71,13 +71,29 @@ pub struct Rect {
 
 impl Rect {
     #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+    }
+
+    #[must_use]
     pub fn contains(&self, p: Point) -> bool {
-        p.x >= self.x && p.y >= self.y && p.x < self.x + self.width && p.y < self.y + self.height
+        self.is_finite()
+            && p.x.is_finite()
+            && p.y.is_finite()
+            && p.x >= self.x
+            && p.y >= self.y
+            && p.x < self.x + self.width
+            && p.y < self.y + self.height
     }
 
     #[must_use]
     pub fn covers(&self, inner: Rect) -> bool {
-        self.x <= inner.x
+        self.is_finite()
+            && inner.is_finite()
+            && self.x <= inner.x
             && self.y <= inner.y
             && self.x + self.width >= inner.x + inner.width
             && self.y + self.height >= inner.y + inner.height
@@ -93,7 +109,7 @@ impl Rect {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.width <= 0.0 || self.height <= 0.0
+        !self.is_finite() || self.width <= 0.0 || self.height <= 0.0
     }
 }
 
@@ -1388,5 +1404,58 @@ mod tests {
         });
         assert!(with_bounds.contains("@e2 button \"New\" [20,30 40x24]\n"));
         assert!(with_bounds.contains("@e3 text \"Hello world\" [20,60 100x16]\n"));
+    }
+
+    #[test]
+    fn rect_is_finite_and_is_empty_guard_non_finite_values() {
+        let valid = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        assert!(valid.is_finite());
+        assert!(!valid.is_empty());
+
+        for bad in [
+            Rect {
+                x: f64::NAN,
+                ..valid
+            },
+            Rect {
+                y: f64::INFINITY,
+                ..valid
+            },
+            Rect {
+                width: f64::NAN,
+                ..valid
+            },
+            Rect {
+                height: f64::NEG_INFINITY,
+                ..valid
+            },
+            Rect {
+                x: f64::INFINITY,
+                y: f64::INFINITY,
+                width: 0.0,
+                height: 0.0,
+            },
+        ] {
+            assert!(!bad.is_finite(), "expected non-finite: {bad:?}");
+            assert!(
+                bad.is_empty(),
+                "expected non-finite rect to be empty: {bad:?}"
+            );
+            assert!(!bad.contains(Point { x: 15.0, y: 25.0 }));
+            assert!(!bad.covers(valid));
+            assert!(!valid.covers(bad));
+        }
+
+        let zero = Rect {
+            width: 0.0,
+            ..valid
+        };
+        assert!(zero.is_finite());
+        assert!(zero.is_empty());
     }
 }

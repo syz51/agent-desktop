@@ -272,3 +272,126 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
     let _ = uds_task.await;
     let _ = http_task.await;
 }
+
+#[tokio::test]
+async fn remote_rpc_surfaces_serde_decode_error_and_distinguishes_body_read_error() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn spawn_one_shot_http(raw_response: &'static [u8]) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(raw_response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let local_sock = tmp.path().join("unused.sock");
+
+    // Case 1: HTTP 200 with invalid RpcResponse JSON (simulating null f64 from non-finite Rect).
+    let valid_snap = desktop_proto::RpcResponse::ok(
+        1,
+        RpcResult::Snapshot(Box::new(desktop_proto::Snapshot {
+            snapshot_id: "s1".into(),
+            app: desktop_proto::AppInfo {
+                name: "Gemini".into(),
+                bundle_id: None,
+                pid: None,
+                path: None,
+                running: true,
+            },
+            window_id: Some(1),
+            window_title: Some("Connected Apps".into()),
+            window_bounds: Some(desktop_proto::Rect {
+                x: 12345.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            }),
+            truncated: false,
+            total_nodes: 1,
+            emitted_nodes: 1,
+            elapsed_ms: 1,
+            root: desktop_proto::UiNode {
+                ref_id: "@e1".into(),
+                role: "window".into(),
+                subrole: None,
+                title: None,
+                label: None,
+                value: None,
+                bounds: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                actions: vec![],
+                children: vec![],
+            },
+        })),
+    );
+    let bad_json_body = serde_json::to_string(&valid_snap)
+        .unwrap()
+        .replace("12345.0", "null");
+    let bad_http = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_json_body.len(),
+            bad_json_body
+        )
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    let bad_json_addr = spawn_one_shot_http(bad_http).await;
+
+    // Case 2: HTTP 200 claiming Content-Length: 500 but closing after 10 bytes (body read error).
+    let truncated_http: &'static [u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"ok\":true";
+    let truncated_addr = spawn_one_shot_http(truncated_http).await;
+
+    let fleet_path = tmp.path().join("fleet.toml");
+    std::fs::write(
+        &fleet_path,
+        format!(
+            "[hosts.badjson]\naddr = \"{bad_json_addr}\"\ntoken = \"tok\"\n\n\
+             [hosts.trunc]\naddr = \"{truncated_addr}\"\ntoken = \"tok\"\n"
+        ),
+    )
+    .unwrap();
+
+    let client = DesktopClient::new_with_fleet(local_sock, fleet_path, "test-client");
+
+    let decode_err = client
+        .call(Some("badjson"), RpcMethod::Status)
+        .await
+        .unwrap_err();
+    assert_eq!(decode_err.code, ErrorCode::Internal);
+    assert!(
+        decode_err
+            .message
+            .contains(&format!("({} bytes)", bad_json_body.len())),
+        "expected byte count in error message, got: {}",
+        decode_err.message
+    );
+    assert!(
+        decode_err.message.contains("invalid type: null")
+            || decode_err.message.contains("expected f64"),
+        "expected exact serde_json error detail, got: {}",
+        decode_err.message
+    );
+
+    let read_err = client
+        .call(Some("trunc"), RpcMethod::Status)
+        .await
+        .unwrap_err();
+    assert_eq!(read_err.code, ErrorCode::BackendError);
+    assert!(
+        read_err.message.contains("read RPC response body"),
+        "expected body read error message, got: {}",
+        read_err.message
+    );
+}
