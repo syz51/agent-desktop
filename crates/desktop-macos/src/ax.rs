@@ -1362,11 +1362,14 @@ pub fn invoke_menu(app_query: &str, path: &[String]) -> Result<String, RpcError>
     Ok(format!("invoked {} in {}", path.join(" > "), app.name))
 }
 
-/// Read text directly from an AX element, focused selection, or system clipboard.
+/// Bounded BFS node cap when locating a text/selection target inside a specific AX window.
+const WINDOW_READ_TEXT_MAX_NODES: usize = 120;
+
+/// Read text directly from an AX element, window, focused selection, or system clipboard.
 pub fn read_text(
     store: &AxRefStore,
     ref_id: Option<&str>,
-    _window_id: Option<u32>,
+    window_id: Option<u32>,
     mode: ReadTextMode,
     redact_passwords: bool,
 ) -> Result<ReadTextResult, RpcError> {
@@ -1382,49 +1385,221 @@ pub fn read_text(
                 source: "clipboard".into(),
             })
         }
-        ReadTextMode::Selection => {
+        ReadTextMode::Selection | ReadTextMode::Value => {
             require_accessibility()?;
-            let sys = AxElement::system_wide();
-            sys.set_timeout(0.5);
-            let el = if let Some(r) = ref_id {
-                store.get(r)?.element
-            } else {
-                sys.element_attr("AXFocusedUIElement").ok_or_else(|| {
-                    RpcError::new(ErrorCode::NotFound, "no focused UI element found")
-                })?
-            };
-            let text = el.string_attr("AXSelectedText").unwrap_or_default();
-            Ok(ReadTextResult {
-                text,
-                source: ref_id.unwrap_or("focused").into(),
-            })
-        }
-        ReadTextMode::Value => {
-            require_accessibility()?;
-            let el = if let Some(r) = ref_id {
-                store.get(r)?.element
+            let (el, source) = if let Some(r) = ref_id {
+                (store.get(r)?.element, r.to_string())
+            } else if let Some(wid) = window_id {
+                let target = resolve_window_read_element(wid, mode)?;
+                (target, format!("w{wid}"))
             } else {
                 let sys = AxElement::system_wide();
                 sys.set_timeout(0.5);
-                sys.element_attr("AXFocusedUIElement").ok_or_else(|| {
+                let focused = sys.element_attr("AXFocusedUIElement").ok_or_else(|| {
                     RpcError::new(ErrorCode::NotFound, "no focused UI element found")
-                })?
+                })?;
+                (focused, "focused".into())
             };
-            let is_secure = el.string_attr("AXSubrole").as_deref() == Some("AXSecureTextField");
-            let text = if is_secure && redact_passwords {
-                "[REDACTED]".into()
-            } else {
-                el.string_attr("AXValue")
-                    .or_else(|| el.string_attr("AXTitle"))
-                    .or_else(|| el.string_attr("AXDescription"))
-                    .unwrap_or_default()
-            };
-            Ok(ReadTextResult {
-                text,
-                source: ref_id.unwrap_or("focused").into(),
-            })
+            let is_secure = is_secure_ax_element(&el);
+            let text = extract_read_text(
+                mode,
+                is_secure,
+                redact_passwords,
+                || el.string_attr("AXSelectedText"),
+                || {
+                    el.string_attr("AXValue")
+                        .or_else(|| el.string_attr("AXTitle"))
+                        .or_else(|| el.string_attr("AXDescription"))
+                },
+            );
+            Ok(ReadTextResult { text, source })
         }
     }
+}
+
+fn extract_read_text(
+    mode: ReadTextMode,
+    is_secure: bool,
+    redact_passwords: bool,
+    selected_text: impl FnOnce() -> Option<String>,
+    value_text: impl FnOnce() -> Option<String>,
+) -> String {
+    if is_secure && redact_passwords {
+        return "[REDACTED]".into();
+    }
+    match mode {
+        ReadTextMode::Selection => selected_text().unwrap_or_default(),
+        ReadTextMode::Value => value_text().unwrap_or_default(),
+        ReadTextMode::Clipboard => unreachable!(),
+    }
+}
+
+fn is_secure_ax_element(el: &AxElement) -> bool {
+    el.string_attr("AXSubrole").as_deref() == Some("AXSecureTextField")
+        || el.string_attr("AXRole").as_deref() == Some("AXSecureTextField")
+}
+
+fn ax_elements_equal(a: &AxElement, b: &AxElement) -> bool {
+    // SAFETY: Both `a` and `b` hold valid retained `AXUIElementRef` (CFTypeRef) pointers.
+    unsafe { ffi::CFEqual(a.as_raw().cast(), b.as_raw().cast()) != 0 }
+}
+
+fn pick_ax_window_for_info(app_el: &AxElement, win: &WindowInfo) -> Option<AxElement> {
+    let candidates = app_el.element_array_attr("AXWindows");
+    if candidates.is_empty() {
+        return None;
+    }
+    let title_matches: Vec<AxElement> = if !win.title.is_empty() {
+        candidates
+            .iter()
+            .filter(|w| w.string_attr("AXTitle").as_deref() == Some(win.title.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pool = if !title_matches.is_empty() {
+        title_matches
+    } else {
+        candidates
+    };
+    if pool.len() == 1 {
+        return pool.into_iter().next();
+    }
+    // Disambiguate multiple windows by closest bounding-box match to `win.bounds`.
+    let target_center = win.bounds.center();
+    pool.into_iter().min_by(|a, b| {
+        let dist = |el: &AxElement| -> f64 {
+            el.bounds()
+                .filter(|r| r.is_finite())
+                .map(|r| {
+                    let c = r.center();
+                    (c.x - target_center.x).hypot(c.y - target_center.y)
+                        + (r.width - win.bounds.width).abs()
+                        + (r.height - win.bounds.height).abs()
+                })
+                .unwrap_or(f64::INFINITY)
+        };
+        dist(a).total_cmp(&dist(b))
+    })
+}
+
+fn resolve_window_read_element(wid: u32, mode: ReadTextMode) -> Result<AxElement, RpcError> {
+    let win = windows::windows(None)?
+        .into_iter()
+        .find(|w| w.id == wid)
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("window w{wid} not found"),
+                "Call list_windows to inspect currently open window IDs.",
+            )
+        })?;
+    let pid = win.app.pid.ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::NotFound,
+            format!("window w{wid} has no owning process PID"),
+        )
+    })?;
+    let app_el = AxElement::application(pid as i32);
+    app_el.set_timeout(0.5);
+    let ax_win = pick_ax_window_for_info(&app_el, &win).ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("window w{wid} has no accessible AX window"),
+            "The window may be minimized or on another Space.",
+        )
+    })?;
+    let app_focused = app_el.element_attr("AXFocusedUIElement");
+    Ok(select_window_read_target_with(
+        ax_win,
+        app_focused,
+        mode,
+        |el, target_win| {
+            !ax_elements_equal(el, target_win)
+                && el
+                    .element_attr("AXWindow")
+                    .is_some_and(|w| ax_elements_equal(&w, target_win))
+        },
+        |el| el.string_attr("AXRole").unwrap_or_default(),
+        |el| el.string_attr("AXSubrole"),
+        |el| el.bool_attr("AXFocused").unwrap_or(false),
+        |el| el.string_attr("AXValue"),
+        |el| el.string_attr("AXSelectedText"),
+        |el| el.element_array_attr("AXChildren"),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_window_read_target_with<N: Clone>(
+    ax_win: N,
+    app_focused: Option<N>,
+    mode: ReadTextMode,
+    mut belongs_to_window: impl FnMut(&N, &N) -> bool,
+    mut role_of: impl FnMut(&N) -> String,
+    mut subrole_of: impl FnMut(&N) -> Option<String>,
+    mut is_focused: impl FnMut(&N) -> bool,
+    mut value_of: impl FnMut(&N) -> Option<String>,
+    mut selected_text_of: impl FnMut(&N) -> Option<String>,
+    mut children_of: impl FnMut(&N) -> Vec<N>,
+) -> N {
+    if let Some(focused) = app_focused
+        && belongs_to_window(&focused, &ax_win)
+    {
+        return focused;
+    }
+
+    let mut queue = VecDeque::new();
+    queue.push_back(ax_win.clone());
+    let mut visited = 0usize;
+    let mut first_text_candidate: Option<N> = None;
+
+    while let Some(node) = queue.pop_front() {
+        if visited >= WINDOW_READ_TEXT_MAX_NODES {
+            break;
+        }
+        visited += 1;
+
+        if visited > 1 {
+            match mode {
+                ReadTextMode::Selection => {
+                    let is_secure = subrole_of(&node).as_deref() == Some("AXSecureTextField")
+                        || role_of(&node) == "AXSecureTextField";
+                    if selected_text_of(&node).is_some_and(|s| !s.is_empty())
+                        || (is_secure && is_focused(&node))
+                    {
+                        return node;
+                    }
+                }
+                ReadTextMode::Value => {
+                    if is_focused(&node) {
+                        return node;
+                    }
+                    if first_text_candidate.is_none() {
+                        let role = role_of(&node);
+                        let is_text_control = matches!(
+                            role.as_str(),
+                            "AXTextArea"
+                                | "AXTextField"
+                                | "AXSearchField"
+                                | "AXComboBox"
+                                | "AXSecureTextField"
+                        );
+                        if is_text_control && value_of(&node).is_some_and(|v| !v.is_empty()) {
+                            first_text_candidate = Some(node.clone());
+                        }
+                    }
+                }
+                ReadTextMode::Clipboard => {}
+            }
+        }
+
+        for child in children_of(&node) {
+            queue.push_back(child);
+        }
+    }
+
+    first_text_candidate.unwrap_or(ax_win)
 }
 
 #[cfg(test)]
@@ -1766,5 +1941,181 @@ mod tests {
         };
         assert!(is_web_engine_app(&custom_chromium));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn select_window_read_target_honors_window_scope_and_ignores_other_window_focus() {
+        #[derive(Clone)]
+        struct FakeAx {
+            id: &'static str,
+            win_id: &'static str,
+            role: &'static str,
+            subrole: Option<&'static str>,
+            focused: bool,
+            value: Option<&'static str>,
+            selected: Option<&'static str>,
+            children: Vec<FakeAx>,
+        }
+
+        let target_field = FakeAx {
+            id: "w1-field",
+            win_id: "w1",
+            role: "AXTextArea",
+            subrole: None,
+            focused: false,
+            value: Some("background window note text"),
+            selected: Some("window note"),
+            children: vec![],
+        };
+        let target_win = FakeAx {
+            id: "w1",
+            win_id: "w1",
+            role: "AXWindow",
+            subrole: None,
+            focused: false,
+            value: None,
+            selected: None,
+            children: vec![target_field.clone()],
+        };
+        let other_win_focused = FakeAx {
+            id: "w2-secret",
+            win_id: "w2",
+            role: "AXTextField",
+            subrole: None,
+            focused: true,
+            value: Some("other window text"),
+            selected: Some("other selection"),
+            children: vec![],
+        };
+
+        // 1. Focused element belongs to a DIFFERENT window (`w2`) -> MUST ignore it and read from `w1`.
+        let picked_val = select_window_read_target_with(
+            target_win.clone(),
+            Some(other_win_focused.clone()),
+            ReadTextMode::Value,
+            |el, w| el.win_id == w.win_id,
+            |el| el.role.into(),
+            |el| el.subrole.map(str::to_string),
+            |el| el.focused,
+            |el| el.value.map(str::to_string),
+            |el| el.selected.map(str::to_string),
+            |el| el.children.clone(),
+        );
+        assert_eq!(picked_val.id, "w1-field");
+
+        let picked_sel = select_window_read_target_with(
+            target_win.clone(),
+            Some(other_win_focused),
+            ReadTextMode::Selection,
+            |el, w| el.win_id == w.win_id,
+            |el| el.role.into(),
+            |el| el.subrole.map(str::to_string),
+            |el| el.focused,
+            |el| el.value.map(str::to_string),
+            |el| el.selected.map(str::to_string),
+            |el| el.children.clone(),
+        );
+        assert_eq!(picked_sel.id, "w1-field");
+
+        // 2. Focused element belongs to the target window (`w1`) -> returns it directly.
+        let mut in_win_focused = target_field;
+        in_win_focused.id = "w1-focused";
+        in_win_focused.focused = true;
+        let picked_in_win = select_window_read_target_with(
+            target_win.clone(),
+            Some(in_win_focused),
+            ReadTextMode::Value,
+            |el, w| el.id != w.id && el.win_id == w.win_id,
+            |el| el.role.into(),
+            |el| el.subrole.map(str::to_string),
+            |el| el.focused,
+            |el| el.value.map(str::to_string),
+            |el| el.selected.map(str::to_string),
+            |el| el.children.clone(),
+        );
+        assert_eq!(picked_in_win.id, "w1-focused");
+
+        // 3. When app_focused is the AXWindow itself, descend into children instead of
+        //    short-circuiting on the container window.
+        let picked_from_win_self_focus = select_window_read_target_with(
+            target_win.clone(),
+            Some(target_win),
+            ReadTextMode::Value,
+            |el, w| el.id != w.id && el.win_id == w.win_id,
+            |el| el.role.into(),
+            |el| el.subrole.map(str::to_string),
+            |el| el.focused,
+            |el| el.value.map(str::to_string),
+            |el| el.selected.map(str::to_string),
+            |el| el.children.clone(),
+        );
+        assert_eq!(picked_from_win_self_focus.id, "w1-field");
+
+        // 4. Focused secure text field inside the window is picked in Selection mode, and
+        //    extract_read_text redacts passwords in both Value and Selection modes.
+        let secure_field = FakeAx {
+            id: "w1-password",
+            win_id: "w1",
+            role: "AXTextField",
+            subrole: Some("AXSecureTextField"),
+            focused: true,
+            value: Some("s3cr3t"),
+            selected: Some("s3c"),
+            children: vec![],
+        };
+        let secure_win = FakeAx {
+            id: "w1",
+            win_id: "w1",
+            role: "AXWindow",
+            subrole: None,
+            focused: false,
+            value: None,
+            selected: None,
+            children: vec![secure_field],
+        };
+        let picked_secure = select_window_read_target_with(
+            secure_win,
+            None,
+            ReadTextMode::Selection,
+            |el, w| el.id != w.id && el.win_id == w.win_id,
+            |el| el.role.into(),
+            |el| el.subrole.map(str::to_string),
+            |el| el.focused,
+            |el| el.value.map(str::to_string),
+            |el| el.selected.map(str::to_string),
+            |el| el.children.clone(),
+        );
+        assert_eq!(picked_secure.id, "w1-password");
+
+        assert_eq!(
+            extract_read_text(
+                ReadTextMode::Selection,
+                true,
+                true,
+                || Some("s3c".into()),
+                || Some("s3cr3t".into()),
+            ),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            extract_read_text(
+                ReadTextMode::Value,
+                true,
+                true,
+                || Some("s3c".into()),
+                || Some("s3cr3t".into()),
+            ),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            extract_read_text(
+                ReadTextMode::Selection,
+                false,
+                true,
+                || Some("hello".into()),
+                || Some("world".into()),
+            ),
+            "hello"
+        );
     }
 }

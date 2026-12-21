@@ -1134,13 +1134,19 @@ impl DesktopEngine {
         if let Some(r) = ref_id {
             let resolved = self.backend.resolve_ref(r)?;
             self.ensure_app_allowed(&resolved.app, policy)?;
-        } else if let Some(wid) = window_id
-            && let Some(win) = self
+        } else if let Some(wid) = window_id {
+            let win = self
                 .backend
                 .windows(None)?
                 .into_iter()
                 .find(|w| w.id == wid)
-        {
+                .ok_or_else(|| {
+                    RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("window w{wid} not found"),
+                        "Call list_windows to inspect currently open window IDs.",
+                    )
+                })?;
             self.ensure_app_allowed(&win.app, policy)?;
         } else if let Some(app) = self.backend.focused_app()? {
             self.ensure_app_allowed(&app, policy)?;
