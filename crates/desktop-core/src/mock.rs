@@ -43,6 +43,7 @@ pub struct MockState {
     pub ref_gone: bool,
     pub stop_on_drag: bool,
     pub non_finite_snapshot_bounds: bool,
+    pub snapshot_truncated: bool,
     pub window_capture_size: Option<(u32, u32)>,
     pub click_points: Vec<Point>,
 }
@@ -307,6 +308,7 @@ impl PlatformBackend for MockBackend {
         let seq = st.snapshot_seq;
         let gone = st.ref_gone;
         let non_finite = st.non_finite_snapshot_bounds;
+        let truncated = st.snapshot_truncated;
         drop(st);
 
         let target_win = if let Some(wid) = params.window_id {
@@ -376,8 +378,12 @@ impl PlatformBackend for MockBackend {
             window_id: Some(target_win.id),
             window_title: Some(target_win.title.clone()),
             window_bounds: Some(target_win.bounds),
-            truncated: false,
-            total_nodes: children.len() + 1,
+            truncated,
+            total_nodes: if truncated {
+                children.len() + 50
+            } else {
+                children.len() + 1
+            },
             emitted_nodes: children.len() + 1,
             elapsed_ms: 4,
             root: UiNode {
@@ -3845,6 +3851,177 @@ mod tests {
                 },
                 Point { x: 300.0, y: 230.0 },
             ]
+        );
+    }
+
+    #[test]
+    fn audit_telemetry_records_errors_truncation_and_scoped_focus_hint_without_leaking_text() {
+        let (engine, backend, _, tmp) = make_engine();
+        let audit_path = tmp.path().join("events.jsonl");
+
+        // 1. Start a scoped session limited to "Google Chrome" while focused app is "Notes".
+        let sid = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    apps: Some(vec!["Google Chrome".into()]),
+                    reason: Some("test scoped hint".into()),
+                    wait_for_lease_ms: None,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            _ => unreachable!(),
+        };
+
+        // 2. Key step while Notes is focused must fail with PolicyDenied and a focus_window hint.
+        let key_act = match engine
+            .handle(
+                Some(1),
+                Some(&sid),
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Key {
+                        combo: "Escape".into(),
+                        repeat: 1,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Foreground,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => r,
+            _ => unreachable!(),
+        };
+        let key_err = key_act.error.expect("expected scoped PolicyDenied");
+        assert_eq!(key_err.code, ErrorCode::PolicyDenied);
+        let hint = key_err.next.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("focus_window") && hint.contains("Google Chrome"),
+            "expected focus_window hint listing scoped app, got: {hint}"
+        );
+
+        // 3. Ref-less SetText with secret text must also give focus_window hint and NEVER log text.
+        let secret_text = "SUPER_SECRET_PASSWORD_999";
+        let text_act = match engine
+            .handle(
+                Some(1),
+                Some(&sid),
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::SetText {
+                        ref_id: None,
+                        text: secret_text.into(),
+                        replace: true,
+                        submit: false,
+                        method: TextMethod::Auto,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Foreground,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => r,
+            _ => unreachable!(),
+        };
+        let text_err = text_act.error.expect("expected scoped PolicyDenied");
+        assert_eq!(text_err.code, ErrorCode::PolicyDenied);
+        assert!(
+            text_err
+                .next
+                .as_deref()
+                .unwrap_or("")
+                .contains("focus_window")
+        );
+
+        // 4. Invalid sleep > 5000 ms fails RPC validation and writes structured rpc_error audit entry.
+        let sleep_err = engine
+            .handle(
+                Some(1),
+                Some(&sid),
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep { ms: 6000 }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(sleep_err.code, ErrorCode::InvalidInput);
+
+        // 5. Truncated snapshot records structured snapshot telemetry (app, window_id, truncated, nodes).
+        engine
+            .handle(Some(1), Some(&sid), Some("mcp"), RpcMethod::SessionEnd)
+            .unwrap();
+        backend.state.lock().unwrap().snapshot_truncated = true;
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap();
+
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            !raw.contains(secret_text),
+            "typed text must never appear in audit log"
+        );
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // Check failed act entry carries error_code, rpc, duration_ms, and failing step op.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "act"
+                    && e["rpc"] == "act"
+                    && e["error_code"] == "policy_denied"
+                    && e["duration_ms"].is_u64()
+                    && e["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("failed at step 0: key"))
+            }),
+            "expected enriched failed act audit entry, got: {events:#?}"
+        );
+
+        // Check failed RPC (invalid sleep) wrote rpc_error with error_code=invalid_input.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "rpc_error"
+                    && e["rpc"] == "act"
+                    && e["error_code"] == "invalid_input"
+                    && e["duration_ms"].is_u64()
+            }),
+            "expected rpc_error entry for invalid sleep, got: {events:#?}"
+        );
+
+        // Check truncated snapshot wrote snapshot telemetry with truncated=true and node counts.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "snapshot"
+                    && e["rpc"] == "snapshot"
+                    && e["app"] == "Notes"
+                    && e["window_id"] == 101
+                    && e["truncated"] == true
+                    && e["emitted_nodes"].as_u64().is_some()
+                    && e["total_nodes"].as_u64().unwrap_or(0)
+                        > e["emitted_nodes"].as_u64().unwrap_or(0)
+            }),
+            "expected truncated snapshot audit entry, got: {events:#?}"
         );
     }
 }

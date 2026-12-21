@@ -521,7 +521,7 @@ pub fn tools() -> Vec<Tool> {
             "menu{app,path}|",
             "read_text{mode?:value|selection|clipboard,ref?,window_id?}|",
             "wait{until,timeout_ms?}|",
-            "sleep{ms}|",
+            "sleep{ms<=5000}|",
             "session_end{}(final)"
         ),
         "properties": {
@@ -673,7 +673,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 atomic UI steps; optional post-capture (after) and release_after.",
+            "Run 1..25 atomic UI steps with optional after/release_after.",
             json!({
                 "type": "object",
                 "required": ["steps"],
@@ -1073,6 +1073,12 @@ mod tests {
         assert!(INSTRUCTIONS.contains("menu"));
         assert!(INSTRUCTIONS.contains("release_after"));
         assert!(INSTRUCTIONS.len() < 550);
+
+        let steps_desc = act.input_schema["properties"]["steps"]["items"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(steps_desc.contains("sleep{ms<=5000}"));
+        assert!(steps_desc.contains("last-shot|display px"));
 
         let act_bytes = serde_json::to_string(act).unwrap().len();
         assert!(

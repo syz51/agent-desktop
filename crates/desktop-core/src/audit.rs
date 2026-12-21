@@ -16,6 +16,43 @@ pub struct AuditEvent<'a> {
     pub session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpc: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emitted_nodes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_nodes: Option<usize>,
+}
+
+impl<'a> AuditEvent<'a> {
+    #[must_use]
+    pub fn new(time: DateTime<Utc>, event: &'a str) -> Self {
+        Self {
+            time,
+            event,
+            caller: None,
+            session_id: None,
+            detail: None,
+            rpc: None,
+            duration_ms: None,
+            error_code: None,
+            app: None,
+            window_id: None,
+            truncated: None,
+            emitted_nodes: None,
+            total_nodes: None,
+        }
+    }
 }
 
 /// Append-only JSONL audit log in the state directory. Never logs typed text or clipboard contents.
