@@ -606,6 +606,7 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         // Tier 1: Background AT-SPI2 EditableText.SetTextContents (zero focus steal!).
+        let mut resolved_entry = None;
         if let Some(rid) = ref_id
             && matches!(method, TextMethod::Auto | TextMethod::Ax)
         {
@@ -623,29 +624,15 @@ impl PlatformBackend for LinuxBackend {
                     used_background: true,
                 });
             }
-            if method == TextMethod::Ax
-                || (focus_mode == FocusMode::Background
-                    && !matches!(self.session, SessionKind::HeadlessXvfb { .. }))
-            {
+            if method == TextMethod::Ax {
                 return Err(RpcError::with_next(
                     ErrorCode::RequiresFocus,
                     format!("background AT-SPI text entry unavailable for {rid}"),
                     "Use focus_mode=\"auto\" or method=\"auto\" to fall back to clipboard paste / XTest.",
                 ));
             }
-            if let Some(bounds) = entry.bounds {
-                let _ = self.click_point(
-                    bounds.center(),
-                    MouseButton::Left,
-                    1,
-                    Modifiers::default(),
-                    FocusMode::Foreground,
-                )?;
-                std::thread::sleep(Duration::from_millis(30));
-            }
-        }
-
-        if method == TextMethod::Ax {
+            resolved_entry = Some(entry);
+        } else if method == TextMethod::Ax {
             return Err(RpcError::with_next(
                 ErrorCode::InvalidInput,
                 "method=\"ax\" requires a target ref_id on Linux",
@@ -655,92 +642,89 @@ impl PlatformBackend for LinuxBackend {
 
         self.ensure_hid_allowed_in_focus_mode("text entry", focus_mode)?;
 
+        // Resolve ref_id for all HID methods (Auto fallback, Type, and Paste) so we focus the
+        // target control rather than typing into whichever widget happens to hold focus.
+        let focus_bounds = if let Some(rid) = ref_id {
+            let entry = match resolved_entry {
+                Some(entry) => entry,
+                None => self.refs.get(rid)?,
+            };
+            entry.bounds.filter(|r| r.is_finite())
+        } else {
+            None
+        };
+
         if self.session.is_wayland() && self.session.x11_display().is_none() {
-            if replace {
-                let _ = wayland::wayland_key_combo(
-                    KeyCombo {
-                        key: KeyCode::A,
-                        modifiers: Modifiers {
-                            ctrl: true,
-                            ..Modifiers::default()
-                        },
-                    },
-                    1,
-                );
-            }
-            let info = wayland::wayland_type_text(text)?;
-            if submit {
-                let _ = wayland::wayland_key_combo(
-                    KeyCombo {
-                        key: KeyCode::Return,
-                        modifiers: Modifiers::default(),
-                    },
-                    1,
-                );
-            }
-            return Ok(info);
+            return run_hid_text_sequence(
+                focus_bounds,
+                replace,
+                submit,
+                |pt| {
+                    wayland::wayland_click_point(pt, MouseButton::Left, 1)?;
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                },
+                |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                || wayland::wayland_type_text(text),
+            );
         }
 
         let xauth = self.xauth_path();
         let is_short_ascii = text.len() <= 16 && text.is_ascii();
-        let detail = self.with_x11_action(|conn, dpy| {
-            if replace {
-                let _ = conn.press_key_combo(
-                    &self.stop_flag,
-                    KeyCombo {
-                        key: KeyCode::A,
-                        modifiers: Modifiers {
-                            ctrl: true,
-                            ..Modifiers::default()
-                        },
-                    },
-                    1,
-                );
-                std::thread::sleep(Duration::from_millis(15));
-            }
-
-            let detail = match method {
-                TextMethod::Type => {
-                    let n = conn.type_text(&self.stop_flag, text)?;
-                    format!("xtest typed {n} chars")
-                }
-                TextMethod::Paste => {
-                    conn.paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)?;
-                    format!("clipboard pasted {} chars", text.chars().count())
-                }
-                TextMethod::Auto | TextMethod::Ax => {
-                    if is_short_ascii {
-                        let n = conn.type_text(&self.stop_flag, text)?;
-                        format!("xtest typed {n} chars")
-                    } else if conn
-                        .paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)
-                        .is_ok()
-                    {
-                        format!("clipboard pasted {} chars", text.chars().count())
-                    } else {
-                        let n = conn.type_text(&self.stop_flag, text)?;
-                        format!("xtest typed {n} chars")
+        self.with_x11_action(|conn, dpy| {
+            run_hid_text_sequence(
+                focus_bounds,
+                replace,
+                submit,
+                |pt| {
+                    conn.click_point(
+                        &self.stop_flag,
+                        pt,
+                        MouseButton::Left,
+                        1,
+                        Modifiers::default(),
+                    )?;
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                },
+                |combo| {
+                    conn.press_key_combo(&self.stop_flag, combo, 1)?;
+                    if combo.key == KeyCode::A && combo.modifiers.ctrl {
+                        std::thread::sleep(Duration::from_millis(15));
                     }
-                }
-            };
-
-            if submit {
-                let _ = conn.press_key_combo(
-                    &self.stop_flag,
-                    KeyCombo {
-                        key: KeyCode::Return,
-                        modifiers: Modifiers::default(),
-                    },
-                    1,
-                )?;
-            }
-
-            Ok(detail)
-        })?;
-
-        Ok(StepExecInfo {
-            detail,
-            used_background: false,
+                    Ok(())
+                },
+                || {
+                    let detail = match method {
+                        TextMethod::Type => {
+                            let n = conn.type_text(&self.stop_flag, text)?;
+                            format!("xtest typed {n} chars")
+                        }
+                        TextMethod::Paste => {
+                            conn.paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)?;
+                            format!("clipboard pasted {} chars", text.chars().count())
+                        }
+                        TextMethod::Auto | TextMethod::Ax => {
+                            if is_short_ascii {
+                                let n = conn.type_text(&self.stop_flag, text)?;
+                                format!("xtest typed {n} chars")
+                            } else if conn
+                                .paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)
+                                .is_ok()
+                            {
+                                format!("clipboard pasted {} chars", text.chars().count())
+                            } else {
+                                let n = conn.type_text(&self.stop_flag, text)?;
+                                format!("xtest typed {n} chars")
+                            }
+                        }
+                    };
+                    Ok(StepExecInfo {
+                        detail,
+                        used_background: false,
+                    })
+                },
+            )
         })
     }
 
@@ -809,6 +793,41 @@ fn ensure_hid_allowed_in_focus_mode(
         ));
     }
     Ok(())
+}
+
+fn run_hid_text_sequence<FClick, FKey, FEnter>(
+    focus_bounds: Option<Rect>,
+    replace: bool,
+    submit: bool,
+    click_focus: FClick,
+    mut send_key: FKey,
+    enter_text: FEnter,
+) -> Result<StepExecInfo, RpcError>
+where
+    FClick: FnOnce(Point) -> Result<(), RpcError>,
+    FKey: FnMut(KeyCombo) -> Result<(), RpcError>,
+    FEnter: FnOnce() -> Result<StepExecInfo, RpcError>,
+{
+    if let Some(bounds) = focus_bounds {
+        click_focus(bounds.center())?;
+    }
+    if replace {
+        send_key(KeyCombo {
+            key: KeyCode::A,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        })?;
+    }
+    let info = enter_text()?;
+    if submit {
+        send_key(KeyCombo {
+            key: KeyCode::Return,
+            modifiers: Modifiers::default(),
+        })?;
+    }
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -1197,6 +1216,151 @@ mod x11_cache_tests {
                 .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn set_text_resolves_ref_id_for_type_and_paste_and_propagates_hid_errors() {
+        // 1. Stale/unknown ref_id must fail with StaleRef for Type and Paste (not be ignored and
+        //    typed into whatever unrelated widget currently holds focus).
+        for session in [
+            SessionKind::X11 {
+                display: ":99998".into(),
+            },
+            SessionKind::Wayland {
+                wayland_display: "wayland-test-0".into(),
+                xwayland_display: None,
+            },
+            SessionKind::HeadlessXvfb {
+                display: ":99998".into(),
+            },
+        ] {
+            let backend = backend_with_session(session.clone());
+            for method in [TextMethod::Type, TextMethod::Paste] {
+                let err = backend
+                    .set_text(
+                        Some("@stale"),
+                        "hello",
+                        false,
+                        false,
+                        method,
+                        FocusMode::Auto,
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    ErrorCode::StaleRef,
+                    "session={session:?} method={method:?} must validate ref_id before HID entry"
+                );
+            }
+        }
+
+        // 2. Full HID sequence clicks target center, sends Ctrl+A, enters text, then sends Return.
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 30.0,
+        };
+        let events = std::cell::RefCell::new(Vec::new());
+        let info = run_hid_text_sequence(
+            Some(rect),
+            true,
+            true,
+            |pt| {
+                events
+                    .borrow_mut()
+                    .push(format!("click({:.0},{:.0})", pt.x, pt.y));
+                Ok(())
+            },
+            |combo| {
+                events.borrow_mut().push(format!(
+                    "key({:?},ctrl={})",
+                    combo.key, combo.modifiers.ctrl
+                ));
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("enter".into());
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(info.detail, "typed");
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "click(60,35)",
+                "key(A,ctrl=true)",
+                "enter",
+                "key(Return,ctrl=false)"
+            ]
+        );
+
+        // 3. Error during focus click aborts before Ctrl+A, text entry, or Return.
+        let mut entered = false;
+        let err = run_hid_text_sequence(
+            Some(rect),
+            true,
+            true,
+            |_| Err(RpcError::new(ErrorCode::StoppedByUser, "stopped on click")),
+            |_| unreachable!("must not send keys after focus click failure"),
+            || {
+                entered = true;
+                Ok(StepExecInfo {
+                    detail: String::new(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!entered);
+
+        // 4. Error during replace (Ctrl+A) propagates and prevents text entry and Return.
+        let mut entered_after_replace_err = false;
+        let err = run_hid_text_sequence(
+            Some(rect),
+            true,
+            true,
+            |_| Ok(()),
+            |combo| {
+                assert_eq!(combo.key, KeyCode::A);
+                Err(RpcError::new(ErrorCode::StoppedByUser, "stopped on Ctrl+A"))
+            },
+            || {
+                entered_after_replace_err = true;
+                Ok(StepExecInfo {
+                    detail: String::new(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!entered_after_replace_err);
+
+        // 5. Error during submit (Return) propagates instead of returning Ok.
+        let err = run_hid_text_sequence(
+            None,
+            false,
+            true,
+            |_| unreachable!("no focus bounds"),
+            |combo| {
+                assert_eq!(combo.key, KeyCode::Return);
+                Err(RpcError::new(ErrorCode::BackendError, "wtype missing"))
+            },
+            || {
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
     }
 }
 
