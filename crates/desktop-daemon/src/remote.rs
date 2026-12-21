@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use axum::body::Body;
@@ -59,7 +61,9 @@ pub async fn bind_http(
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let bind_ip: IpAddr = if listen.bind.eq_ignore_ascii_case("tailscale") {
-        detect_tailscale_ipv4()?
+        tokio::task::spawn_blocking(detect_tailscale_ipv4)
+            .await
+            .context("join Tailscale IPv4 detection task")??
     } else {
         listen
             .bind
@@ -98,7 +102,12 @@ pub async fn bind_http(
     Ok((listener, local_addr, router))
 }
 
-/// Serve a bound HTTP listener until `shutdown` signals `true`.
+pub const DEFAULT_HTTP_RETRY_INITIAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_HTTP_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Minimum duration a listener must serve cleanly before an unexpected exit resets retry backoff.
+pub const DEFAULT_HTTP_HEALTHY_RESET: Duration = Duration::from_secs(5);
+
+/// Serve a bound HTTP listener until `shutdown` signals `true` (or its sender drops).
 pub async fn serve_http_listener(
     listener: TcpListener,
     router: Router,
@@ -111,10 +120,140 @@ pub async fn serve_http_listener(
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        let _ = shutdown.changed().await;
+        let _ = shutdown.wait_for(|v| *v).await;
     })
     .await
     .context("serve desktopd HTTP listener")
+}
+
+fn validate_static_listen_config(listen: &ListenConfig) -> Result<()> {
+    if !listen.bind.eq_ignore_ascii_case("tailscale") {
+        let bind_ip: IpAddr = listen
+            .bind
+            .parse()
+            .with_context(|| format!("invalid listen.bind IP {:?}", listen.bind))?;
+        validate_bind_ip(bind_ip, listen.allow_non_tailscale)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    Ok(())
+}
+
+fn is_shutdown(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|v| *v).await;
+}
+
+/// Supervise the optional remote Tailscale/loopback HTTP listener, retrying transient startup
+/// bind failures (e.g., Tailscale not yet up or port briefly busy during restart) and unexpected
+/// listener exits with bounded exponential backoff until `shutdown` becomes `true`.
+pub async fn supervise_http_listener(
+    listen: ListenConfig,
+    engine: Arc<DesktopEngine>,
+    shutdown: watch::Receiver<bool>,
+) {
+    if let Err(err) = validate_static_listen_config(&listen) {
+        tracing::warn!(
+            err = %format!("{err:#}"),
+            "permanent invalid [listen] config; continuing local UDS only without retrying"
+        );
+        return;
+    }
+    supervise_http_with(
+        DEFAULT_HTTP_RETRY_INITIAL,
+        DEFAULT_HTTP_RETRY_MAX,
+        DEFAULT_HTTP_HEALTHY_RESET,
+        shutdown,
+        || {
+            let listen = listen.clone();
+            let engine = Arc::clone(&engine);
+            async move { bind_http(&listen, engine).await }
+        },
+        |(listener, addr, router), rx| async move {
+            tracing::info!(%addr, "bound Tailscale remote listener");
+            serve_http_listener(listener, router, rx).await
+        },
+    )
+    .await;
+}
+
+async fn supervise_http_with<T, BindFn, BindFut, ServeFn, ServeFut>(
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    healthy_reset: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    mut bind_fn: BindFn,
+    mut serve_fn: ServeFn,
+) where
+    BindFn: FnMut() -> BindFut,
+    BindFut: Future<Output = Result<T>>,
+    ServeFn: FnMut(T, watch::Receiver<bool>) -> ServeFut,
+    ServeFut: Future<Output = Result<()>>,
+{
+    let initial = initial_backoff.max(Duration::from_millis(1));
+    let cap = max_backoff.max(initial);
+    let mut backoff = initial;
+    let mut attempt: u32 = 0;
+
+    loop {
+        if is_shutdown(&shutdown) {
+            return;
+        }
+        attempt = attempt.saturating_add(1);
+        let bind_res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return,
+            res = bind_fn() => res,
+        };
+        if is_shutdown(&shutdown) {
+            return;
+        }
+        match bind_res {
+            Ok(bound) => {
+                let served_since = Instant::now();
+                let serve_res = serve_fn(bound, shutdown.clone()).await;
+                if is_shutdown(&shutdown) {
+                    return;
+                }
+                if served_since.elapsed() >= healthy_reset {
+                    backoff = initial;
+                    attempt = 0;
+                }
+                match serve_res {
+                    Ok(()) => {
+                        tracing::warn!(
+                            retry_in_ms = backoff.as_millis() as u64,
+                            "remote HTTP listener exited before shutdown; retrying bind"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            err = %format!("{err:#}"),
+                            retry_in_ms = backoff.as_millis() as u64,
+                            "remote HTTP listener exited with error before shutdown; retrying bind"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    attempt,
+                    retry_in_ms = backoff.as_millis() as u64,
+                    err = %format!("{err:#}"),
+                    "could not start remote Tailscale listener; continuing local UDS and retrying"
+                );
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = backoff.saturating_mul(2).min(cap);
+    }
 }
 
 async fn verify_auth(
@@ -314,4 +453,285 @@ fn escape_non_ascii_json(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use desktop_core::mock::MockBackend;
+    use desktop_core::{AuditLog, PolicyStore, SystemClock};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn supervise_http_recovers_from_transient_port_conflict_and_serves_health() {
+        let tmp = TempDir::new().unwrap();
+        // Occupy a loopback port so initial bind_http fails with AddrInUse.
+        let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = blocker.local_addr().unwrap().port();
+
+        let listen = ListenConfig {
+            bind: "127.0.0.1".into(),
+            port,
+            token: Some("retry-test-token".into()),
+            token_file: None,
+            // Avoid spawning a real host `tailscale status --json` prewarm subprocess in tests.
+            require_tailscale: false,
+            allow_non_tailscale: false,
+        };
+        let engine = Arc::new(DesktopEngine::new(
+            Arc::new(MockBackend::new()),
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(&tmp.path().join("state")),
+        ));
+
+        let (tx, rx) = watch::channel(false);
+        let failed_attempts = Arc::new(AtomicUsize::new(0));
+        let last_err_chain = Arc::new(std::sync::Mutex::new(String::new()));
+        let bound_notify = Arc::new(tokio::sync::Notify::new());
+
+        let fa = Arc::clone(&failed_attempts);
+        let lec = Arc::clone(&last_err_chain);
+        let bn = Arc::clone(&bound_notify);
+        let sup_listen = listen.clone();
+        let sup_engine = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            supervise_http_with(
+                Duration::from_millis(15),
+                Duration::from_millis(60),
+                Duration::from_millis(100),
+                rx,
+                || {
+                    let listen = sup_listen.clone();
+                    let engine = Arc::clone(&sup_engine);
+                    let fa = Arc::clone(&fa);
+                    let lec = Arc::clone(&lec);
+                    async move {
+                        let res = bind_http(&listen, engine).await;
+                        if let Err(ref err) = res {
+                            fa.fetch_add(1, Ordering::SeqCst);
+                            *lec.lock().unwrap() = format!("{err:#}");
+                        }
+                        res
+                    }
+                },
+                |(listener, _addr, router), rx| {
+                    let bn = Arc::clone(&bn);
+                    async move {
+                        bn.notify_one();
+                        serve_http_listener(listener, router, rx).await
+                    }
+                },
+            )
+            .await;
+        });
+
+        // Wait until at least one bind attempt has failed while blocker holds the port.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while failed_attempts.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected transient bind failure while port is occupied");
+
+        let chain = last_err_chain.lock().unwrap().clone();
+        assert!(
+            chain.contains("bind desktopd HTTP listener") && chain.contains(':'),
+            "expected full anyhow cause chain with OS error, got: {chain}"
+        );
+
+        // Release the port and confirm supervisor binds and serves GET /v1/health cleanly.
+        drop(blocker);
+        tokio::time::timeout(Duration::from_secs(2), bound_notify.notified())
+            .await
+            .expect("supervisor should recover and bind once port is free");
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("recovered HTTP listener should accept TCP connections");
+        stream
+            .write_all(
+                b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer retry-test-token\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 OK from recovered /v1/health, got: {resp_text}"
+        );
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("supervisor should shut down cleanly")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervise_http_exits_promptly_on_shutdown_while_backing_off_or_binding() {
+        // Case 1: shutdown interrupts a 30s backoff sleep immediately.
+        let (tx, rx) = watch::channel(false);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att = Arc::clone(&attempts);
+
+        let task = tokio::spawn(async move {
+            supervise_http_with(
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+                rx,
+                move || {
+                    let att = Arc::clone(&att);
+                    async move {
+                        att.fetch_add(1, Ordering::SeqCst);
+                        Err::<(), _>(anyhow::anyhow!("tailscale interface not ready"))
+                    }
+                },
+                |(), _rx| async { Ok(()) },
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while attempts.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first bind attempt should run immediately");
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("shutdown must interrupt 30s retry backoff immediately")
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Case 2: shutdown cancels an in-flight slow bind_fn immediately.
+        let (tx2, rx2) = watch::channel(false);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let st = Arc::clone(&started);
+        let task2 = tokio::spawn(async move {
+            supervise_http_with(
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+                rx2,
+                move || {
+                    let st = Arc::clone(&st);
+                    async move {
+                        st.notify_one();
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok::<(), anyhow::Error>(())
+                    }
+                },
+                |(), _rx| async { Ok(()) },
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("slow bind should start");
+        drop(tx2); // Dropping sender must also trigger immediate clean shutdown.
+        tokio::time::timeout(Duration::from_millis(500), task2)
+            .await
+            .expect("dropping shutdown sender must cancel in-flight bind immediately")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervise_http_rebinds_and_backs_off_exponentially_on_repeated_serve_exits() {
+        let (tx, rx) = watch::channel(false);
+        let timestamps = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+        let done_notify = Arc::new(tokio::sync::Notify::new());
+
+        let ts = Arc::clone(&timestamps);
+        let dn = Arc::clone(&done_notify);
+        let task = tokio::spawn(async move {
+            supervise_http_with(
+                Duration::from_millis(20),
+                Duration::from_millis(60),
+                Duration::from_secs(5),
+                rx,
+                move || {
+                    let ts = Arc::clone(&ts);
+                    async move {
+                        let mut guard = ts.lock().unwrap();
+                        guard.push(Instant::now());
+                        Ok(guard.len())
+                    }
+                },
+                move |n, mut rx| {
+                    let dn = Arc::clone(&dn);
+                    async move {
+                        if n < 4 {
+                            anyhow::bail!("simulated immediate serve exit #{n}");
+                        }
+                        dn.notify_one();
+                        let _ = rx.wait_for(|v| *v).await;
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), done_notify.notified())
+            .await
+            .expect("supervisor should reach 4th bind after repeated immediate serve exits");
+
+        let times = timestamps.lock().unwrap().clone();
+        assert_eq!(times.len(), 4);
+        let d1 = times[1].duration_since(times[0]);
+        let d2 = times[2].duration_since(times[1]);
+        let d3 = times[3].duration_since(times[2]);
+        // Backoff progression: 20ms -> 40ms -> 60ms (capped). Allow small timer jitter.
+        assert!(d1 >= Duration::from_millis(15), "d1 too short: {d1:?}");
+        assert!(d2 >= Duration::from_millis(32), "d2 did not double: {d2:?}");
+        assert!(
+            d3 >= Duration::from_millis(50),
+            "d3 did not reach cap: {d3:?}"
+        );
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("supervisor should exit cleanly on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervise_http_listener_fails_fast_on_permanent_invalid_bind_config() {
+        let tmp = TempDir::new().unwrap();
+        let engine = Arc::new(DesktopEngine::new(
+            Arc::new(MockBackend::new()),
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(&tmp.path().join("state")),
+        ));
+        let (_tx, rx) = watch::channel(false);
+        let bad_listen = ListenConfig {
+            bind: "0.0.0.0".into(),
+            port: 9487,
+            token: Some("tok".into()),
+            token_file: None,
+            require_tailscale: true,
+            allow_non_tailscale: false,
+        };
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            supervise_http_listener(bad_listen, engine, rx),
+        )
+        .await
+        .expect("permanent invalid bind IP must fail fast instead of retrying forever");
+    }
 }
