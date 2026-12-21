@@ -11,7 +11,7 @@ use desktop_core::{AuditLog, DesktopEngine, PolicyStore, SystemClock};
 use desktop_daemon::paths::{
     default_fleet_path, default_policy_path, default_socket_path, default_state_dir,
 };
-use desktop_daemon::remote::{bind_http, serve_http_listener};
+use desktop_daemon::remote::supervise_http_listener;
 use desktop_daemon::server::serve_uds;
 use desktop_proto::FleetConfig;
 use tokio::sync::watch;
@@ -158,30 +158,19 @@ async fn run_with_signals(
 
     // Optional Tailscale/loopback remote HTTP RPC listener if `[listen]` is configured in fleet.toml.
     let remote_task = match FleetConfig::load_from(&fleet_path) {
-        Ok(fleet) => {
-            if let Some(listen) = fleet.listen {
-                match bind_http(&listen, Arc::clone(&engine)).await {
-                    Ok((listener, addr, router)) => {
-                        tracing::info!(%addr, "bound Tailscale remote listener");
-                        let remote_rx = rx.clone();
-                        Some(tokio::spawn(async move {
-                            if let Err(err) = serve_http_listener(listener, router, remote_rx).await
-                            {
-                                tracing::error!(%err, "remote HTTP listener exited");
-                            }
-                        }))
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "could not start remote Tailscale listener; continuing local UDS only");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        }
+        Ok(fleet) => fleet.listen.map(|listen| {
+            let remote_engine = Arc::clone(&engine);
+            let remote_rx = rx.clone();
+            tokio::spawn(async move {
+                supervise_http_listener(listen, remote_engine, remote_rx).await;
+            })
+        }),
         Err(err) => {
-            tracing::warn!(%err, path = %fleet_path.display(), "invalid fleet.toml; continuing local UDS only");
+            tracing::warn!(
+                err = %format!("{err:#}"),
+                path = %fleet_path.display(),
+                "invalid fleet.toml; continuing local UDS only"
+            );
             None
         }
     };
