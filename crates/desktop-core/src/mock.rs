@@ -2920,8 +2920,9 @@ mod tests {
             );
         }
 
-        // Focused app set to denied Calculator blocks focused_app and unknown-window fallback,
-        // while still allowing Clipboard mode.
+        // Focused app set to denied Calculator blocks focused_app (window_id: None),
+        // unknown explicit window_id fails closed with NotFound instead of falling through
+        // to focused_app, and Clipboard mode remains allowed.
         backend.state.lock().unwrap().focused = Some(calc_app.clone());
         for mode in [ReadTextMode::Value, ReadTextMode::Selection] {
             let err = engine
@@ -2938,7 +2939,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::PolicyDenied);
         }
-        let fallback_err = engine
+        let missing_err = engine
             .handle(
                 Some(1),
                 None,
@@ -2950,7 +2951,7 @@ mod tests {
                 }),
             )
             .unwrap_err();
-        assert_eq!(fallback_err.code, ErrorCode::PolicyDenied);
+        assert_eq!(missing_err.code, ErrorCode::NotFound);
         assert!(
             engine
                 .handle(
@@ -3121,6 +3122,37 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(focused_err.code, ErrorCode::PolicyDenied);
+
+            // Unknown explicit window_id must return NotFound (never fall through to focused_app).
+            let missing_win_err = engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent-1"),
+                    RpcMethod::ReadText(ReadTextParams {
+                        ref_id: None,
+                        window_id: Some(99_999),
+                        mode,
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(missing_win_err.code, ErrorCode::NotFound);
+
+            // Allowed explicit window_id (Notes w101) succeeds even while out-of-scope Calculator is focused.
+            assert!(
+                engine
+                    .handle(
+                        Some(1),
+                        None,
+                        Some("agent-1"),
+                        RpcMethod::ReadText(ReadTextParams {
+                            ref_id: None,
+                            window_id: Some(101),
+                            mode,
+                        }),
+                    )
+                    .is_ok()
+            );
         }
         assert!(
             engine

@@ -186,6 +186,7 @@ unsafe extern "C" {
     pub fn CFDataCreateMutable(allocator: CFTypeRef, capacity: CFIndex) -> CFMutableDataRef;
     pub fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
     pub fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+    pub fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
