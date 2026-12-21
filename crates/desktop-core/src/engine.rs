@@ -24,6 +24,10 @@ use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
 use crate::policy::{PolicyStore, check_app_policy};
 use crate::tree::{collect_annotate_boxes, find_in_snapshot};
 
+/// Threshold above which non-`act` RPCs (`snapshot`, `find`, `screenshot`, `read_text`, `menu`,
+/// `wait`) emit a diagnostic telemetry record into `events.jsonl`.
+const SLOW_RPC_AUDIT_MS: u64 = 250;
+
 /// Cooldown (in seconds) after an explicit user stop (double-Esc, Stop button, or `desktop stop`)
 /// during which `PolicyMode::Open` refuses to silently auto-reacquire a new lease for racing calls.
 /// Calling explicit `session_start` always clears this cooldown immediately.
@@ -228,11 +232,10 @@ impl DesktopEngine {
             self.backend.stop_flag().store(false, Ordering::Release);
             drop(st);
             self.audit.record(AuditEvent {
-                time: now,
-                event: "stop",
                 caller,
                 session_id: Some(&lease.info.session_id),
                 detail: Some("explicit stop"),
+                ..AuditEvent::new(now, "stop")
             });
             true
         } else {
@@ -250,6 +253,63 @@ impl DesktopEngine {
         caller: Option<&str>,
         method: RpcMethod,
     ) -> Result<RpcResult, RpcError> {
+        let rpc_name = rpc_method_name(&method);
+        let rpc_start = Instant::now();
+        let res = self.handle_inner(client_id, session_id, caller, method, rpc_start);
+        if let Err(ref err) = res
+            // `handle_session_start` already writes a structured `session_denied` audit entry
+            // when the user rejects confirmation; avoid double-recording `rpc_error`.
+            && !(rpc_name == "session_start" && err.code == ErrorCode::PolicyDenied)
+        {
+            self.record_rpc_error(
+                rpc_name,
+                client_id,
+                caller,
+                session_id,
+                err.code,
+                rpc_start.elapsed().as_millis() as u64,
+            );
+        }
+        res
+    }
+
+    fn record_rpc_error(
+        &self,
+        rpc_name: &'static str,
+        client_id: Option<u64>,
+        caller: Option<&str>,
+        session_id: Option<&str>,
+        code: ErrorCode,
+        duration_ms: u64,
+    ) {
+        let active_sid = if session_id.is_none() {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase
+                .active_lease()
+                .filter(|l| client_id.is_some() && l.client_id == client_id)
+                .map(|l| l.info.session_id.clone())
+        } else {
+            None
+        };
+        let sid = session_id.or(active_sid.as_deref());
+        self.audit.record(AuditEvent {
+            caller,
+            session_id: sid,
+            rpc: Some(rpc_name),
+            duration_ms: Some(duration_ms),
+            error_code: Some(error_code_label(code)),
+            ..AuditEvent::new(self.clock.now(), "rpc_error")
+        });
+    }
+
+    fn handle_inner(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        caller: Option<&str>,
+        method: RpcMethod,
+        rpc_start: Instant,
+    ) -> Result<RpcResult, RpcError> {
         match method {
             RpcMethod::Status => self.handle_status(),
             RpcMethod::RequestPermissions => {
@@ -261,14 +321,14 @@ impl DesktopEngine {
             RpcMethod::PolicySet(cfg) => {
                 self.policy.save(&cfg)?;
                 self.audit.record(AuditEvent {
-                    time: self.clock.now(),
-                    event: "policy_set",
                     caller,
                     session_id,
+                    rpc: Some("policy_set"),
                     detail: Some(match cfg.mode {
                         PolicyMode::Open => "open",
                         PolicyMode::Confirm => "confirm",
                     }),
+                    ..AuditEvent::new(self.clock.now(), "policy_set")
                 });
                 Ok(RpcResult::Policy(cfg))
             }
@@ -282,7 +342,7 @@ impl DesktopEngine {
                 params.validate()?;
                 let policy = self.policy.load()?;
                 self.ensure_display_ready(false)?;
-                self.ensure_active_session(
+                let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
                     caller,
@@ -290,13 +350,28 @@ impl DesktopEngine {
                     SessionAccess::Observe,
                 )?;
                 let snap = self.capture_snapshot(&params, &policy)?;
+                let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+                if snap.truncated || elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&active_sid),
+                        rpc: Some("snapshot"),
+                        duration_ms: Some(elapsed_ms),
+                        app: Some(&snap.app.name),
+                        window_id: snap.window_id,
+                        truncated: Some(snap.truncated),
+                        emitted_nodes: Some(snap.emitted_nodes),
+                        total_nodes: Some(snap.total_nodes),
+                        ..AuditEvent::new(self.clock.now(), "snapshot")
+                    });
+                }
                 Ok(RpcResult::Snapshot(Box::new(snap)))
             }
             RpcMethod::Find(params) => {
                 params.validate()?;
                 let policy = self.policy.load()?;
                 self.ensure_display_ready(false)?;
-                self.ensure_active_session(
+                let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
                     caller,
@@ -315,6 +390,23 @@ impl DesktopEngine {
                 let snap = self.capture_snapshot(&snap_params, &policy)?;
                 let matches =
                     find_in_snapshot(&snap, &params.query, params.role.as_deref(), params.limit);
+                let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+                if snap.truncated || matches.is_empty() || elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                    let detail = format!("{} matches", matches.len());
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&active_sid),
+                        detail: Some(&detail),
+                        rpc: Some("find"),
+                        duration_ms: Some(elapsed_ms),
+                        app: Some(&snap.app.name),
+                        window_id: snap.window_id,
+                        truncated: Some(snap.truncated),
+                        emitted_nodes: Some(snap.emitted_nodes),
+                        total_nodes: Some(snap.total_nodes),
+                        ..AuditEvent::new(self.clock.now(), "find")
+                    });
+                }
                 Ok(RpcResult::Find {
                     snapshot_id: snap.snapshot_id,
                     matches,
@@ -324,7 +416,7 @@ impl DesktopEngine {
                 params.validate()?;
                 let policy = self.policy.load()?;
                 self.ensure_display_ready(true)?;
-                self.ensure_active_session(
+                let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
                     caller,
@@ -332,6 +424,18 @@ impl DesktopEngine {
                     SessionAccess::Observe,
                 )?;
                 let shot = self.capture_screenshot(&params, &policy)?;
+                let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+                if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                    let detail = format!("{}x{}", shot.width, shot.height);
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&active_sid),
+                        detail: Some(&detail),
+                        rpc: Some("screenshot"),
+                        duration_ms: Some(elapsed_ms),
+                        ..AuditEvent::new(self.clock.now(), "screenshot")
+                    });
+                }
                 Ok(RpcResult::Screenshot(Box::new(shot)))
             }
             RpcMethod::Act(params) => {
@@ -350,7 +454,7 @@ impl DesktopEngine {
             }
             RpcMethod::ReadText(params) => {
                 let policy = self.policy.load()?;
-                self.ensure_active_session(
+                let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
                     caller,
@@ -370,12 +474,23 @@ impl DesktopEngine {
                     policy.redact_passwords,
                 )?;
                 res.text = truncate_read_text(res.text, MAX_READ_TEXT_CHARS);
+                let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+                if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&active_sid),
+                        rpc: Some("read_text"),
+                        duration_ms: Some(elapsed_ms),
+                        window_id: params.window_id,
+                        ..AuditEvent::new(self.clock.now(), "read_text")
+                    });
+                }
                 Ok(RpcResult::ReadText(res))
             }
             RpcMethod::Menu(params) => {
                 params.validate()?;
                 let policy = self.policy.load()?;
-                self.ensure_active_session(
+                let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
                     caller,
@@ -390,6 +505,21 @@ impl DesktopEngine {
                     &params.app,
                     &params.path,
                 ));
+                let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+                if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                    let app_name = resolved_app
+                        .as_ref()
+                        .map(|a| a.name.as_str())
+                        .unwrap_or(params.app.as_str());
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&active_sid),
+                        rpc: Some("menu"),
+                        duration_ms: Some(elapsed_ms),
+                        app: Some(app_name),
+                        ..AuditEvent::new(self.clock.now(), "menu")
+                    });
+                }
                 Ok(RpcResult::Menu { detail })
             }
             RpcMethod::Wait(params) => {
@@ -406,6 +536,17 @@ impl DesktopEngine {
                 let (matched, elapsed_ms, detail) =
                     self.run_wait(&params.condition, params.timeout_ms, &policy, &active_sid)?;
                 self.invalidate_frame_caches();
+                if !matched || elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&active_sid),
+                        detail: Some(if matched { "matched" } else { "timed_out" }),
+                        rpc: Some("wait"),
+                        duration_ms: Some(elapsed_ms),
+                        error_code: (!matched).then_some(error_code_label(ErrorCode::Timeout)),
+                        ..AuditEvent::new(self.clock.now(), "wait")
+                    });
+                }
                 Ok(RpcResult::Wait {
                     matched,
                     elapsed_ms,
@@ -484,11 +625,11 @@ impl DesktopEngine {
             )?;
             if !ok {
                 self.audit.record(AuditEvent {
-                    time: self.clock.now(),
-                    event: "session_denied",
                     caller,
-                    session_id: None,
                     detail: Some(reason),
+                    rpc: Some("session_start"),
+                    error_code: Some(error_code_label(ErrorCode::PolicyDenied)),
+                    ..AuditEvent::new(self.clock.now(), "session_denied")
                 });
                 return Err(RpcError::with_next(
                     ErrorCode::PolicyDenied,
@@ -603,11 +744,11 @@ impl DesktopEngine {
         };
 
         self.audit.record(AuditEvent {
-            time: self.clock.now(),
-            event: "session_start",
             caller,
             session_id: Some(&lease.session_id),
             detail: params.reason.as_deref(),
+            rpc: Some("session_start"),
+            ..AuditEvent::new(self.clock.now(), "session_start")
         });
 
         Ok(RpcResult::Session {
@@ -767,11 +908,9 @@ impl DesktopEngine {
             }
             drop(st);
             self.audit.record(AuditEvent {
-                time: now,
-                event: "session_auto_start",
                 caller,
                 session_id: Some(&sid),
-                detail: None,
+                ..AuditEvent::new(now, "session_auto_start")
             });
             return Ok(sid);
         }
@@ -887,11 +1026,9 @@ impl DesktopEngine {
         self.backend.set_overlay(None);
         self.backend.set_display_awake(false);
         self.audit.record(AuditEvent {
-            time: self.clock.now(),
-            event: reason,
             caller: caller_override.or(Some(&lease.info.owner)),
             session_id: Some(&lease.info.session_id),
-            detail: None,
+            ..AuditEvent::new(self.clock.now(), reason)
         });
     }
 
@@ -917,6 +1054,23 @@ impl DesktopEngine {
     }
 
     fn ensure_app_allowed(&self, app: &AppInfo, policy: &PolicyConfig) -> Result<(), RpcError> {
+        self.ensure_app_allowed_with_hint(app, policy, false)
+    }
+
+    fn ensure_focused_app_allowed(
+        &self,
+        app: &AppInfo,
+        policy: &PolicyConfig,
+    ) -> Result<(), RpcError> {
+        self.ensure_app_allowed_with_hint(app, policy, true)
+    }
+
+    fn ensure_app_allowed_with_hint(
+        &self,
+        app: &AppInfo,
+        policy: &PolicyConfig,
+        from_focused_input: bool,
+    ) -> Result<(), RpcError> {
         let needs_confirm = check_app_policy(policy, app)?;
         if needs_confirm && policy.mode != PolicyMode::Confirm {
             // App matched user-configured `confirm_apps`.
@@ -936,10 +1090,20 @@ impl DesktopEngine {
         if let Some(scope) = st.phase.active_lease().and_then(|l| l.scoped_apps.as_ref())
             && !scope.iter().any(|rule| app.matches_policy_rule(rule))
         {
+            let next = if from_focused_input && !scope.is_empty() {
+                format!(
+                    "Focus a window in this session's scope ({}) with focus_window (or open_app with focus_mode=\"foreground\") first, or call session_start with {} included (or omit apps).",
+                    scope.join(", "),
+                    app.name
+                )
+            } else {
+                "Call session_start with that app included (or omit apps for unrestricted access)."
+                    .to_string()
+            };
             return Err(RpcError::with_next(
                 ErrorCode::PolicyDenied,
                 format!("{} is outside this session's requested app scope", app.name),
-                "Call session_start with that app included (or omit apps for unrestricted access).",
+                next,
             ));
         }
         Ok(())
@@ -1006,17 +1170,44 @@ impl DesktopEngine {
         caller: Option<&str>,
         params: &ScreenshotParams,
     ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
-        params.validate()?;
-        let policy = self.policy.load()?;
-        self.ensure_display_ready(true)?;
-        self.ensure_active_session(
-            client_id,
-            session_id,
-            caller,
-            &policy,
-            SessionAccess::Observe,
-        )?;
-        self.capture_screenshot_raw(params, &policy)
+        let rpc_start = Instant::now();
+        let res: Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> = (|| {
+            params.validate()?;
+            let policy = self.policy.load()?;
+            self.ensure_display_ready(true)?;
+            let active_sid = self.ensure_active_session(
+                client_id,
+                session_id,
+                caller,
+                &policy,
+                SessionAccess::Observe,
+            )?;
+            let out = self.capture_screenshot_raw(params, &policy)?;
+            let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+            if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                let detail = format!("{}x{}", out.0.width, out.0.height);
+                self.audit.record(AuditEvent {
+                    caller,
+                    session_id: Some(&active_sid),
+                    detail: Some(&detail),
+                    rpc: Some("screenshot"),
+                    duration_ms: Some(elapsed_ms),
+                    ..AuditEvent::new(self.clock.now(), "screenshot")
+                });
+            }
+            Ok(out)
+        })();
+        if let Err(ref err) = res {
+            self.record_rpc_error(
+                "screenshot",
+                client_id,
+                caller,
+                session_id,
+                err.code,
+                rpc_start.elapsed().as_millis() as u64,
+            );
+        }
+        res
     }
 
     fn invalidate_frame_caches(&self) {
@@ -1489,12 +1680,44 @@ impl DesktopEngine {
             (None, None)
         };
 
+        let duration_ms = batch_start.elapsed().as_millis() as u64;
+        let detail = if let Some(failed_step) = outcomes.iter().find(|s| !s.ok) {
+            format!(
+                "{completed}/{total} steps (failed at step {}: {})",
+                failed_step.index, failed_step.op
+            )
+        } else {
+            format!("{completed}/{total} steps")
+        };
+        let app_name =
+            snapshot
+                .as_ref()
+                .map(|s| s.app.name.as_str())
+                .or(match post_target.as_ref() {
+                    Some(ActPostTarget::App(a)) => Some(a.as_str()),
+                    _ => None,
+                });
+        let window_id =
+            snapshot
+                .as_ref()
+                .and_then(|s| s.window_id)
+                .or(match post_target.as_ref() {
+                    Some(ActPostTarget::Window(wid)) => Some(*wid),
+                    _ => None,
+                });
         self.audit.record(AuditEvent {
-            time: self.clock.now(),
-            event: "act",
             caller,
             session_id: Some(active_sid),
-            detail: Some(&format!("{completed}/{total} steps")),
+            detail: Some(&detail),
+            rpc: Some("act"),
+            duration_ms: Some(duration_ms),
+            error_code: failed_error.as_ref().map(|e| error_code_label(e.code)),
+            app: app_name,
+            window_id,
+            truncated: snapshot.as_ref().map(|s| s.truncated),
+            emitted_nodes: snapshot.as_ref().map(|s| s.emitted_nodes),
+            total_nodes: snapshot.as_ref().map(|s| s.total_nodes),
+            ..AuditEvent::new(self.clock.now(), "act")
         });
 
         if (params.release_after || deferred_session_end) && !released {
@@ -1507,7 +1730,7 @@ impl DesktopEngine {
             total,
             stopped_early,
             error: failed_error,
-            duration_ms: batch_start.elapsed().as_millis() as u64,
+            duration_ms,
             steps: outcomes,
             snapshot,
             screenshot,
@@ -1665,7 +1888,7 @@ impl DesktopEngine {
                     self.ensure_app_allowed(&resolved.app, policy)?;
                     post_target = post_target_from_resolved(&resolved);
                 } else if let Some(app) = self.backend.focused_app()? {
-                    self.ensure_app_allowed(&app, policy)?;
+                    self.ensure_focused_app_allowed(&app, policy)?;
                 }
                 let info = self.backend.set_text(
                     ref_id.as_deref(),
@@ -1681,7 +1904,7 @@ impl DesktopEngine {
             ActionStep::Key { combo, repeat } => {
                 let parsed = parse_key_combo(&combo, is_macos)?;
                 if let Some(app) = self.backend.focused_app()? {
-                    self.ensure_app_allowed(&app, policy)?;
+                    self.ensure_focused_app_allowed(&app, policy)?;
                 }
                 let info = self.backend.key(parsed, repeat, focus_mode)?;
                 Ok(StepRun::mutating(info.detail, info.used_background))
@@ -2078,6 +2301,43 @@ fn step_op_name(step: &ActionStep) -> &'static str {
         ActionStep::Wait { .. } => "wait",
         ActionStep::Sleep { .. } => "sleep",
         ActionStep::SessionEnd => "session_end",
+    }
+}
+
+fn rpc_method_name(method: &RpcMethod) -> &'static str {
+    match method {
+        RpcMethod::Status => "status",
+        RpcMethod::RequestPermissions => "request_permissions",
+        RpcMethod::ListWindows(_) => "list_windows",
+        RpcMethod::PolicyGet => "policy_get",
+        RpcMethod::PolicySet(_) => "policy_set",
+        RpcMethod::Stop => "stop",
+        RpcMethod::SessionStart(_) => "session_start",
+        RpcMethod::SessionEnd => "session_end",
+        RpcMethod::Snapshot(_) => "snapshot",
+        RpcMethod::Find(_) => "find",
+        RpcMethod::Screenshot(_) => "screenshot",
+        RpcMethod::Act(_) => "act",
+        RpcMethod::ReadText(_) => "read_text",
+        RpcMethod::Menu(_) => "menu",
+        RpcMethod::Wait(_) => "wait",
+    }
+}
+
+fn error_code_label(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::InvalidInput => "invalid_input",
+        ErrorCode::NotFound => "not_found",
+        ErrorCode::StaleRef => "stale_ref",
+        ErrorCode::PermissionDenied => "permission_denied",
+        ErrorCode::ScreenLocked => "screen_locked",
+        ErrorCode::LeaseBusy => "lease_busy",
+        ErrorCode::StoppedByUser => "stopped_by_user",
+        ErrorCode::RequiresFocus => "requires_focus",
+        ErrorCode::PolicyDenied => "policy_denied",
+        ErrorCode::Timeout => "timeout",
+        ErrorCode::BackendError => "backend_error",
+        ErrorCode::Internal => "internal",
     }
 }
 

@@ -43,6 +43,7 @@ pub struct MockState {
     pub ref_gone: bool,
     pub stop_on_drag: bool,
     pub non_finite_snapshot_bounds: bool,
+    pub snapshot_truncated: bool,
     pub window_capture_size: Option<(u32, u32)>,
     pub click_points: Vec<Point>,
 }
@@ -307,6 +308,7 @@ impl PlatformBackend for MockBackend {
         let seq = st.snapshot_seq;
         let gone = st.ref_gone;
         let non_finite = st.non_finite_snapshot_bounds;
+        let truncated = st.snapshot_truncated;
         drop(st);
 
         let target_win = if let Some(wid) = params.window_id {
@@ -376,8 +378,12 @@ impl PlatformBackend for MockBackend {
             window_id: Some(target_win.id),
             window_title: Some(target_win.title.clone()),
             window_bounds: Some(target_win.bounds),
-            truncated: false,
-            total_nodes: children.len() + 1,
+            truncated,
+            total_nodes: if truncated {
+                children.len() + 50
+            } else {
+                children.len() + 1
+            },
             emitted_nodes: children.len() + 1,
             elapsed_ms: 4,
             root: UiNode {
@@ -3846,5 +3852,289 @@ mod tests {
                 Point { x: 300.0, y: 230.0 },
             ]
         );
+    }
+
+    #[test]
+    fn audit_telemetry_records_errors_truncation_and_scoped_focus_hint_without_leaking_text() {
+        let (engine, backend, _, tmp) = make_engine();
+        let audit_path = tmp.path().join("events.jsonl");
+
+        // 1. Start a scoped session limited to "Google Chrome" while focused app is "Notes".
+        let sid = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    apps: Some(vec!["Google Chrome".into()]),
+                    reason: Some("test scoped hint".into()),
+                    wait_for_lease_ms: None,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            _ => unreachable!(),
+        };
+
+        // 2. Key step while Notes is focused must fail with PolicyDenied and a focus_window hint.
+        let key_act = match engine
+            .handle(
+                Some(1),
+                Some(&sid),
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Key {
+                        combo: "Escape".into(),
+                        repeat: 1,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Foreground,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => r,
+            _ => unreachable!(),
+        };
+        let key_err = key_act.error.expect("expected scoped PolicyDenied");
+        assert_eq!(key_err.code, ErrorCode::PolicyDenied);
+        let hint = key_err.next.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("focus_window")
+                && hint.contains("focus_mode=\"foreground\"")
+                && hint.contains("Google Chrome"),
+            "expected focus_window + foreground open_app hint listing scoped app, got: {hint}"
+        );
+
+        // 3. Ref-less SetText with secret text must also give focus_window hint and NEVER log text.
+        let secret_text = "SUPER_SECRET_PASSWORD_999";
+        let text_act = match engine
+            .handle(
+                Some(1),
+                Some(&sid),
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::SetText {
+                        ref_id: None,
+                        text: secret_text.into(),
+                        replace: true,
+                        submit: false,
+                        method: TextMethod::Auto,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Foreground,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => r,
+            _ => unreachable!(),
+        };
+        let text_err = text_act.error.expect("expected scoped PolicyDenied");
+        assert_eq!(text_err.code, ErrorCode::PolicyDenied);
+        assert!(
+            text_err
+                .next
+                .as_deref()
+                .unwrap_or("")
+                .contains("focus_window")
+        );
+
+        // 4. Invalid sleep > 5000 ms fails RPC validation and writes structured rpc_error attributed
+        //    to client 1's active session even when session_id is omitted.
+        let sleep_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep { ms: 6000 }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(sleep_err.code, ErrorCode::InvalidInput);
+
+        // 4b. Client 2 hitting LeaseBusy via capture_screenshot_binary must NOT be attributed to
+        //     client 1's session_id.
+        let busy_bin = engine
+            .capture_screenshot_binary(Some(2), None, Some("peer-2"), &ScreenshotParams::default())
+            .unwrap_err();
+        assert_eq!(busy_bin.code, ErrorCode::LeaseBusy);
+
+        // 5. Truncated snapshot, zero-match find, and timed-out wait write structured telemetry.
+        engine
+            .handle(Some(1), Some(&sid), Some("mcp"), RpcMethod::SessionEnd)
+            .unwrap();
+        backend.state.lock().unwrap().snapshot_truncated = true;
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap();
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Find(FindParams {
+                    query: "nonexistent-needle-xyz".into(),
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap();
+        let wait_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::Exists {
+                        query: "never-appears".into(),
+                        role: None,
+                        app: None,
+                    },
+                    timeout_ms: 15,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(wait_res, RpcResult::Wait { matched: false, .. }));
+
+        // 6. Declining confirmation on session_start logs `session_denied` once with no duplicate `rpc_error`.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    mode: PolicyMode::Confirm,
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        backend.state.lock().unwrap().confirm_result = false;
+        let denied = engine
+            .handle(
+                Some(9),
+                None,
+                Some("denied-caller"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    apps: None,
+                    reason: Some("confirm-deny-check".into()),
+                    wait_for_lease_ms: None,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PolicyDenied);
+
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            !raw.contains(secret_text),
+            "typed text must never appear in audit log"
+        );
+        assert!(
+            !raw.contains("nonexistent-needle-xyz"),
+            "find query text must never appear in audit log"
+        );
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // Check failed act entry carries error_code, rpc, duration_ms, and failing step op.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "act"
+                    && e["rpc"] == "act"
+                    && e["error_code"] == "policy_denied"
+                    && e["duration_ms"].is_u64()
+                    && e["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("failed at step 0: key"))
+            }),
+            "expected enriched failed act audit entry, got: {events:#?}"
+        );
+
+        // Check client 1's failed RPC (invalid sleep) was attributed to client 1's session_id.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "rpc_error"
+                    && e["rpc"] == "act"
+                    && e["error_code"] == "invalid_input"
+                    && e["session_id"] == sid
+                    && e["duration_ms"].is_u64()
+            }),
+            "expected rpc_error entry attributed to client 1 sid, got: {events:#?}"
+        );
+
+        // Check client 2's capture_screenshot_binary LeaseBusy error did NOT inherit client 1's sid.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "rpc_error"
+                    && e["rpc"] == "screenshot"
+                    && e["caller"] == "peer-2"
+                    && e["error_code"] == "lease_busy"
+                    && e.get("session_id").is_none()
+            }),
+            "expected unattributed rpc_error for peer-2 LeaseBusy, got: {events:#?}"
+        );
+
+        // Check truncated snapshot wrote snapshot telemetry with truncated=true and node counts.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "snapshot"
+                    && e["rpc"] == "snapshot"
+                    && e["app"] == "Notes"
+                    && e["window_id"] == 101
+                    && e["truncated"] == true
+                    && e["emitted_nodes"].as_u64().is_some()
+                    && e["total_nodes"].as_u64().unwrap_or(0)
+                        > e["emitted_nodes"].as_u64().unwrap_or(0)
+            }),
+            "expected truncated snapshot audit entry, got: {events:#?}"
+        );
+
+        // Check zero-match find and wait timeout telemetry.
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "find"
+                    && e["rpc"] == "find"
+                    && e["detail"] == "0 matches"
+                    && e["app"] == "Notes"
+            }),
+            "expected zero-match find audit entry, got: {events:#?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "wait"
+                    && e["rpc"] == "wait"
+                    && e["detail"] == "timed_out"
+                    && e["error_code"] == "timeout"
+            }),
+            "expected wait timeout audit entry, got: {events:#?}"
+        );
+
+        // Check denied session_start logged exactly one session_denied and zero rpc_error for denied-caller.
+        let denied_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["caller"] == "denied-caller")
+            .collect();
+        assert_eq!(denied_events.len(), 1, "got: {denied_events:#?}");
+        assert_eq!(denied_events[0]["event"], "session_denied");
+        assert_eq!(denied_events[0]["error_code"], "policy_denied");
     }
 }
