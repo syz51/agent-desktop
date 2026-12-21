@@ -457,15 +457,13 @@ pub fn windows_with_displays(
     Ok(out)
 }
 
-/// macOS system shell daemons that maintain click-through full-screen or status-level
-/// overlay windows (`layer != 0`) which should not intercept `app_at_point` hit-testing
-/// for normal application windows underneath them.
+/// macOS system backdrop daemons that maintain click-through full-screen or non-zero-layer
+/// overlay windows which should not intercept `app_at_point` hit-testing for normal application
+/// windows underneath them. Interactive menu-bar popovers (such as Control Center and
+/// SystemUIServer) are intentionally NOT skipped here so app-scope/deny policies still cover them.
 const SYSTEM_OVERLAY_BUNDLES: &[&str] = &[
-    "com.apple.dock",
     "com.apple.notificationcenterui",
     "com.apple.WindowManager",
-    "com.apple.controlcenter",
-    "com.apple.systemuiserver",
     "com.apple.wallpaper.agent",
 ];
 
@@ -532,19 +530,30 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
     let own_pid = std::process::id() as i32;
     // SAFETY: `list` is a valid CFArrayRef owned by `CfOwned`.
     let count = unsafe { ffi::CFArrayGetCount(list.as_ptr()) };
-    let mut entries = Vec::with_capacity(count.max(0) as usize);
-    for i in 0..count {
-        // SAFETY: `i < count` is within bounds of `list`.
-        let dict = unsafe { ffi::CFArrayGetValueAtIndex(list.as_ptr(), i) };
+    let list_ptr = list.as_ptr();
+    // Stream CoreGraphics entries lazily so hit-testing short-circuits on the top-most
+    // matching window without unpacking every window on the desktop.
+    let entries = (0..count).filter_map(|i| {
+        // SAFETY: `i < count` is within bounds of `list` (kept alive for this call).
+        let dict = unsafe { ffi::CFArrayGetValueAtIndex(list_ptr, i) };
         if dict.is_null() {
-            continue;
+            return None;
         }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let alpha = unsafe { cf_to_f64(cf_dict_get(dict, "kCGWindowAlpha")) }.unwrap_or(1.0);
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return None;
+        }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let layer = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowLayer")) }.unwrap_or(0) as i32;
+        if layer < 0 {
+            return None;
+        }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let pid = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowOwnerPID")) }.unwrap_or(-1) as i32;
+        if pid <= 0 || pid == own_pid {
+            return None;
+        }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let bounds_dict = unsafe { cf_dict_get(dict, "kCGWindowBounds") };
         let mut cg_rect = CGRect::default();
@@ -552,9 +561,9 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
         if bounds_dict.is_null()
             || !unsafe { ffi::CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
         {
-            continue;
+            return None;
         }
-        entries.push(HitTestEntry {
+        Some(HitTestEntry {
             rect: Rect {
                 x: cg_rect.origin.x,
                 y: cg_rect.origin.y,
@@ -564,8 +573,8 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
             layer,
             alpha,
             pid,
-        });
-    }
+        })
+    });
     let mut pid_apps: HashMap<i32, Option<AppInfo>> = HashMap::new();
     let hit = select_hit_test_app(entries, point, own_pid, |pid| {
         pid_apps
@@ -736,14 +745,7 @@ mod tests {
             ),
             (11, mock_app("Dock", "com.apple.dock", 11)),
             (12, mock_app("WindowManager", "com.apple.WindowManager", 12)),
-            (
-                13,
-                mock_app("Control Center", "com.apple.controlcenter", 13),
-            ),
-            (
-                14,
-                mock_app("SystemUIServer", "com.apple.systemuiserver", 14),
-            ),
+            (13, mock_app("Wallpaper", "com.apple.wallpaper.agent", 13)),
             (20, mock_app("Helium", "net.imput.helium", 20)),
         ]);
 
@@ -762,10 +764,16 @@ mod tests {
                 alpha: 1.0,
                 pid: 10,
             },
-            // Dock backdrop, WindowManager, Control Center, SystemUIServer overlays.
+            // Dock backdrop at both layer 20 and layer 0, plus WindowManager and Wallpaper overlays.
             HitTestEntry {
                 rect: full,
                 layer: 20,
+                alpha: 1.0,
+                pid: 11,
+            },
+            HitTestEntry {
+                rect: full,
+                layer: 0,
                 alpha: 1.0,
                 pid: 11,
             },
@@ -780,12 +788,6 @@ mod tests {
                 layer: 25,
                 alpha: 1.0,
                 pid: 13,
-            },
-            HitTestEntry {
-                rect: full,
-                layer: 25,
-                alpha: 1.0,
-                pid: 14,
             },
             // Transparent helper window.
             HitTestEntry {
@@ -813,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_skips_negative_layer_desktop_widgets_and_keeps_app_floating_panels() {
+    fn hit_test_skips_negative_layer_desktop_widgets_and_keeps_interactive_overlays() {
         let rect = Rect {
             x: 100.0,
             y: 100.0,
@@ -824,6 +826,10 @@ mod tests {
             (
                 10,
                 mock_app("Notification Center", "com.apple.notificationcenterui", 10),
+            ),
+            (
+                15,
+                mock_app("Control Center", "com.apple.controlcenter", 15),
             ),
             (30, mock_app("1Password", "com.1password.1password", 30)),
             (40, mock_app("Google Chrome", "com.google.Chrome", 40)),
@@ -841,6 +847,33 @@ mod tests {
                 apps.get(&pid).cloned()
             })
             .is_none()
+        );
+
+        // Interactive Control Center popover (layer=25) MUST still be detected so deny_apps /
+        // confirm_apps / scoped session policies protect it.
+        let with_control_center = vec![
+            HitTestEntry {
+                rect,
+                layer: 25,
+                alpha: 1.0,
+                pid: 15,
+            },
+            HitTestEntry {
+                rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+            },
+        ];
+        let cc_hit = select_hit_test_app(
+            with_control_center,
+            Point { x: 200.0, y: 200.0 },
+            999,
+            |pid| apps.get(&pid).cloned(),
+        );
+        assert_eq!(
+            cc_hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
+            Some("com.apple.controlcenter")
         );
 
         // Real third-party floating panel (layer=3) or popup menu (layer=101) MUST still be
