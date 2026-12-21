@@ -9,7 +9,7 @@ pub mod xvfb;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -649,13 +649,21 @@ impl PlatformBackend for LinuxBackend {
                 Some(entry) => entry,
                 None => self.refs.get(rid)?,
             };
-            entry.bounds.filter(|r| r.is_finite())
+            let bounds = entry.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("element {rid} has no visible bounding box to focus for text entry"),
+                    "Take a fresh snapshot, pick a bounded element, or omit ref_id to type into the currently focused control.",
+                )
+            })?;
+            Some(bounds)
         } else {
             None
         };
 
         if self.session.is_wayland() && self.session.x11_display().is_none() {
             return run_hid_text_sequence(
+                &self.stop_flag,
                 focus_bounds,
                 replace,
                 submit,
@@ -673,6 +681,7 @@ impl PlatformBackend for LinuxBackend {
         let is_short_ascii = text.len() <= 16 && text.is_ascii();
         self.with_x11_action(|conn, dpy| {
             run_hid_text_sequence(
+                &self.stop_flag,
                 focus_bounds,
                 replace,
                 submit,
@@ -795,7 +804,18 @@ fn ensure_hid_allowed_in_focus_mode(
     Ok(())
 }
 
+fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
+    if stop.load(Ordering::Acquire) {
+        return Err(RpcError::new(
+            ErrorCode::StoppedByUser,
+            "action aborted by user stop signal",
+        ));
+    }
+    Ok(())
+}
+
 fn run_hid_text_sequence<FClick, FKey, FEnter>(
+    stop: &AtomicBool,
     focus_bounds: Option<Rect>,
     replace: bool,
     submit: bool,
@@ -808,8 +828,10 @@ where
     FKey: FnMut(KeyCombo) -> Result<(), RpcError>,
     FEnter: FnOnce() -> Result<StepExecInfo, RpcError>,
 {
+    check_stop_flag(stop)?;
     if let Some(bounds) = focus_bounds {
         click_focus(bounds.center())?;
+        check_stop_flag(stop)?;
     }
     if replace {
         send_key(KeyCombo {
@@ -819,9 +841,11 @@ where
                 ..Modifiers::default()
             },
         })?;
+        check_stop_flag(stop)?;
     }
     let info = enter_text()?;
     if submit {
+        check_stop_flag(stop)?;
         send_key(KeyCombo {
             key: KeyCode::Return,
             modifiers: Modifiers::default(),
@@ -1220,8 +1244,25 @@ mod x11_cache_tests {
 
     #[test]
     fn set_text_resolves_ref_id_for_type_and_paste_and_propagates_hid_errors() {
-        // 1. Stale/unknown ref_id must fail with StaleRef for Type and Paste (not be ignored and
-        //    typed into whatever unrelated widget currently holds focus).
+        let make_entry = |ref_id: &str, bounds: Option<Rect>| atspi::AtSpiRefEntry {
+            ref_id: ref_id.into(),
+            bus_name: String::new(),
+            object_path: String::new(),
+            app: AppInfo {
+                name: "TestApp".into(),
+                bundle_id: None,
+                pid: Some(100),
+                path: None,
+                running: true,
+            },
+            window_id: Some(1),
+            bounds,
+            actions: vec![],
+            is_password: false,
+        };
+
+        // 1. Stale/unknown ref_id must fail with StaleRef, and unbounded/empty/NaN ref_id must
+        //    fail closed with NotFound instead of silently typing into an unrelated focused widget.
         for session in [
             SessionKind::X11 {
                 display: ":99998".into(),
@@ -1235,8 +1276,36 @@ mod x11_cache_tests {
             },
         ] {
             let backend = backend_with_session(session.clone());
-            for method in [TextMethod::Type, TextMethod::Paste] {
-                let err = backend
+            let mut extra = std::collections::HashMap::new();
+            extra.insert("@unbounded".into(), make_entry("@unbounded", None));
+            extra.insert(
+                "@empty".into(),
+                make_entry(
+                    "@empty",
+                    Some(Rect {
+                        x: 10.0,
+                        y: 20.0,
+                        width: 0.0,
+                        height: 30.0,
+                    }),
+                ),
+            );
+            extra.insert(
+                "@nan".into(),
+                make_entry(
+                    "@nan",
+                    Some(Rect {
+                        x: f64::NAN,
+                        y: 20.0,
+                        width: 100.0,
+                        height: 30.0,
+                    }),
+                ),
+            );
+            backend.refs.insert("s2", extra);
+
+            for method in [TextMethod::Auto, TextMethod::Type, TextMethod::Paste] {
+                let stale_err = backend
                     .set_text(
                         Some("@stale"),
                         "hello",
@@ -1247,14 +1316,44 @@ mod x11_cache_tests {
                     )
                     .unwrap_err();
                 assert_eq!(
-                    err.code,
+                    stale_err.code,
                     ErrorCode::StaleRef,
                     "session={session:?} method={method:?} must validate ref_id before HID entry"
                 );
+
+                for bad_ref in ["@unbounded", "@empty", "@nan"] {
+                    let bounds_err = backend
+                        .set_text(Some(bad_ref), "hello", true, true, method, FocusMode::Auto)
+                        .unwrap_err();
+                    assert_eq!(
+                        bounds_err.code,
+                        ErrorCode::NotFound,
+                        "session={session:?} method={method:?} ref={bad_ref} must fail closed without valid bounds"
+                    );
+                }
             }
         }
 
-        // 2. Full HID sequence clicks target center, sends Ctrl+A, enters text, then sends Return.
+        // 2. Pure Wayland LinuxBackend::set_text honors stop_flag immediately before running tools.
+        let wayland_backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        wayland_backend.stop_flag.store(true, Ordering::Release);
+        let stopped_err = wayland_backend
+            .set_text(
+                Some("@e1"),
+                "hello",
+                true,
+                true,
+                TextMethod::Type,
+                FocusMode::Auto,
+            )
+            .unwrap_err();
+        assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
+
+        // 3. Full HID sequence clicks target center, sends Ctrl+A, enters text, then sends Return.
+        let stop = AtomicBool::new(false);
         let rect = Rect {
             x: 10.0,
             y: 20.0,
@@ -1263,6 +1362,7 @@ mod x11_cache_tests {
         };
         let events = std::cell::RefCell::new(Vec::new());
         let info = run_hid_text_sequence(
+            &stop,
             Some(rect),
             true,
             true,
@@ -1299,9 +1399,27 @@ mod x11_cache_tests {
             ]
         );
 
-        // 3. Error during focus click aborts before Ctrl+A, text entry, or Return.
+        // 4. Latching stop mid-sequence (after focus click) aborts before Ctrl+A / text / Return.
+        let mid_stop = AtomicBool::new(false);
+        let err = run_hid_text_sequence(
+            &mid_stop,
+            Some(rect),
+            true,
+            true,
+            |_| {
+                mid_stop.store(true, Ordering::Release);
+                Ok(())
+            },
+            |_| unreachable!("must abort before Ctrl+A when stop is latched after click"),
+            || unreachable!("must abort before text entry when stop is latched"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 5. Error during focus click aborts before Ctrl+A, text entry, or Return.
         let mut entered = false;
         let err = run_hid_text_sequence(
+            &stop,
             Some(rect),
             true,
             true,
@@ -1319,9 +1437,10 @@ mod x11_cache_tests {
         assert_eq!(err.code, ErrorCode::StoppedByUser);
         assert!(!entered);
 
-        // 4. Error during replace (Ctrl+A) propagates and prevents text entry and Return.
+        // 6. Error during replace (Ctrl+A) propagates and prevents text entry and Return.
         let mut entered_after_replace_err = false;
         let err = run_hid_text_sequence(
+            &stop,
             Some(rect),
             true,
             true,
@@ -1342,8 +1461,9 @@ mod x11_cache_tests {
         assert_eq!(err.code, ErrorCode::StoppedByUser);
         assert!(!entered_after_replace_err);
 
-        // 5. Error during submit (Return) propagates instead of returning Ok.
+        // 7. Error during submit (Return) propagates instead of returning Ok.
         let err = run_hid_text_sequence(
+            &stop,
             None,
             false,
             true,
