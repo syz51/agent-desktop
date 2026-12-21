@@ -167,7 +167,7 @@ async fn run_with_signals(
         }),
         Err(err) => {
             tracing::warn!(
-                err = %format!("{err:#}"),
+                %err,
                 path = %fleet_path.display(),
                 "invalid fleet.toml; continuing local UDS only"
             );
