@@ -256,9 +256,14 @@ impl DesktopEngine {
         let rpc_name = rpc_method_name(&method);
         let rpc_start = Instant::now();
         let res = self.handle_inner(client_id, session_id, caller, method, rpc_start);
-        if let Err(ref err) = res {
+        if let Err(ref err) = res
+            // `handle_session_start` already writes a structured `session_denied` audit entry
+            // when the user rejects confirmation; avoid double-recording `rpc_error`.
+            && !(rpc_name == "session_start" && err.code == ErrorCode::PolicyDenied)
+        {
             self.record_rpc_error(
                 rpc_name,
+                client_id,
                 caller,
                 session_id,
                 err.code,
@@ -271,6 +276,7 @@ impl DesktopEngine {
     fn record_rpc_error(
         &self,
         rpc_name: &'static str,
+        client_id: Option<u64>,
         caller: Option<&str>,
         session_id: Option<&str>,
         code: ErrorCode,
@@ -278,7 +284,10 @@ impl DesktopEngine {
     ) {
         let active_sid = if session_id.is_none() {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.phase.active_lease().map(|l| l.info.session_id.clone())
+            st.phase
+                .active_lease()
+                .filter(|l| client_id.is_some() && l.client_id == client_id)
+                .map(|l| l.info.session_id.clone())
         } else {
             None
         };
@@ -1083,7 +1092,7 @@ impl DesktopEngine {
         {
             let next = if from_focused_input && !scope.is_empty() {
                 format!(
-                    "Focus a window in this session's scope ({}) with focus_window or open_app first, or call session_start with {} included (or omit apps).",
+                    "Focus a window in this session's scope ({}) with focus_window (or open_app with focus_mode=\"foreground\") first, or call session_start with {} included (or omit apps).",
                     scope.join(", "),
                     app.name
                 )
@@ -1191,6 +1200,7 @@ impl DesktopEngine {
         if let Err(ref err) = res {
             self.record_rpc_error(
                 "screenshot",
+                client_id,
                 caller,
                 session_id,
                 err.code,
