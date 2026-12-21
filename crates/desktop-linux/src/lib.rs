@@ -673,7 +673,7 @@ impl PlatformBackend for LinuxBackend {
                     Ok(())
                 },
                 |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
-                || wayland::wayland_type_text(text),
+                || wayland::wayland_enter_text(&self.stop_flag, text, method),
             );
         }
 
