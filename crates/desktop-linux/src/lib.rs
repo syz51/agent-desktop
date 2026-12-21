@@ -804,7 +804,7 @@ fn ensure_hid_allowed_in_focus_mode(
     Ok(())
 }
 
-fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
+pub(crate) fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
     if stop.load(Ordering::Acquire) {
         return Err(RpcError::new(
             ErrorCode::StoppedByUser,
