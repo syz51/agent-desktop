@@ -846,9 +846,12 @@ pub fn press_key_combo(
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
     require_accessibility()?;
-    if focus_mode == FocusMode::Background {
-        // Attempt `CGEventPostToPid` to focused app if known, otherwise explain focus needed.
-        if let Some(pid) = windows::frontmost_pid() {
+    press_key_combo_with(
+        combo,
+        repeat,
+        focus_mode,
+        windows::frontmost_pid(),
+        |pid| {
             let src = event_source()?;
             let code = combo.key.macos_keycode();
             for _ in 0..repeat.max(1) {
@@ -867,13 +870,40 @@ pub fn press_key_combo(
                     }
                 }
             }
-            return Ok(StepExecInfo {
-                detail: format!("posted {:?} x{repeat} to pid {pid}", combo.key),
-                used_background: true,
-            });
-        }
+            Ok(())
+        },
+        || press_key_raw(stop, combo, repeat),
+    )
+}
+
+fn press_key_combo_with<FPostPid, FPostRaw>(
+    combo: KeyCombo,
+    repeat: u8,
+    focus_mode: FocusMode,
+    frontmost_pid: Option<i32>,
+    post_to_pid: FPostPid,
+    post_raw: FPostRaw,
+) -> Result<StepExecInfo, RpcError>
+where
+    FPostPid: FnOnce(i32) -> Result<(), RpcError>,
+    FPostRaw: FnOnce() -> Result<(), RpcError>,
+{
+    if focus_mode == FocusMode::Background {
+        // Attempt `CGEventPostToPid` to focused app if known, otherwise fail closed with RequiresFocus.
+        let Some(pid) = frontmost_pid else {
+            return Err(RpcError::with_next(
+                ErrorCode::RequiresFocus,
+                "cannot post background key event without an active target application PID",
+                "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or focus an app first.",
+            ));
+        };
+        post_to_pid(pid)?;
+        return Ok(StepExecInfo {
+            detail: format!("posted {:?} x{repeat} to pid {pid}", combo.key),
+            used_background: true,
+        });
     }
-    press_key_raw(stop, combo, repeat)?;
+    post_raw()?;
     Ok(StepExecInfo {
         detail: format!("pressed {:?} x{repeat}", combo.key),
         used_background: false,
@@ -991,5 +1021,71 @@ mod tests {
             start.elapsed() < Duration::from_millis(50),
             "abortable paste settle must exit immediately when stop is latched"
         );
+    }
+
+    #[test]
+    fn background_press_key_combo_requires_focus_when_frontmost_pid_is_none() {
+        let combo = KeyCombo {
+            key: KeyCode::Return,
+            modifiers: Modifiers::default(),
+        };
+
+        // Background + no frontmost PID must fail closed with RequiresFocus and never post global HID.
+        let mut posted_pid = None;
+        let mut posted_raw = false;
+        let err = press_key_combo_with(
+            combo,
+            1,
+            FocusMode::Background,
+            None,
+            |pid| {
+                posted_pid = Some(pid);
+                Ok(())
+            },
+            || {
+                posted_raw = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequiresFocus);
+        assert_eq!(posted_pid, None);
+        assert!(!posted_raw);
+
+        // Background + known frontmost PID posts directly to that PID without falling back to raw HID.
+        let info = press_key_combo_with(
+            combo,
+            2,
+            FocusMode::Background,
+            Some(4242),
+            |pid| {
+                posted_pid = Some(pid);
+                Ok(())
+            },
+            || {
+                posted_raw = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(info.used_background);
+        assert_eq!(posted_pid, Some(4242));
+        assert!(!posted_raw);
+
+        // Auto / Foreground modes use raw global HID even when frontmost PID is None.
+        let auto_info = press_key_combo_with(
+            combo,
+            1,
+            FocusMode::Auto,
+            None,
+            |_| unreachable!("auto mode should not use background post_to_pid"),
+            || {
+                posted_raw = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!auto_info.used_background);
+        assert!(posted_raw);
     }
 }

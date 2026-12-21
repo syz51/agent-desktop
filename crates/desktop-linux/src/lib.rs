@@ -106,6 +106,14 @@ impl LinuxBackend {
         self.managed_xvfb.as_ref().map(ManagedXvfb::xauth_path)
     }
 
+    fn ensure_hid_allowed_in_focus_mode(
+        &self,
+        op: &str,
+        focus_mode: FocusMode,
+    ) -> Result<(), RpcError> {
+        ensure_hid_allowed_in_focus_mode(&self.session, op, focus_mode)
+    }
+
     fn require_x11_display(&self) -> Result<&str, RpcError> {
         self.session.x11_display().ok_or_else(|| {
             RpcError::with_next(
@@ -544,8 +552,9 @@ impl PlatformBackend for LinuxBackend {
         button: MouseButton,
         count: u8,
         mods: Modifiers,
-        _focus_mode: FocusMode,
+        focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
         if self.session.is_wayland() && self.session.x11_display().is_none() {
             return wayland::wayland_click_point(point, button, count);
         }
@@ -555,15 +564,7 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn hover_point(&self, point: Point, focus_mode: FocusMode) -> Result<StepExecInfo, RpcError> {
-        if focus_mode == FocusMode::Background
-            && !matches!(self.session, SessionKind::HeadlessXvfb { .. })
-        {
-            return Err(RpcError::with_next(
-                ErrorCode::RequiresFocus,
-                "hover requires physical pointer movement on an interactive Linux session",
-                "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
-            ));
-        }
+        self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
         if self.session.is_wayland() && self.session.x11_display().is_none() {
             return wayland::wayland_hover_point(point);
         }
@@ -577,15 +578,7 @@ impl PlatformBackend for LinuxBackend {
         mods: Modifiers,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        if focus_mode == FocusMode::Background
-            && !matches!(self.session, SessionKind::HeadlessXvfb { .. })
-        {
-            return Err(RpcError::with_next(
-                ErrorCode::RequiresFocus,
-                "drag requires physical pointer input on an interactive Linux session",
-                "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
-            ));
-        }
+        self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
         self.with_x11_action(|conn, _| conn.drag(&self.stop_flag, from, to, mods))
     }
 
@@ -596,15 +589,7 @@ impl PlatformBackend for LinuxBackend {
         amount: u32,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        if focus_mode == FocusMode::Background
-            && !matches!(self.session, SessionKind::HeadlessXvfb { .. })
-        {
-            return Err(RpcError::with_next(
-                ErrorCode::RequiresFocus,
-                "scroll requires physical pointer input on an interactive Linux session",
-                "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
-            ));
-        }
+        self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
         if self.session.is_wayland() && self.session.x11_display().is_none() {
             return wayland::wayland_scroll(point, direction, amount);
         }
@@ -638,7 +623,10 @@ impl PlatformBackend for LinuxBackend {
                     used_background: true,
                 });
             }
-            if focus_mode == FocusMode::Background || method == TextMethod::Ax {
+            if method == TextMethod::Ax
+                || (focus_mode == FocusMode::Background
+                    && !matches!(self.session, SessionKind::HeadlessXvfb { .. }))
+            {
                 return Err(RpcError::with_next(
                     ErrorCode::RequiresFocus,
                     format!("background AT-SPI text entry unavailable for {rid}"),
@@ -656,6 +644,8 @@ impl PlatformBackend for LinuxBackend {
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
+
+        self.ensure_hid_allowed_in_focus_mode("text entry", focus_mode)?;
 
         if self.session.is_wayland() && self.session.x11_display().is_none() {
             if replace {
@@ -750,8 +740,9 @@ impl PlatformBackend for LinuxBackend {
         &self,
         combo: KeyCombo,
         repeat: u8,
-        _focus_mode: FocusMode,
+        focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
         if self.session.is_wayland() && self.session.x11_display().is_none() {
             return wayland::wayland_key_combo(combo, repeat);
         }
@@ -795,6 +786,21 @@ impl PlatformBackend for LinuxBackend {
         let entry = self.refs.get(rid)?;
         atspi::read_atspi_text(&entry, mode, redact_passwords)
     }
+}
+
+fn ensure_hid_allowed_in_focus_mode(
+    session: &SessionKind,
+    op: &str,
+    focus_mode: FocusMode,
+) -> Result<(), RpcError> {
+    if focus_mode == FocusMode::Background && !matches!(session, SessionKind::HeadlessXvfb { .. }) {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            format!("{op} requires physical input on an interactive Linux session"),
+            "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -953,6 +959,149 @@ mod x11_cache_tests {
         .unwrap();
         assert_eq!(next_id, 3);
         assert_eq!(connects.load(Ordering::SeqCst), 3);
+    }
+
+    fn backend_with_session(session: SessionKind) -> LinuxBackend {
+        LinuxBackend {
+            session,
+            x11_session: Mutex::new(None),
+            managed_xvfb: None,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            refs: LinuxRefStore::new(),
+        }
+    }
+
+    #[test]
+    fn background_focus_mode_rejects_hid_on_interactive_sessions_and_allows_headless_xvfb() {
+        let interactive_sessions = [
+            SessionKind::X11 {
+                display: ":99998".into(),
+            },
+            SessionKind::Wayland {
+                wayland_display: "wayland-test-0".into(),
+                xwayland_display: None,
+            },
+            SessionKind::Wayland {
+                wayland_display: "wayland-test-0".into(),
+                xwayland_display: Some(":99998".into()),
+            },
+        ];
+        let pt = Point { x: 10.0, y: 20.0 };
+        let combo = KeyCombo {
+            key: KeyCode::A,
+            modifiers: Modifiers::default(),
+        };
+
+        for session in &interactive_sessions {
+            let backend = backend_with_session(session.clone());
+
+            assert_eq!(
+                backend
+                    .click_point(
+                        pt,
+                        MouseButton::Left,
+                        1,
+                        Modifiers::default(),
+                        FocusMode::Background
+                    )
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RequiresFocus
+            );
+            assert_eq!(
+                backend
+                    .hover_point(pt, FocusMode::Background)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RequiresFocus
+            );
+            assert_eq!(
+                backend
+                    .drag(pt, pt, Modifiers::default(), FocusMode::Background)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RequiresFocus
+            );
+            assert_eq!(
+                backend
+                    .scroll(pt, ScrollDirection::Down, 3, FocusMode::Background)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RequiresFocus
+            );
+            assert_eq!(
+                backend
+                    .key(combo, 1, FocusMode::Background)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RequiresFocus
+            );
+
+            for (ref_id, method) in [
+                (None, TextMethod::Auto),
+                (None, TextMethod::Type),
+                (None, TextMethod::Paste),
+                (Some("@e1"), TextMethod::Type),
+                (Some("@e1"), TextMethod::Paste),
+            ] {
+                assert_eq!(
+                    backend
+                        .set_text(ref_id, "hello", false, false, method, FocusMode::Background)
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::RequiresFocus,
+                    "session={session:?} ref_id={ref_id:?} method={method:?}"
+                );
+            }
+        }
+
+        // HeadlessXvfb is an isolated virtual desktop: FocusMode::Background must pass the HID guard.
+        let xvfb = SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        };
+        for op in ["click", "hover", "drag", "scroll", "key", "text entry"] {
+            assert!(
+                ensure_hid_allowed_in_focus_mode(&xvfb, op, FocusMode::Background).is_ok(),
+                "HeadlessXvfb must allow background {op}"
+            );
+        }
+        // Calling through the trait on an unconnected HeadlessXvfb display reaches X11 connect
+        // (BackendError) rather than failing the FocusMode::Background guard (RequiresFocus).
+        let xvfb_backend = backend_with_session(xvfb);
+        assert_eq!(
+            xvfb_backend
+                .click_point(
+                    pt,
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    FocusMode::Background
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BackendError
+        );
+        assert_eq!(
+            xvfb_backend
+                .key(combo, 1, FocusMode::Background)
+                .unwrap_err()
+                .code,
+            ErrorCode::BackendError
+        );
+        assert_eq!(
+            xvfb_backend
+                .set_text(
+                    None,
+                    "hello",
+                    false,
+                    false,
+                    TextMethod::Type,
+                    FocusMode::Background
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BackendError
+        );
     }
 }
 
