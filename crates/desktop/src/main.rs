@@ -74,7 +74,7 @@ enum Command {
         #[arg(long, value_enum, default_value = "auto")]
         focus: CliFocusMode,
         /// Include per-element `[x,y wxh]` pixel bounds in compact output.
-        #[arg(long)]
+        #[arg(long, alias = "include-bounds")]
         bounds: bool,
     },
     /// Search UI elements in the Accessibility tree.
@@ -1830,5 +1830,26 @@ mod tests {
             }
             other => panic!("expected Act, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_snapshot_bounds_and_include_bounds_alias() {
+        let default_snap = Cli::try_parse_from(["desktop", "snapshot"]).unwrap();
+        assert!(matches!(
+            default_snap.command,
+            Command::Snapshot { bounds: false, .. }
+        ));
+
+        let with_bounds = Cli::try_parse_from(["desktop", "snapshot", "--bounds"]).unwrap();
+        assert!(matches!(
+            with_bounds.command,
+            Command::Snapshot { bounds: true, .. }
+        ));
+
+        let with_alias = Cli::try_parse_from(["desktop", "snapshot", "--include-bounds"]).unwrap();
+        assert!(matches!(
+            with_alias.command,
+            Command::Snapshot { bounds: true, .. }
+        ));
     }
 }

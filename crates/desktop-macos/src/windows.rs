@@ -16,7 +16,7 @@ use objc2_foundation::{NSBundle, NSString, NSURL};
 use crate::ffi::{
     self, CFArrayRef, CGDirectDisplayID, CGRect, CfOwned, K_CG_NULL_WINDOW_ID,
     K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, cf_dict_get,
-    cf_to_f64, cf_to_i64, cf_to_string,
+    cf_to_bool, cf_to_f64, cf_to_i64, cf_to_string,
 };
 
 static LOCAL_HOST_NAME: OnceLock<String> = OnceLock::new();
@@ -481,17 +481,34 @@ pub fn windows_with_displays(
     Ok(out)
 }
 
-/// macOS system backdrop and screen-sharing daemons that maintain click-through full-screen or
-/// non-zero-layer overlay windows which should not intercept `app_at_point` hit-testing for normal
-/// application windows underneath them. Interactive menu-bar popovers (such as Control Center and
-/// SystemUIServer) and layer-0 control surfaces are intentionally NOT skipped here so
+/// macOS system backdrop, HUD, and screen-sharing daemons that maintain click-through full-screen
+/// or non-zero-layer overlay windows which should not intercept `app_at_point` hit-testing for
+/// normal application windows underneath them. Interactive menu-bar popovers (such as Control
+/// Center and SystemUIServer) and layer-0 control surfaces are intentionally NOT skipped here so
 /// app-scope/deny policies still cover them.
 const SYSTEM_OVERLAY_BUNDLES: &[&str] = &[
     "com.apple.notificationcenterui",
     "com.apple.WindowManager",
     "com.apple.wallpaper.agent",
     "com.apple.screencaptureui",
+    "com.apple.OSDUIHelper",
+    "com.apple.TextInputUI.xpc.CursorUIViewService",
+    "com.apple.universalcontrol",
 ];
+
+/// Minimum window alpha required to count as an occluding surface in `app_at_point`
+/// (skips invisible `0.0` and near-zero-alpha `<= 0.01` Chromium/Electron/AppKit tracking or
+/// fade-out helper windows).
+const MIN_HIT_TEST_ALPHA: f64 = 0.01;
+/// Minimum width and height (in display points) required to count as an occluding surface in
+/// `app_at_point` (skips empty, `1x1`, `2x2`, and `<= 2px` sliver sentinel/IME helper windows).
+const MIN_HIT_TEST_DIM: f64 = 2.0;
+/// Highest interactive macOS `CGWindowLevel` (`kCGPopUpMenuWindowLevel = 101`).
+/// Layers above this (`kCGOverlayWindowLevel = 102`, `kCGHelpWindowLevel = 200` hover tooltips,
+/// `kCGDraggingWindowLevel = 500` drag ghosts, `kCGScreenSaverWindowLevel = 1000`,
+/// `kCGAssistiveTechHighWindowLevel = 1500`, `kCGCursorWindowLevel`) are non-occluding
+/// overlays/tooltips/indicators and must not trigger false occlusion hits.
+const MAX_INTERACTIVE_WINDOW_LAYER: i32 = 101;
 
 #[derive(Debug, Clone)]
 struct HitTestEntry {
@@ -499,15 +516,20 @@ struct HitTestEntry {
     layer: i32,
     alpha: f64,
     pid: i32,
+    on_screen: bool,
 }
 
 fn should_skip_hit_test_entry(entry: &HitTestEntry, own_pid: i32) -> bool {
-    !entry.alpha.is_finite()
-        || entry.alpha <= 0.0
+    !entry.on_screen
+        || !entry.alpha.is_finite()
+        || entry.alpha <= MIN_HIT_TEST_ALPHA
         || entry.pid <= 0
         || entry.pid == own_pid
         || entry.layer < 0
-        || entry.rect.is_empty()
+        || entry.layer > MAX_INTERACTIVE_WINDOW_LAYER
+        || !entry.rect.is_finite()
+        || entry.rect.width <= MIN_HIT_TEST_DIM
+        || entry.rect.height <= MIN_HIT_TEST_DIM
 }
 
 fn should_skip_hit_test_app(layer: i32, bundle_id: Option<&str>) -> bool {
@@ -566,13 +588,19 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
             return None;
         }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let on_screen =
+            unsafe { cf_to_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")) }.unwrap_or(true);
+        if !on_screen {
+            return None;
+        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let alpha = unsafe { cf_to_f64(cf_dict_get(dict, "kCGWindowAlpha")) }.unwrap_or(1.0);
-        if !alpha.is_finite() || alpha <= 0.0 {
+        if !alpha.is_finite() || alpha <= MIN_HIT_TEST_ALPHA {
             return None;
         }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let layer = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowLayer")) }.unwrap_or(0) as i32;
-        if layer < 0 {
+        if !(0..=MAX_INTERACTIVE_WINDOW_LAYER).contains(&layer) {
             return None;
         }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
@@ -599,6 +627,7 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
             layer,
             alpha,
             pid,
+            on_screen,
         })
     });
     let mut pid_apps: HashMap<i32, Option<AppInfo>> = HashMap::new();
@@ -783,6 +812,7 @@ mod tests {
                 layer: 25,
                 alpha: 1.0,
                 pid: own_pid,
+                on_screen: true,
             },
             // ScreenCaptureKit sharing-indicator overlay ("截屏" / screencaptureui) at non-zero layer.
             HitTestEntry {
@@ -790,6 +820,7 @@ mod tests {
                 layer: 1000,
                 alpha: 1.0,
                 pid: 14,
+                on_screen: true,
             },
             // Invisible full-screen Notification Center overlay at non-zero layer.
             HitTestEntry {
@@ -797,6 +828,7 @@ mod tests {
                 layer: 20,
                 alpha: 1.0,
                 pid: 10,
+                on_screen: true,
             },
             // Dock backdrop at both layer 20 and layer 0, plus WindowManager and Wallpaper overlays.
             HitTestEntry {
@@ -804,24 +836,28 @@ mod tests {
                 layer: 20,
                 alpha: 1.0,
                 pid: 11,
+                on_screen: true,
             },
             HitTestEntry {
                 rect: full,
                 layer: 0,
                 alpha: 1.0,
                 pid: 11,
+                on_screen: true,
             },
             HitTestEntry {
                 rect: full,
                 layer: 19,
                 alpha: 1.0,
                 pid: 12,
+                on_screen: true,
             },
             HitTestEntry {
                 rect: full,
                 layer: 25,
                 alpha: 1.0,
                 pid: 13,
+                on_screen: true,
             },
             // Transparent helper window.
             HitTestEntry {
@@ -829,6 +865,7 @@ mod tests {
                 layer: 0,
                 alpha: 0.0,
                 pid: 10,
+                on_screen: true,
             },
             // Real browser window underneath.
             HitTestEntry {
@@ -836,6 +873,7 @@ mod tests {
                 layer: 0,
                 alpha: 1.0,
                 pid: 20,
+                on_screen: true,
             },
         ];
 
@@ -875,6 +913,7 @@ mod tests {
             layer: -2_147_483_601,
             alpha: 1.0,
             pid: 10,
+            on_screen: true,
         }];
         assert!(
             select_hit_test_app(widget_only, Point { x: 200.0, y: 200.0 }, 999, |pid| {
@@ -891,12 +930,14 @@ mod tests {
                 layer: 25,
                 alpha: 1.0,
                 pid: 15,
+                on_screen: true,
             },
             HitTestEntry {
                 rect,
                 layer: 0,
                 alpha: 1.0,
                 pid: 40,
+                on_screen: true,
             },
         ];
         let cc_hit = select_hit_test_app(
@@ -918,12 +959,14 @@ mod tests {
                 layer: 3,
                 alpha: 1.0,
                 pid: 30,
+                on_screen: true,
             },
             HitTestEntry {
                 rect,
                 layer: 0,
                 alpha: 1.0,
                 pid: 40,
+                on_screen: true,
             },
         ];
         let hit = select_hit_test_app(with_floating, Point { x: 200.0, y: 200.0 }, 999, |pid| {
@@ -940,6 +983,7 @@ mod tests {
             layer: 101,
             alpha: 1.0,
             pid: 40,
+            on_screen: true,
         }];
         let popup_hit = select_hit_test_app(with_popup, Point { x: 200.0, y: 200.0 }, 999, |pid| {
             apps.get(&pid).cloned()
@@ -959,12 +1003,14 @@ mod tests {
                 layer: 0,
                 alpha: 1.0,
                 pid: 14,
+                on_screen: true,
             },
             HitTestEntry {
                 rect,
                 layer: 0,
                 alpha: 1.0,
                 pid: 40,
+                on_screen: true,
             },
         ];
         let sc_hit =
@@ -974,6 +1020,180 @@ mod tests {
         assert_eq!(
             sc_hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
             Some("com.apple.screencaptureui")
+        );
+    }
+
+    #[test]
+    fn hit_test_filters_offscreen_near_zero_alpha_tiny_helpers_and_non_occluding_layers() {
+        let target_pt = Point {
+            x: 618.0,
+            y: 1027.0,
+        };
+        let t3_rect = Rect {
+            x: 480.0,
+            y: 214.0,
+            width: 1513.0,
+            height: 985.0,
+        };
+        let apps: HashMap<i32, AppInfo> = HashMap::from([
+            (40, mock_app("Google Chrome", "com.google.Chrome", 40)),
+            (50, mock_app("T3 Code (Beta)", "com.t3tools.t3code", 50)),
+            (60, mock_app("OSDUIHelper", "com.apple.OSDUIHelper", 60)),
+            (
+                61,
+                mock_app(
+                    "CursorUIViewService",
+                    "com.apple.TextInputUI.xpc.CursorUIViewService",
+                    61,
+                ),
+            ),
+            (
+                62,
+                mock_app("Universal Control", "com.apple.universalcontrol", 62),
+            ),
+        ]);
+
+        let entries = vec![
+            // Chrome window marked offscreen despite appearing in CGWindowList.
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: false,
+            },
+            // Chrome near-zero alpha fade/tracking helper window.
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 3,
+                alpha: 0.005,
+                pid: 40,
+                on_screen: true,
+            },
+            // Chrome 1x1 sentinel helper window at target point.
+            HitTestEntry {
+                rect: Rect {
+                    x: 618.0,
+                    y: 1027.0,
+                    width: 1.0,
+                    height: 1.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+            // Chrome 2px sliver edge helper window.
+            HitTestEntry {
+                rect: Rect {
+                    x: 500.0,
+                    y: 1026.0,
+                    width: 400.0,
+                    height: 2.0,
+                },
+                layer: 3,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+            // Chrome non-occluding tooltip (`kCGHelpWindowLevel = 200`), overlay (102), and drag ghost (500).
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 200,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 102,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 500,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+            // macOS click-through HUD, input-source cursor badge, and Universal Control overlays.
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 25,
+                alpha: 1.0,
+                pid: 60,
+                on_screen: true,
+            },
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 25,
+                alpha: 1.0,
+                pid: 61,
+                on_screen: true,
+            },
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 25,
+                alpha: 1.0,
+                pid: 62,
+                on_screen: true,
+            },
+            // Focused T3 Code window underneath.
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 50,
+                on_screen: true,
+            },
+            // Background Chrome window behind T3 Code.
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+        ];
+
+        let hit = select_hit_test_app(entries, target_pt, 999, |pid| apps.get(&pid).cloned());
+        assert_eq!(
+            hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
+            Some("com.t3tools.t3code")
+        );
+
+        // Translucent real floating window (alpha 0.5, 100x40, layer 3) is NOT skipped.
+        let real_translucent = vec![
+            HitTestEntry {
+                rect: Rect {
+                    x: 560.0,
+                    y: 1000.0,
+                    width: 100.0,
+                    height: 40.0,
+                },
+                layer: 3,
+                alpha: 0.5,
+                pid: 40,
+                on_screen: true,
+            },
+            HitTestEntry {
+                rect: t3_rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 50,
+                on_screen: true,
+            },
+        ];
+        let hit_translucent = select_hit_test_app(real_translucent, target_pt, 999, |pid| {
+            apps.get(&pid).cloned()
+        });
+        assert_eq!(
+            hit_translucent
+                .as_ref()
+                .and_then(|a| a.bundle_id.as_deref()),
+            Some("com.google.Chrome")
         );
     }
 

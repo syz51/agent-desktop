@@ -51,6 +51,7 @@ pub const K_AX_ERROR_SUCCESS: AXError = 0;
 pub const K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE: u32 = 0;
 pub const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 pub const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+pub const K_AX_VALUE_CGRECT_TYPE: u32 = 3;
 
 pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 pub const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
@@ -301,6 +302,8 @@ unsafe extern "C" {
     pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementGetTypeID() -> CFTypeID;
     pub fn AXValueGetTypeID() -> CFTypeID;
+    #[cfg(test)]
+    pub fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
     pub fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     pub fn AXObserverCreate(
         application: i32,
