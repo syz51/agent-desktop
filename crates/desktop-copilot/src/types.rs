@@ -39,6 +39,7 @@ pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
 /// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
 pub const COPILOT_MODEL_CHOICES: &[(&str, &str)] = &[
     ("gemini-4-hydrogen", "Hydrogen (Fast)"),
+    ("gemini-helium", "Helium (Fast)"),
     ("gemini-4-carbon", "Carbon"),
     ("gemini-4-neon", "Neon (Smart)"),
 ];

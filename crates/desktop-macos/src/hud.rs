@@ -51,6 +51,8 @@ const KEY_CODE_ESCAPE: u16 = 53;
 
 /// Canonical model slug for fast Gemini 4 Hydrogen turns.
 pub const MODEL_HYDROGEN_SLUG: &str = "gemini-4-hydrogen";
+/// Canonical model slug for Gemini Helium turns.
+pub const MODEL_HELIUM_SLUG: &str = "gemini-helium";
 /// Canonical model slug for deep Gemini 4 Neon turns.
 pub const MODEL_NEON_SLUG: &str = "gemini-4-neon";
 
@@ -839,10 +841,12 @@ pub(crate) fn hud_panel_height_for_text(text: &str, panel_width: f64) -> f64 {
     hud_panel_height_for_state(false, &[], text, panel_width)
 }
 
-/// Cycle between the two primary Copilot models (`gemini-4-hydrogen` <-> `gemini-4-neon`).
+/// Cycle through the primary Copilot models (`gemini-4-hydrogen` -> `gemini-helium` -> `gemini-4-neon`).
 #[must_use]
 pub(crate) fn next_model_in_cycle(current_slug: &str) -> (&'static str, &'static str) {
     if current_slug.eq_ignore_ascii_case(MODEL_HYDROGEN_SLUG) {
+        (MODEL_HELIUM_SLUG, "Helium")
+    } else if current_slug.eq_ignore_ascii_case(MODEL_HELIUM_SLUG) {
         (MODEL_NEON_SLUG, "Neon")
     } else {
         (MODEL_HYDROGEN_SLUG, "Hydrogen")
@@ -863,10 +867,16 @@ pub(crate) fn short_model_label(slug: &str, explicit_label: Option<&str>) -> Str
     let lowered = slug.trim().to_ascii_lowercase();
     if lowered.contains("hydrogen") {
         "Hydrogen".to_string()
+    } else if lowered.contains("helium") {
+        "Helium".to_string()
     } else if lowered.contains("neon") {
         "Neon".to_string()
     } else {
-        let stripped = slug.trim().strip_prefix("gemini-4-").unwrap_or(slug.trim());
+        let stripped = slug
+            .trim()
+            .strip_prefix("gemini-4-")
+            .or_else(|| slug.trim().strip_prefix("gemini-"))
+            .unwrap_or(slug.trim());
         let clean = sanitize_text(stripped, 16);
         if clean.is_empty() {
             "Hydrogen".to_string()
@@ -2041,6 +2051,17 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onSelectHelium:))]
+        fn on_select_helium(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                select_model_on_main(mtm, MODEL_HELIUM_SLUG, "Helium");
+            }
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onSelectNeon:))]
         fn on_select_neon(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -2175,6 +2196,7 @@ struct HudState {
     _menu: Retained<NSMenu>,
     menu_status_item: Retained<NSMenuItem>,
     menu_hydrogen_item: Retained<NSMenuItem>,
+    menu_helium_item: Retained<NSMenuItem>,
     menu_neon_item: Retained<NSMenuItem>,
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
@@ -2530,6 +2552,15 @@ pub fn install_hud_on_main(
     menu_hydrogen_item.setState(NSControlStateValueOn);
     menu.addItem(&menu_hydrogen_item);
 
+    let menu_helium_item = make_menu_item(
+        mtm,
+        "Model: Helium (Fast)",
+        Some(sel!(onSelectHelium:)),
+        Some(target_obj),
+    );
+    menu_helium_item.setState(NSControlStateValueOff);
+    menu.addItem(&menu_helium_item);
+
     let menu_neon_item = make_menu_item(
         mtm,
         "Model: Neon (Smart)",
@@ -2654,6 +2685,7 @@ pub fn install_hud_on_main(
         _menu: menu,
         menu_status_item,
         menu_hydrogen_item,
+        menu_helium_item,
         menu_neon_item,
         menu_pin_item,
         _target: target,
@@ -2987,8 +3019,14 @@ fn update_model_visuals(st: &HudState) {
     );
 
     let is_hydrogen = st.vm.model_slug.eq_ignore_ascii_case(MODEL_HYDROGEN_SLUG);
+    let is_helium = st.vm.model_slug.eq_ignore_ascii_case(MODEL_HELIUM_SLUG);
     let is_neon = st.vm.model_slug.eq_ignore_ascii_case(MODEL_NEON_SLUG);
     st.menu_hydrogen_item.setState(if is_hydrogen {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    st.menu_helium_item.setState(if is_helium {
         NSControlStateValueOn
     } else {
         NSControlStateValueOff
@@ -3760,9 +3798,13 @@ mod tests {
         assert_eq!(format_menu_bar_title("◈", true), "◈·");
         assert_eq!(format_menu_bar_title("  ", true), "◈·");
 
-        // Model cycle switches cleanly between Hydrogen and Neon.
+        // Model cycle switches cleanly through Hydrogen -> Helium -> Neon -> Hydrogen.
         assert_eq!(
             next_model_in_cycle(MODEL_HYDROGEN_SLUG),
+            (MODEL_HELIUM_SLUG, "Helium")
+        );
+        assert_eq!(
+            next_model_in_cycle(MODEL_HELIUM_SLUG),
             (MODEL_NEON_SLUG, "Neon")
         );
         assert_eq!(
@@ -3770,6 +3812,7 @@ mod tests {
             (MODEL_HYDROGEN_SLUG, "Hydrogen")
         );
         assert_eq!(short_model_label(MODEL_HYDROGEN_SLUG, None), "Hydrogen");
+        assert_eq!(short_model_label(MODEL_HELIUM_SLUG, None), "Helium");
         assert_eq!(short_model_label(MODEL_NEON_SLUG, None), "Neon");
         assert_eq!(short_model_label("gemini-4-custom", None), "Custom");
 

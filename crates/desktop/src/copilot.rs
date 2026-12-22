@@ -1724,6 +1724,7 @@ mod tests {
     #[test]
     fn hud_chip_model_label_strips_parenthetical_suffix() {
         assert_eq!(hud_chip_model_label("gemini-4-hydrogen"), "Hydrogen");
+        assert_eq!(hud_chip_model_label("gemini-helium"), "Helium");
         assert_eq!(hud_chip_model_label("gemini-4-carbon"), "Carbon");
         assert_eq!(hud_chip_model_label("gemini-4-neon"), "Neon");
     }
