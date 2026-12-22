@@ -2,12 +2,20 @@
 //! `desktop-copilot`.
 //!
 //! Guarantees:
-//! - **Zero idle token burn & lazy spawn:** [`AgyStreamSession::new`] spawns no
-//!   child process. The warm `agy acp --stdio` process is spawned lazily on the
-//!   first [`AgyStreamSession::send_turn`] call, completes the ACP handshake
-//!   (`initialize` → `session/new` → `session/set_config_option`), and stays
-//!   parked blocked on `stdin` between turns (0 tokens, 0% CPU, instant
-//!   follow-up turns with server-side KV cache hits).
+//! - **Zero idle token burn, lazy spawn & optional 0-token pre-warm:**
+//!   [`AgyStreamSession::new`] spawns no child process. Callers may either let
+//!   [`AgyStreamSession::send_turn`] spawn lazily on Turn 1 or call
+//!   [`AgyStreamSession::prewarm`] in the background to complete the 0-token
+//!   ACP handshake (`initialize` → `session/new` → `session/set_config_option`)
+//!   ahead of time so remote HTTP MCP servers (such as `t3-code`) finish
+//!   connecting before Turn 1. Between turns the warm process stays parked
+//!   blocked on `stdin` (0 tokens, 0% CPU, instant follow-up turns with
+//!   server-side KV cache hits).
+//! - **Bounded remote HTTP MCP readiness settle:** when Turn 1 sends its first
+//!   `session/prompt` and enabled remote HTTP MCP servers exist in
+//!   `~/.gemini/config/mcp_config.json`, waits only the remaining portion of
+//!   `http_mcp_settle_ms` since `session/new` completed (0 ms delay once
+//!   pre-warmed past the window, instantly cancellable via `stop`).
 //! - **Hot config switching:** [`AgyStreamSession::set_model`] and
 //!   [`AgyStreamSession::set_effort`] update the live ACP session in-place via
 //!   `session/set_config_option` without restarting `agy acp` (falling back to
@@ -54,6 +62,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::memory::MemoryStore;
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
+pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
     RuntimeIdentity, TrackedThread, display_model_name, resolve_default_agy, validate_gemini_model,
@@ -75,6 +84,9 @@ const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(3_000);
 /// Timeout for live `session/set_config_option` calls invoked from synchronous
 /// `set_model` / `set_effort`.
 const CONFIG_OPTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for zero-token background [`AgyStreamSession::prewarm`] handshakes.
+const PREWARM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Polling cadence for checking `stop: &AtomicBool` and turn deadlines while waiting on stdout.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -294,6 +306,55 @@ pub fn build_agy_stream_args(
     memory_dir: Option<&Path>,
 ) -> Vec<OsString> {
     build_agy_acp_args(unsafe_skip_permissions, memory_dir)
+}
+
+/// Return `true` iff `config_path` is readable JSON whose `mcpServers` map
+/// contains at least one enabled entry (`disabled != true`) with a non-empty
+/// `url` or `serverUrl` starting with `http://` or `https://`
+/// (case-insensitive).
+///
+/// Missing, unreadable, or malformed files return `false` cleanly so MCP
+/// detection can never fail a turn.
+#[must_use]
+pub fn has_enabled_http_mcp_servers(config_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object) else {
+        return false;
+    };
+    servers.values().any(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        ["url", "serverUrl"].into_iter().any(|key| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(is_http_mcp_url)
+        })
+    })
+}
+
+fn is_http_mcp_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+fn default_mcp_config_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
 }
 
 /// Pure, unit-tested permission auto-allow policy for incoming ACP
@@ -1758,6 +1819,8 @@ type StdinRequest = (String, oneshot::Sender<Result<(), String>>);
 struct WarmProcess {
     child: Child,
     pid: u32,
+    cwd: PathBuf,
+    spawned_at: Instant,
     stdin_tx: Option<std_mpsc::SyncSender<StdinRequest>>,
     stdout_rx: std_mpsc::Receiver<StdoutMsg>,
     stdout_notify: Arc<Notify>,
@@ -1912,6 +1975,8 @@ impl WarmProcess {
         Ok(Self {
             child,
             pid,
+            cwd: cwd.to_path_buf(),
+            spawned_at: Instant::now(),
             stdin_tx: Some(stdin_tx),
             stdout_rx,
             stdout_notify,
@@ -2206,6 +2271,8 @@ pub struct AgyStreamSession {
     permission_handler: Mutex<Option<PermissionPromptHandler>>,
     turn_lock: tokio::sync::Mutex<()>,
     cancel_grace_timeout: Duration,
+    http_mcp_settle_ms: u64,
+    mcp_config_path: PathBuf,
 }
 
 impl fmt::Debug for AgyStreamSession {
@@ -2269,6 +2336,7 @@ impl AgyStreamSession {
     pub fn new(config: CopilotConfig, clock: Arc<dyn Clock>, memory: Arc<MemoryStore>) -> Self {
         let model = config.model.trim().to_string();
         let effort = config.default_effort;
+        let http_mcp_settle_ms = config.http_mcp_settle_ms;
         Self {
             config,
             clock,
@@ -2285,7 +2353,25 @@ impl AgyStreamSession {
             permission_handler: Mutex::new(None),
             turn_lock: tokio::sync::Mutex::new(()),
             cancel_grace_timeout: CANCEL_GRACE_TIMEOUT,
+            http_mcp_settle_ms,
+            mcp_config_path: default_mcp_config_path(),
         }
+    }
+
+    /// Override the bounded HTTP MCP readiness settle window in milliseconds
+    /// (`0` disables the settle wait).
+    #[must_use]
+    pub fn with_http_mcp_settle_ms(mut self, settle_ms: u64) -> Self {
+        self.http_mcp_settle_ms = settle_ms;
+        self
+    }
+
+    /// Override the `mcp_config.json` path inspected when deciding whether
+    /// remote HTTP MCP servers are enabled.
+    #[must_use]
+    pub fn with_mcp_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.mcp_config_path = path.into();
+        self
     }
 
     /// Attach a default [`PermissionPromptHandler`] for interactive permission
@@ -2382,6 +2468,141 @@ impl AgyStreamSession {
             guard.warm = None;
         }
         None
+    }
+
+    /// Returns `true` if the next turn will deliver the Turn 1 `[copilot-session]`
+    /// preamble (either no live warm process is parked yet, or the parked warm
+    /// process was pre-warmed at 0 turns and has not yet received Turn 1).
+    #[must_use]
+    pub fn needs_turn1_preamble(&self) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return true;
+        };
+        if let Some(warm) = guard.warm.as_mut() {
+            if warm.is_alive() {
+                return !warm.preamble_sent;
+            }
+            guard.warm = None;
+        }
+        true
+    }
+
+    /// Spawn and complete the zero-token ACP handshake (`initialize` →
+    /// `session/new` → `session/set_config_option`) in the background without
+    /// sending any `session/prompt`, touching `DeskState`, or writing to
+    /// `history.db`.
+    ///
+    /// Idempotent: returns `Ok(())` immediately if a live warm process already
+    /// exists (matching `cwd` when specified, or any live warm process with
+    /// completed turns). Serializes with [`Self::send_turn`], [`Self::reset`],
+    /// [`Self::set_model`], and [`Self::set_effort`] so concurrent callers never
+    /// spawn duplicate `agy acp` child processes.
+    pub async fn prewarm(
+        &self,
+        cwd: Option<PathBuf>,
+        stop: &AtomicBool,
+    ) -> Result<(), CopilotError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(CopilotError::Cancelled(
+                "prewarm cancelled before start".into(),
+            ));
+        }
+
+        let _turn_guard = self.turn_lock.lock().await;
+        if stop.load(Ordering::Relaxed) {
+            return Err(CopilotError::Cancelled(
+                "prewarm cancelled before start".into(),
+            ));
+        }
+
+        let spawn_cwd = resolve_session_cwd(cwd.as_deref());
+        let (stale_warm, model, effort, prewarm_generation) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+            let mut stale: Option<WarmProcess> = None;
+            if let Some(warm) = guard.warm.as_mut() {
+                if warm.is_alive() {
+                    let cwd_matches = cwd.is_none() || warm.cwd == spawn_cwd;
+                    if cwd_matches || warm.turns_completed > 0 {
+                        return Ok(());
+                    }
+                    guard.conversation_id = None;
+                    guard.usage = SessionUsage::default();
+                    guard.last_turn_at = None;
+                    stale = guard.warm.take();
+                } else {
+                    guard.conversation_id = None;
+                    guard.usage = SessionUsage::default();
+                    guard.last_turn_at = None;
+                    stale = guard.warm.take();
+                }
+            }
+            (stale, guard.model.clone(), guard.effort, guard.generation)
+        };
+
+        if let Some(old) = stale_warm {
+            run_blocking_aware(move || old.terminate());
+        }
+
+        let validated_model = validate_gemini_model("model", &model)?;
+        let agy_bin = resolve_default_agy(&self.config.agy_bin);
+        let memory_dir_for_agy = match self.memory.ensure_layout() {
+            Ok(()) => Some(self.config.memory_dir.as_path()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed materializing copilot memory layout before prewarm"
+                );
+                self.config
+                    .memory_dir
+                    .is_dir()
+                    .then_some(self.config.memory_dir.as_path())
+            }
+        };
+
+        let deadline = Instant::now() + PREWARM_TIMEOUT;
+        let mut spawned = spawn_and_handshake_acp(
+            &agy_bin,
+            &validated_model,
+            effort,
+            self.config.unsafe_skip_permissions,
+            memory_dir_for_agy,
+            &spawn_cwd,
+            stop,
+            deadline,
+            PREWARM_TIMEOUT,
+        )
+        .await?;
+
+        if stop.load(Ordering::Relaxed) {
+            run_blocking_aware(move || spawned.terminate());
+            return Err(CopilotError::Cancelled(
+                "prewarm cancelled after handshake".into(),
+            ));
+        }
+
+        let alive = spawned.is_alive();
+        let obsolete = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+            if guard.generation == prewarm_generation && guard.warm.is_none() && alive {
+                guard.conversation_id = Some(spawned.session_id.clone());
+                guard.usage = SessionUsage::default();
+                guard.last_turn_at = None;
+                guard.warm = Some(spawned);
+                None
+            } else {
+                Some(spawned)
+            }
+        };
+        if let Some(stale) = obsolete {
+            run_blocking_aware(move || stale.terminate());
+        }
+        Ok(())
     }
 
     /// Validate and hot-switch the active Gemini model slug.
@@ -2633,13 +2854,14 @@ impl AgyStreamSession {
                 .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
             let now = self.clock.now();
 
-            let idle_expired = guard.last_turn_at.is_some_and(|last| {
-                let threshold = i64::try_from(self.config.idle_reset_secs)
-                    .ok()
-                    .and_then(ChronoDuration::try_seconds)
-                    .unwrap_or(ChronoDuration::MAX);
-                now.signed_duration_since(last) >= threshold
-            });
+            let idle_expired = guard.usage.turn_count > 0
+                && guard.last_turn_at.is_some_and(|last| {
+                    let threshold = i64::try_from(self.config.idle_reset_secs)
+                        .ok()
+                        .and_then(ChronoDuration::try_seconds)
+                        .unwrap_or(ChronoDuration::MAX);
+                    now.signed_duration_since(last) >= threshold
+                });
             let context_exceeded =
                 guard.usage.context_tokens >= self.config.auto_reset_context_tokens as u64;
             let child_dead = guard.warm.as_mut().is_some_and(|w| !w.is_alive());
@@ -2850,6 +3072,65 @@ impl AgyStreamSession {
         };
 
         let is_first_turn = !guard_warm.as_mut().preamble_sent;
+        let first_turn_eligible = is_first_turn && guard_warm.as_mut().turns_completed == 0;
+        let warm_spawned_at = guard_warm.as_mut().spawned_at;
+        if !session_restarted && is_first_turn {
+            emit(StreamTurnEvent::Init {
+                conversation_id: guard_warm.as_mut().session_id.clone(),
+                model: validated_model.clone(),
+                tool_count: guard_warm.as_mut().tool_count,
+            });
+        }
+
+        if let Err(settle_err) = wait_for_http_mcp_settle(
+            warm_spawned_at,
+            first_turn_eligible,
+            self.http_mcp_settle_ms,
+            &self.mcp_config_path,
+            stop,
+            deadline,
+            timeout,
+            &emit,
+        )
+        .await
+        {
+            return match settle_err {
+                SettleWaitError::Cancelled => {
+                    // Turn 1 never wrote `session/prompt`, so preserve the healthy
+                    // warm ACP child (still at 0 turns) for the next turn.
+                    let _ = self.park_prewarmed_after_cancel(guard_warm, turn_generation);
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &[],
+                        TurnOutcomeStatus::Cancelled,
+                        "cancelled while connecting MCP servers",
+                    );
+                    Err(CopilotError::Cancelled(
+                        "turn cancelled while waiting for MCP servers".into(),
+                    ))
+                }
+                SettleWaitError::TimedOut(msg) => {
+                    drop(guard_warm);
+                    emit(StreamTurnEvent::Error(msg.clone()));
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &[],
+                        TurnOutcomeStatus::Failed,
+                        &msg,
+                    );
+                    Err(CopilotError::Llm(msg))
+                }
+            };
+        }
+
         let memory_bundle = if is_first_turn {
             Some(load_bundle())
         } else {
@@ -2962,6 +3243,55 @@ impl AgyStreamSession {
                             tool_count: spawned.tool_count,
                         });
                         guard_warm = ActiveWarmGuard::new(self, turn_generation, spawned);
+
+                        let retry_spawned_at = guard_warm.as_mut().spawned_at;
+                        if let Err(settle_err) = wait_for_http_mcp_settle(
+                            retry_spawned_at,
+                            true,
+                            self.http_mcp_settle_ms,
+                            &self.mcp_config_path,
+                            stop,
+                            deadline,
+                            timeout,
+                            &emit,
+                        )
+                        .await
+                        {
+                            return match settle_err {
+                                SettleWaitError::Cancelled => {
+                                    let _ = self
+                                        .park_prewarmed_after_cancel(guard_warm, turn_generation);
+                                    self.record_turn_memory(
+                                        &target_host,
+                                        opts.focused_app.as_deref(),
+                                        opts.focused_window.as_deref(),
+                                        &validated_model,
+                                        trimmed_prompt,
+                                        &[],
+                                        TurnOutcomeStatus::Cancelled,
+                                        "cancelled while connecting MCP servers",
+                                    );
+                                    Err(CopilotError::Cancelled(
+                                        "turn cancelled while waiting for MCP servers".into(),
+                                    ))
+                                }
+                                SettleWaitError::TimedOut(msg) => {
+                                    drop(guard_warm);
+                                    emit(StreamTurnEvent::Error(msg.clone()));
+                                    self.record_turn_memory(
+                                        &target_host,
+                                        opts.focused_app.as_deref(),
+                                        opts.focused_window.as_deref(),
+                                        &validated_model,
+                                        trimmed_prompt,
+                                        &[],
+                                        TurnOutcomeStatus::Failed,
+                                        &msg,
+                                    );
+                                    Err(CopilotError::Llm(msg))
+                                }
+                            };
+                        }
 
                         let fresh_bundle = load_bundle();
                         payload = compose_turn_payload(
@@ -3726,6 +4056,39 @@ impl AgyStreamSession {
         }
     }
 
+    fn park_prewarmed_after_cancel(
+        &self,
+        guard_warm: ActiveWarmGuard<'_>,
+        turn_generation: u64,
+    ) -> Result<(), CopilotError> {
+        let mut warm = guard_warm.disarm();
+        let alive = warm.is_alive();
+        let obsolete_warm = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+            if guard.generation != turn_generation || !alive {
+                if guard.generation == turn_generation && !alive {
+                    guard.conversation_id = None;
+                    guard.usage = SessionUsage::default();
+                    guard.last_turn_at = None;
+                }
+                Some(warm)
+            } else {
+                guard.conversation_id = Some(warm.session_id.clone());
+                guard.usage = SessionUsage::default();
+                guard.last_turn_at = None;
+                guard.warm = Some(warm);
+                None
+            }
+        };
+        if let Some(stale) = obsolete_warm {
+            run_blocking_aware(move || stale.terminate());
+        }
+        Ok(())
+    }
+
     fn park_warm_after_turn(
         &self,
         guard_warm: ActiveWarmGuard<'_>,
@@ -3938,6 +4301,58 @@ enum WriteTurnError {
 }
 
 #[derive(Debug)]
+enum SettleWaitError {
+    Cancelled,
+    TimedOut(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_http_mcp_settle(
+    spawned_at: Instant,
+    is_first_turn: bool,
+    settle_ms: u64,
+    mcp_config_path: &Path,
+    stop: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+    emit: &impl Fn(StreamTurnEvent),
+) -> Result<(), SettleWaitError> {
+    if !is_first_turn || settle_ms == 0 {
+        return Ok(());
+    }
+    let target = Duration::from_millis(settle_ms);
+    let remaining = target.saturating_sub(spawned_at.elapsed());
+    if remaining.is_zero() || !has_enabled_http_mcp_servers(mcp_config_path) {
+        return Ok(());
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err(SettleWaitError::Cancelled);
+    }
+
+    emit(StreamTurnEvent::Phase("Connecting MCP servers…".into()));
+
+    let settle_target = spawned_at + target;
+    let settle_until = settle_target.min(deadline);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SettleWaitError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline && now < settle_target {
+            return Err(SettleWaitError::TimedOut(format!(
+                "agy acp turn timed out after {}ms while waiting for MCP servers",
+                timeout.as_millis()
+            )));
+        }
+        if now >= settle_until {
+            return Ok(());
+        }
+        let sleep_for = STOP_POLL_INTERVAL.min(settle_until.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
+#[derive(Debug)]
 enum RpcWaitError {
     Cancelled,
     TimedOut(String),
@@ -4038,6 +4453,7 @@ async fn spawn_and_handshake_acp(
             })?
             .to_string();
         warm.session_id = session_id;
+        warm.spawned_at = Instant::now();
 
         // 3. session/set_config_option: model, thought_level, and mode (default "auto").
         send_config_option_async(&mut warm, "model", model, stop, deadline, timeout).await?;
@@ -5068,7 +5484,7 @@ done
             .append_profile_rule("Prefer Guide Mode over clicking")
             .expect("append profile rule");
 
-        let session = AgyStreamSession::new(cfg, clock, memory.clone());
+        let session = AgyStreamSession::new(cfg, clock, memory.clone()).with_http_mcp_settle_ms(0);
         assert!(!session.is_warm());
         assert_eq!(session.child_pid(), None);
         assert!(!pid_log.exists());
@@ -5186,7 +5602,7 @@ done
         cfg.agy_bin = script;
         let clock = Arc::new(MockClock::new(sample_time()));
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock, memory);
+        let session = AgyStreamSession::new(cfg, clock, memory).with_http_mcp_settle_ms(0);
         let stop = AtomicBool::new(false);
 
         let opts = || StreamTurnOptions {
@@ -5265,7 +5681,8 @@ done
         cfg.agy_bin = script;
         let clock = Arc::new(MockClock::new(sample_time()));
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
+        let session =
+            Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()).with_http_mcp_settle_ms(0));
 
         // Warm up Turn 1.
         let stop0 = AtomicBool::new(false);
@@ -5358,7 +5775,7 @@ done
         cfg.agy_bin = script;
         let clock = Arc::new(MockClock::new(sample_time()));
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock, memory);
+        let session = AgyStreamSession::new(cfg, clock, memory).with_http_mcp_settle_ms(0);
         let stop = AtomicBool::new(false);
 
         let opts = || StreamTurnOptions {
@@ -5417,7 +5834,7 @@ done
         cfg.agy_bin = script;
         let clock = Arc::new(MockClock::new(sample_time()));
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock, memory.clone());
+        let session = AgyStreamSession::new(cfg, clock, memory.clone()).with_http_mcp_settle_ms(0);
         let stop = AtomicBool::new(false);
 
         // 1. Pointer turn extracts thread_id, pr_url, board_id, ExecutionRung::AsyncAgent, and auto-registers active_threads!
@@ -5520,7 +5937,8 @@ done
         };
 
         let last_pid = {
-            let session = AgyStreamSession::new(cfg, clock.clone(), memory.clone());
+            let session = AgyStreamSession::new(cfg, clock.clone(), memory.clone())
+                .with_http_mcp_settle_ms(0);
             let out1 = session
                 .send_turn("Turn one", opts(), &stop)
                 .await
@@ -5780,6 +6198,7 @@ done
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
         let session = Arc::new(
             AgyStreamSession::new(cfg, clock, memory.clone())
+                .with_http_mcp_settle_ms(0)
                 .with_cancel_grace_timeout(Duration::from_millis(250)),
         );
         let opts = || StreamTurnOptions {
@@ -5866,5 +6285,465 @@ done
             .await
             .expect("explicit deny completes turn");
         assert_eq!(denied.reply, "outcome=selected");
+    }
+
+    #[test]
+    fn has_enabled_http_mcp_servers_handles_all_config_variants() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Missing file -> false.
+        assert!(!has_enabled_http_mcp_servers(
+            &tmp.path().join("missing.json")
+        ));
+
+        // 2. Malformed JSON -> false.
+        let malformed = tmp.path().join("malformed.json");
+        fs::write(&malformed, "{not valid json").unwrap();
+        assert!(!has_enabled_http_mcp_servers(&malformed));
+
+        // 3. Empty object / missing mcpServers -> false.
+        let empty = tmp.path().join("empty.json");
+        fs::write(&empty, "{}").unwrap();
+        assert!(!has_enabled_http_mcp_servers(&empty));
+
+        // 4. Stdio-only servers -> false.
+        let stdio_only = tmp.path().join("stdio.json");
+        fs::write(
+            &stdio_only,
+            r#"{"mcpServers":{"desktop":{"command":"desktop","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        assert!(!has_enabled_http_mcp_servers(&stdio_only));
+
+        // 5. Disabled HTTP server -> false.
+        let disabled_http = tmp.path().join("disabled.json");
+        fs::write(
+            &disabled_http,
+            r#"{"mcpServers":{"t3-code":{"url":"https://relay.example.com/mcp","disabled":true}}}"#,
+        )
+        .unwrap();
+        assert!(!has_enabled_http_mcp_servers(&disabled_http));
+
+        // 6. Non-HTTP or empty URL schemes -> false.
+        let non_http = tmp.path().join("non-http.json");
+        fs::write(
+            &non_http,
+            r#"{"mcpServers":{"a":{"url":""},"b":{"serverUrl":"ws://example.com/mcp"},"c":{"url":"https://"}}}"#,
+        )
+        .unwrap();
+        assert!(!has_enabled_http_mcp_servers(&non_http));
+
+        // 7. Enabled `url` with https:// -> true.
+        let enabled_url = tmp.path().join("enabled-url.json");
+        fs::write(
+            &enabled_url,
+            r#"{"mcpServers":{"desktop":{"command":"desktop"},"t3-code":{"url":"https://relay.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        assert!(has_enabled_http_mcp_servers(&enabled_url));
+
+        // 8. Enabled `serverUrl` with uppercase HTTP:// and disabled: false -> true.
+        let enabled_server_url = tmp.path().join("enabled-server-url.json");
+        fs::write(
+            &enabled_server_url,
+            r#"{"mcpServers":{"off":{"url":"https://off.example/mcp","disabled":true},"on":{"serverUrl":"HTTP://127.0.0.1:8080/mcp","disabled":false}}}"#,
+        )
+        .unwrap();
+        assert!(has_enabled_http_mcp_servers(&enabled_server_url));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_zero_token_idempotent_reused_by_turn1_and_survives_idle_timeout() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-prewarm.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let mcp_cfg = tmp.path().join("mcp_config.json");
+        fs::write(
+            &mcp_cfg,
+            r#"{"mcpServers":{"t3-code":{"url":"https://relay.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        cfg.idle_reset_secs = 60;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg.clone(), clock.clone(), memory.clone())
+            .with_http_mcp_settle_ms(180)
+            .with_mcp_config_path(&mcp_cfg);
+
+        let stop = AtomicBool::new(false);
+        session
+            .prewarm(Some(tmp.path().to_path_buf()), &stop)
+            .await
+            .expect("prewarm succeeds");
+
+        assert!(session.is_warm());
+        assert!(session.needs_turn1_preamble());
+        assert_eq!(session.usage(), SessionUsage::default());
+        let pid1 = session.child_pid().expect("prewarmed child pid");
+
+        // Verify strictly 0 tokens: initialize + session/new + set_config_option, ZERO session/prompt,
+        // and DeskState / history.db untouched!
+        let stdin_after_prewarm = fs::read_to_string(&stdin_log).expect("read stdin log");
+        assert!(stdin_after_prewarm.contains(r#""method":"initialize""#));
+        assert!(stdin_after_prewarm.contains(r#""method":"session/new""#));
+        assert!(stdin_after_prewarm.contains(r#""method":"session/set_config_option""#));
+        assert!(!stdin_after_prewarm.contains(r#""method":"session/prompt""#));
+        assert!(!cfg.desk_state_path.exists());
+        assert!(!cfg.history_db_path.exists());
+
+        // Idempotent second prewarm call does not respawn or send any new RPCs.
+        let stdin_len_before = stdin_after_prewarm.len();
+        session
+            .prewarm(Some(tmp.path().to_path_buf()), &stop)
+            .await
+            .expect("idempotent prewarm succeeds");
+        assert_eq!(session.child_pid(), Some(pid1));
+        assert_eq!(
+            fs::read_to_string(&stdin_log).unwrap().len(),
+            stdin_len_before
+        );
+
+        // Advance MockClock well past idle_reset_secs: 0-turn prewarmed session must NOT churn!
+        clock.advance(chrono::Duration::seconds(3_600));
+
+        // Wait past http_mcp_settle_ms (180ms) so Turn 1 pays 0ms settle delay.
+        tokio::time::sleep(Duration::from_millis(210)).await;
+
+        let events: Arc<Mutex<Vec<StreamTurnEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let turn1_start = Instant::now();
+        let out1 = session
+            .send_turn(
+                "First turn after prewarm",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        events_cb.lock().unwrap().push(ev);
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 1 succeeds on prewarmed process");
+        assert!(!out1.session_restarted);
+        assert_eq!(out1.spawn_ms, None);
+        assert_eq!(session.child_pid(), Some(pid1));
+        assert!(!session.needs_turn1_preamble());
+        assert!(
+            turn1_start.elapsed() < Duration::from_millis(150),
+            "prewarmed Turn 1 must pay 0ms settle wait once elapsed"
+        );
+        {
+            let recorded = events.lock().unwrap();
+            assert!(
+                !recorded.iter().any(
+                    |e| matches!(e, StreamTurnEvent::Phase(p) if p.contains("Connecting MCP"))
+                ),
+                "no settle phase expected once prewarm window already elapsed"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|e| matches!(e, StreamTurnEvent::Init { .. })),
+                "Turn 1 on prewarmed session should emit Init"
+            );
+        }
+        // Verify Turn 1 delivered the `[copilot-session]` preamble.
+        let stdin_after_t1 = fs::read_to_string(&stdin_log).unwrap();
+        assert!(stdin_after_t1.contains("[copilot-session]"));
+
+        // Now that turn_count == 1, advancing MockClock past idle_reset_secs DOES auto-reset!
+        clock.advance(chrono::Duration::seconds(61));
+        let out2 = session
+            .send_turn(
+                "Turn after idle timeout",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 2 auto-resets after idle timeout");
+        assert!(out2.session_restarted);
+        let pid2 = session.child_pid().expect("respawned pid");
+        assert_ne!(pid1, pid2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_stop_cancels_cleanly_without_orphan_child() {
+        let tmp = TempDir::new().expect("tempdir");
+        let pid_log = tmp.path().join("slow-prewarm-pid.log");
+        // Fake script that responds to `initialize` and then stalls on `session/new`.
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-slow-prewarm.sh",
+            &format!(
+                r###"#!/bin/sh
+set -u
+printf '%s\n' "$$" >> "{pid_log}"
+extract_id() {{ printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
+extract_str() {{ printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"; }}
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      sleep 30
+      ;;
+  esac
+done
+"###,
+                pid_log = pid_log.display()
+            ),
+        );
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session =
+            Arc::new(AgyStreamSession::new(cfg, clock, memory).with_http_mcp_settle_ms(0));
+
+        // 1. Pre-tripped stop returns Cancelled immediately without spawning.
+        let pre_stopped = AtomicBool::new(true);
+        let res0 = session
+            .prewarm(Some(tmp.path().to_path_buf()), &pre_stopped)
+            .await;
+        assert!(matches!(res0, Err(CopilotError::Cancelled(_))));
+        assert!(!pid_log.exists());
+
+        // 2. Stop tripping mid-handshake aborts cleanly and kills child process.
+        //    Wait deterministically until the fake script logs its PID before
+        //    flipping `stop`, guaranteeing the child is mid-`session/new`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&stop);
+        let pid_log_watch = pid_log.clone();
+        tokio::spawn(async move {
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < wait_deadline {
+                if fs::read_to_string(&pid_log_watch)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let res = session.prewarm(Some(tmp.path().to_path_buf()), &stop).await;
+        assert!(matches!(res, Err(CopilotError::Cancelled(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!session.is_warm());
+
+        let spawned_pid: u32 = fs::read_to_string(&pid_log)
+            .expect("pid logged")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            !process_is_running(spawned_pid),
+            "cancelled prewarm must not leave an orphan agy acp child"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn http_mcp_settle_waits_remaining_window_skips_when_disabled_and_aborts_on_stop() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-settle.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let http_mcp_cfg = tmp.path().join("http_mcp.json");
+        fs::write(
+            &http_mcp_cfg,
+            r#"{"mcpServers":{"t3-code":{"url":"https://relay.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        let stdio_mcp_cfg = tmp.path().join("stdio_mcp.json");
+        fs::write(
+            &stdio_mcp_cfg,
+            r#"{"mcpServers":{"desktop":{"command":"desktop","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let stop = AtomicBool::new(false);
+
+        // 1. Cold Turn 1 with enabled HTTP MCP waits settle_ms and emits "Connecting MCP servers…",
+        //    while Turn 2 has 0ms settle wait.
+        let mut cfg1 = CopilotConfig::with_memory_dir(tmp.path().join("mem1"));
+        cfg1.agy_bin = script.clone();
+        let mem1 = Arc::new(MemoryStore::new(cfg1.clone(), clock.clone()));
+        let session1 = AgyStreamSession::new(cfg1, clock.clone(), mem1)
+            .with_http_mcp_settle_ms(220)
+            .with_mcp_config_path(&http_mcp_cfg);
+
+        let phases_t1: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let phases_t1_cb = Arc::clone(&phases_t1);
+        let t1_start = Instant::now();
+        let out1 = session1
+            .send_turn(
+                "Cold turn 1 with HTTP MCP",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        if let StreamTurnEvent::Phase(p) = ev {
+                            phases_t1_cb.lock().unwrap().push(p);
+                        }
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("cold turn 1 succeeds");
+        let t1_elapsed = t1_start.elapsed();
+        assert!(out1.session_restarted);
+        assert!(
+            t1_elapsed >= Duration::from_millis(190),
+            "expected cold Turn 1 to honor ~220ms settle window, elapsed={t1_elapsed:?}"
+        );
+        assert!(
+            phases_t1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "Connecting MCP servers…")
+        );
+
+        let phases_t2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let phases_t2_cb = Arc::clone(&phases_t2);
+        let t2_start = Instant::now();
+        session1
+            .send_turn(
+                "Warm turn 2",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        if let StreamTurnEvent::Phase(p) = ev {
+                            phases_t2_cb.lock().unwrap().push(p);
+                        }
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 2 succeeds");
+        assert!(t2_start.elapsed() < Duration::from_millis(150));
+        assert!(
+            !phases_t2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("Connecting MCP"))
+        );
+
+        // 2. Stdio-only MCP config skips settle wait completely (even with large settle_ms).
+        let mut cfg2 = CopilotConfig::with_memory_dir(tmp.path().join("mem2"));
+        cfg2.agy_bin = script.clone();
+        let mem2 = Arc::new(MemoryStore::new(cfg2.clone(), clock.clone()));
+        let session2 = AgyStreamSession::new(cfg2, clock.clone(), mem2)
+            .with_http_mcp_settle_ms(3_000)
+            .with_mcp_config_path(&stdio_mcp_cfg);
+        let stdio_start = Instant::now();
+        session2
+            .send_turn(
+                "Cold turn with stdio-only MCP",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("stdio-only turn succeeds");
+        assert!(
+            stdio_start.elapsed() < Duration::from_millis(500),
+            "stdio-only MCP config must not wait for HTTP MCP settle"
+        );
+
+        // 3. Stop tripping during settle wait cancels promptly and keeps the 0-turn warm child alive.
+        //    Arm `cancel_stop` deterministically once the settle phase begins so we
+        //    exercise the 25ms slice sleep loop and never race ACP startup.
+        let mut cfg3 = CopilotConfig::with_memory_dir(tmp.path().join("mem3"));
+        cfg3.agy_bin = script;
+        let mem3 = Arc::new(MemoryStore::new(cfg3.clone(), clock.clone()));
+        let session3 = Arc::new(
+            AgyStreamSession::new(cfg3, clock, mem3)
+                .with_http_mcp_settle_ms(3_000)
+                .with_mcp_config_path(&http_mcp_cfg),
+        );
+        let cancel_stop = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_stop);
+        let saw_settle_phase = Arc::new(AtomicBool::new(false));
+        let saw_settle_cb = Arc::clone(&saw_settle_phase);
+        let cancel_start = Instant::now();
+        let cancelled = session3
+            .send_turn(
+                "Cancel during MCP settle",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        if matches!(ev, StreamTurnEvent::Phase(ref p) if p == "Connecting MCP servers…")
+                        {
+                            saw_settle_cb.store(true, Ordering::Release);
+                            let t = Arc::clone(&trigger);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                t.store(true, Ordering::Release);
+                            });
+                        }
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &cancel_stop,
+            )
+            .await;
+        assert!(saw_settle_phase.load(Ordering::Acquire));
+        assert!(matches!(cancelled, Err(CopilotError::Cancelled(_))));
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(1),
+            "settle cancel must abort promptly in 25ms slices"
+        );
+        assert!(
+            session3.is_warm(),
+            "cancelling before session/prompt should preserve healthy 0-turn warm child"
+        );
+        assert!(session3.needs_turn1_preamble());
     }
 }

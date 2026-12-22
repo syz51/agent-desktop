@@ -500,6 +500,7 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
         let fake_agy = write_fake_agy_acp_script(tmp.path(), &args_log, &env_log);
 
         let out_ask_json = Command::new(bin)
+            .env("HOME", tmp.path())
             .args([
                 "--json",
                 "copilot",
@@ -543,6 +544,7 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
 
         // Also test human-formatted output & stderr progress/footer.
         let out_ask_human = Command::new(bin)
+            .env("HOME", tmp.path())
             .args([
                 "copilot",
                 "--memory-dir",
@@ -602,7 +604,8 @@ async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() 
     cfg.agy_bin = fake_agy;
     let clock = Arc::new(MockClock::new(sample_time()));
     let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-    let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
+    let session =
+        Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()).with_http_mcp_settle_ms(0));
 
     let opts = || StreamTurnOptions {
         cwd: Some(tmp.path().to_path_buf()),
@@ -744,6 +747,74 @@ async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() 
         .expect("passive WAL checkpoint after ACP turns");
 
     // Confirm only ONE ACP child process was spawned across all interactions.
+    let arg_lines: Vec<String> = fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(arg_lines.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_session_e2e_prewarm_reuses_pid_with_zero_settle_after_window() {
+    let tmp = TempDir::new().unwrap();
+    let mem_dir = tmp.path().join("copilot-prewarm-e2e");
+    let args_log = tmp.path().join("prewarm-args.log");
+    let env_log = tmp.path().join("prewarm-env.log");
+    let fake_agy = write_fake_agy_acp_script(tmp.path(), &args_log, &env_log);
+
+    let mcp_cfg = tmp.path().join("mcp_config.json");
+    fs::write(
+        &mcp_cfg,
+        r#"{"mcpServers":{"t3-code":{"serverUrl":"https://relay.example.com/mcp"}}}"#,
+    )
+    .unwrap();
+
+    let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+    cfg.agy_bin = fake_agy;
+    let clock = Arc::new(MockClock::new(sample_time()));
+    let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+    let session = Arc::new(
+        AgyStreamSession::new(cfg, clock, memory)
+            .with_http_mcp_settle_ms(160)
+            .with_mcp_config_path(&mcp_cfg),
+    );
+
+    let stop = AtomicBool::new(false);
+    session
+        .prewarm(Some(tmp.path().to_path_buf()), &stop)
+        .await
+        .expect("prewarm succeeds");
+    let prewarm_pid = session.child_pid().expect("prewarm pid");
+    assert_eq!(session.usage().turn_count, 0);
+    assert!(session.needs_turn1_preamble());
+
+    // Wait past the bounded HTTP MCP settle window so Turn 1 runs immediately.
+    tokio::time::sleep(Duration::from_millis(190)).await;
+
+    let started = std::time::Instant::now();
+    let outcome = session
+        .send_turn(
+            "Turn 1 on prewarmed session",
+            StreamTurnOptions {
+                cwd: Some(tmp.path().to_path_buf()),
+                timeout_ms: Some(10_000),
+                ..StreamTurnOptions::default()
+            },
+            &stop,
+        )
+        .await
+        .expect("turn 1 succeeds");
+    assert!(!outcome.session_restarted);
+    assert_eq!(outcome.spawn_ms, None);
+    assert_eq!(session.child_pid(), Some(prewarm_pid));
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "Turn 1 after elapsed prewarm window should incur 0ms settle delay"
+    );
+
+    // Exactly one child spawned across prewarm + Turn 1.
     let arg_lines: Vec<String> = fs::read_to_string(&args_log)
         .unwrap()
         .lines()
