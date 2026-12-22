@@ -6,9 +6,14 @@
 //! mockable trait boundaries consumed by the memory, sliding context, 4-rung
 //! router, watcher/engine, and platform HUD modules.
 
+pub mod context;
 pub mod memory;
 pub mod types;
 
+pub use context::{
+    DEFAULT_SYSTEM_PROMPT, PromptBuilder, SlidingVisualWindow, TurnScratchEntry,
+    estimate_text_tokens,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};

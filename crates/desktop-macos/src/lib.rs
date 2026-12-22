@@ -7,6 +7,8 @@ mod capture;
 #[cfg(target_os = "macos")]
 mod ffi;
 #[cfg(target_os = "macos")]
+pub mod hud;
+#[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
 mod overlay;
@@ -21,8 +23,8 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 mod macos_backend {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Weak};
     use std::time::Duration;
 
     use desktop_core::{
@@ -35,8 +37,9 @@ mod macos_backend {
         PermissionsStatus, Point, ReadTextMode, ReadTextResult, RpcError, ScreenState,
         ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
     };
+    use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 
-    use crate::{ax, capture, input, overlay, power, stream, ui, windows};
+    use crate::{ax, capture, hud, input, overlay, power, stream, ui, windows};
 
     pub use crate::ui::{UiHandle, run_main_loop};
 
@@ -48,7 +51,7 @@ mod macos_backend {
         pause_flag: Arc<AtomicBool>,
         refs: ax::AxRefStore,
         awake: power::DisplayAwakeGuard,
-        stream: stream::WarmCaptureStream,
+        stream: Arc<stream::WarmCaptureStream>,
         ui: Option<UiHandle>,
     }
 
@@ -62,6 +65,18 @@ mod macos_backend {
         ) -> Self {
             let stop_flag = kill_switch.stop_flag();
             let pause_flag = yield_pause.paused_flag();
+            let stream = Arc::new(stream::WarmCaptureStream::new());
+            let weak_stream: Weak<stream::WarmCaptureStream> = Arc::downgrade(&stream);
+            hud::set_exclusion_refresh_hook(move || {
+                if let Some(stream) = weak_stream.upgrade() {
+                    DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+                        DispatchQueueGlobalPriority::Default,
+                    ))
+                    .exec_async(move || {
+                        capture::refresh_display_stream_exclusions(&stream);
+                    });
+                }
+            });
             Self {
                 kill_switch,
                 yield_pause,
@@ -69,7 +84,7 @@ mod macos_backend {
                 pause_flag,
                 refs: ax::AxRefStore::new(),
                 awake: power::DisplayAwakeGuard::new(),
-                stream: stream::WarmCaptureStream::new(),
+                stream,
                 ui: Some(ui),
             }
         }
@@ -91,7 +106,7 @@ mod macos_backend {
                 pause_flag,
                 refs: ax::AxRefStore::new(),
                 awake: power::DisplayAwakeGuard::new(),
-                stream: stream::WarmCaptureStream::new(),
+                stream: Arc::new(stream::WarmCaptureStream::new()),
                 ui: None,
             }
         }
@@ -479,6 +494,11 @@ mod macos_backend {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use hud::{
+    HudCommand, HudConfig, HudHandle, HudHotkey, HudStatusUpdate, hud_panel_window_id,
+    run_hud_main_loop,
+};
 #[cfg(target_os = "macos")]
 pub use macos_backend::{MacOsBackend, UiHandle, run_main_loop};
 

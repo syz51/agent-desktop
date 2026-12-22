@@ -71,13 +71,17 @@ fn record_dismissed_overlay_id(item_id: &str) {
     }
 }
 
-/// Collect every daemon-owned macOS window ID (Stop pill + Guide Mode overlay panels), sorted
-/// and deduplicated, for `SCContentFilter(display:excludingWindows:)` self-exclusion.
+/// Collect every daemon-owned macOS window ID (Stop pill + Guide Mode overlay panels + Copilot
+/// HUD panel), sorted and deduplicated, for `SCContentFilter(display:excludingWindows:)`
+/// self-exclusion.
 #[must_use]
 pub fn daemon_owned_window_ids() -> Vec<u32> {
     let mut ids = overlay_window_ids();
     if let Some(stop_id) = crate::ui::stop_panel_window_id() {
         ids.push(stop_id);
+    }
+    if let Some(hud_id) = crate::hud::hud_panel_window_id() {
+        ids.push(hud_id);
     }
     ids.sort_unstable();
     ids.dedup();
