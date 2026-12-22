@@ -39,6 +39,7 @@ pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
 /// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
 pub const COPILOT_MODEL_CHOICES: &[(&str, &str)] = &[
     ("gemini-4-hydrogen", "Hydrogen (Fast)"),
+    ("gemini-helium", "Helium (Fast)"),
     ("gemini-4-carbon", "Carbon"),
     ("gemini-4-neon", "Neon (Smart)"),
 ];
@@ -58,6 +59,11 @@ pub fn display_model_name(model: &str) -> String {
         && !rest.is_empty()
     {
         return title_case_slug(rest);
+    }
+    if let Some(rest) = lower.strip_prefix("gemini-helium-")
+        && !rest.is_empty()
+    {
+        return format!("Helium {}", title_case_slug(rest));
     }
     if trimmed.is_empty() {
         "Unknown".to_string()
