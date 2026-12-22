@@ -12,8 +12,9 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use desktop::client::DesktopClient;
 use desktop_copilot::{
-    CliCommandOutput, CopilotConfig, CopilotError, DEFAULT_COPILOT_MODEL, EpisodicRecord,
-    MemoryStore, MockClock, T3Runner, T3ThreadSummary, ThreadWatcher, TrackedThread, WatcherConfig,
+    AgyStreamSession, CliCommandOutput, CopilotConfig, CopilotError, DEFAULT_COPILOT_MODEL,
+    EpisodicRecord, LlmEffort, MemoryStore, MockClock, PermissionDecision, PermissionPromptHandler,
+    StreamTurnOptions, T3Runner, T3ThreadSummary, ThreadWatcher, TrackedThread, WatcherConfig,
 };
 use desktop_core::mock::MockBackend;
 use desktop_core::{AuditLog, DesktopEngine, PolicyStore, SystemClock};
@@ -139,36 +140,99 @@ impl T3Runner for MockT3Runner {
 }
 
 #[cfg(unix)]
-fn write_fake_agy_script(dir: &Path, args_log: &Path) -> PathBuf {
-    let path = dir.join("fake-agy.sh");
+fn write_fake_agy_acp_script(dir: &Path, args_log: &Path, env_log: &Path) -> PathBuf {
+    let path = dir.join("fake-agy-acp.sh");
     let body = format!(
         r###"#!/bin/sh
 set -u
+PID=$$
 printf '%s\n' "$*" >> "{args_log}"
+printf 'AGENT_BOARD_HOOKS=%s\n' "${{AGENT_BOARD_HOOKS:-unset}}" >> "{env_log}"
+
+SESSION_ID="acp-e2e-$PID"
 MODEL="gemini-4-hydrogen"
-PREV=""
-for arg in "$@"; do
-  if [ "$PREV" = "--model" ]; then
-    MODEL="$arg"
-  fi
-  PREV="$arg"
-done
-printf '{{"event":"init","conversation_id":"conv-e2e","init":{{"model":"%s","cwd":"/tmp","tools":["run_command","desktop_overlay"]}}}}\n' "$MODEL"
+EFFORT="low"
+TURN=0
+
+extract_id() {{
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+
+extract_str() {{
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"
+}}
+
 while IFS= read -r line; do
   [ -z "$line" ] && continue
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"conv-e2e","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"git status -sb"}}}}}}}}\n'
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"conv-e2e","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.18,"tool_info":{{"name":"run_command","parameters":{{"CommandLine":"git status -sb"}},"output":"## main"}}}}}}\n'
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"conv-e2e","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Workspace clean on "}}}}\n'
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"conv-e2e","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"%s.","duration_seconds":0.32,"usage":{{"input_tokens":1400,"output_tokens":18,"thinking_tokens":8,"cache_read_tokens":6200,"total_tokens":1418}}}}}}\n' "$MODEL"
-  printf '{{"event":"result","result":{{"conversation_id":"conv-e2e","status":"SUCCESS","response":"Workspace clean on %s.\\n","duration_seconds":0.55,"num_turns":1,"usage":{{"input_tokens":1400,"output_tokens":18,"thinking_tokens":8,"cache_read_tokens":6200,"total_tokens":1418}}}}}}\n' "$MODEL"
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}},"agentInfo":{{"name":"antigravity-acp-e2e","version":"1.6.2"}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"run_command"}},{{"name":"mcp_desktop_overlay"}}]}}}}}}\n' "$SESSION_ID"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s","models":{{}},"modes":{{}},"configOptions":[]}}}}\n' "$ID" "$SESSION_ID"
+      ;;
+    session/set_config_option)
+      CFG_ID="$(extract_str "$line" "configId")"
+      CFG_VAL="$(extract_str "$line" "value")"
+      if [ "$CFG_ID" = "model" ]; then
+        MODEL="$CFG_VAL"
+      elif [ "$CFG_ID" = "thought_level" ]; then
+        EFFORT="$CFG_VAL"
+      fi
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"config_option_update","configId":"%s","value":"%s"}}}}}}\n' "$SESSION_ID" "$CFG_ID" "$CFG_VAL"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$ID"
+      ;;
+    session/prompt)
+      TURN=$((TURN + 1))
+      case "$line" in
+        *"E2E_WAIT_CANCEL"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Partial e2e output"}}}}}}}}\n' "$SESSION_ID"
+          while IFS= read -r next_line; do
+            NEXT_METHOD="$(extract_str "$next_line" "method")"
+            if [ "$NEXT_METHOD" = "session/cancel" ]; then
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled","usage":{{"inputTokens":300,"outputTokens":8,"cachedReadTokens":100,"thoughtTokens":2,"totalTokens":308}}}}}}\n' "$ID"
+              break
+            fi
+          done
+          ;;
+        *"E2E_PERM_AUTO"*)
+          printf '{{"jsonrpc":"2.0","id":"e2e-p-auto-%d","method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-auto-%d","name":"mcp_desktop_snapshot","title":"Snapshot active window","kind":"read","args":{{"app":"Terminal"}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"deny","name":"Deny","kind":"reject_once"}}]}}}}\n' "$TURN" "$SESSION_ID" "$TURN"
+          IFS= read -r perm_resp
+          OPT_ID="$(extract_str "$perm_resp" "optionId")"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"auto_perm=%s"}}}}}}}}\n' "$SESSION_ID" "$OPT_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":200,"outputTokens":6,"cachedReadTokens":50,"thoughtTokens":0,"totalTokens":206}}}}}}\n' "$ID"
+          ;;
+        *"E2E_PERM_SHELL"*)
+          printf '{{"jsonrpc":"2.0","id":400%d,"method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-sh-%d","name":"run_command","title":"Run shell command","kind":"execute","args":{{"CommandLine":"echo hi"}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"deny","name":"Deny","kind":"reject_once"}}]}}}}\n' "$TURN" "$SESSION_ID" "$TURN"
+          IFS= read -r perm_resp
+          OPT_ID="$(extract_str "$perm_resp" "optionId")"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"shell_perm=%s"}}}}}}}}\n' "$SESSION_ID" "$OPT_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":250,"outputTokens":8,"cachedReadTokens":50,"thoughtTokens":0,"totalTokens":258}}}}}}\n' "$ID"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-e2e-%d","name":"run_command","title":"Run git status","status":"in_progress","args":{{"CommandLine":"git status -sb"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-e2e-%d","name":"run_command","status":"completed","rawOutput":"## main"}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Workspace clean on "}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"%s."}}}}}}}}\n' "$SESSION_ID" "$MODEL"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"usage_update","used":7600,"_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":1400,"outputTokens":18,"cachedReadTokens":6200,"thoughtTokens":8,"totalTokens":1418}}}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":1400,"outputTokens":18,"cachedReadTokens":6200,"thoughtTokens":8,"totalTokens":1418}}}}}}\n' "$ID"
+          ;;
+      esac
+      ;;
+  esac
 done
 "###,
         args_log = args_log.display(),
+        env_log = env_log.display(),
     );
-    fs::write(&path, body).expect("write fake agy script");
+    fs::write(&path, body).expect("write fake agy acp script");
     let mut perms = fs::metadata(&path).expect("script metadata").permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).expect("chmod +x fake agy");
+    fs::set_permissions(&path, perms).expect("chmod +x fake agy acp");
     path
 }
 
@@ -418,11 +482,12 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
     assert!(state_json["board_bin"].as_str().unwrap().ends_with("board"));
     assert!(state_json.get("agy_run_path").is_none());
 
-    // 5. `desktop copilot ask` end-to-end against a fake `agy` stream-json script.
+    // 5. `desktop copilot ask` end-to-end against a fake `agy acp --stdio` script.
     #[cfg(unix)]
     {
         let args_log = tmp.path().join("fake-agy-args.log");
-        let fake_agy = write_fake_agy_script(tmp.path(), &args_log);
+        let env_log = tmp.path().join("fake-agy-env.log");
+        let fake_agy = write_fake_agy_acp_script(tmp.path(), &args_log, &env_log);
 
         let out_ask_json = Command::new(bin)
             .args([
@@ -455,12 +520,16 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
         assert_eq!(ask_json["tools_used"], serde_json::json!(["run_command"]));
         assert_eq!(ask_json["usage"]["context_tokens"], 7600);
         assert_eq!(ask_json["usage"]["cache_read_tokens"], 6200);
+        assert!(ask_json["spawn_ms"].as_u64().is_some());
+        assert!(ask_json["ttft_ms"].as_u64().is_some());
 
-        // Verify ToS P0 compliance: default launch uses --settings and NEVER --dangerously-skip-permissions.
+        // Verify ACP launch uses `acp --stdio --add-dir`, sets AGENT_BOARD_HOOKS=off,
+        // and NEVER passes --dangerously-skip-permissions by default.
         let logged_args = fs::read_to_string(&args_log).unwrap();
-        assert!(logged_args.contains("--mode auto"));
-        assert!(logged_args.contains("--settings"));
+        assert!(logged_args.contains("acp --stdio --add-dir"));
         assert!(!logged_args.contains("--dangerously-skip-permissions"));
+        let logged_env = fs::read_to_string(&env_log).unwrap();
+        assert!(logged_env.contains("AGENT_BOARD_HOOKS=off"));
 
         // Also test human-formatted output & stderr progress/footer.
         let out_ask_human = Command::new(bin)
@@ -508,4 +577,112 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
     assert_eq!(desk_after.last_host, None);
     assert_eq!(desk_after.last_window, None);
     assert_eq!(desk_after.last_file, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() {
+    let tmp = TempDir::new().unwrap();
+    let mem_dir = tmp.path().join("copilot-acp-e2e");
+    let args_log = tmp.path().join("acp-args.log");
+    let env_log = tmp.path().join("acp-env.log");
+    let fake_agy = write_fake_agy_acp_script(tmp.path(), &args_log, &env_log);
+
+    let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+    cfg.agy_bin = fake_agy;
+    let clock = Arc::new(MockClock::new(sample_time()));
+    let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+    let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
+
+    let opts = || StreamTurnOptions {
+        cwd: Some(tmp.path().to_path_buf()),
+        timeout_ms: Some(10_000),
+        ..StreamTurnOptions::default()
+    };
+
+    // 1. Turn 1 spawns warm ACP process.
+    let stop = AtomicBool::new(false);
+    let t1 = session
+        .send_turn("Initial check", opts(), &stop)
+        .await
+        .expect("turn 1");
+    assert!(t1.session_restarted);
+    assert_eq!(t1.reply, "Workspace clean on gemini-4-hydrogen.");
+    let pid1 = session.child_pid().expect("warm pid after turn 1");
+
+    // 2. Hot model + effort switch via session/set_config_option keeps exact same PID.
+    session
+        .set_model("gemini-4-neon")
+        .expect("hot model switch");
+    session
+        .set_effort(LlmEffort::High)
+        .expect("hot effort switch");
+    assert_eq!(session.child_pid(), Some(pid1));
+
+    let t2 = session
+        .send_turn("After hot switch", opts(), &stop)
+        .await
+        .expect("turn 2");
+    assert!(!t2.session_restarted);
+    assert_eq!(t2.reply, "Workspace clean on gemini-4-neon.");
+    assert_eq!(session.child_pid(), Some(pid1));
+
+    // 3. In-band session/cancel preserves warm PID and records cancelled turn in memory.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancel_flag);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let cancelled = session
+        .send_turn("E2E_WAIT_CANCEL", opts(), &cancel_flag)
+        .await;
+    assert!(matches!(cancelled, Err(CopilotError::Cancelled(_))));
+    assert_eq!(
+        session.child_pid(),
+        Some(pid1),
+        "in-band cancel must keep warm ACP process alive"
+    );
+
+    let ds = memory.load_desk_state().unwrap();
+    assert!(!ds.recent_actions.last().unwrap().ok);
+    assert!(
+        ds.recent_actions
+            .last()
+            .unwrap()
+            .summary
+            .starts_with("[cancelled]")
+    );
+
+    // 4. Follow-up turn still runs on the exact same PID.
+    let t3 = session
+        .send_turn("E2E_PERM_AUTO", opts(), &stop)
+        .await
+        .expect("auto-allowed permission");
+    assert!(!t3.session_restarted);
+    assert_eq!(t3.reply, "auto_perm=allow");
+    assert_eq!(session.child_pid(), Some(pid1));
+
+    // 5. Non-allowlisted permission request: headless denies, callback allows.
+    let t4 = session
+        .send_turn("E2E_PERM_SHELL", opts(), &stop)
+        .await
+        .expect("headless deny");
+    assert_eq!(t4.reply, "shell_perm=deny");
+
+    let allow_cb: PermissionPromptHandler = Arc::new(|_req, _stop| PermissionDecision::Allow);
+    let t5 = session
+        .send_turn_with_permissions("E2E_PERM_SHELL", opts(), Some(allow_cb), &stop)
+        .await
+        .expect("callback allow");
+    assert_eq!(t5.reply, "shell_perm=allow");
+    assert_eq!(session.child_pid(), Some(pid1));
+
+    // Confirm only ONE ACP child process was spawned across all 6 interactions.
+    let arg_lines: Vec<String> = fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(arg_lines.len(), 1);
 }

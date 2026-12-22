@@ -1,32 +1,43 @@
-//! Warm persistent `agy --input-format stream-json --output-format stream-json`
-//! session engine for Tier 2 `desktop-copilot`.
+//! Warm persistent `agy acp --stdio` (JSON-RPC 2.0) session engine for Tier 2
+//! `desktop-copilot`.
 //!
 //! Guarantees:
 //! - **Zero idle token burn & lazy spawn:** [`AgyStreamSession::new`] spawns no
-//!   child process. The warm `agy` process is spawned lazily on the first
-//!   [`AgyStreamSession::send_turn`] call and stays parked blocked on `stdin`
-//!   between turns (0 tokens, 0% CPU, instant follow-up turns with server-side
-//!   KV cache hits).
-//! - **Native setup inheritance:** `agy` runs without `--no-tools`, inheriting
-//!   `~/.gemini/config/GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP
-//!   servers (`desktop`, `board`, `gemini-notebook`).
-//! - **Real-time streaming progress & true token usage:** parses `agy` NDJSON
-//!   `init`, `step_update`, and `result` frames into typed [`StreamTurnEvent`]
-//!   callbacks, tracking both cumulative session totals and live single-step
-//!   `context_tokens` (`input_tokens + cache_read_tokens`).
-//! - **Deterministic lifecycle & leak-free cancellation:** supports injectable
-//!   [`Clock`] for idle auto-reset, live `context_tokens` auto-reset, hot model
-//!   and effort switching, `AtomicBool` hard stop with Unix process-group
-//!   termination, and RAII cleanup on future cancellation or [`Drop`].
+//!   child process. The warm `agy acp --stdio` process is spawned lazily on the
+//!   first [`AgyStreamSession::send_turn`] call, completes the ACP handshake
+//!   (`initialize` → `session/new` → `session/set_config_option`), and stays
+//!   parked blocked on `stdin` between turns (0 tokens, 0% CPU, instant
+//!   follow-up turns with server-side KV cache hits).
+//! - **Hot config switching:** [`AgyStreamSession::set_model`] and
+//!   [`AgyStreamSession::set_effort`] update the live ACP session in-place via
+//!   `session/set_config_option` without restarting `agy acp` (falling back to
+//!   respawn only if the live RPC fails or the child exited).
+//! - **True in-band cancellation:** tripping `stop: &AtomicBool` sends a
+//!   JSON-RPC `session/cancel` notification and waits up to a short grace window
+//!   for `stopReason: "cancelled"`, keeping the warm process and KV cache alive
+//!   for subsequent turns (falling back to process-group termination only on
+//!   timeout or I/O failure).
+//! - **Scoped permission enforcement:** handles server-to-client
+//!   `session/request_permission` requests with a pure auto-allow policy for
+//!   safe MCP servers (`desktop`, `t3-code`, `board`, `gemini-notebook`),
+//!   read-only tools, and writes strictly inside `memory_dir`, routing all other
+//!   requests through an optional [`PermissionPromptHandler`] (defaulting to
+//!   safe `Deny` when headless unless `unsafe_skip_permissions` is enabled).
+//! - **Persistent memory & telemetry:** records completed, cancelled, and failed
+//!   turns with extracted pointers (`thread_id`, `pr_url`, `board_id`),
+//!   auto-registered T3 threads, accurate [`ExecutionRung`] classification,
+//!   passive SQLite WAL checkpointing on reset/drop, and `spawn_ms`/`ttft_ms`/
+//!   `total_ms` phase telemetry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -39,25 +50,31 @@ use desktop_core::Clock;
 use desktop_proto::sanitize_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::memory::MemoryStore;
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
-    RuntimeIdentity, display_model_name, resolve_default_agy, validate_gemini_model,
+    RuntimeIdentity, TrackedThread, display_model_name, resolve_default_agy, validate_gemini_model,
 };
 
-/// Default scoped permissions passed to official `agy` via `--settings` when
-/// [`CopilotConfig::unsafe_skip_permissions`] is `false` (the default).
+/// Legacy scoped permissions JSON constant kept for API compatibility.
 ///
-/// Keeps `--mode auto` and the OS terminal sandbox intact while allowing the
-/// `desktop`, `board`, and `gemini-notebook` MCP tools plus `t3` CLI calls.
+/// Under ACP (`agy acp --stdio`), tool permissions are enforced dynamically in
+/// [`is_auto_allowed_permission`] when handling `session/request_permission`.
 pub const DEFAULT_AGY_PERMISSIONS_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(desktop/*)","mcp(board/*)","mcp(gemini-notebook/*)","command(t3)"]}}"#;
 
 /// Default timeout for a single streaming turn (5 minutes).
 pub const DEFAULT_STREAM_TURN_TIMEOUT_MS: u64 = 300_000;
+
+/// Grace window to wait for `agy acp` to acknowledge an in-band `session/cancel`
+/// before falling back to process-group termination.
+const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(3_000);
+
+/// Timeout for live `session/set_config_option` calls invoked from synchronous
+/// `set_model` / `set_effort`.
+const CONFIG_OPTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Polling cadence for checking `stop: &AtomicBool` and turn deadlines while waiting on stdout.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -72,10 +89,46 @@ const MAX_TOOL_DETAIL_CHARS: usize = 72;
 const MAX_EPISODE_SNIPPET_CHARS: usize = 160;
 
 /// Maximum characters for a `DeskState` action log summary.
-const MAX_ACTION_SUMMARY_CHARS: usize = 140;
+const MAX_ACTION_SUMMARY_CHARS: usize = 220;
+
+/// Maximum characters for the outcome/reply snippet inside an action log entry.
+const MAX_ACTION_OUTCOME_CHARS: usize = 96;
+
+/// ACP protocol version negotiated during `initialize`.
+const ACP_PROTOCOL_VERSION: u32 = 1;
 
 /// Optional callback invoked in real time as [`StreamTurnEvent`]s arrive.
 pub type StreamEventCallback = Arc<dyn Fn(StreamTurnEvent) + Send + Sync>;
+
+/// Incoming tool permission request received from `agy acp` via
+/// `session/request_permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub id: String,
+    pub tool_name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Decision returned by a [`PermissionPromptHandler`] for a permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+    Cancel,
+}
+
+/// Callback invoked when `agy acp` requests permission for a non-allowlisted
+/// tool action.
+///
+/// The second argument is a shared stop flag that flips to `true` if the turn
+/// is cancelled or times out while the handler is waiting on a user decision.
+pub type PermissionPromptHandler =
+    Arc<dyn Fn(PermissionRequest, Arc<AtomicBool>) -> PermissionDecision + Send + Sync>;
 
 /// Live token usage and context window telemetry for a warm `agy` session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +143,7 @@ pub struct SessionUsage {
     pub cache_read_tokens: u64,
     /// Cumulative total tokens reported across turns in this warm session.
     pub total_tokens: u64,
-    /// Latest step's live context window occupancy (`input_tokens + cache_read_tokens`).
+    /// Latest step's live context window occupancy (`used` or `input_tokens + cache_read_tokens`).
     pub context_tokens: u64,
     /// Number of completed turns in this warm session.
     pub turn_count: usize,
@@ -184,42 +237,39 @@ pub struct StreamTurnOutcome {
     pub duration_secs: f64,
     #[serde(default)]
     pub tools_used: Vec<String>,
-    /// `true` when this turn spawned a fresh `agy` process (first turn or after reset).
+    /// `true` when this turn spawned a fresh `agy acp` process (first turn or after reset).
     pub session_restarted: bool,
+    /// Wall-clock milliseconds spent spawning `agy acp` and completing the ACP handshake (`None` on warm reuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_ms: Option<u64>,
+    /// Wall-clock milliseconds from turn start to the first streamed text delta or tool event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    /// Total wall-clock milliseconds elapsed for the turn.
+    #[serde(default)]
+    pub total_ms: u64,
 }
 
 // ---------------------------------------------------------------------------
-// CLI argument builder & formatting helpers
+// CLI argument builders, permission policy & formatting helpers
 // ---------------------------------------------------------------------------
 
-/// Build the exact CLI argument list for spawning a warm `agy` streaming process.
+/// Build the exact CLI argument list for spawning a warm `agy acp --stdio`
+/// process.
 ///
-/// By default (`unsafe_skip_permissions == false`), launches official `agy` with
-/// `--mode auto --disable-slash-commands --settings <DEFAULT_AGY_PERMISSIONS_SETTINGS>`
-/// so the OS terminal sandbox remains intact, plus `--add-dir <memory_dir>` when
-/// provided so Copilot can read/update its own memory files without bypassing the
-/// sandbox. Only passes `--dangerously-skip-permissions` when the caller explicitly
-/// opts in.
+/// Always launches `agy acp --stdio` (plus `--add-dir <memory_dir>` when
+/// provided so Copilot can read/update its own memory files inside the
+/// sandbox). Only appends `--dangerously-skip-permissions` when explicitly
+/// opted in via `unsafe_skip_permissions == true`.
+///
+/// Model, reasoning effort (`thought_level`), and execution mode (`auto`) are
+/// configured dynamically over JSON-RPC via `session/set_config_option`.
 #[must_use]
-pub fn build_agy_stream_args(
-    model: &str,
-    effort: LlmEffort,
+pub fn build_agy_acp_args(
     unsafe_skip_permissions: bool,
     memory_dir: Option<&Path>,
 ) -> Vec<OsString> {
-    let mut args = vec![
-        OsString::from("--input-format"),
-        OsString::from("stream-json"),
-        OsString::from("--output-format"),
-        OsString::from("stream-json"),
-        OsString::from("--model"),
-        OsString::from(model),
-        OsString::from("--effort"),
-        OsString::from(effort.as_str()),
-        OsString::from("--mode"),
-        OsString::from("auto"),
-        OsString::from("--disable-slash-commands"),
-    ];
+    let mut args = vec![OsString::from("acp"), OsString::from("--stdio")];
     if let Some(dir) = memory_dir
         && !dir.as_os_str().is_empty()
     {
@@ -228,11 +278,214 @@ pub fn build_agy_stream_args(
     }
     if unsafe_skip_permissions {
         args.push(OsString::from("--dangerously-skip-permissions"));
-    } else {
-        args.push(OsString::from("--settings"));
-        args.push(OsString::from(DEFAULT_AGY_PERMISSIONS_SETTINGS));
     }
     args
+}
+
+/// Backward-compatible alias for [`build_agy_acp_args`].
+///
+/// Under ACP, `model` and `effort` are applied via `session/set_config_option`
+/// after `session/new` rather than CLI flags.
+#[must_use]
+pub fn build_agy_stream_args(
+    _model: &str,
+    _effort: LlmEffort,
+    unsafe_skip_permissions: bool,
+    memory_dir: Option<&Path>,
+) -> Vec<OsString> {
+    build_agy_acp_args(unsafe_skip_permissions, memory_dir)
+}
+
+/// Pure, unit-tested permission auto-allow policy for incoming ACP
+/// `session/request_permission` requests.
+///
+/// Auto-allows:
+/// 1. Everything when `unsafe_skip_permissions == true`.
+/// 2. Trusted MCP tools (`mcp_desktop_*`, `mcp_t3-code_*`, `mcp_board_*`,
+///    `mcp_gemini-notebook_*`, or `call_mcp_tool` targeting one of those servers).
+/// 3. Read-only inspection tools (`read_file`, `find_by_name`, `grep_search`,
+///    `list_dir`, `view_file_outline`, `list_resources`, `read_resource`).
+/// 4. File write/edit tools whose target path resolves strictly inside
+///    `memory_dir` (canonicalized with symlink & `..` traversal protection).
+///
+/// Everything else (arbitrary `run_command`, sandbox bypasses, writes outside
+/// `memory_dir`, unknown tools) returns `false` so it is routed to the
+/// [`PermissionPromptHandler`] or safely denied when headless.
+#[must_use]
+pub fn is_auto_allowed_permission(
+    tool_name: &str,
+    args: Option<&Value>,
+    memory_dir: &Path,
+    unsafe_skip_permissions: bool,
+) -> bool {
+    if unsafe_skip_permissions {
+        return true;
+    }
+
+    let name = tool_name.trim();
+    if name.is_empty() {
+        return false;
+    }
+
+    // 1. Trusted MCP servers (direct prefixes).
+    if name.starts_with("mcp_desktop_")
+        || name.starts_with("mcp_t3-code_")
+        || name.starts_with("mcp_board_")
+        || name.starts_with("mcp_gemini-notebook_")
+    {
+        return true;
+    }
+
+    // 2. Lazy MCP dispatcher (`call_mcp_tool`) targeting a trusted server.
+    if name == "call_mcp_tool"
+        && let Some(server) = extract_mcp_server_name(args)
+        && matches!(
+            server.as_str(),
+            "desktop" | "t3-code" | "board" | "gemini-notebook"
+        )
+    {
+        return true;
+    }
+
+    // 3. Read-only inspection tools.
+    if matches!(
+        name,
+        "read_file"
+            | "find_by_name"
+            | "grep_search"
+            | "list_dir"
+            | "view_file_outline"
+            | "list_resources"
+            | "read_resource"
+    ) {
+        return true;
+    }
+
+    // 4. File writes/edits strictly inside `memory_dir`.
+    if is_file_write_tool(name)
+        && let Some(target_path) = extract_file_target_path(args)
+    {
+        return is_path_strictly_inside_dir(&target_path, memory_dir);
+    }
+
+    false
+}
+
+fn is_file_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "create_file"
+    )
+}
+
+fn extract_mcp_server_name(args: Option<&Value>) -> Option<String> {
+    let map = args?.as_object()?;
+    for key in ["ServerName", "server_name", "serverName", "server"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn extract_mcp_tool_name(args: Option<&Value>) -> Option<String> {
+    let map = args?.as_object()?;
+    for key in ["ToolName", "tool_name", "toolName", "tool"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn extract_file_target_path(args: Option<&Value>) -> Option<PathBuf> {
+    let map = args?.as_object()?;
+    for key in [
+        "Path",
+        "path",
+        "TargetFile",
+        "target_file",
+        "file_path",
+        "filePath",
+    ] {
+        if let Some(raw) = map.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve `path` by canonicalizing its deepest existing ancestor and verifying
+/// all remaining non-existent components are strictly normal (no `..` or
+/// symlinks). Rejects relative paths and dangling symlinks.
+fn resolve_canonical_path_safe(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    // Reject any `..` traversal component anywhere in the raw path.
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+
+    // Reject dangling symlinks explicitly.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+        && !path.exists()
+    {
+        return None;
+    }
+
+    if path.exists() {
+        return fs::canonicalize(path).ok();
+    }
+
+    // Walk upward until we reach an existing ancestor, checking that no
+    // intermediate component is a dangling symlink.
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        if let Ok(meta) = fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return None;
+        }
+        let name = cur.file_name()?.to_os_string();
+        suffix.push(name);
+        cur = cur.parent()?;
+    }
+
+    let mut resolved = fs::canonicalize(cur).ok()?;
+    for comp in suffix.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Some(resolved)
+}
+
+fn is_path_strictly_inside_dir(target: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let Some(canonical_root) = resolve_canonical_path_safe(dir) else {
+        return false;
+    };
+    let Some(canonical_target) = resolve_canonical_path_safe(target) else {
+        return false;
+    };
+    canonical_target.starts_with(&canonical_root)
 }
 
 /// Format a crisp single-line tool activity status for HUD/CLI display.
@@ -391,9 +644,9 @@ fn resolve_effective_identity(
 }
 
 /// Build the lean Copilot behavior preamble sent once on Turn 1 of each fresh
-/// warm `agy` session, including grounded runtime identity, materialized memory
-/// paths, standing `profile.md`, matching lazy `playbooks/*.md`, and non-empty
-/// `DeskState` threads / recent actions.
+/// warm `agy acp` session, including grounded runtime identity, materialized
+/// memory paths, standing `profile.md`, matching lazy `playbooks/*.md`, and
+/// non-empty `DeskState` threads / recent actions (with status & outcome).
 #[must_use]
 pub(crate) fn build_turn1_preamble(
     memory: &MemoryBundle,
@@ -409,7 +662,8 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas before calling unfamiliar MCP tools.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
 - To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), or read `desk_state_path` / query `history_db_path`.\n\
-- For T3 threads, use `t3 thread list --json`, `t3 thread show <id>`, `t3 thread start`, or `t3 thread send`.\n\
+- For T3 Code threads (local or linked remote Macs): prefer `mcp_t3-code_*` tools (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_environment_links`) when available. If `t3-code` MCP tools are not connected, do NOT run bare `t3 thread list --json` from `$HOME` (it requires `--project <path>`); instead use `t3 environment list`, pass `--project <path>` for known repos, or inspect the visible `T3 Code` window directly with `desktop` tools (`find`/`snapshot`/`read_text`).\n\
+- 2-strike rule: if a CLI lookup or search fails twice, stop retrying blindly — inspect the visible app window with `desktop` tools or concisely report the exact blocker.\n\
 - Follow standing user profile rules and any matched playbooks below.",
     );
 
@@ -512,19 +766,39 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
         if !ds.recent_actions.is_empty() {
             out.push_str("\nRecent Actions:");
             for a in ds.recent_actions.iter().rev().take(5).rev() {
-                let status = if a.ok { "ok" } else { "err" };
+                let (status, body) = split_action_status_and_body(a.ok, &a.summary);
                 let _ = write!(
                     out,
                     "\n- [{}] ({}): {}",
                     a.rung,
                     status,
-                    sanitize_single_line(&a.summary),
+                    truncate_chars(&sanitize_single_line(body), MAX_ACTION_SUMMARY_CHARS),
                 );
             }
         }
     }
 
     out
+}
+
+fn split_action_status_and_body(ok: bool, summary: &str) -> (&'static str, &str) {
+    let trimmed = summary.trim();
+    if let Some(rest) = trimmed.strip_prefix("[cancelled]") {
+        return ("cancelled", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[failed]") {
+        return ("failed", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[ok]") {
+        return ("ok", rest.trim());
+    }
+    if ok {
+        ("ok", trimmed)
+    } else if trimmed.to_ascii_lowercase().contains("cancelled") {
+        ("cancelled", trimmed)
+    } else {
+        ("failed", trimmed)
+    }
 }
 
 fn compose_turn_payload(
@@ -549,34 +823,39 @@ fn compose_turn_payload(
 }
 
 // ---------------------------------------------------------------------------
-// NDJSON wire parser (matches `agy 1.6.2 --output-format stream-json`)
+// ACP JSON-RPC 2.0 wire parser & usage helpers
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub(crate) struct WireUsage {
-    #[serde(default)]
+pub(crate) struct AcpUsage {
+    #[serde(default, alias = "input_tokens")]
+    #[serde(rename = "inputTokens")]
     pub input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, alias = "output_tokens")]
+    #[serde(rename = "outputTokens")]
     pub output_tokens: u64,
-    #[serde(default)]
-    pub thinking_tokens: u64,
-    #[serde(default)]
-    pub cache_read_tokens: u64,
-    #[serde(default)]
+    #[serde(default, alias = "thinking_tokens", alias = "thinkingTokens")]
+    #[serde(rename = "thoughtTokens")]
+    pub thought_tokens: u64,
+    #[serde(default, alias = "cache_read_tokens", alias = "cacheReadTokens")]
+    #[serde(rename = "cachedReadTokens")]
+    pub cached_read_tokens: u64,
+    #[serde(default, alias = "total_tokens")]
+    #[serde(rename = "totalTokens")]
     pub total_tokens: u64,
 }
 
-impl WireUsage {
+impl AcpUsage {
     fn is_non_zero(&self) -> bool {
         self.input_tokens > 0
             || self.output_tokens > 0
-            || self.thinking_tokens > 0
-            || self.cache_read_tokens > 0
+            || self.thought_tokens > 0
+            || self.cached_read_tokens > 0
             || self.total_tokens > 0
     }
 
     fn context_tokens(&self) -> u64 {
-        self.input_tokens.saturating_add(self.cache_read_tokens)
+        self.input_tokens.saturating_add(self.cached_read_tokens)
     }
 
     fn effective_total(&self) -> u64 {
@@ -588,185 +867,210 @@ impl WireUsage {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub(crate) struct WireToolInfo {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub parameters: Option<Value>,
-    #[serde(default)]
-    pub output: Option<Value>,
-    #[serde(default)]
-    pub error: Option<Value>,
-}
-
-impl WireToolInfo {
-    fn has_error(&self) -> bool {
-        match &self.error {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-            Some(Value::String(s)) => !s.trim().is_empty(),
-            Some(Value::Array(arr)) => !arr.is_empty(),
-            Some(Value::Object(map)) => !map.is_empty(),
-            Some(_) => true,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ParsedWireEvent {
-    Init {
-        conversation_id: String,
-        model: String,
-        tool_count: usize,
+pub(crate) enum IncomingRpc {
+    /// Response to a client request (`id` present, no `method`).
+    Response {
+        id: Value,
+        result: Option<Value>,
+        error: Option<Value>,
     },
-    StepUpdate {
-        conversation_id: Option<String>,
-        step_index: usize,
-        state: String,
-        step_type: String,
-        text_delta: Option<String>,
-        tool_name: Option<String>,
-        duration_seconds: Option<f64>,
-        tool_info: Option<WireToolInfo>,
-        usage: Option<WireUsage>,
+    /// Server-to-client request (`id` and `method` both present, e.g. `session/request_permission`).
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
     },
-    Result {
-        conversation_id: Option<String>,
-        status: String,
-        response: String,
-        duration_seconds: Option<f64>,
-        num_turns: usize,
-        usage: Option<WireUsage>,
-        error: Option<String>,
-    },
+    /// Server-to-client notification (`method` present, no `id`, e.g. `session/update`).
+    Notification { method: String, params: Value },
 }
 
-#[derive(Debug, Deserialize)]
-struct RawWireEnvelope {
-    event: String,
-    #[serde(default)]
-    conversation_id: Option<String>,
-    #[serde(default)]
-    init: Option<RawInitPayload>,
-    #[serde(default)]
-    step_update: Option<RawStepUpdatePayload>,
-    #[serde(default)]
-    result: Option<RawResultPayload>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawInitPayload {
-    #[serde(default)]
-    conversation_id: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    tools: Vec<Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawStepUpdatePayload {
-    #[serde(default)]
-    conversation_id: Option<String>,
-    #[serde(default)]
-    step_index: usize,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    step_type: String,
-    #[serde(default)]
-    text_delta: Option<String>,
-    #[serde(default)]
-    tool_name: Option<String>,
-    #[serde(default)]
-    duration_seconds: Option<f64>,
-    #[serde(default)]
-    tool_info: Option<WireToolInfo>,
-    #[serde(default)]
-    usage: Option<WireUsage>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawResultPayload {
-    #[serde(default)]
-    conversation_id: Option<String>,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    response: String,
-    #[serde(default)]
-    duration_seconds: Option<f64>,
-    #[serde(default)]
-    num_turns: usize,
-    #[serde(default)]
-    usage: Option<WireUsage>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// Parse one NDJSON line emitted by `agy --output-format stream-json`.
+/// Parse one NDJSON line emitted by `agy acp --stdio`.
 ///
-/// Returns `None` for blank lines, non-JSON noise/warnings, or unknown event types.
+/// Returns `None` for blank lines, non-JSON noise/warnings, or malformed JSON.
 #[must_use]
-pub(crate) fn parse_agy_stream_line(line: &str) -> Option<ParsedWireEvent> {
+pub(crate) fn parse_acp_line(line: &str) -> Option<IncomingRpc> {
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
         return None;
     }
 
-    let env: RawWireEnvelope = match serde_json::from_str(trimmed) {
+    let val: Value = match serde_json::from_str(trimmed) {
         Ok(parsed) => parsed,
         Err(err) => {
-            tracing::debug!(error = %err, line = %truncate_chars(trimmed, 120), "ignoring non-protocol agy stdout line");
+            tracing::debug!(
+                error = %err,
+                line = %truncate_chars(trimmed, 120),
+                "ignoring non-protocol agy acp stdout line"
+            );
             return None;
         }
     };
+    let obj = val.as_object()?;
+    let id = obj.get("id").filter(|v| !v.is_null()).cloned();
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
 
-    match env.event.as_str() {
-        "init" => {
-            let init = env.init.unwrap_or_default();
-            let conversation_id = env
-                .conversation_id
-                .or(init.conversation_id)
-                .unwrap_or_default();
-            let model = init.model.unwrap_or_default();
-            Some(ParsedWireEvent::Init {
-                conversation_id,
-                model,
-                tool_count: init.tools.len(),
-            })
+    match (id, method) {
+        (Some(id), Some(method)) => Some(IncomingRpc::Request {
+            id,
+            method,
+            params: obj.get("params").cloned().unwrap_or(Value::Null),
+        }),
+        (Some(id), None) => Some(IncomingRpc::Response {
+            id,
+            result: obj.get("result").cloned(),
+            error: obj.get("error").cloned(),
+        }),
+        (None, Some(method)) => Some(IncomingRpc::Notification {
+            method,
+            params: obj.get("params").cloned().unwrap_or(Value::Null),
+        }),
+        (None, None) => None,
+    }
+}
+
+fn rpc_id_matches(id: &Value, expected: u64) -> bool {
+    id.as_u64() == Some(expected)
+        || id
+            .as_i64()
+            .and_then(|v| u64::try_from(v).ok())
+            .is_some_and(|v| v == expected)
+}
+
+fn format_rpc_error(err: &Value) -> String {
+    let code = err.get("code").and_then(Value::as_i64);
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let data = err
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (code, msg, data) {
+        (Some(c), Some(m), Some(d)) => format!("JSON-RPC error {c}: {m} ({d})"),
+        (Some(c), Some(m), None) => format!("JSON-RPC error {c}: {m}"),
+        (None, Some(m), Some(d)) => format!("{m} ({d})"),
+        (None, Some(m), None) => m.to_string(),
+        _ => sanitize_single_line(&err.to_string()),
+    }
+}
+
+fn extract_chunk_text(update: &Value) -> Option<String> {
+    let content = update.get("content")?;
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    if let Some(text) = content.as_str() {
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    if let Some(arr) = content.as_array() {
+        let mut combined = String::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                combined.push_str(t);
+            }
         }
-        "step_update" => {
-            let step = env.step_update?;
-            Some(ParsedWireEvent::StepUpdate {
-                conversation_id: step.conversation_id.or(env.conversation_id),
-                step_index: step.step_index,
-                state: step.state,
-                step_type: step.step_type,
-                text_delta: step.text_delta,
-                tool_name: step.tool_name,
-                duration_seconds: step.duration_seconds,
-                tool_info: step.tool_info,
-                usage: step.usage,
-            })
+        return (!combined.is_empty()).then_some(combined);
+    }
+    None
+}
+
+fn value_has_error(err: Option<&Value>) -> bool {
+    match err {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn extract_permission_option_id(options: Option<&[Value]>, decision: PermissionDecision) -> String {
+    let desired_kinds: &[&str] = match decision {
+        PermissionDecision::Allow => &["allow_once", "allow_always", "allow"],
+        PermissionDecision::Deny => &["reject_once", "reject_always", "reject", "deny"],
+        PermissionDecision::Cancel => return String::new(),
+    };
+    let fallback = match decision {
+        PermissionDecision::Allow => "allow",
+        PermissionDecision::Deny => "deny",
+        PermissionDecision::Cancel => "",
+    };
+
+    if let Some(opts) = options {
+        for wanted in desired_kinds {
+            for opt in opts {
+                let kind = opt
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                if kind.as_deref() == Some(*wanted)
+                    && let Some(oid) = opt
+                        .get("optionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    return oid.to_string();
+                }
+            }
         }
-        "result" => {
-            let res = env.result?;
-            Some(ParsedWireEvent::Result {
-                conversation_id: res.conversation_id.or(env.conversation_id),
-                status: res.status,
-                response: res.response,
-                duration_seconds: res.duration_seconds,
-                num_turns: res.num_turns,
-                usage: res.usage,
-                error: res.error,
-            })
-        }
-        other => {
-            tracing::debug!(event = other, "ignoring unrecognized agy stream event");
-            None
+        for opt in opts {
+            if let Some(oid) = opt
+                .get("optionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let lower = oid.to_ascii_lowercase();
+                let matches_id = match decision {
+                    PermissionDecision::Allow => lower.contains("allow") || lower.contains("yes"),
+                    PermissionDecision::Deny => {
+                        lower.contains("deny")
+                            || lower.contains("reject")
+                            || lower.contains("block")
+                    }
+                    PermissionDecision::Cancel => false,
+                };
+                if matches_id {
+                    return oid.to_string();
+                }
+            }
         }
     }
+
+    fallback.to_string()
+}
+
+fn build_permission_response_json(
+    req_id: &Value,
+    options: Option<&[Value]>,
+    decision: PermissionDecision,
+) -> Value {
+    let outcome = match decision {
+        PermissionDecision::Cancel => json!({ "outcome": "cancelled" }),
+        PermissionDecision::Allow | PermissionDecision::Deny => {
+            let option_id = extract_permission_option_id(options, decision);
+            json!({
+                "outcome": "selected",
+                "optionId": option_id,
+            })
+        }
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "outcome": outcome,
+        }
+    })
 }
 
 /// Extract a crisp, sanitized 1-line detail snippet (~72 chars) from tool parameters.
@@ -780,6 +1084,7 @@ pub(crate) fn extract_tool_detail(parameters: Option<&Value>) -> Option<String> 
         "cmd",
         "Path",
         "path",
+        "TargetFile",
         "file_path",
         "query",
         "Query",
@@ -845,7 +1150,558 @@ fn value_to_detail_snippet(value: &Value) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Warm child process wrapper & RAII cleanup
+// Tool tracking, ExecutionRung classification & memory pointer extraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToolInvocationRecord {
+    pub name: String,
+    pub inputs: Vec<Value>,
+    pub outputs: Vec<Value>,
+}
+
+struct ActiveToolCall {
+    step_index: usize,
+    name: String,
+    detail: Option<String>,
+    started_at: Instant,
+    started_emitted: bool,
+    done_emitted: bool,
+    inputs: Vec<Value>,
+    outputs: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedT3Thread {
+    pub thread_id: String,
+    pub host: Option<String>,
+    pub project: Option<String>,
+    pub topic: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ExtractedMemoryPointers {
+    pub thread_id: Option<String>,
+    pub pr_url: Option<String>,
+    pub board_id: Option<String>,
+    pub observed_threads: Vec<ObservedT3Thread>,
+}
+
+/// Derive an accurate [`ExecutionRung`] from the actual tools invoked during a turn.
+///
+/// Priority (highest visibility / specificity first):
+/// 1. `desktop` screenshot or overlay -> [`ExecutionRung::VisualGuide`]
+/// 2. `t3-code` MCP tools or `run_command` executing `t3` -> [`ExecutionRung::AsyncAgent`]
+/// 3. `desktop` AX/window/action tools -> [`ExecutionRung::BackgroundAx`]
+/// 4. File tools strictly touching `memory_dir` -> [`ExecutionRung::Memory`]
+/// 5. Any other tool (`run_command`, `board`, file tools, etc.) -> [`ExecutionRung::Cli`]
+/// 6. No tools invoked -> [`ExecutionRung::DirectReply`]
+#[must_use]
+pub(crate) fn classify_execution_rung(
+    tools: &[ToolInvocationRecord],
+    memory_dir: &Path,
+) -> ExecutionRung {
+    if tools.is_empty() {
+        return ExecutionRung::DirectReply;
+    }
+
+    let mut has_visual_guide = false;
+    let mut has_async_agent = false;
+    let mut has_background_ax = false;
+    let mut all_memory_only = true;
+
+    for tool in tools {
+        let lower = tool.name.trim().to_ascii_lowercase();
+        let first_input = tool.inputs.first();
+
+        if is_visual_guide_tool(&lower, first_input) {
+            has_visual_guide = true;
+            all_memory_only = false;
+            continue;
+        }
+        if is_async_agent_tool(&lower, first_input) {
+            has_async_agent = true;
+            all_memory_only = false;
+            continue;
+        }
+        if is_background_ax_tool(&lower, first_input) {
+            has_background_ax = true;
+            all_memory_only = false;
+            continue;
+        }
+        if !is_memory_dir_tool(&lower, first_input, memory_dir) {
+            all_memory_only = false;
+        }
+    }
+
+    if has_visual_guide {
+        ExecutionRung::VisualGuide
+    } else if has_async_agent {
+        ExecutionRung::AsyncAgent
+    } else if has_background_ax {
+        ExecutionRung::BackgroundAx
+    } else if all_memory_only {
+        ExecutionRung::Memory
+    } else {
+        ExecutionRung::Cli
+    }
+}
+
+fn is_visual_guide_tool(lower_name: &str, input: Option<&Value>) -> bool {
+    if matches!(
+        lower_name,
+        "mcp_desktop_screenshot" | "mcp_desktop_overlay" | "desktop_screenshot" | "desktop_overlay"
+    ) {
+        return true;
+    }
+    if lower_name == "call_mcp_tool"
+        && extract_mcp_server_name(input).as_deref() == Some("desktop")
+        && matches!(
+            extract_mcp_tool_name(input).as_deref(),
+            Some("screenshot" | "overlay")
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn is_background_ax_tool(lower_name: &str, input: Option<&Value>) -> bool {
+    if lower_name.starts_with("mcp_desktop_") || lower_name.starts_with("desktop_") {
+        return true;
+    }
+    if lower_name == "call_mcp_tool" && extract_mcp_server_name(input).as_deref() == Some("desktop")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_async_agent_tool(lower_name: &str, input: Option<&Value>) -> bool {
+    if lower_name.starts_with("mcp_t3-code_") || lower_name.starts_with("t3_") {
+        return true;
+    }
+    if lower_name == "call_mcp_tool" && extract_mcp_server_name(input).as_deref() == Some("t3-code")
+    {
+        return true;
+    }
+    if lower_name == "run_command"
+        && let Some(cmd) = extract_command_line(input)
+        && command_invokes_binary(&cmd, "t3")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_memory_dir_tool(lower_name: &str, input: Option<&Value>, memory_dir: &Path) -> bool {
+    if !(is_file_write_tool(lower_name) || lower_name == "read_file") {
+        return false;
+    }
+    extract_file_target_path(input)
+        .is_some_and(|path| is_path_strictly_inside_dir(&path, memory_dir))
+}
+
+fn extract_command_line(input: Option<&Value>) -> Option<String> {
+    let map = input?.as_object()?;
+    for key in ["CommandLine", "command", "cmd"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn command_invokes_binary(cmd: &str, bin: &str) -> bool {
+    for segment in cmd.split([';', '|', '&']) {
+        let mut words = segment.split_whitespace();
+        for word in words.by_ref() {
+            // Skip leading env assignments like `FOO=bar`.
+            if word.contains('=') && !word.starts_with('/') {
+                continue;
+            }
+            let base = Path::new(word)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(word);
+            if base == bin {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Extract structured memory pointers (`thread_id`, `pr_url`, `board_id`) and
+/// observed T3 threads from tool inputs/outputs, the user prompt, and reply text.
+#[must_use]
+pub(crate) fn extract_memory_pointers(
+    tools: &[ToolInvocationRecord],
+    prompt: &str,
+    reply: &str,
+) -> ExtractedMemoryPointers {
+    let mut out = ExtractedMemoryPointers::default();
+    let mut seen_threads: HashSet<String> = HashSet::new();
+    let mut text_corpus: Vec<String> = Vec::new();
+
+    for tool in tools {
+        let lower = tool.name.trim().to_ascii_lowercase();
+        let is_t3 = is_async_agent_tool(&lower, tool.inputs.first());
+        let is_board = lower.starts_with("mcp_board_")
+            || (lower == "call_mcp_tool"
+                && extract_mcp_server_name(tool.inputs.first()).as_deref() == Some("board"))
+            || (lower == "run_command"
+                && extract_command_line(tool.inputs.first())
+                    .is_some_and(|c| command_invokes_binary(&c, "board")));
+
+        for val in tool.inputs.iter().chain(tool.outputs.iter()) {
+            if is_t3 {
+                collect_t3_threads_from_value(
+                    val,
+                    &lower,
+                    &mut out.observed_threads,
+                    &mut seen_threads,
+                );
+            }
+            if is_board && out.board_id.is_none() {
+                out.board_id = find_board_id_in_value(val);
+            }
+            collect_strings_from_value(val, &mut text_corpus);
+        }
+    }
+
+    text_corpus.push(reply.to_string());
+    text_corpus.push(prompt.to_string());
+
+    for text in &text_corpus {
+        if out.pr_url.is_none() {
+            out.pr_url = extract_github_pr_url(text);
+        }
+        if out.board_id.is_none() {
+            out.board_id = extract_board_task_id(text);
+        }
+        if out.thread_id.is_none() {
+            out.thread_id = extract_t3_thread_id_from_text(text);
+        }
+    }
+
+    // Prefer an explicitly observed T3 thread ID when available.
+    if let Some(first) = out.observed_threads.first() {
+        out.thread_id = Some(first.thread_id.clone());
+    }
+
+    out
+}
+
+fn collect_strings_from_value(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                collect_strings_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values().take(64) {
+                collect_strings_from_value(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_t3_threads_from_value(
+    val: &Value,
+    tool_name: &str,
+    out: &mut Vec<ObservedT3Thread>,
+    seen: &mut HashSet<String>,
+) {
+    match val {
+        Value::Object(map) => {
+            let direct_id = map
+                .get("threadId")
+                .or_else(|| map.get("thread_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    map.get("link")
+                        .and_then(Value::as_str)
+                        .and_then(extract_t3_thread_uri)
+                });
+
+            let title = map
+                .get("title")
+                .or_else(|| map.get("topic"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let status = map
+                .get("status")
+                .or_else(|| map.get("workState"))
+                .or_else(|| map.get("state"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    // Starting or sending to a thread implies it is running.
+                    if tool_name.contains("launch")
+                        || tool_name.contains("send")
+                        || tool_name.contains("delegate")
+                    {
+                        Some("running".to_string())
+                    } else {
+                        None
+                    }
+                });
+            let project = map
+                .get("project")
+                .or_else(|| map.get("projectName"))
+                .or_else(|| map.get("projectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let host = map
+                .get("host")
+                .or_else(|| map.get("environmentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            if let Some(tid) = direct_id
+                && (title.is_some() || status.is_some())
+                && seen.insert(tid.clone())
+            {
+                out.push(ObservedT3Thread {
+                    thread_id: tid,
+                    host,
+                    project,
+                    topic: title,
+                    status,
+                });
+            }
+
+            for v in map.values() {
+                collect_t3_threads_from_value(v, tool_name, out, seen);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                collect_t3_threads_from_value(item, tool_name, out, seen);
+            }
+        }
+        Value::String(s) => {
+            // Tool outputs often wrap JSON payloads as a serialized string.
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                collect_t3_threads_from_value(&parsed, tool_name, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_board_id_in_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            for key in ["id", "task", "task_id", "board_id"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str)
+                    && let Some(found) = extract_board_task_id(s)
+                {
+                    return Some(found);
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_board_id_in_value(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(32) {
+                if let Some(found) = find_board_id_in_value(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::String(s) => extract_board_task_id(s),
+        _ => None,
+    }
+}
+
+/// Extract the first GitHub pull request URL (`https://github.com/<owner>/<repo>/pull/<N>`).
+#[must_use]
+pub(crate) fn extract_github_pr_url(text: &str) -> Option<String> {
+    const PREFIX: &str = "https://github.com/";
+    let mut search = text;
+    while let Some(pos) = search.find(PREFIX) {
+        let candidate = &search[pos..];
+        let end = candidate
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';')
+            })
+            .unwrap_or(candidate.len());
+        let raw_url = candidate[..end].trim_end_matches('.');
+        let rest = &raw_url[PREFIX.len()..];
+        let mut parts = rest.split('/');
+        if let (Some(owner), Some(repo), Some("pull"), Some(num_raw)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            let digits: String = num_raw.chars().take_while(char::is_ascii_digit).collect();
+            if is_valid_github_segment(owner) && is_valid_github_segment(repo) && !digits.is_empty()
+            {
+                return Some(format!("{PREFIX}{owner}/{repo}/pull/{digits}"));
+            }
+        }
+        search = &search[pos + PREFIX.len()..];
+    }
+    None
+}
+
+fn is_valid_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn extract_t3_thread_uri(text: &str) -> Option<String> {
+    const SCHEME: &str = "t3-thread://";
+    let pos = text.find(SCHEME)?;
+    let rest = &text[pos + SCHEME.len()..];
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if id.len() >= 4 { Some(id) } else { None }
+}
+
+fn extract_t3_thread_id_from_text(text: &str) -> Option<String> {
+    if let Some(id) = extract_t3_thread_uri(text) {
+        return Some(id);
+    }
+
+    // Look for explicit `t3-<id>` slugs or UUIDs mentioned alongside `thread`/`t3`.
+    let lower = text.to_ascii_lowercase();
+    let mentions_t3 = lower.contains("t3") || lower.contains("thread");
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>'
+            )
+    }) {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '`'));
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("t3-")
+            && rest.len() >= 2
+            && !matches!(rest, "code" | "thread" | "cli" | "mcp" | "bin")
+            && rest.chars().any(|c| c.is_ascii_digit())
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Some(tok.to_string());
+        }
+        if mentions_t3 && is_uuid_v4_like(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn is_uuid_v4_like(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract a board task ID such as `agent-desktop-60` from text.
+#[must_use]
+pub(crate) fn extract_board_task_id(text: &str) -> Option<String> {
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>' | '/' | '`'
+            )
+    }) {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '#'));
+        if is_board_task_id_token(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn is_board_task_id_token(tok: &str) -> bool {
+    if tok.len() < 5 || tok.len() > 48 || is_uuid_v4_like(tok) {
+        return false;
+    }
+    let Some((prefix, num)) = tok.rsplit_once('-') else {
+        return false;
+    };
+    if num.is_empty() || num.len() > 6 || !num.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if prefix.len() < 3
+        || !prefix
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase())
+    {
+        return false;
+    }
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    if prefix.ends_with('-') || prefix.contains("--") {
+        return false;
+    }
+    // Require a multi-segment repo slug (e.g. `agent-desktop-60`) or explicit
+    // `board-<N>` / `task-<N>`, while rejecting model/protocol/date prefixes.
+    const REJECT_PREFIXES: &[&str] = &[
+        "gemini", "claude", "gpt", "utf", "sha", "iso", "rfc", "http", "https", "t3", "pr",
+    ];
+    let first_seg = prefix.split('-').next().unwrap_or(prefix);
+    if REJECT_PREFIXES.contains(&first_seg) {
+        return false;
+    }
+    prefix.contains('-') || matches!(prefix, "board" | "task")
+}
+
+// ---------------------------------------------------------------------------
+// Warm ACP child process wrapper & RAII cleanup
 // ---------------------------------------------------------------------------
 
 enum StdoutMsg {
@@ -860,15 +1716,20 @@ struct WarmProcess {
     child: Child,
     pid: u32,
     stdin_tx: Option<std_mpsc::SyncSender<StdinRequest>>,
-    stdout_rx: UnboundedReceiver<StdoutMsg>,
+    stdout_rx: std_mpsc::Receiver<StdoutMsg>,
+    stdout_notify: Arc<Notify>,
     stderr_tail: Arc<Mutex<String>>,
+    session_id: String,
     model: String,
     effort: LlmEffort,
+    next_rpc_id: u64,
+    preamble_sent: bool,
     turns_completed: usize,
+    tool_count: usize,
 }
 
 impl WarmProcess {
-    fn spawn(
+    fn spawn_process(
         agy_bin: &Path,
         model: &str,
         effort: LlmEffort,
@@ -876,23 +1737,24 @@ impl WarmProcess {
         memory_dir: Option<&Path>,
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
-        let args = build_agy_stream_args(model, effort, unsafe_skip_permissions, memory_dir);
+        let args = build_agy_acp_args(unsafe_skip_permissions, memory_dir);
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
             .current_dir(cwd)
+            .env("AGENT_BOARD_HOOKS", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
         {
-            // Isolate child in its own process group so stop/timeout/drop can
+            // Isolate child in its own process group so reset/timeout/drop can
             // cleanly terminate the entire subtree without unsafe code.
             cmd.process_group(0);
         }
 
         let mut child = cmd.spawn().map_err(|err| {
             CopilotError::Llm(format!(
-                "failed to spawn agy stream session ({}): {err}",
+                "failed to spawn agy acp session ({}): {err}",
                 agy_bin.display()
             ))
         })?;
@@ -900,25 +1762,27 @@ impl WarmProcess {
         let pid = child.id();
         let mut stdin = child.stdin.take().ok_or_else(|| {
             terminate_child_tree(&mut child);
-            CopilotError::Llm("failed to attach stdin pipe to agy process".into())
+            CopilotError::Llm("failed to attach stdin pipe to agy acp process".into())
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
             terminate_child_tree(&mut child);
-            CopilotError::Llm("failed to attach stdout pipe to agy process".into())
+            CopilotError::Llm("failed to attach stdout pipe to agy acp process".into())
         })?;
         let stderr = child.stderr.take();
 
-        // Dedicated stdin writer thread so large payloads never block a Tokio
-        // worker and remain cancellable via `stop` / `timeout_ms`.
-        let (stdin_tx, stdin_rx) = std_mpsc::sync_channel::<StdinRequest>(1);
+        // Dedicated stdin writer thread so writes (including permission replies
+        // and session/cancel notifications) never block Tokio workers.
+        let (stdin_tx, stdin_rx) = std_mpsc::sync_channel::<StdinRequest>(16);
         let _ = thread::Builder::new()
-            .name(format!("agy-stdin-{pid}"))
+            .name(format!("agy-acp-stdin-{pid}"))
             .spawn(move || {
                 while let Ok((line, ack_tx)) = stdin_rx.recv() {
                     let res = stdin
                         .write_all(line.as_bytes())
                         .and_then(|()| stdin.flush())
-                        .map_err(|err| format!("failed writing turn to agy stdin: {err}"));
+                        .map_err(|err| {
+                            format!("failed writing JSON-RPC frame to agy stdin: {err}")
+                        });
                     let failed = res.is_err();
                     let _ = ack_tx.send(res);
                     if failed {
@@ -927,9 +1791,11 @@ impl WarmProcess {
                 }
             });
 
-        let (stdout_tx, stdout_rx) = mpsc::unbounded_channel();
+        let (stdout_tx, stdout_rx) = std_mpsc::channel();
+        let stdout_notify = Arc::new(Notify::new());
+        let notify_writer = Arc::clone(&stdout_notify);
         let _ = thread::Builder::new()
-            .name(format!("agy-stdout-{pid}"))
+            .name(format!("agy-acp-stdout-{pid}"))
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut buf = String::new();
@@ -938,6 +1804,7 @@ impl WarmProcess {
                     match reader.read_line(&mut buf) {
                         Ok(0) => {
                             let _ = stdout_tx.send(StdoutMsg::Eof);
+                            notify_writer.notify_one();
                             break;
                         }
                         Ok(_) => {
@@ -945,10 +1812,12 @@ impl WarmProcess {
                             if stdout_tx.send(StdoutMsg::Line(line)).is_err() {
                                 break;
                             }
+                            notify_writer.notify_one();
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(err) => {
                             let _ = stdout_tx.send(StdoutMsg::ReadErr(err.to_string()));
+                            notify_writer.notify_one();
                             break;
                         }
                     }
@@ -959,7 +1828,7 @@ impl WarmProcess {
         if let Some(mut stderr_pipe) = stderr {
             let tail_ref = Arc::clone(&stderr_tail);
             let _ = thread::Builder::new()
-                .name(format!("agy-stderr-{pid}"))
+                .name(format!("agy-acp-stderr-{pid}"))
                 .spawn(move || {
                     let mut buf = [0u8; 4096];
                     loop {
@@ -991,39 +1860,191 @@ impl WarmProcess {
             pid,
             stdin_tx: Some(stdin_tx),
             stdout_rx,
+            stdout_notify,
             stderr_tail,
+            session_id: String::new(),
             model: model.to_string(),
             effort,
+            next_rpc_id: 1,
+            preamble_sent: false,
             turns_completed: 0,
+            tool_count: 0,
         })
+    }
+
+    fn alloc_rpc_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id = self.next_rpc_id.saturating_add(1);
+        id
     }
 
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn start_write_user_message(
+    fn start_write_json(
         &self,
-        content: &str,
+        payload: &Value,
     ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
         let Some(stdin_tx) = self.stdin_tx.as_ref() else {
-            return Err("agy stdin pipe is closed".to_string());
+            return Err("agy acp stdin pipe is closed".to_string());
         };
-        let payload = json!({
-            "event": "user",
-            "message": {
-                "role": "user",
-                "content": content,
-            }
-        });
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|err| format!("failed to encode agy user message: {err}"))?;
+        let mut line = serde_json::to_string(payload)
+            .map_err(|err| format!("failed to encode JSON-RPC frame: {err}"))?;
         line.push('\n');
         let (ack_tx, ack_rx) = oneshot::channel();
         stdin_tx
             .try_send((line, ack_tx))
-            .map_err(|err| format!("failed queueing turn to agy stdin: {err}"))?;
+            .map_err(|err| format!("failed queueing JSON-RPC frame to agy stdin: {err}"))?;
         Ok(ack_rx)
+    }
+
+    /// Blocking JSON-RPC write used by synchronous hot `set_model`/`set_effort`.
+    fn write_json_blocking(&self, payload: &Value, deadline: Instant) -> Result<(), String> {
+        let mut ack_rx = self.start_write_json(payload)?;
+        loop {
+            match ack_rx.try_recv() {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => return Err(err),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err("agy acp stdin writer exited unexpectedly".into());
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out writing JSON-RPC frame to agy acp stdin".into());
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Async receive of the next stdout message up to `wait_for`, with zero
+    /// polling spin and safe execution on both `current_thread` and
+    /// `multi_thread` Tokio runtimes.
+    async fn recv_stdout_async(&mut self, wait_for: Duration) -> Option<StdoutMsg> {
+        match self.stdout_rx.try_recv() {
+            Ok(msg) => return Some(msg),
+            Err(std_mpsc::TryRecvError::Disconnected) => return Some(StdoutMsg::Eof),
+            Err(std_mpsc::TryRecvError::Empty) => {}
+        }
+
+        let notified = self.stdout_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        match self.stdout_rx.try_recv() {
+            Ok(msg) => return Some(msg),
+            Err(std_mpsc::TryRecvError::Disconnected) => return Some(StdoutMsg::Eof),
+            Err(std_mpsc::TryRecvError::Empty) => {}
+        }
+
+        tokio::select! {
+            biased;
+            () = notified => match self.stdout_rx.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(std_mpsc::TryRecvError::Disconnected) => Some(StdoutMsg::Eof),
+                Err(std_mpsc::TryRecvError::Empty) => None,
+            },
+            () = tokio::time::sleep(wait_for) => None,
+        }
+    }
+
+    /// Synchronous `session/set_config_option` RPC executed while the warm
+    /// process is parked idle (called from `set_model` / `set_effort`).
+    fn set_config_option_blocking(
+        &mut self,
+        config_id: &str,
+        value: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.session_id.is_empty() {
+            return Err("ACP session_id not initialized".into());
+        }
+        let deadline = Instant::now() + timeout;
+        let req_id = self.alloc_rpc_id();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": self.session_id,
+                "configId": config_id,
+                "value": value,
+            }
+        });
+        self.write_json_blocking(&req, deadline)?;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for ACP session/set_config_option ({config_id})"
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.stdout_rx.recv_timeout(remaining) {
+                Ok(StdoutMsg::Line(line)) => {
+                    let Some(msg) = parse_acp_line(&line) else {
+                        continue;
+                    };
+                    match msg {
+                        IncomingRpc::Response { id, error, .. } if rpc_id_matches(&id, req_id) => {
+                            if let Some(err) = error {
+                                return Err(format_rpc_error(&err));
+                            }
+                            return Ok(());
+                        }
+                        IncomingRpc::Notification { method, params }
+                            if method == "session/update" =>
+                        {
+                            self.ingest_control_notification(&params);
+                        }
+                        IncomingRpc::Request { id, method, .. } => {
+                            let reply = if method == "session/request_permission" {
+                                build_permission_response_json(
+                                    &id,
+                                    None,
+                                    PermissionDecision::Cancel,
+                                )
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "method not supported by client",
+                                    }
+                                })
+                            };
+                            let _ = self.write_json_blocking(&reply, deadline);
+                        }
+                        IncomingRpc::Response { .. } | IncomingRpc::Notification { .. } => {}
+                    }
+                }
+                Ok(StdoutMsg::Eof) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("agy acp exited during session/set_config_option".into());
+                }
+                Ok(StdoutMsg::ReadErr(err)) => {
+                    return Err(format!("stdout read error during set_config_option: {err}"));
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "timed out waiting for ACP session/set_config_option ({config_id})"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn ingest_control_notification(&mut self, params: &Value) {
+        if let Some(update) = params.get("update")
+            && update.get("sessionUpdate").and_then(Value::as_str)
+                == Some("available_commands_update")
+            && let Some(arr) = update.get("availableCommands").and_then(Value::as_array)
+        {
+            self.tool_count = arr.len();
+        }
     }
 
     fn stderr_snippet(&self) -> String {
@@ -1096,13 +2117,35 @@ struct SessionState {
     generation: u64,
 }
 
-/// Warm persistent `agy --input-format stream-json --output-format stream-json`
-/// session manager for Tier 2 `desktop-copilot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOutcomeStatus {
+    Ok,
+    Cancelled,
+    Failed,
+}
+
+impl TurnOutcomeStatus {
+    const fn is_ok(self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Warm persistent `agy acp --stdio` (JSON-RPC 2.0) session manager for Tier 2
+/// `desktop-copilot`.
 pub struct AgyStreamSession {
     config: CopilotConfig,
     clock: Arc<dyn Clock>,
     memory: Arc<MemoryStore>,
     state: Mutex<SessionState>,
+    permission_handler: Mutex<Option<PermissionPromptHandler>>,
     turn_lock: tokio::sync::Mutex<()>,
 }
 
@@ -1129,6 +2172,7 @@ impl fmt::Debug for AgyStreamSession {
                     None,
                 )
             });
+        let has_perm_handler = self.permission_handler.lock().is_ok_and(|g| g.is_some());
         f.debug_struct("AgyStreamSession")
             .field("agy_bin", &self.config.agy_bin)
             .field("model", &model)
@@ -1136,6 +2180,7 @@ impl fmt::Debug for AgyStreamSession {
             .field("conversation_id", &conversation_id)
             .field("usage", &usage)
             .field("child_pid", &pid)
+            .field("has_permission_handler", &has_perm_handler)
             .finish()
     }
 }
@@ -1152,6 +2197,7 @@ impl Drop for AgyStreamSession {
         if let Some(warm) = warm {
             run_blocking_aware(move || warm.terminate());
         }
+        let _ = self.memory.checkpoint_wal();
     }
 }
 
@@ -1177,7 +2223,23 @@ impl AgyStreamSession {
                 last_turn_at: None,
                 generation: 0,
             }),
+            permission_handler: Mutex::new(None),
             turn_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Attach a default [`PermissionPromptHandler`] for interactive permission
+    /// prompts on non-allowlisted ACP `session/request_permission` calls.
+    #[must_use]
+    pub fn with_permission_handler(self, handler: PermissionPromptHandler) -> Self {
+        self.set_permission_handler(Some(handler));
+        self
+    }
+
+    /// Install, replace, or clear the session-level [`PermissionPromptHandler`].
+    pub fn set_permission_handler(&self, handler: Option<PermissionPromptHandler>) {
+        if let Ok(mut guard) = self.permission_handler.lock() {
+            *guard = handler;
         }
     }
 
@@ -1220,7 +2282,7 @@ impl AgyStreamSession {
             .unwrap_or_default()
     }
 
-    /// Current warm session conversation ID reported by `agy`, if any.
+    /// Current warm session ID (`sessionId`) reported by `agy acp`, if any.
     #[must_use]
     pub fn conversation_id(&self) -> Option<String> {
         self.state
@@ -1229,7 +2291,7 @@ impl AgyStreamSession {
             .and_then(|s| s.conversation_id.clone())
     }
 
-    /// Returns `true` if a warm `agy` child process is currently alive and parked.
+    /// Returns `true` if a warm `agy acp` child process is currently alive and parked.
     #[must_use]
     pub fn is_warm(&self) -> bool {
         let Ok(mut guard) = self.state.lock() else {
@@ -1238,14 +2300,12 @@ impl AgyStreamSession {
         if guard.warm.as_mut().is_some_and(WarmProcess::is_alive) {
             true
         } else {
-            // Drop any already-reaped child immediately so its PID is never
-            // retained after OS recycling.
             guard.warm = None;
             false
         }
     }
 
-    /// OS process ID of the currently parked warm `agy` child, if running.
+    /// OS process ID of the currently parked warm `agy acp` child, if running.
     #[must_use]
     pub fn child_pid(&self) -> Option<u32> {
         let mut guard = self.state.lock().ok()?;
@@ -1258,13 +2318,18 @@ impl AgyStreamSession {
         None
     }
 
-    /// Validate and switch the active Gemini model slug.
+    /// Validate and hot-switch the active Gemini model slug.
     ///
-    /// If the model changes, any live warm child process is cleanly terminated
-    /// and session usage is reset so the next turn launches with the new model.
+    /// If a warm `agy acp` process is currently parked and alive, switches the
+    /// model in-place via `session/set_config_option` (`configId: "model"`),
+    /// preserving the child process, conversation history, and KV cache. Falls
+    /// back to clean respawn on the next turn only if the live RPC fails or the
+    /// child has exited.
     pub fn set_model(&self, model: impl Into<String>) -> Result<(), CopilotError> {
         let validated = validate_gemini_model("model", &model.into())?;
-        let old_warm = {
+        let turn_guard = self.turn_lock.try_lock().ok();
+
+        let (maybe_warm, expected_gen) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1272,25 +2337,66 @@ impl AgyStreamSession {
             if guard.model == validated {
                 return Ok(());
             }
-            guard.model = validated;
-            guard.generation = guard.generation.saturating_add(1);
-            guard.conversation_id = None;
-            guard.usage = SessionUsage::default();
-            guard.last_turn_at = None;
-            guard.warm.take()
+            guard.model = validated.clone();
+            let warm = if turn_guard.is_some() {
+                guard.warm.take()
+            } else {
+                None
+            };
+            (warm, guard.generation)
         };
-        if let Some(warm) = old_warm {
-            run_blocking_aware(move || warm.terminate());
+
+        if let Some(mut warm) = maybe_warm {
+            let rpc_res = run_blocking_aware(|| {
+                if !warm.is_alive() {
+                    return Err("warm agy acp child exited".to_string());
+                }
+                warm.set_config_option_blocking("model", &validated, CONFIG_OPTION_TIMEOUT)
+            });
+
+            match rpc_res {
+                Ok(()) => {
+                    warm.model = validated;
+                    let obsolete = {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+                        if guard.generation == expected_gen && guard.warm.is_none() {
+                            guard.warm = Some(warm);
+                            None
+                        } else {
+                            Some(warm)
+                        }
+                    };
+                    if let Some(stale) = obsolete {
+                        run_blocking_aware(move || stale.terminate());
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "hot ACP set_model failed; terminating warm child for clean respawn"
+                    );
+                    run_blocking_aware(move || warm.terminate());
+                    self.clear_session_state_if_generation(expected_gen);
+                }
+            }
         }
+        drop(turn_guard);
         Ok(())
     }
 
-    /// Switch the active reasoning effort tier.
+    /// Hot-switch the active reasoning effort (`thought_level`) tier.
     ///
-    /// If the effort changes, any live warm child process is cleanly terminated
-    /// so the next turn launches with the updated `--effort` flag.
+    /// If a warm `agy acp` process is currently parked and alive, updates
+    /// `thought_level` in-place via `session/set_config_option`, keeping the
+    /// warm process and KV cache alive. Falls back to clean respawn on the next
+    /// turn only if the live RPC fails or the child exited.
     pub fn set_effort(&self, effort: LlmEffort) -> Result<(), CopilotError> {
-        let old_warm = {
+        let turn_guard = self.turn_lock.try_lock().ok();
+
+        let (maybe_warm, expected_gen) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1299,20 +2405,62 @@ impl AgyStreamSession {
                 return Ok(());
             }
             guard.effort = effort;
-            guard.generation = guard.generation.saturating_add(1);
-            guard.conversation_id = None;
-            guard.usage = SessionUsage::default();
-            guard.last_turn_at = None;
-            guard.warm.take()
+            let warm = if turn_guard.is_some() {
+                guard.warm.take()
+            } else {
+                None
+            };
+            (warm, guard.generation)
         };
-        if let Some(warm) = old_warm {
-            run_blocking_aware(move || warm.terminate());
+
+        if let Some(mut warm) = maybe_warm {
+            let rpc_res = run_blocking_aware(|| {
+                if !warm.is_alive() {
+                    return Err("warm agy acp child exited".to_string());
+                }
+                warm.set_config_option_blocking(
+                    "thought_level",
+                    effort.as_str(),
+                    CONFIG_OPTION_TIMEOUT,
+                )
+            });
+
+            match rpc_res {
+                Ok(()) => {
+                    warm.effort = effort;
+                    let obsolete = {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+                        if guard.generation == expected_gen && guard.warm.is_none() {
+                            guard.warm = Some(warm);
+                            None
+                        } else {
+                            Some(warm)
+                        }
+                    };
+                    if let Some(stale) = obsolete {
+                        run_blocking_aware(move || stale.terminate());
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "hot ACP set_effort failed; terminating warm child for clean respawn"
+                    );
+                    run_blocking_aware(move || warm.terminate());
+                    self.clear_session_state_if_generation(expected_gen);
+                }
+            }
         }
+        drop(turn_guard);
         Ok(())
     }
 
-    /// Terminate any warm `agy` child process, zero session usage and
-    /// conversation state, and clear transient pointers in [`MemoryStore`].
+    /// Terminate any warm `agy acp` child process, zero session usage and
+    /// conversation state, clear transient pointers in [`MemoryStore`], and
+    /// run a best-effort passive SQLite WAL checkpoint.
     pub fn reset(&self) -> Result<(), CopilotError> {
         let old_warm = {
             let mut guard = self
@@ -1329,15 +2477,32 @@ impl AgyStreamSession {
             run_blocking_aware(move || warm.terminate());
         }
         let _ = self.memory.clear_transient_pointers()?;
+        if let Err(err) = self.memory.checkpoint_wal() {
+            tracing::debug!(error = %err, "best-effort WAL checkpoint on reset failed");
+        }
         Ok(())
     }
 
-    /// Send one user prompt turn through the warm persistent `agy` process,
+    /// Send one user prompt turn through the warm persistent `agy acp` process,
     /// streaming real-time [`StreamTurnEvent`]s to `opts.on_event`.
     pub async fn send_turn(
         &self,
         prompt: &str,
         opts: StreamTurnOptions,
+        stop: &AtomicBool,
+    ) -> Result<StreamTurnOutcome, CopilotError> {
+        self.send_turn_with_permissions(prompt, opts, None, stop)
+            .await
+    }
+
+    /// Send one user prompt turn with an optional per-turn
+    /// [`PermissionPromptHandler`] override (falls back to the session-level
+    /// handler configured via [`Self::set_permission_handler`] if `None`).
+    pub async fn send_turn_with_permissions(
+        &self,
+        prompt: &str,
+        opts: StreamTurnOptions,
+        permission_handler: Option<PermissionPromptHandler>,
         stop: &AtomicBool,
     ) -> Result<StreamTurnOutcome, CopilotError> {
         let trimmed_prompt = prompt.trim();
@@ -1358,6 +2523,9 @@ impl AgyStreamSession {
                 "turn cancelled before start".into(),
             ));
         }
+
+        let effective_perm_handler = permission_handler
+            .or_else(|| self.permission_handler.lock().ok().and_then(|g| g.clone()));
 
         let emit = |event: StreamTurnEvent| {
             if let Some(cb) = &opts.on_event {
@@ -1381,8 +2549,18 @@ impl AgyStreamSession {
         let turn_started = Instant::now();
         let deadline = turn_started + timeout;
 
-        // Evaluate idle/context/model/liveness resets and check out the warm process.
-        let (stale_warm, maybe_warm, model, effort, base_usage, known_conv_id, turn_generation) = {
+        // Evaluate idle/context/liveness resets and check out any warm process.
+        // Note: model/effort mismatches are synced in-place via `session/set_config_option`
+        // rather than killing the warm process.
+        let (
+            stale_warm,
+            mut maybe_warm,
+            model,
+            effort,
+            mut base_usage,
+            mut conversation_id,
+            turn_generation,
+        ) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1398,13 +2576,9 @@ impl AgyStreamSession {
             });
             let context_exceeded =
                 guard.usage.context_tokens >= self.config.auto_reset_context_tokens as u64;
-            let config_mismatch = guard
-                .warm
-                .as_ref()
-                .is_some_and(|w| w.model != guard.model || w.effort != guard.effort);
             let child_dead = guard.warm.as_mut().is_some_and(|w| !w.is_alive());
 
-            let stale = if idle_expired || context_exceeded || config_mismatch || child_dead {
+            let stale = if idle_expired || context_exceeded || child_dead {
                 guard.conversation_id = None;
                 guard.usage = SessionUsage::default();
                 guard.last_turn_at = None;
@@ -1429,7 +2603,6 @@ impl AgyStreamSession {
             run_blocking_aware(move || old.terminate());
         }
 
-        // Validate model and resolve agy binary + cwd.
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
         let spawn_cwd = resolve_session_cwd(opts.cwd.as_deref());
@@ -1446,44 +2619,147 @@ impl AgyStreamSession {
             }
         };
 
-        let (mut guard_warm, session_restarted, mut base_usage, mut conversation_id) =
-            match maybe_warm {
-                Some(warm) => (
-                    ActiveWarmGuard::new(self, turn_generation, warm),
-                    false,
-                    base_usage,
-                    known_conv_id,
-                ),
-                None => {
-                    emit(StreamTurnEvent::Phase(format!(
-                        "Starting {} session…",
-                        short_model_phase_name(&validated_model)
-                    )));
-                    let spawned = match run_blocking_aware(|| {
-                        WarmProcess::spawn(
-                            &agy_bin,
+        // If a warm process was checked out with a pending model/effort update
+        // (e.g. changed while a previous turn was finishing), sync it in-place.
+        if let Some(mut warm) = maybe_warm.take() {
+            let mut sync_ok = true;
+            if warm.model != validated_model {
+                match send_config_option_async(
+                    &mut warm,
+                    "model",
+                    &validated_model,
+                    stop,
+                    deadline,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(()) => warm.model = validated_model.clone(),
+                    Err(RpcWaitError::Cancelled) => {
+                        run_blocking_aware(move || warm.terminate());
+                        self.clear_session_state_if_generation(turn_generation);
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
                             &validated_model,
-                            effort,
-                            self.config.unsafe_skip_permissions,
-                            memory_dir_for_agy,
-                            &spawn_cwd,
-                        )
-                    }) {
-                        Ok(w) => w,
-                        Err(err) => {
-                            self.clear_session_state_if_generation(turn_generation);
-                            emit(StreamTurnEvent::Error(err.to_string()));
-                            return Err(err);
-                        }
-                    };
-                    (
-                        ActiveWarmGuard::new(self, turn_generation, spawned),
-                        true,
-                        SessionUsage::default(),
-                        None,
-                    )
+                            trimmed_prompt,
+                            &[],
+                            TurnOutcomeStatus::Cancelled,
+                            "cancelled",
+                        );
+                        return Err(CopilotError::Cancelled(
+                            "turn cancelled during model switch".into(),
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = ?err, "in-place model sync failed; respawning");
+                        sync_ok = false;
+                    }
                 }
-            };
+            }
+            if sync_ok && warm.effort != effort {
+                match send_config_option_async(
+                    &mut warm,
+                    "thought_level",
+                    effort.as_str(),
+                    stop,
+                    deadline,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(()) => warm.effort = effort,
+                    Err(RpcWaitError::Cancelled) => {
+                        run_blocking_aware(move || warm.terminate());
+                        self.clear_session_state_if_generation(turn_generation);
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
+                            &validated_model,
+                            trimmed_prompt,
+                            &[],
+                            TurnOutcomeStatus::Cancelled,
+                            "cancelled",
+                        );
+                        return Err(CopilotError::Cancelled(
+                            "turn cancelled during effort switch".into(),
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = ?err, "in-place effort sync failed; respawning");
+                        sync_ok = false;
+                    }
+                }
+            }
+
+            if sync_ok {
+                maybe_warm = Some(warm);
+            } else {
+                run_blocking_aware(move || warm.terminate());
+                self.clear_session_state_if_generation(turn_generation);
+                base_usage = SessionUsage::default();
+                conversation_id = None;
+            }
+        }
+
+        let mut spawn_ms: Option<u64> = None;
+        let (mut guard_warm, mut session_restarted) = match maybe_warm {
+            Some(warm) => (ActiveWarmGuard::new(self, turn_generation, warm), false),
+            None => {
+                emit(StreamTurnEvent::Phase(format!(
+                    "Starting {} session…",
+                    short_model_phase_name(&validated_model)
+                )));
+                let spawn_started = Instant::now();
+                let spawned = match spawn_and_handshake_acp(
+                    &agy_bin,
+                    &validated_model,
+                    effort,
+                    self.config.unsafe_skip_permissions,
+                    memory_dir_for_agy,
+                    &spawn_cwd,
+                    stop,
+                    deadline,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.clear_session_state_if_generation(turn_generation);
+                        let status = if matches!(err, CopilotError::Cancelled(_)) {
+                            TurnOutcomeStatus::Cancelled
+                        } else {
+                            emit(StreamTurnEvent::Error(err.to_string()));
+                            TurnOutcomeStatus::Failed
+                        };
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
+                            &validated_model,
+                            trimmed_prompt,
+                            &[],
+                            status,
+                            &err.to_string(),
+                        );
+                        return Err(err);
+                    }
+                };
+                spawn_ms =
+                    Some(u64::try_from(spawn_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                conversation_id = Some(spawned.session_id.clone());
+                base_usage = SessionUsage::default();
+                emit(StreamTurnEvent::Init {
+                    conversation_id: spawned.session_id.clone(),
+                    model: validated_model.clone(),
+                    tool_count: spawned.tool_count,
+                });
+                (ActiveWarmGuard::new(self, turn_generation, spawned), true)
+            }
+        };
 
         let context_header = build_desktop_context_header(
             &target_host,
@@ -1506,7 +2782,7 @@ impl AgyStreamSession {
             }
         };
 
-        let is_first_turn = guard_warm.as_mut().turns_completed == 0;
+        let is_first_turn = !guard_warm.as_mut().preamble_sent;
         let memory_bundle = if is_first_turn {
             Some(load_bundle())
         } else {
@@ -1521,16 +2797,28 @@ impl AgyStreamSession {
             trimmed_prompt,
         );
 
-        // Write turn to stdin via the dedicated writer thread with stop/timeout
-        // monitoring; if a previously parked warm child died between liveness
-        // check and write, transparently respawn once before reading.
-        let mut session_restarted = session_restarted;
+        // Dispatch `session/prompt`; if a previously parked warm process died
+        // right before write, transparently respawn once and retry.
+        let mut prompt_req_id = guard_warm.as_mut().alloc_rpc_id();
+        let prompt_frame =
+            build_prompt_request(&guard_warm.as_mut().session_id, prompt_req_id, &payload);
         if let Err(first_err) =
-            write_turn_with_cancel(guard_warm.as_mut(), &payload, stop, deadline, timeout).await
+            write_json_with_cancel(guard_warm.as_mut(), &prompt_frame, stop, deadline, timeout)
+                .await
         {
             match first_err {
                 WriteTurnError::Cancelled => {
                     drop(guard_warm);
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &[],
+                        TurnOutcomeStatus::Cancelled,
+                        "cancelled while sending prompt",
+                    );
                     return Err(CopilotError::Cancelled(
                         "turn cancelled by stop flag".into(),
                     ));
@@ -1538,38 +2826,76 @@ impl AgyStreamSession {
                 WriteTurnError::TimedOut(msg) => {
                     drop(guard_warm);
                     emit(StreamTurnEvent::Error(msg.clone()));
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &[],
+                        TurnOutcomeStatus::Failed,
+                        &msg,
+                    );
                     return Err(CopilotError::Llm(msg));
                 }
                 WriteTurnError::Io(err_msg) => {
                     if !session_restarted {
-                        tracing::debug!(error = %err_msg, "warm agy pipe closed; respawning fresh session");
+                        tracing::debug!(error = %err_msg, "warm agy acp pipe closed; respawning fresh session");
                         drop(guard_warm);
                         session_restarted = true;
                         base_usage = SessionUsage::default();
-                        conversation_id = None;
 
                         emit(StreamTurnEvent::Phase(format!(
                             "Starting {} session…",
                             short_model_phase_name(&validated_model)
                         )));
-                        let spawned = match run_blocking_aware(|| {
-                            WarmProcess::spawn(
-                                &agy_bin,
-                                &validated_model,
-                                effort,
-                                self.config.unsafe_skip_permissions,
-                                memory_dir_for_agy,
-                                &spawn_cwd,
-                            )
-                        }) {
+                        let spawn_started = Instant::now();
+                        let spawned = match spawn_and_handshake_acp(
+                            &agy_bin,
+                            &validated_model,
+                            effort,
+                            self.config.unsafe_skip_permissions,
+                            memory_dir_for_agy,
+                            &spawn_cwd,
+                            stop,
+                            deadline,
+                            timeout,
+                        )
+                        .await
+                        {
                             Ok(w) => w,
                             Err(err) => {
                                 self.clear_session_state_if_generation(turn_generation);
-                                emit(StreamTurnEvent::Error(err.to_string()));
+                                let status = if matches!(err, CopilotError::Cancelled(_)) {
+                                    TurnOutcomeStatus::Cancelled
+                                } else {
+                                    emit(StreamTurnEvent::Error(err.to_string()));
+                                    TurnOutcomeStatus::Failed
+                                };
+                                self.record_turn_memory(
+                                    &target_host,
+                                    opts.focused_app.as_deref(),
+                                    opts.focused_window.as_deref(),
+                                    &validated_model,
+                                    trimmed_prompt,
+                                    &[],
+                                    status,
+                                    &err.to_string(),
+                                );
                                 return Err(err);
                             }
                         };
+                        spawn_ms = Some(
+                            u64::try_from(spawn_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        );
+                        conversation_id = Some(spawned.session_id.clone());
+                        emit(StreamTurnEvent::Init {
+                            conversation_id: spawned.session_id.clone(),
+                            model: validated_model.clone(),
+                            tool_count: spawned.tool_count,
+                        });
                         guard_warm = ActiveWarmGuard::new(self, turn_generation, spawned);
+
                         let fresh_bundle = load_bundle();
                         payload = compose_turn_payload(
                             true,
@@ -1579,9 +2905,15 @@ impl AgyStreamSession {
                             context_header.as_deref(),
                             trimmed_prompt,
                         );
-                        if let Err(second_err) = write_turn_with_cancel(
-                            guard_warm.as_mut(),
+                        prompt_req_id = guard_warm.as_mut().alloc_rpc_id();
+                        let retry_frame = build_prompt_request(
+                            &guard_warm.as_mut().session_id,
+                            prompt_req_id,
                             &payload,
+                        );
+                        if let Err(second_err) = write_json_with_cancel(
+                            guard_warm.as_mut(),
+                            &retry_frame,
                             stop,
                             deadline,
                             timeout,
@@ -1590,11 +2922,33 @@ impl AgyStreamSession {
                         {
                             drop(guard_warm);
                             return match second_err {
-                                WriteTurnError::Cancelled => Err(CopilotError::Cancelled(
-                                    "turn cancelled by stop flag".into(),
-                                )),
+                                WriteTurnError::Cancelled => {
+                                    self.record_turn_memory(
+                                        &target_host,
+                                        opts.focused_app.as_deref(),
+                                        opts.focused_window.as_deref(),
+                                        &validated_model,
+                                        trimmed_prompt,
+                                        &[],
+                                        TurnOutcomeStatus::Cancelled,
+                                        "cancelled while sending prompt",
+                                    );
+                                    Err(CopilotError::Cancelled(
+                                        "turn cancelled by stop flag".into(),
+                                    ))
+                                }
                                 WriteTurnError::TimedOut(msg) | WriteTurnError::Io(msg) => {
                                     emit(StreamTurnEvent::Error(msg.clone()));
+                                    self.record_turn_memory(
+                                        &target_host,
+                                        opts.focused_app.as_deref(),
+                                        opts.focused_window.as_deref(),
+                                        &validated_model,
+                                        trimmed_prompt,
+                                        &[],
+                                        TurnOutcomeStatus::Failed,
+                                        &msg,
+                                    );
                                     Err(CopilotError::Llm(msg))
                                 }
                             };
@@ -1602,267 +2956,662 @@ impl AgyStreamSession {
                     } else {
                         drop(guard_warm);
                         emit(StreamTurnEvent::Error(err_msg.clone()));
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
+                            &validated_model,
+                            trimmed_prompt,
+                            &[],
+                            TurnOutcomeStatus::Failed,
+                            &err_msg,
+                        );
                         return Err(CopilotError::Llm(err_msg));
                     }
                 }
             }
         }
 
+        // Mark Turn 1 preamble as delivered once `session/prompt` has been accepted on stdin.
+        guard_warm.as_mut().preamble_sent = true;
+
         let mut last_phase = String::from("Thinking…");
         emit(StreamTurnEvent::Phase(last_phase.clone()));
 
+        let mut ttft_ms: Option<u64> = None;
         let mut streamed_reply = String::new();
-        let mut active_tools: HashMap<usize, (String, Option<String>)> = HashMap::new();
+        let mut tool_calls: HashMap<String, ActiveToolCall> = HashMap::new();
+        let mut tool_call_order: Vec<String> = Vec::new();
+        let mut next_tool_step_index: usize = 1;
         let mut tools_used: Vec<String> = Vec::new();
-        let mut step_usages: BTreeMap<usize, WireUsage> = BTreeMap::new();
-        let mut latest_step_context_tokens: Option<u64> = None;
+        let mut latest_turn_usage: Option<AcpUsage> = None;
+        let mut latest_used_context: Option<u64> = None;
         let mut live_usage = base_usage.clone();
 
+        let mut cancel_sent = false;
+        let mut cancel_deadline: Option<Instant> = None;
+
+        let collect_tool_records = |order: &[String],
+                                    calls: &HashMap<String, ActiveToolCall>|
+         -> Vec<ToolInvocationRecord> {
+            order
+                .iter()
+                .filter_map(|id| calls.get(id))
+                .map(|tc| ToolInvocationRecord {
+                    name: tc.name.clone(),
+                    inputs: tc.inputs.clone(),
+                    outputs: tc.outputs.clone(),
+                })
+                .collect()
+        };
+
         loop {
-            if stop.load(Ordering::Relaxed) {
+            let now_instant = Instant::now();
+
+            // Trigger ONE in-band `session/cancel` notification when `stop` trips.
+            if !cancel_sent && stop.load(Ordering::Relaxed) {
+                cancel_sent = true;
+                cancel_deadline = Some(now_instant + CANCEL_GRACE_TIMEOUT);
+                let cancel_frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {
+                        "sessionId": guard_warm.as_mut().session_id,
+                    }
+                });
+                let cancel_write_deadline = now_instant + Duration::from_millis(500);
+                if write_json_deadline_only(
+                    guard_warm.as_mut(),
+                    &cancel_frame,
+                    cancel_write_deadline,
+                )
+                .await
+                .is_err()
+                {
+                    let records = collect_tool_records(&tool_call_order, &tool_calls);
+                    drop(guard_warm);
+                    self.clear_session_state_if_generation(turn_generation);
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &records,
+                        TurnOutcomeStatus::Cancelled,
+                        partial_or_default(&streamed_reply, "cancelled"),
+                    );
+                    return Err(CopilotError::Cancelled(
+                        "turn cancelled (failed writing session/cancel)".into(),
+                    ));
+                }
+            }
+
+            // If cancel grace expired without `agy acp` responding, hard-kill fallback.
+            if let Some(c_deadline) = cancel_deadline
+                && now_instant >= c_deadline
+            {
+                let records = collect_tool_records(&tool_call_order, &tool_calls);
                 drop(guard_warm);
                 self.clear_session_state_if_generation(turn_generation);
+                self.record_turn_memory(
+                    &target_host,
+                    opts.focused_app.as_deref(),
+                    opts.focused_window.as_deref(),
+                    &validated_model,
+                    trimmed_prompt,
+                    &records,
+                    TurnOutcomeStatus::Cancelled,
+                    partial_or_default(&streamed_reply, "cancelled (grace timeout)"),
+                );
                 return Err(CopilotError::Cancelled(
-                    "turn cancelled by stop flag".into(),
+                    "turn cancelled (hard-killed after cancel grace timeout)".into(),
                 ));
             }
-            let now_instant = Instant::now();
-            if now_instant >= deadline {
-                let msg = format!("agy stream turn timed out after {}ms", timeout.as_millis());
+
+            if !cancel_sent && now_instant >= deadline {
+                let msg = format!("agy acp turn timed out after {}ms", timeout.as_millis());
+                let records = collect_tool_records(&tool_call_order, &tool_calls);
                 drop(guard_warm);
                 self.clear_session_state_if_generation(turn_generation);
                 emit(StreamTurnEvent::Error(msg.clone()));
+                self.record_turn_memory(
+                    &target_host,
+                    opts.focused_app.as_deref(),
+                    opts.focused_window.as_deref(),
+                    &validated_model,
+                    trimmed_prompt,
+                    &records,
+                    TurnOutcomeStatus::Failed,
+                    &msg,
+                );
                 return Err(CopilotError::Llm(msg));
             }
 
-            let sleep_for = STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now_instant));
-            let next_msg = tokio::select! {
-                biased;
-                maybe = guard_warm.as_mut().stdout_rx.recv() => Some(maybe),
-                () = tokio::time::sleep(sleep_for) => None,
-            };
-
-            let Some(maybe_msg) = next_msg else {
+            let active_deadline = cancel_deadline.unwrap_or(deadline);
+            let wait_for =
+                STOP_POLL_INTERVAL.min(active_deadline.saturating_duration_since(now_instant));
+            let Some(msg) = guard_warm.as_mut().recv_stdout_async(wait_for).await else {
                 continue;
             };
 
-            let line = match maybe_msg {
-                Some(StdoutMsg::Line(line)) => line,
-                Some(StdoutMsg::Eof) | None => {
+            let line = match msg {
+                StdoutMsg::Line(line) => line,
+                StdoutMsg::Eof => {
                     let stderr_note = guard_warm.as_mut().stderr_snippet();
+                    let records = collect_tool_records(&tool_call_order, &tool_calls);
                     drop(guard_warm);
                     self.clear_session_state_if_generation(turn_generation);
-                    let msg = if stderr_note.is_empty() {
-                        "agy stream process exited before emitting a result".to_string()
+                    if cancel_sent {
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
+                            &validated_model,
+                            trimmed_prompt,
+                            &records,
+                            TurnOutcomeStatus::Cancelled,
+                            partial_or_default(&streamed_reply, "cancelled"),
+                        );
+                        return Err(CopilotError::Cancelled(
+                            "turn cancelled (process exited during cancel)".into(),
+                        ));
+                    }
+                    let err_msg = if stderr_note.is_empty() {
+                        "agy acp process exited before completing session/prompt".to_string()
                     } else {
-                        format!("agy stream process exited before emitting a result: {stderr_note}")
+                        format!(
+                            "agy acp process exited before completing session/prompt: {stderr_note}"
+                        )
                     };
-                    emit(StreamTurnEvent::Error(msg.clone()));
-                    return Err(CopilotError::Llm(msg));
+                    emit(StreamTurnEvent::Error(err_msg.clone()));
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &records,
+                        TurnOutcomeStatus::Failed,
+                        &err_msg,
+                    );
+                    return Err(CopilotError::Llm(err_msg));
                 }
-                Some(StdoutMsg::ReadErr(err)) => {
+                StdoutMsg::ReadErr(err) => {
+                    let records = collect_tool_records(&tool_call_order, &tool_calls);
                     drop(guard_warm);
                     self.clear_session_state_if_generation(turn_generation);
-                    let msg = format!("error reading agy stream stdout: {err}");
-                    emit(StreamTurnEvent::Error(msg.clone()));
-                    return Err(CopilotError::Llm(msg));
+                    let err_msg = format!("error reading agy acp stdout: {err}");
+                    emit(StreamTurnEvent::Error(err_msg.clone()));
+                    self.record_turn_memory(
+                        &target_host,
+                        opts.focused_app.as_deref(),
+                        opts.focused_window.as_deref(),
+                        &validated_model,
+                        trimmed_prompt,
+                        &records,
+                        TurnOutcomeStatus::Failed,
+                        &err_msg,
+                    );
+                    return Err(CopilotError::Llm(err_msg));
                 }
             };
 
-            let Some(parsed) = parse_agy_stream_line(&line) else {
+            let Some(rpc) = parse_acp_line(&line) else {
                 continue;
             };
 
-            match parsed {
-                ParsedWireEvent::Init {
-                    conversation_id: init_cid,
-                    model: init_model,
-                    tool_count,
-                } => {
-                    if !init_cid.is_empty() {
-                        conversation_id = Some(init_cid.clone());
+            match rpc {
+                IncomingRpc::Notification { method, params } => {
+                    if method != "session/update" {
+                        continue;
                     }
-                    let reported_model = if init_model.is_empty() {
-                        validated_model.clone()
-                    } else {
-                        init_model
+                    let Some(update) = params.get("update") else {
+                        continue;
                     };
-                    emit(StreamTurnEvent::Init {
-                        conversation_id: init_cid,
-                        model: reported_model,
-                        tool_count,
-                    });
-                }
-                ParsedWireEvent::StepUpdate {
-                    conversation_id: step_cid,
-                    step_index,
-                    state,
-                    step_type,
-                    text_delta,
-                    tool_name,
-                    duration_seconds,
-                    tool_info,
-                    usage,
-                } => {
-                    if let Some(cid) = step_cid
-                        && !cid.is_empty()
-                    {
-                        conversation_id = Some(cid);
-                    }
+                    let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+                        continue;
+                    };
 
-                    let state_upper = state.to_ascii_uppercase();
-                    let type_lower = step_type.to_ascii_lowercase();
-
-                    match type_lower.as_str() {
-                        "thought" => {
-                            if state_upper == "ACTIVE" && last_phase != "Thinking…" {
-                                last_phase = "Thinking…".to_string();
-                                emit(StreamTurnEvent::Phase(last_phase.clone()));
-                            }
-                        }
-                        "agent_response" => {
-                            if let Some(delta) = text_delta
-                                && !delta.is_empty()
-                            {
+                    match kind {
+                        "agent_message_chunk" => {
+                            if let Some(delta) = extract_chunk_text(update) {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(
+                                        u64::try_from(turn_started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                }
                                 last_phase.clear();
                                 streamed_reply.push_str(&delta);
                                 emit(StreamTurnEvent::TextDelta(delta));
                             }
                         }
-                        "tool" => {
-                            let resolved_name = tool_name
-                                .as_deref()
+                        "agent_thought_chunk" => {
+                            if last_phase != "Thinking…" {
+                                last_phase = "Thinking…".to_string();
+                                emit(StreamTurnEvent::Phase(last_phase.clone()));
+                            }
+                        }
+                        "tool_call" | "tool_call_update" => {
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(
+                                    u64::try_from(turn_started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                );
+                            }
+                            let call_id = update
+                                .get("toolCallId")
+                                .or_else(|| update.get("id"))
+                                .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    tool_info
-                                        .as_ref()
-                                        .and_then(|ti| ti.name.as_deref())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                })
                                 .map(ToString::to_string)
-                                .or_else(|| active_tools.get(&step_index).map(|(n, _)| n.clone()))
-                                .unwrap_or_else(|| "tool".to_string());
+                                .unwrap_or_else(|| format!("tool-{next_tool_step_index}"));
 
-                            let parsed_detail = tool_info
-                                .as_ref()
-                                .and_then(|ti| extract_tool_detail(ti.parameters.as_ref()));
+                            let raw_input = update
+                                .get("args")
+                                .or_else(|| update.get("rawInput"))
+                                .or_else(|| update.get("input"));
+                            let raw_output = update
+                                .get("rawOutput")
+                                .or_else(|| update.get("output"))
+                                .or_else(|| update.get("content"));
 
-                            if state_upper == "ACTIVE" {
-                                let should_emit = match active_tools.get(&step_index) {
-                                    None => true,
-                                    Some((_, None)) if parsed_detail.is_some() => true,
-                                    Some(_) => false,
-                                };
-                                let detail_to_store = parsed_detail.clone().or_else(|| {
-                                    active_tools.get(&step_index).and_then(|(_, d)| d.clone())
-                                });
-                                active_tools.insert(
-                                    step_index,
-                                    (resolved_name.clone(), detail_to_store.clone()),
-                                );
-                                if should_emit {
-                                    last_phase.clear();
-                                    emit(StreamTurnEvent::ToolStart {
-                                        step_index,
-                                        name: resolved_name,
-                                        detail: detail_to_store,
-                                    });
+                            let incoming_name = update
+                                .get("name")
+                                .or_else(|| update.get("toolName"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let incoming_title = update
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let status_lower = update
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default();
+
+                            let entry = tool_calls.entry(call_id.clone()).or_insert_with(|| {
+                                let idx = next_tool_step_index;
+                                next_tool_step_index = next_tool_step_index.saturating_add(1);
+                                tool_call_order.push(call_id.clone());
+                                ActiveToolCall {
+                                    step_index: idx,
+                                    name: incoming_name
+                                        .or(incoming_title)
+                                        .unwrap_or("tool")
+                                        .to_string(),
+                                    detail: None,
+                                    started_at: Instant::now(),
+                                    started_emitted: false,
+                                    done_emitted: false,
+                                    inputs: Vec::new(),
+                                    outputs: Vec::new(),
                                 }
-                            } else if matches!(
-                                state_upper.as_str(),
-                                "DONE" | "COMPLETED" | "FAILED" | "ERROR"
-                            ) {
-                                let prev = active_tools.remove(&step_index);
-                                let final_detail =
-                                    parsed_detail.or_else(|| prev.and_then(|(_, d)| d));
-                                let failed = matches!(state_upper.as_str(), "FAILED" | "ERROR")
-                                    || tool_info.as_ref().is_some_and(WireToolInfo::has_error);
-                                if !tools_used.contains(&resolved_name) {
-                                    tools_used.push(resolved_name.clone());
+                            });
+
+                            if let Some(n) = incoming_name {
+                                entry.name = n.to_string();
+                            }
+                            if let Some(inp) = raw_input
+                                && !inp.is_null()
+                            {
+                                entry.inputs.push(inp.clone());
+                            }
+                            if let Some(out_val) = raw_output
+                                && !out_val.is_null()
+                            {
+                                entry.outputs.push(out_val.clone());
+                            }
+                            let parsed_detail = extract_tool_detail(raw_input).or_else(|| {
+                                incoming_title
+                                    .filter(|t| !t.eq_ignore_ascii_case(&entry.name))
+                                    .map(ToString::to_string)
+                            });
+                            if parsed_detail.is_some() {
+                                entry.detail = parsed_detail;
+                            }
+
+                            let is_terminal = matches!(
+                                status_lower.as_str(),
+                                "completed"
+                                    | "done"
+                                    | "failed"
+                                    | "error"
+                                    | "cancelled"
+                                    | "canceled"
+                            );
+
+                            if !entry.started_emitted {
+                                entry.started_emitted = true;
+                                last_phase.clear();
+                                emit(StreamTurnEvent::ToolStart {
+                                    step_index: entry.step_index,
+                                    name: entry.name.clone(),
+                                    detail: entry.detail.clone(),
+                                });
+                            }
+
+                            if is_terminal && !entry.done_emitted {
+                                entry.done_emitted = true;
+                                let failed = matches!(
+                                    status_lower.as_str(),
+                                    "failed" | "error" | "cancelled" | "canceled"
+                                ) || value_has_error(update.get("error"));
+                                let duration_secs = update
+                                    .get("durationSeconds")
+                                    .or_else(|| update.get("duration_seconds"))
+                                    .and_then(Value::as_f64)
+                                    .filter(|d| d.is_finite() && *d >= 0.0)
+                                    .unwrap_or_else(|| entry.started_at.elapsed().as_secs_f64());
+
+                                if !tools_used.contains(&entry.name) {
+                                    tools_used.push(entry.name.clone());
                                 }
                                 last_phase.clear();
                                 emit(StreamTurnEvent::ToolDone {
-                                    step_index,
-                                    name: resolved_name,
-                                    detail: final_detail,
-                                    duration_secs: duration_seconds,
+                                    step_index: entry.step_index,
+                                    name: entry.name.clone(),
+                                    detail: entry.detail.clone(),
+                                    duration_secs: Some(duration_secs),
                                     failed,
                                 });
                             }
                         }
+                        "usage_update" => {
+                            if let Some(used) = update.get("used").and_then(Value::as_u64)
+                                && used > 0
+                            {
+                                latest_used_context = Some(used);
+                            }
+                            if let Some(raw_usage) = update
+                                .pointer("/_meta/antigravity/turnUsage")
+                                .or_else(|| update.get("turnUsage"))
+                                .or_else(|| update.get("usage"))
+                                && let Ok(parsed_usage) =
+                                    serde_json::from_value::<AcpUsage>(raw_usage.clone())
+                                && parsed_usage.is_non_zero()
+                            {
+                                if latest_used_context.is_none()
+                                    && parsed_usage.context_tokens() > 0
+                                {
+                                    latest_used_context = Some(parsed_usage.context_tokens());
+                                }
+                                latest_turn_usage = Some(parsed_usage);
+                            }
+                            live_usage = combine_session_usage(
+                                &base_usage,
+                                latest_turn_usage.as_ref(),
+                                latest_used_context,
+                                base_usage.turn_count,
+                            );
+                            emit(StreamTurnEvent::Usage(live_usage.clone()));
+                        }
+                        "available_commands_update" => {
+                            guard_warm.as_mut().ingest_control_notification(&params);
+                        }
                         _ => {}
                     }
+                }
+                IncomingRpc::Request { id, method, params } => {
+                    if method == "session/request_permission" {
+                        let options_slice = params
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice);
 
-                    if let Some(step_usage) = usage
-                        && step_usage.is_non_zero()
-                    {
-                        let step_ctx = step_usage.context_tokens();
-                        if step_ctx > 0 {
-                            latest_step_context_tokens = Some(step_ctx);
+                        let decision = if cancel_sent || stop.load(Ordering::Relaxed) {
+                            PermissionDecision::Cancel
+                        } else {
+                            let tool_call = params.get("toolCall");
+                            let tool_name = tool_call
+                                .and_then(|tc| tc.get("name").or_else(|| tc.get("toolName")))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    tool_call
+                                        .and_then(|tc| tc.get("title"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .unwrap_or("tool")
+                                .to_string();
+                            let title = tool_call
+                                .and_then(|tc| tc.get("title"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&tool_name)
+                                .to_string();
+                            let kind = tool_call
+                                .and_then(|tc| tc.get("kind"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let args = tool_call
+                                .and_then(|tc| tc.get("args").or_else(|| tc.get("rawInput")));
+                            let detail = extract_tool_detail(args);
+
+                            if is_auto_allowed_permission(
+                                &tool_name,
+                                args,
+                                &self.config.memory_dir,
+                                self.config.unsafe_skip_permissions,
+                            ) {
+                                PermissionDecision::Allow
+                            } else {
+                                let approval_phase = format!("Waiting for approval: {title}");
+                                last_phase = approval_phase.clone();
+                                emit(StreamTurnEvent::Phase(approval_phase));
+
+                                if let Some(handler) = effective_perm_handler.as_ref() {
+                                    let req_id_str = match &id {
+                                        Value::String(s) => s.clone(),
+                                        Value::Number(n) => n.to_string(),
+                                        other => other.to_string(),
+                                    };
+                                    let perm_req = PermissionRequest {
+                                        id: req_id_str,
+                                        tool_name,
+                                        title,
+                                        detail,
+                                        kind,
+                                    };
+                                    invoke_permission_handler_async(
+                                        Arc::clone(handler),
+                                        perm_req,
+                                        stop,
+                                        deadline,
+                                    )
+                                    .await
+                                } else {
+                                    // Headless CLI without `--unsafe-skip-permissions`: safe deny.
+                                    PermissionDecision::Deny
+                                }
+                            }
+                        };
+
+                        let resp_frame =
+                            build_permission_response_json(&id, options_slice, decision);
+                        let write_dl = Instant::now() + Duration::from_secs(2);
+                        if let Err(err_msg) =
+                            write_json_deadline_only(guard_warm.as_mut(), &resp_frame, write_dl)
+                                .await
+                        {
+                            let records = collect_tool_records(&tool_call_order, &tool_calls);
+                            drop(guard_warm);
+                            self.clear_session_state_if_generation(turn_generation);
+                            let msg = format!(
+                                "failed sending session/request_permission response: {err_msg}"
+                            );
+                            emit(StreamTurnEvent::Error(msg.clone()));
+                            self.record_turn_memory(
+                                &target_host,
+                                opts.focused_app.as_deref(),
+                                opts.focused_window.as_deref(),
+                                &validated_model,
+                                trimmed_prompt,
+                                &records,
+                                TurnOutcomeStatus::Failed,
+                                &msg,
+                            );
+                            return Err(CopilotError::Llm(msg));
                         }
-                        step_usages.insert(step_index, step_usage);
-                        live_usage = compute_live_usage(
-                            &base_usage,
-                            &step_usages,
-                            latest_step_context_tokens.unwrap_or(base_usage.context_tokens),
-                        );
-                        emit(StreamTurnEvent::Usage(live_usage.clone()));
+                    } else {
+                        let unsupported = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("unsupported client method: {method}"),
+                            }
+                        });
+                        let _ = write_json_deadline_only(
+                            guard_warm.as_mut(),
+                            &unsupported,
+                            Instant::now() + Duration::from_secs(1),
+                        )
+                        .await;
                     }
                 }
-                ParsedWireEvent::Result {
-                    conversation_id: res_cid,
-                    status,
-                    response,
-                    duration_seconds,
-                    num_turns,
-                    usage,
-                    error,
-                } => {
-                    if let Some(cid) = res_cid
-                        && !cid.is_empty()
-                    {
-                        conversation_id = Some(cid);
+                IncomingRpc::Response { id, result, error } => {
+                    if !rpc_id_matches(&id, prompt_req_id) {
+                        continue;
                     }
 
-                    let ok = status.eq_ignore_ascii_case("SUCCESS");
-                    if !ok {
-                        let err_msg = error
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| {
-                                let stderr_note = guard_warm.as_mut().stderr_snippet();
-                                if stderr_note.is_empty() {
-                                    format!("agy turn failed with status {status:?}")
-                                } else {
-                                    format!("agy turn failed with status {status:?}: {stderr_note}")
-                                }
-                            });
+                    // Ensure any tools started without an explicit completion update are tracked.
+                    let records = collect_tool_records(&tool_call_order, &tool_calls);
+                    for rec in &records {
+                        if !tools_used.contains(&rec.name) {
+                            tools_used.push(rec.name.clone());
+                        }
+                    }
+
+                    if let Some(err_val) = error {
+                        if cancel_sent {
+                            // Server acknowledged cancellation via RPC error; keep warm if alive.
+                            self.record_turn_memory(
+                                &target_host,
+                                opts.focused_app.as_deref(),
+                                opts.focused_window.as_deref(),
+                                &validated_model,
+                                trimmed_prompt,
+                                &records,
+                                TurnOutcomeStatus::Cancelled,
+                                partial_or_default(&streamed_reply, "cancelled"),
+                            );
+                            self.park_warm_after_turn(
+                                guard_warm,
+                                turn_generation,
+                                &conversation_id,
+                                &live_usage,
+                                false,
+                            )?;
+                            return Err(CopilotError::Cancelled(
+                                "turn cancelled via session/cancel".into(),
+                            ));
+                        }
+                        let err_msg = format_rpc_error(&err_val);
                         drop(guard_warm);
                         self.clear_session_state_if_generation(turn_generation);
                         emit(StreamTurnEvent::Error(err_msg.clone()));
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
+                            &validated_model,
+                            trimmed_prompt,
+                            &records,
+                            TurnOutcomeStatus::Failed,
+                            &err_msg,
+                        );
                         return Err(CopilotError::Llm(err_msg));
                     }
 
-                    let reply = if !response.trim().is_empty() {
-                        response.trim().to_string()
-                    } else {
+                    let res_val = result.unwrap_or(Value::Null);
+                    let stop_reason = res_val
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("end_turn")
+                        .to_ascii_lowercase();
+
+                    let result_usage = res_val
+                        .get("usage")
+                        .and_then(|u| serde_json::from_value::<AcpUsage>(u.clone()).ok())
+                        .filter(AcpUsage::is_non_zero);
+                    let effective_turn_usage = result_usage.as_ref().or(latest_turn_usage.as_ref());
+
+                    if stop_reason == "cancelled" || stop_reason == "canceled" || cancel_sent {
+                        let cancel_usage = combine_session_usage(
+                            &base_usage,
+                            effective_turn_usage,
+                            latest_used_context,
+                            base_usage.turn_count,
+                        );
+                        self.record_turn_memory(
+                            &target_host,
+                            opts.focused_app.as_deref(),
+                            opts.focused_window.as_deref(),
+                            &validated_model,
+                            trimmed_prompt,
+                            &records,
+                            TurnOutcomeStatus::Cancelled,
+                            partial_or_default(&streamed_reply, "cancelled"),
+                        );
+                        // Keep the warm ACP process and KV cache alive!
+                        self.park_warm_after_turn(
+                            guard_warm,
+                            turn_generation,
+                            &conversation_id,
+                            &cancel_usage,
+                            false,
+                        )?;
+                        return Err(CopilotError::Cancelled(
+                            "turn cancelled via session/cancel".into(),
+                        ));
+                    }
+
+                    let reply = if !streamed_reply.trim().is_empty() {
                         streamed_reply.trim().to_string()
+                    } else if let Some(text) = res_val
+                        .get("text")
+                        .or_else(|| res_val.get("response"))
+                        .and_then(Value::as_str)
+                    {
+                        text.trim().to_string()
+                    } else {
+                        String::new()
                     };
 
-                    let duration_secs = duration_seconds
-                        .filter(|d| d.is_finite() && *d > 0.0)
-                        .unwrap_or_else(|| turn_started.elapsed().as_secs_f64());
+                    let elapsed = turn_started.elapsed();
+                    let duration_secs = elapsed.as_secs_f64();
+                    let total_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
 
-                    let final_usage = finalize_turn_usage(
+                    let final_usage = combine_session_usage(
                         &base_usage,
-                        &live_usage,
-                        usage.as_ref(),
-                        latest_step_context_tokens,
-                        num_turns,
+                        effective_turn_usage,
+                        latest_used_context,
+                        base_usage.turn_count.saturating_add(1),
+                    );
+
+                    tracing::debug!(
+                        spawn_ms = ?spawn_ms,
+                        ttft_ms = ?ttft_ms,
+                        total_ms,
+                        model = %validated_model,
+                        effort = %effort,
+                        tools = tools_used.len(),
+                        session_restarted,
+                        context_tokens = final_usage.context_tokens,
+                        cache_read_tokens = final_usage.cache_read_tokens,
+                        "copilot acp turn complete"
                     );
 
                     emit(StreamTurnEvent::Usage(final_usage.clone()));
@@ -1873,41 +3622,24 @@ impl AgyStreamSession {
                         conversation_id: conversation_id.clone(),
                     });
 
-                    // Persist DeskState action log + FTS5 episodic history best-effort.
                     self.record_turn_memory(
                         &target_host,
                         opts.focused_app.as_deref(),
                         opts.focused_window.as_deref(),
                         &validated_model,
                         trimmed_prompt,
-                        &tools_used,
+                        &records,
+                        TurnOutcomeStatus::Ok,
                         &reply,
                     );
 
-                    // Park warm child back if no reset / model switch occurred mid-turn.
-                    let mut warm = guard_warm.disarm();
-                    warm.turns_completed = warm.turns_completed.saturating_add(1);
-                    let obsolete_warm = {
-                        let mut guard = self
-                            .state
-                            .lock()
-                            .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
-                        if guard.generation != turn_generation
-                            || guard.model != warm.model
-                            || guard.effort != warm.effort
-                        {
-                            Some(warm)
-                        } else {
-                            guard.conversation_id.clone_from(&conversation_id);
-                            guard.usage = final_usage.clone();
-                            guard.last_turn_at = Some(self.clock.now());
-                            guard.warm = Some(warm);
-                            None
-                        }
-                    };
-                    if let Some(stale) = obsolete_warm {
-                        run_blocking_aware(move || stale.terminate());
-                    }
+                    self.park_warm_after_turn(
+                        guard_warm,
+                        turn_generation,
+                        &conversation_id,
+                        &final_usage,
+                        true,
+                    )?;
 
                     return Ok(StreamTurnOutcome {
                         reply,
@@ -1918,10 +3650,52 @@ impl AgyStreamSession {
                         duration_secs,
                         tools_used,
                         session_restarted,
+                        spawn_ms,
+                        ttft_ms,
+                        total_ms,
                     });
                 }
             }
         }
+    }
+
+    fn park_warm_after_turn(
+        &self,
+        guard_warm: ActiveWarmGuard<'_>,
+        turn_generation: u64,
+        conversation_id: &Option<String>,
+        usage: &SessionUsage,
+        increment_turns: bool,
+    ) -> Result<(), CopilotError> {
+        let mut warm = guard_warm.disarm();
+        if increment_turns {
+            warm.turns_completed = warm.turns_completed.saturating_add(1);
+        }
+        let alive = warm.is_alive();
+        let obsolete_warm = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+            if guard.generation != turn_generation || !alive {
+                if guard.generation == turn_generation && !alive {
+                    guard.conversation_id = None;
+                    guard.usage = SessionUsage::default();
+                    guard.last_turn_at = None;
+                }
+                Some(warm)
+            } else {
+                guard.conversation_id.clone_from(conversation_id);
+                guard.usage = usage.clone();
+                guard.last_turn_at = Some(self.clock.now());
+                guard.warm = Some(warm);
+                None
+            }
+        };
+        if let Some(stale) = obsolete_warm {
+            run_blocking_aware(move || stale.terminate());
+        }
+        Ok(())
     }
 
     fn clear_session_state_if_generation(&self, expected_generation: u64) {
@@ -1943,9 +3717,53 @@ impl AgyStreamSession {
         focused_window: Option<&str>,
         model: &str,
         prompt: &str,
-        tools_used: &[String],
-        reply: &str,
+        tool_records: &[ToolInvocationRecord],
+        status: TurnOutcomeStatus,
+        outcome_text: &str,
     ) {
+        let pointers = extract_memory_pointers(tool_records, prompt, outcome_text);
+
+        // Auto-register any clearly observed T3 threads in `desk_state.json::active_threads`.
+        if !pointers.observed_threads.is_empty() {
+            let existing_threads = self
+                .memory
+                .load_desk_state()
+                .map(|ds| ds.active_threads)
+                .unwrap_or_default();
+            for obs in &pointers.observed_threads {
+                let prev = existing_threads
+                    .iter()
+                    .find(|t| t.thread_id == obs.thread_id);
+                let tracked = TrackedThread {
+                    thread_id: obs.thread_id.clone(),
+                    host: obs
+                        .host
+                        .clone()
+                        .or_else(|| prev.map(|p| p.host.clone()))
+                        .unwrap_or_else(|| host.to_string()),
+                    project: obs
+                        .project
+                        .clone()
+                        .or_else(|| prev.map(|p| p.project.clone()))
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    topic: obs
+                        .topic
+                        .clone()
+                        .or_else(|| prev.map(|p| p.topic.clone()))
+                        .unwrap_or_else(|| sanitize_text(prompt, 64)),
+                    status: obs
+                        .status
+                        .clone()
+                        .or_else(|| prev.map(|p| p.status.clone()))
+                        .unwrap_or_else(|| "running".to_string()),
+                    updated_at: self.clock.now(),
+                };
+                if let Err(err) = self.memory.upsert_tracked_thread(tracked) {
+                    tracing::warn!(error = %err, "failed auto-registering observed T3 thread");
+                }
+            }
+        }
+
         let pointer_window = match (
             focused_app.map(str::trim).filter(|s| !s.is_empty()),
             focused_window.map(str::trim).filter(|s| !s.is_empty()),
@@ -1955,43 +3773,68 @@ impl AgyStreamSession {
             (None, Some(title)) => Some(title.to_string()),
             (None, None) => None,
         };
-        if pointer_window.is_some() || !host.is_empty() {
-            let _ =
-                self.memory
-                    .set_last_pointers(Some(host), pointer_window.as_deref(), None, None);
+        if pointer_window.is_some() || !host.is_empty() || pointers.pr_url.is_some() {
+            let _ = self.memory.set_last_pointers(
+                Some(host),
+                pointer_window.as_deref(),
+                pointers.pr_url.as_deref(),
+                None,
+            );
         }
 
-        let rung = if tools_used.is_empty() {
-            ExecutionRung::DirectReply
-        } else {
-            ExecutionRung::Cli
-        };
-        let tool_tag = if tools_used.is_empty() {
+        let rung = classify_execution_rung(tool_records, &self.config.memory_dir);
+        let mut unique_tools: Vec<&str> = Vec::new();
+        for rec in tool_records {
+            if !unique_tools.contains(&rec.name.as_str()) {
+                unique_tools.push(&rec.name);
+            }
+        }
+        let tool_tag = if unique_tools.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", tools_used.join(", "))
+            format!(" [{}]", unique_tools.join(", "))
         };
-        let action_summary = sanitize_text(
-            &format!("agy ({model}){tool_tag}: {prompt}"),
-            MAX_ACTION_SUMMARY_CHARS,
-        );
+        let prompt_snippet = sanitize_text(prompt, 84);
+        let outcome_snippet = sanitize_text(outcome_text, MAX_ACTION_OUTCOME_CHARS);
+        let action_summary = if outcome_snippet.is_empty() {
+            sanitize_text(
+                &format!(
+                    "[{}] agy ({model}){tool_tag}: {prompt_snippet}",
+                    status.label()
+                ),
+                MAX_ACTION_SUMMARY_CHARS,
+            )
+        } else {
+            sanitize_text(
+                &format!(
+                    "[{}] agy ({model}){tool_tag}: {prompt_snippet} -> {outcome_snippet}",
+                    status.label()
+                ),
+                MAX_ACTION_SUMMARY_CHARS,
+            )
+        };
         if !action_summary.is_empty()
-            && let Err(err) = self.memory.record_action(rung, action_summary, true)
+            && let Err(err) = self
+                .memory
+                .record_action(rung, action_summary, status.is_ok())
         {
-            tracing::warn!(error = %err, "failed recording stream turn action in DeskState");
+            tracing::warn!(error = %err, "failed recording turn action in DeskState");
         }
 
-        let last_pr = self.memory.load_desk_state().ok().and_then(|ds| ds.last_pr);
-        let tools_text = if tools_used.is_empty() {
+        let pr_url = pointers
+            .pr_url
+            .or_else(|| self.memory.load_desk_state().ok().and_then(|ds| ds.last_pr));
+        let tools_text = if unique_tools.is_empty() {
             "none".to_string()
         } else {
-            tools_used.join(", ")
+            unique_tools.join(", ")
         };
         let episode_summary = format!(
-            "Prompt: {} | Tools: {} | Reply: {}",
+            "Status: {} | Prompt: {} | Tools: {} | Outcome: {}",
+            status.label(),
             sanitize_text(prompt, MAX_EPISODE_SNIPPET_CHARS),
             sanitize_text(&tools_text, 120),
-            sanitize_text(reply, MAX_EPISODE_SNIPPET_CHARS),
+            sanitize_text(outcome_text, MAX_EPISODE_SNIPPET_CHARS),
         );
         let record = EpisodicRecord {
             id: 0,
@@ -1999,25 +3842,309 @@ impl AgyStreamSession {
             app: focused_app.map(ToString::to_string),
             host: host.to_string(),
             summary: episode_summary,
-            thread_id: None,
-            pr_url: last_pr,
-            board_id: None,
+            thread_id: pointers.thread_id,
+            pr_url,
+            board_id: pointers.board_id,
         };
         if let Err(err) = self.memory.record_episode(&record) {
-            tracing::warn!(error = %err, "failed recording stream turn episode in history.db");
+            tracing::warn!(error = %err, "failed recording turn episode in history.db");
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// ACP handshake, RPC wait & async helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
 enum WriteTurnError {
     Cancelled,
     TimedOut(String),
     Io(String),
 }
 
-async fn write_turn_with_cancel(
-    warm: &WarmProcess,
-    payload: &str,
+#[derive(Debug)]
+enum RpcWaitError {
+    Cancelled,
+    TimedOut(String),
+    Io(String),
+    Rpc(String),
+}
+
+impl From<RpcWaitError> for CopilotError {
+    fn from(err: RpcWaitError) -> Self {
+        match err {
+            RpcWaitError::Cancelled => Self::Cancelled("turn cancelled by stop flag".into()),
+            RpcWaitError::TimedOut(msg) | RpcWaitError::Io(msg) | RpcWaitError::Rpc(msg) => {
+                Self::Llm(msg)
+            }
+        }
+    }
+}
+
+fn build_prompt_request(session_id: &str, req_id: u64, payload: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [
+                {
+                    "type": "text",
+                    "text": payload,
+                }
+            ]
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_and_handshake_acp(
+    agy_bin: &Path,
+    model: &str,
+    effort: LlmEffort,
+    unsafe_skip_permissions: bool,
+    memory_dir: Option<&Path>,
+    cwd: &Path,
+    stop: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<WarmProcess, CopilotError> {
+    let mut warm = run_blocking_aware(|| {
+        WarmProcess::spawn_process(
+            agy_bin,
+            model,
+            effort,
+            unsafe_skip_permissions,
+            memory_dir,
+            cwd,
+        )
+    })?;
+
+    let handshake_res = async {
+        // 1. initialize
+        let init_id = warm.alloc_rpc_id();
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "agent-desktop-copilot",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        });
+        let _init_resp =
+            send_rpc_and_wait_async(&mut warm, init_id, &init_req, stop, deadline, timeout).await?;
+
+        // 2. session/new
+        let new_id = warm.alloc_rpc_id();
+        let new_req = json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd.to_string_lossy(),
+                "mcpServers": [],
+            }
+        });
+        let new_resp =
+            send_rpc_and_wait_async(&mut warm, new_id, &new_req, stop, deadline, timeout).await?;
+        let session_id = new_resp
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RpcWaitError::Rpc("ACP session/new response missing non-empty sessionId".into())
+            })?
+            .to_string();
+        warm.session_id = session_id;
+
+        // 3. session/set_config_option: model, thought_level, and mode (default "auto").
+        send_config_option_async(&mut warm, "model", model, stop, deadline, timeout).await?;
+        send_config_option_async(
+            &mut warm,
+            "thought_level",
+            effort.as_str(),
+            stop,
+            deadline,
+            timeout,
+        )
+        .await?;
+        if !unsafe_skip_permissions {
+            send_config_option_async(&mut warm, "mode", "auto", stop, deadline, timeout).await?;
+        }
+
+        Ok::<(), RpcWaitError>(())
+    }
+    .await;
+
+    match handshake_res {
+        Ok(()) => Ok(warm),
+        Err(err) => {
+            let stderr_note = warm.stderr_snippet();
+            run_blocking_aware(move || warm.terminate());
+            match err {
+                RpcWaitError::Cancelled => Err(CopilotError::Cancelled(
+                    "turn cancelled during ACP handshake".into(),
+                )),
+                RpcWaitError::TimedOut(msg) | RpcWaitError::Io(msg) | RpcWaitError::Rpc(msg) => {
+                    if stderr_note.is_empty() {
+                        Err(CopilotError::Llm(msg))
+                    } else {
+                        Err(CopilotError::Llm(format!("{msg}: {stderr_note}")))
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_config_option_async(
+    warm: &mut WarmProcess,
+    config_id: &str,
+    value: &str,
+    stop: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(), RpcWaitError> {
+    let req_id = warm.alloc_rpc_id();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": warm.session_id,
+            "configId": config_id,
+            "value": value,
+        }
+    });
+    let _ = send_rpc_and_wait_async(warm, req_id, &req, stop, deadline, timeout).await?;
+    Ok(())
+}
+
+async fn send_rpc_and_wait_async(
+    warm: &mut WarmProcess,
+    req_id: u64,
+    payload: &Value,
+    stop: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Value, RpcWaitError> {
+    write_json_with_cancel(warm, payload, stop, deadline, timeout)
+        .await
+        .map_err(|err| match err {
+            WriteTurnError::Cancelled => RpcWaitError::Cancelled,
+            WriteTurnError::TimedOut(msg) => RpcWaitError::TimedOut(msg),
+            WriteTurnError::Io(msg) => RpcWaitError::Io(msg),
+        })?;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(RpcWaitError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RpcWaitError::TimedOut(format!(
+                "agy acp timed out after {}ms waiting for RPC response id={req_id}",
+                timeout.as_millis()
+            )));
+        }
+        let wait_for = STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        let Some(msg) = warm.recv_stdout_async(wait_for).await else {
+            continue;
+        };
+
+        let line = match msg {
+            StdoutMsg::Line(line) => line,
+            StdoutMsg::Eof => {
+                return Err(RpcWaitError::Io(format!(
+                    "agy acp exited before responding to RPC id={req_id}"
+                )));
+            }
+            StdoutMsg::ReadErr(err) => {
+                return Err(RpcWaitError::Io(format!(
+                    "error reading agy acp stdout: {err}"
+                )));
+            }
+        };
+
+        let Some(rpc) = parse_acp_line(&line) else {
+            continue;
+        };
+
+        match rpc {
+            IncomingRpc::Response { id, result, error } if rpc_id_matches(&id, req_id) => {
+                if let Some(err) = error {
+                    return Err(RpcWaitError::Rpc(format_rpc_error(&err)));
+                }
+                return Ok(result.unwrap_or(Value::Null));
+            }
+            IncomingRpc::Notification { method, params } if method == "session/update" => {
+                warm.ingest_control_notification(&params);
+            }
+            IncomingRpc::Request { id, method, .. } => {
+                let reply = if method == "session/request_permission" {
+                    build_permission_response_json(&id, None, PermissionDecision::Cancel)
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32601,
+                            "message": "method not supported by client",
+                        }
+                    })
+                };
+                let _ = write_json_deadline_only(warm, &reply, deadline).await;
+            }
+            IncomingRpc::Response { .. } | IncomingRpc::Notification { .. } => {}
+        }
+    }
+}
+
+async fn invoke_permission_handler_async(
+    handler: PermissionPromptHandler,
+    req: PermissionRequest,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> PermissionDecision {
+    let handler_stop = Arc::new(AtomicBool::new(stop.load(Ordering::Relaxed)));
+    let task_stop = Arc::clone(&handler_stop);
+    let mut handle = tokio::task::spawn_blocking(move || handler(req, task_stop));
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            handler_stop.store(true, Ordering::Relaxed);
+            return PermissionDecision::Cancel;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            handler_stop.store(true, Ordering::Relaxed);
+            return PermissionDecision::Cancel;
+        }
+        let wait_for = STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            res = &mut handle => {
+                return match res {
+                    Ok(decision) => decision,
+                    Err(_) => PermissionDecision::Deny,
+                };
+            }
+            () = tokio::time::sleep(wait_for) => {}
+        }
+    }
+}
+
+async fn write_json_with_cancel(
+    warm: &mut WarmProcess,
+    payload: &Value,
     stop: &AtomicBool,
     deadline: Instant,
     timeout: Duration,
@@ -2025,9 +4152,7 @@ async fn write_turn_with_cancel(
     if stop.load(Ordering::Relaxed) {
         return Err(WriteTurnError::Cancelled);
     }
-    let mut ack_rx = warm
-        .start_write_user_message(payload)
-        .map_err(WriteTurnError::Io)?;
+    let mut ack_rx = warm.start_write_json(payload).map_err(WriteTurnError::Io)?;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(WriteTurnError::Cancelled);
@@ -2035,7 +4160,7 @@ async fn write_turn_with_cancel(
         let now = Instant::now();
         if now >= deadline {
             return Err(WriteTurnError::TimedOut(format!(
-                "agy stream turn timed out after {}ms while writing stdin",
+                "agy acp timed out after {}ms while writing stdin",
                 timeout.as_millis()
             )));
         }
@@ -2046,7 +4171,7 @@ async fn write_turn_with_cancel(
                 return match res {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(err)) => Err(WriteTurnError::Io(err)),
-                    Err(_) => Err(WriteTurnError::Io("agy stdin writer exited unexpectedly".into())),
+                    Err(_) => Err(WriteTurnError::Io("agy acp stdin writer exited unexpectedly".into())),
                 };
             }
             () = tokio::time::sleep(sleep_for) => {}
@@ -2054,45 +4179,61 @@ async fn write_turn_with_cancel(
     }
 }
 
-fn compute_live_usage(
+async fn write_json_deadline_only(
+    warm: &mut WarmProcess,
+    payload: &Value,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut ack_rx = warm.start_write_json(payload)?;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("timed out writing JSON-RPC frame to agy acp stdin".into());
+        }
+        let sleep_for = STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            res = &mut ack_rx => {
+                return match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err("agy acp stdin writer exited unexpectedly".into()),
+                };
+            }
+            () = tokio::time::sleep(sleep_for) => {}
+        }
+    }
+}
+
+fn combine_session_usage(
     base: &SessionUsage,
-    step_usages: &BTreeMap<usize, WireUsage>,
-    latest_context_tokens: u64,
+    turn: Option<&AcpUsage>,
+    latest_used_context: Option<u64>,
+    turn_count: usize,
 ) -> SessionUsage {
     let mut out = base.clone();
-    for step in step_usages.values() {
-        out.input_tokens = out.input_tokens.saturating_add(step.input_tokens);
-        out.output_tokens = out.output_tokens.saturating_add(step.output_tokens);
-        out.thinking_tokens = out.thinking_tokens.saturating_add(step.thinking_tokens);
-        out.cache_read_tokens = out.cache_read_tokens.saturating_add(step.cache_read_tokens);
-        out.total_tokens = out.total_tokens.saturating_add(step.effective_total());
+    if let Some(u) = turn {
+        out.input_tokens = out.input_tokens.saturating_add(u.input_tokens);
+        out.output_tokens = out.output_tokens.saturating_add(u.output_tokens);
+        out.thinking_tokens = out.thinking_tokens.saturating_add(u.thought_tokens);
+        out.cache_read_tokens = out.cache_read_tokens.saturating_add(u.cached_read_tokens);
+        out.total_tokens = out.total_tokens.saturating_add(u.effective_total());
     }
-    out.context_tokens = latest_context_tokens;
+    let turn_ctx = turn.map(AcpUsage::context_tokens).filter(|&v| v > 0);
+    if let Some(ctx) = latest_used_context.or(turn_ctx) {
+        out.context_tokens = ctx;
+    }
+    out.turn_count = turn_count;
     out
 }
 
-fn finalize_turn_usage(
-    base: &SessionUsage,
-    live: &SessionUsage,
-    result_usage: Option<&WireUsage>,
-    latest_step_context_tokens: Option<u64>,
-    result_num_turns: usize,
-) -> SessionUsage {
-    let mut out = match result_usage {
-        Some(res) if res.is_non_zero() => SessionUsage {
-            input_tokens: res.input_tokens,
-            output_tokens: res.output_tokens,
-            thinking_tokens: res.thinking_tokens,
-            cache_read_tokens: res.cache_read_tokens,
-            total_tokens: res.effective_total(),
-            context_tokens: latest_step_context_tokens.unwrap_or_else(|| res.context_tokens()),
-            turn_count: base.turn_count,
-        },
-        _ => live.clone(),
-    };
-    let next_turn = base.turn_count.saturating_add(1);
-    out.turn_count = result_num_turns.max(next_turn);
-    out
+fn partial_or_default<'a>(streamed: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = streamed.trim();
+    if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    }
 }
 
 fn resolve_session_cwd(override_cwd: Option<&Path>) -> PathBuf {
@@ -2160,8 +4301,8 @@ mod tests {
     use super::*;
     use crate::MockClock;
     use crate::types::{
-        COPILOT_MODEL_CHOICES, DEFAULT_COPILOT_MODEL, DEFAULT_SMART_COPILOT_MODEL,
-        display_model_name,
+        ActionLogEntry, COPILOT_MODEL_CHOICES, DEFAULT_COPILOT_MODEL, DEFAULT_SMART_COPILOT_MODEL,
+        DeskState, display_model_name,
     };
 
     fn sample_time() -> DateTime<Utc> {
@@ -2178,7 +4319,7 @@ mod tests {
             .create(true)
             .truncate(true)
             .open(&path)
-            .expect("create fake agy script");
+            .expect("create fake agy acp script");
         file.write_all(body.as_bytes()).expect("write script");
         file.flush().expect("flush script");
         let mut perms = fs::metadata(&path).expect("script metadata").permissions();
@@ -2187,80 +4328,161 @@ mod tests {
         path
     }
 
+    /// Fake `agy acp --stdio` server speaking real JSON-RPC 2.0:
+    /// - `initialize`, `session/new`, `session/set_config_option` (emitting
+    ///   intermediate notifications before response!)
+    /// - `session/prompt` streaming `tool_call`, `tool_call_update`,
+    ///   `agent_message_chunk`, `usage_update`, and final `stopReason: "end_turn"`
+    /// - `session/cancel`: when prompt contains `WAIT_CANCEL`, blocks reading
+    ///   stdin until `session/cancel` arrives and replies `stopReason: "cancelled"`
+    ///   while staying alive for the next turn!
+    /// - `SLEEP_IGNORE_CANCEL`: ignores cancel to test the hard-kill fallback!
+    /// - `PERM_SAFE` / `PERM_RISKY`: sends server-to-client `session/request_permission`
+    ///   and echoes the client's decision (`selected:<opt>` or `cancelled`) in the reply!
+    /// - `RPC_ERROR`: returns a JSON-RPC error response to test failed turn persistence!
     #[cfg(unix)]
-    fn fake_agy_script(args_log: &Path, stdin_log: &Path, pid_log: &Path) -> String {
+    fn fake_agy_acp_script(
+        args_log: &Path,
+        env_log: &Path,
+        stdin_log: &Path,
+        pid_log: &Path,
+    ) -> String {
         format!(
             r###"#!/bin/sh
 set -u
 PID=$$
 printf '%s\n' "$PID" >> "{pid_log}"
 printf '%s\n' "$*" >> "{args_log}"
+printf 'AGENT_BOARD_HOOKS=%s\n' "${{AGENT_BOARD_HOOKS:-unset}}" >> "{env_log}"
 
+SESSION_ID="acp-session-$PID"
 MODEL="gemini-4-hydrogen"
-PREV=""
-for arg in "$@"; do
-  if [ "$PREV" = "--model" ]; then
-    MODEL="$arg"
-  fi
-  PREV="$arg"
-done
-
-CONV_ID="conv-$PID"
-printf '{{"event":"init","conversation_id":"%s","init":{{"model":"%s","cwd":"/tmp","tools":["run_command","view_file","desktop_overlay"]}}}}\n' "$CONV_ID" "$MODEL"
-
+EFFORT="low"
+MODE="auto"
 TURN=0
-CUM_IN=0
-CUM_OUT=0
-CUM_THINK=0
-CUM_CACHE=0
-CUM_TOTAL=0
+
+extract_id() {{
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+
+extract_str() {{
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"
+}}
 
 while IFS= read -r line; do
   [ -z "$line" ] && continue
   printf '%s\n' "$line" >> "{stdin_log}"
-  TURN=$((TURN + 1))
 
-  case "$line" in
-    *"SLEEP_LONG"*)
-      printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"ACTIVE","step_type":"thought"}}}}\n' "$CONV_ID"
-      sleep 30
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}},"agentInfo":{{"name":"antigravity-acp-fake","version":"1.6.2"}}}}}}\n' "$ID"
       ;;
-    *"HIGH_CONTEXT"*)
-      STEP_IN=150000
-      STEP_CACHE=5000
-      STEP_OUT=40
-      STEP_THINK=10
-      STEP_TOTAL=150040
+    session/new)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"run_command"}},{{"name":"read_file"}},{{"name":"mcp_desktop_overlay"}}]}}}}}}\n' "$SESSION_ID"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s","models":{{}},"modes":{{}},"configOptions":[]}}}}\n' "$ID" "$SESSION_ID"
       ;;
-    *)
-      if [ "$TURN" -eq 1 ]; then
-        STEP_IN=10000
-        STEP_CACHE=0
-      else
-        STEP_IN=1200
-        STEP_CACHE=9500
+    session/set_config_option)
+      CFG_ID="$(extract_str "$line" "configId")"
+      CFG_VAL="$(extract_str "$line" "value")"
+      if [ "$CFG_ID" = "model" ]; then
+        MODEL="$CFG_VAL"
+      elif [ "$CFG_ID" = "thought_level" ]; then
+        EFFORT="$CFG_VAL"
+      elif [ "$CFG_ID" = "mode" ]; then
+        MODE="$CFG_VAL"
       fi
-      STEP_OUT=25
-      STEP_THINK=12
-      STEP_TOTAL=$((STEP_IN + STEP_OUT))
+      # Emit intermediate notification before matching response to verify clean draining.
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"config_option_update","configId":"%s","value":"%s"}}}}}}\n' "$SESSION_ID" "$CFG_ID" "$CFG_VAL"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$ID"
+      ;;
+    session/prompt)
+      TURN=$((TURN + 1))
+
+      case "$line" in
+        *"SLEEP_IGNORE_CANCEL"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Working hard..."}}}}}}}}\n' "$SESSION_ID"
+          sleep 30
+          ;;
+        *"WAIT_CANCEL"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-cancel-%d","name":"run_command","title":"Running slow build","status":"in_progress","args":{{"CommandLine":"cargo build --release"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Partial before cancel"}}}}}}}}\n' "$SESSION_ID"
+          # Wait for in-band session/cancel notification while keeping process alive!
+          while IFS= read -r next_line; do
+            printf '%s\n' "$next_line" >> "{stdin_log}"
+            NEXT_METHOD="$(extract_str "$next_line" "method")"
+            if [ "$NEXT_METHOD" = "session/cancel" ]; then
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled","usage":{{"inputTokens":500,"outputTokens":10,"cachedReadTokens":0,"thoughtTokens":4,"totalTokens":510}}}}}}\n' "$ID"
+              break
+            fi
+          done
+          ;;
+        *"RPC_ERROR"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-err-%d","name":"run_command","status":"failed","args":{{"CommandLine":"false"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"simulated model backend failure"}}}}\n' "$ID"
+          ;;
+        *"PERM_SAFE"*)
+          printf '{{"jsonrpc":"2.0","id":"perm-safe-%d","method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-ps-%d","name":"mcp_desktop_snapshot","title":"Inspect window","kind":"read","args":{{"app":"Safari"}}}},"options":[{{"optionId":"allow-once","name":"Allow","kind":"allow_once"}},{{"optionId":"deny-once","name":"Deny","kind":"reject_once"}}]}}}}\n' "$TURN" "$SESSION_ID" "$TURN"
+          IFS= read -r perm_resp
+          printf '%s\n' "$perm_resp" >> "{stdin_log}"
+          OPT_ID="$(extract_str "$perm_resp" "optionId")"
+          OUTCOME="$(extract_str "$perm_resp" "outcome")"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-ps-%d","name":"mcp_desktop_snapshot","status":"completed","args":{{"app":"Safari"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"perm_safe=%s:%s"}}}}}}}}\n' "$SESSION_ID" "$OUTCOME" "$OPT_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":400,"outputTokens":12,"cachedReadTokens":100,"thoughtTokens":0,"totalTokens":412}}}}}}\n' "$ID"
+          ;;
+        *"PERM_RISKY"*)
+          printf '{{"jsonrpc":"2.0","id":990%d,"method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-pr-%d","name":"run_command","title":"Run shell command","kind":"execute","args":{{"CommandLine":"rm -rf /tmp/demo"}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"deny","name":"Deny","kind":"reject_once"}}]}}}}\n' "$TURN" "$SESSION_ID" "$TURN"
+          IFS= read -r perm_resp
+          printf '%s\n' "$perm_resp" >> "{stdin_log}"
+          OPT_ID="$(extract_str "$perm_resp" "optionId")"
+          OUTCOME="$(extract_str "$perm_resp" "outcome")"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"perm_risky=%s:%s"}}}}}}}}\n' "$SESSION_ID" "$OUTCOME" "$OPT_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":450,"outputTokens":15,"cachedReadTokens":100,"thoughtTokens":0,"totalTokens":465}}}}}}\n' "$ID"
+          ;;
+        *"HIGH_CONTEXT"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"usage_update","used":155000,"_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":150000,"outputTokens":40,"cachedReadTokens":5000,"thoughtTokens":10,"totalTokens":150040}}}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"High context on %s"}}}}}}}}\n' "$SESSION_ID" "$MODEL"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":150000,"outputTokens":40,"cachedReadTokens":5000,"thoughtTokens":10,"totalTokens":150040}}}}}}\n' "$ID"
+          ;;
+        *"POINTER_TURN"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-t3-%d","name":"mcp_t3-code_t3_thread_read","status":"in_progress","args":{{"threadId":"11111111-2222-3333-4444-555555555555"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-t3-%d","name":"mcp_t3-code_t3_thread_read","status":"completed","rawOutput":{{"threadId":"11111111-2222-3333-4444-555555555555","title":"Copilot ACP Track A","status":"running","project":"agent-desktop"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Tracked agent-desktop-60 in https://github.com/syz51/agent-desktop/pull/77"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":800,"outputTokens":20,"cachedReadTokens":200,"thoughtTokens":5,"totalTokens":820}}}}}}\n' "$ID"
+          ;;
+        *)
+          if [ "$TURN" -eq 1 ]; then
+            STEP_IN=10000
+            STEP_CACHE=0
+            USED_CTX=10000
+          else
+            STEP_IN=1200
+            STEP_CACHE=9500
+            USED_CTX=10700
+          fi
+          STEP_OUT=25
+          STEP_THINK=12
+          STEP_TOTAL=$((STEP_IN + STEP_OUT))
+          # Emit duplicate in_progress + completed updates for same toolCallId to verify deduplication.
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-%d","name":"run_command","title":"Run git status","status":"pending","args":{{"CommandLine":"git status -sb"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-%d","name":"run_command","status":"in_progress","args":{{"CommandLine":"git status -sb"}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-%d","name":"run_command","status":"completed","rawOutput":"## main"}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Turn %d "}}}}}}}}\n' "$SESSION_ID" "$TURN"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"on %s/%s (pid=%s)"}}}}}}}}\n' "$SESSION_ID" "$MODEL" "$EFFORT" "$PID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"usage_update","used":%d,"_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":%d,"outputTokens":%d,"cachedReadTokens":%d,"thoughtTokens":%d,"totalTokens":%d}}}}}}}}}}}}\n' "$SESSION_ID" "$USED_CTX" "$STEP_IN" "$STEP_OUT" "$STEP_CACHE" "$STEP_THINK" "$STEP_TOTAL"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":%d,"outputTokens":%d,"cachedReadTokens":%d,"thoughtTokens":%d,"totalTokens":%d}}}}}}\n' "$ID" "$STEP_IN" "$STEP_OUT" "$STEP_CACHE" "$STEP_THINK" "$STEP_TOTAL"
+          ;;
+      esac
       ;;
   esac
-
-  CUM_IN=$((CUM_IN + STEP_IN))
-  CUM_OUT=$((CUM_OUT + STEP_OUT))
-  CUM_THINK=$((CUM_THINK + STEP_THINK))
-  CUM_CACHE=$((CUM_CACHE + STEP_CACHE))
-  CUM_TOTAL=$((CUM_TOTAL + STEP_TOTAL))
-
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":%d,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"git status -sb"}}}}}}}}\n' "$CONV_ID" "$((TURN * 10 + 1))"
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":%d,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.27,"tool_info":{{"name":"run_command","parameters":{{"CommandLine":"git status -sb"}},"output":"## main"}}}}}}\n' "$CONV_ID" "$((TURN * 10 + 1))"
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":%d,"state":"ACTIVE","step_type":"agent_response","text_delta":"Turn %d "}}}}\n' "$CONV_ID" "$((TURN * 10 + 2))" "$TURN"
-  printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":%d,"state":"DONE","step_type":"agent_response","text_delta":"on %s (pid=%s)","duration_seconds":0.42,"usage":{{"input_tokens":%d,"output_tokens":%d,"thinking_tokens":%d,"cache_read_tokens":%d,"total_tokens":%d}}}}}}\n' "$CONV_ID" "$((TURN * 10 + 2))" "$MODEL" "$PID" "$STEP_IN" "$STEP_OUT" "$STEP_THINK" "$STEP_CACHE" "$STEP_TOTAL"
-  printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Turn %d on %s (pid=%s)\\n","duration_seconds":0.75,"num_turns":%d,"usage":{{"input_tokens":%d,"output_tokens":%d,"thinking_tokens":%d,"cache_read_tokens":%d,"total_tokens":%d}}}}}}\n' "$CONV_ID" "$TURN" "$MODEL" "$PID" "$TURN" "$CUM_IN" "$CUM_OUT" "$CUM_THINK" "$CUM_CACHE" "$CUM_TOTAL"
 done
 "###,
             pid_log = pid_log.display(),
             args_log = args_log.display(),
+            env_log = env_log.display(),
             stdin_log = stdin_log.display(),
         )
     }
@@ -2292,98 +4514,332 @@ done
     }
 
     #[test]
-    fn parse_ndjson_protocol_events_and_noise() {
-        // Blank and non-JSON noise lines are ignored.
-        assert_eq!(parse_agy_stream_line(""), None);
-        assert_eq!(parse_agy_stream_line("   "), None);
-        assert_eq!(
-            parse_agy_stream_line("warning: ignoring unsupported stream input"),
-            None
-        );
-        assert_eq!(parse_agy_stream_line("{not valid json"), None);
-        assert_eq!(parse_agy_stream_line(r#"{"event":"unknown_ping"}"#), None);
+    fn parse_acp_jsonrpc_messages_and_noise() {
+        assert_eq!(parse_acp_line(""), None);
+        assert_eq!(parse_acp_line("   "), None);
+        assert_eq!(parse_acp_line("warning: stderr leakage"), None);
+        assert_eq!(parse_acp_line("{broken"), None);
 
-        // init
-        let init_line = r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-4-hydrogen","cwd":"/tmp","tools":["run_command","view_file"]}}"#;
-        assert_eq!(
-            parse_agy_stream_line(init_line),
-            Some(ParsedWireEvent::Init {
-                conversation_id: "cid-1".into(),
-                model: "gemini-4-hydrogen".into(),
-                tool_count: 2,
-            })
-        );
-
-        // step_update: agent_response delta + usage
-        let delta_line = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Hello","duration_seconds":0.4,"usage":{"input_tokens":1200,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":9000,"total_tokens":1230}}}"#;
-        match parse_agy_stream_line(delta_line) {
-            Some(ParsedWireEvent::StepUpdate {
-                step_index,
-                state,
-                step_type,
-                text_delta,
-                usage,
-                ..
-            }) => {
-                assert_eq!(step_index, 2);
-                assert_eq!(state, "DONE");
-                assert_eq!(step_type, "agent_response");
-                assert_eq!(text_delta.as_deref(), Some("Hello"));
-                let usage = usage.expect("usage present");
-                assert_eq!(usage.context_tokens(), 10_200);
-                assert_eq!(usage.total_tokens, 1230);
+        // Response
+        match parse_acp_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#) {
+            Some(IncomingRpc::Response { id, result, error }) => {
+                assert!(rpc_id_matches(&id, 1));
+                assert!(result.is_some());
+                assert!(error.is_none());
             }
-            other => panic!("unexpected parsed event: {other:?}"),
+            other => panic!("expected Response, got {other:?}"),
         }
 
-        // step_update: tool error
-        let tool_err_line = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.15,"tool_info":{"name":"run_command","parameters":{"CommandLine":"false"},"error":"exit code 1"}}}"#;
-        match parse_agy_stream_line(tool_err_line) {
-            Some(ParsedWireEvent::StepUpdate {
-                tool_name,
-                tool_info,
-                ..
-            }) => {
-                assert_eq!(tool_name.as_deref(), Some("run_command"));
-                let ti = tool_info.expect("tool_info present");
-                assert!(ti.has_error());
+        // Notification
+        match parse_acp_line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#,
+        ) {
+            Some(IncomingRpc::Notification { method, params }) => {
+                assert_eq!(method, "session/update");
                 assert_eq!(
-                    extract_tool_detail(ti.parameters.as_ref()).as_deref(),
-                    Some("false")
+                    extract_chunk_text(params.get("update").unwrap()).as_deref(),
+                    Some("Hi")
                 );
             }
-            other => panic!("unexpected parsed event: {other:?}"),
+            other => panic!("expected Notification, got {other:?}"),
         }
 
-        // result: success
-        let result_ok = r#"{"event":"result","result":{"conversation_id":"cid-1","status":"SUCCESS","response":"All good.\n","duration_seconds":1.2,"num_turns":2,"usage":{"input_tokens":5000,"output_tokens":80,"thinking_tokens":20,"cache_read_tokens":4000,"total_tokens":5080}}}"#;
-        match parse_agy_stream_line(result_ok) {
-            Some(ParsedWireEvent::Result {
-                conversation_id,
-                status,
-                response,
-                num_turns,
-                error,
-                ..
-            }) => {
-                assert_eq!(conversation_id.as_deref(), Some("cid-1"));
-                assert_eq!(status, "SUCCESS");
-                assert_eq!(response, "All good.\n");
-                assert_eq!(num_turns, 2);
-                assert_eq!(error, None);
+        // Server-to-client Request (string id)
+        match parse_acp_line(
+            r#"{"jsonrpc":"2.0","id":"req-9","method":"session/request_permission","params":{"toolCall":{"name":"run_command"}}}"#,
+        ) {
+            Some(IncomingRpc::Request { id, method, .. }) => {
+                assert_eq!(id, Value::String("req-9".into()));
+                assert_eq!(method, "session/request_permission");
             }
-            other => panic!("unexpected parsed event: {other:?}"),
+            other => panic!("expected Request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_agy_acp_args_respects_memory_dir_and_unsafe_opt_in() {
+        let mem_dir = Path::new("/tmp/copilot-mem");
+        let default_args: Vec<String> = build_agy_acp_args(false, Some(mem_dir))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            default_args,
+            vec!["acp", "--stdio", "--add-dir", "/tmp/copilot-mem"]
+        );
+        assert!(!default_args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        let unsafe_args: Vec<String> = build_agy_acp_args(true, None)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            unsafe_args,
+            vec!["acp", "--stdio", "--dangerously-skip-permissions"]
+        );
+
+        // Backward-compatible wrapper delegates to ACP args.
+        assert_eq!(
+            build_agy_stream_args("gemini-4-neon", LlmEffort::High, false, Some(mem_dir)),
+            build_agy_acp_args(false, Some(mem_dir))
+        );
+    }
+
+    #[test]
+    fn permission_auto_allow_policy_enforces_mcp_readonly_and_memory_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("copilot-mem");
+        let playbooks = mem_dir.join("playbooks");
+        fs::create_dir_all(&playbooks).expect("create playbooks");
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "secret").expect("write outside");
+
+        // unsafe_skip_permissions allows everything.
+        assert!(is_auto_allowed_permission(
+            "run_command",
+            Some(&json!({"CommandLine": "rm -rf /tmp/x"})),
+            &mem_dir,
+            true
+        ));
+
+        // Trusted MCP tools allowed.
+        for tool in [
+            "mcp_desktop_snapshot",
+            "mcp_desktop_overlay",
+            "mcp_t3-code_t3_thread_list",
+            "mcp_board_task_list",
+            "mcp_gemini-notebook_ask_notebook",
+        ] {
+            assert!(
+                is_auto_allowed_permission(tool, None, &mem_dir, false),
+                "expected {tool} to be auto-allowed"
+            );
         }
 
-        // result: failure
-        let result_err = r#"{"event":"result","result":{"conversation_id":"cid-1","status":"ERROR","response":"","error":"quota exceeded","duration_seconds":0.1,"num_turns":0}}"#;
-        match parse_agy_stream_line(result_err) {
-            Some(ParsedWireEvent::Result { status, error, .. }) => {
-                assert_eq!(status, "ERROR");
-                assert_eq!(error.as_deref(), Some("quota exceeded"));
-            }
-            other => panic!("unexpected parsed event: {other:?}"),
+        // call_mcp_tool allowed only for trusted servers.
+        assert!(is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "desktop", "ToolName": "snapshot"})),
+            &mem_dir,
+            false
+        ));
+        assert!(is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "t3-code", "ToolName": "t3_thread_read"})),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "untrusted-shell", "ToolName": "exec"})),
+            &mem_dir,
+            false
+        ));
+
+        // Read-only tools allowed.
+        for ro in [
+            "read_file",
+            "find_by_name",
+            "grep_search",
+            "list_dir",
+            "view_file_outline",
+            "list_resources",
+            "read_resource",
+        ] {
+            assert!(is_auto_allowed_permission(ro, None, &mem_dir, false));
         }
+
+        // Writes inside memory_dir (existing or new file) allowed.
+        let inside_file = mem_dir.join("profile.md");
+        assert!(is_auto_allowed_permission(
+            "write_file",
+            Some(&json!({"Path": inside_file.to_string_lossy()})),
+            &mem_dir,
+            false
+        ));
+        let nested_new = playbooks.join("new-guide.md");
+        assert!(is_auto_allowed_permission(
+            "edit_file",
+            Some(&json!({"path": nested_new.to_string_lossy()})),
+            &mem_dir,
+            false
+        ));
+
+        // Writes outside memory_dir or using path traversal rejected!
+        assert!(!is_auto_allowed_permission(
+            "write_file",
+            Some(&json!({"Path": outside.to_string_lossy()})),
+            &mem_dir,
+            false
+        ));
+        let traversal = format!("{}/../outside.txt", mem_dir.display());
+        assert!(!is_auto_allowed_permission(
+            "write_file",
+            Some(&json!({"Path": traversal})),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "write_file",
+            Some(&json!({"Path": "relative/profile.md"})),
+            &mem_dir,
+            false
+        ));
+
+        // Symlink escape inside memory_dir rejected!
+        #[cfg(unix)]
+        {
+            let link_path = mem_dir.join("escape.md");
+            std::os::unix::fs::symlink(&outside, &link_path).expect("create symlink");
+            assert!(!is_auto_allowed_permission(
+                "write_file",
+                Some(&json!({"Path": link_path.to_string_lossy()})),
+                &mem_dir,
+                false
+            ));
+            let dangling = mem_dir.join("dangling.md");
+            std::os::unix::fs::symlink(tmp.path().join("nonexistent-outside.txt"), &dangling)
+                .expect("create dangling symlink");
+            assert!(!is_auto_allowed_permission(
+                "write_file",
+                Some(&json!({"Path": dangling.to_string_lossy()})),
+                &mem_dir,
+                false
+            ));
+        }
+
+        // Arbitrary run_command and sandbox bypasses rejected.
+        assert!(!is_auto_allowed_permission(
+            "run_command",
+            Some(&json!({"CommandLine": "git status"})),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "BypassSandbox",
+            None,
+            &mem_dir,
+            false
+        ));
+    }
+
+    #[test]
+    fn classify_execution_rung_covers_all_categories() {
+        let mem = Path::new("/tmp/copilot-mem");
+        assert_eq!(
+            classify_execution_rung(&[], mem),
+            ExecutionRung::DirectReply
+        );
+
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "mcp_desktop_overlay".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                }],
+                mem
+            ),
+            ExecutionRung::VisualGuide
+        );
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "call_mcp_tool".into(),
+                    inputs: vec![json!({"ServerName": "desktop", "ToolName": "screenshot"})],
+                    outputs: vec![],
+                }],
+                mem
+            ),
+            ExecutionRung::VisualGuide
+        );
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "mcp_desktop_snapshot".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                }],
+                mem
+            ),
+            ExecutionRung::BackgroundAx
+        );
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "mcp_t3-code_t3_thread_send".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                }],
+                mem
+            ),
+            ExecutionRung::AsyncAgent
+        );
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "run_command".into(),
+                    inputs: vec![json!({"CommandLine": "t3 environment list"})],
+                    outputs: vec![],
+                }],
+                mem
+            ),
+            ExecutionRung::AsyncAgent
+        );
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "run_command".into(),
+                    inputs: vec![json!({"CommandLine": "cargo test"})],
+                    outputs: vec![],
+                }],
+                mem
+            ),
+            ExecutionRung::Cli
+        );
+    }
+
+    #[test]
+    fn extract_memory_pointers_finds_thread_pr_board_and_observed_threads() {
+        let tools = vec![ToolInvocationRecord {
+            name: "mcp_t3-code_t3_thread_read".into(),
+            inputs: vec![json!({"threadId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"})],
+            outputs: vec![json!({
+                "threadId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "title": "Fix HUD timer",
+                "status": "running",
+                "project": "agent-desktop"
+            })],
+        }];
+        let ptrs = extract_memory_pointers(
+            &tools,
+            "Check agent-desktop-60",
+            "Opened https://github.com/syz51/agent-desktop/pull/88 for review.",
+        );
+        assert_eq!(
+            ptrs.thread_id.as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+        assert_eq!(
+            ptrs.pr_url.as_deref(),
+            Some("https://github.com/syz51/agent-desktop/pull/88")
+        );
+        assert_eq!(ptrs.board_id.as_deref(), Some("agent-desktop-60"));
+        assert_eq!(ptrs.observed_threads.len(), 1);
+        assert_eq!(
+            ptrs.observed_threads[0].topic.as_deref(),
+            Some("Fix HUD timer")
+        );
+
+        // Non-board slugs like gemini-4-hydrogen must not false-match board_id.
+        assert_eq!(
+            extract_board_task_id("Using gemini-4-hydrogen on 2026-12-23"),
+            None
+        );
+        assert_eq!(
+            extract_t3_thread_id_from_text("See t3-thread://t3-demo-99 for logs"),
+            Some("t3-demo-99".into())
+        );
     }
 
     #[test]
@@ -2426,38 +4882,7 @@ done
     }
 
     #[test]
-    fn build_agy_stream_args_uses_scoped_settings_by_default_and_opts_in_to_unsafe() {
-        let mem_dir = Path::new("/tmp/copilot-mem");
-        let default_args: Vec<String> =
-            build_agy_stream_args("gemini-4-hydrogen", LlmEffort::Low, false, Some(mem_dir))
-                .into_iter()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect();
-        assert!(default_args.contains(&"--mode".to_string()));
-        assert!(default_args.contains(&"auto".to_string()));
-        assert!(default_args.contains(&"--disable-slash-commands".to_string()));
-        assert!(default_args.contains(&"--add-dir".to_string()));
-        assert!(default_args.contains(&"/tmp/copilot-mem".to_string()));
-        assert!(default_args.contains(&"--settings".to_string()));
-        assert!(default_args.contains(&DEFAULT_AGY_PERMISSIONS_SETTINGS.to_string()));
-        assert!(DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(t3)"));
-        assert!(!DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(desktop)"));
-        assert!(!default_args.contains(&"--dangerously-skip-permissions".to_string()));
-
-        let unsafe_args: Vec<String> =
-            build_agy_stream_args("gemini-4-neon", LlmEffort::High, true, None)
-                .into_iter()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect();
-        assert!(unsafe_args.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(!unsafe_args.contains(&"--settings".to_string()));
-        assert!(!unsafe_args.contains(&"--add-dir".to_string()));
-        assert!(unsafe_args.contains(&"gemini-4-neon".to_string()));
-        assert!(unsafe_args.contains(&"high".to_string()));
-    }
-
-    #[test]
-    fn desktop_context_header_and_preamble_formatting() {
+    fn desktop_context_header_and_preamble_t3_and_recent_actions_formatting() {
         assert_eq!(
             build_desktop_context_header("local", None, None, None),
             None
@@ -2471,7 +4896,29 @@ done
         let bundle = MemoryBundle {
             profile: "- Prefer concise answers.".into(),
             playbooks: vec![],
-            desk_state: Default::default(),
+            desk_state: DeskState {
+                recent_actions: vec![
+                    ActionLogEntry {
+                        timestamp: sample_time(),
+                        rung: ExecutionRung::BackgroundAx,
+                        summary: "[ok] agy (gemini-4-hydrogen): Check T3 -> Found 2 threads".into(),
+                        ok: true,
+                    },
+                    ActionLogEntry {
+                        timestamp: sample_time(),
+                        rung: ExecutionRung::Cli,
+                        summary: "[cancelled] agy (gemini-4-hydrogen): Long build -> Partial before cancel".into(),
+                        ok: false,
+                    },
+                    ActionLogEntry {
+                        timestamp: sample_time(),
+                        rung: ExecutionRung::Cli,
+                        summary: "[failed] agy (gemini-4-hydrogen): Check PR -> backend error".into(),
+                        ok: false,
+                    },
+                ],
+                ..DeskState::default()
+            },
         };
         let identity = RuntimeIdentity {
             local_hostname: Some("Workstation-Pro".into()),
@@ -2497,29 +4944,33 @@ done
         assert!(preamble.contains("[copilot-session]"));
         assert!(preamble.contains("## Runtime"));
         assert!(preamble.contains("local_machine: Workstation-Pro (macos)"));
+        assert!(preamble.contains("mcp_t3-code_*"));
+        assert!(preamble.contains("do NOT run bare `t3 thread list --json`"));
+        assert!(preamble.contains("2-strike rule"));
+        assert!(preamble.contains(
+            "- [background_ax] (ok): agy (gemini-4-hydrogen): Check T3 -> Found 2 threads"
+        ));
+        assert!(preamble.contains(
+            "- [cli] (cancelled): agy (gemini-4-hydrogen): Long build -> Partial before cancel"
+        ));
         assert!(
             preamble
-                .contains("fleet: local (Workstation-Pro, online), laptop (Laptop-Air, online)")
+                .contains("- [cli] (failed): agy (gemini-4-hydrogen): Check PR -> backend error")
         );
-        assert!(preamble.contains("profile_path: /tmp/example-copilot/profile.md"));
-        assert!(preamble.contains("writable inside the sandbox via `--add-dir`"));
-        assert!(preamble.contains("t3 thread list --json"));
-        assert!(preamble.contains("Standing Profile"));
-        assert!(preamble.contains("Prefer concise answers."));
-        assert!(!preamble.contains("Matched Playbooks"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn warm_session_lazy_spawn_multi_turn_reuse_events_and_memory() {
+    async fn warm_acp_session_lazy_spawn_multi_turn_reuse_env_and_dedup_tools() {
         let tmp = TempDir::new().expect("tempdir");
         let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
         let stdin_log = tmp.path().join("stdin.log");
         let pid_log = tmp.path().join("pid.log");
         let script = write_executable_script(
             tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
+            "fake-agy-acp.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
         );
 
         let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
@@ -2531,8 +4982,6 @@ done
             .expect("append profile rule");
 
         let session = AgyStreamSession::new(cfg, clock, memory.clone());
-
-        // Lazy spawn: no process before Turn 1.
         assert!(!session.is_warm());
         assert_eq!(session.child_pid(), None);
         assert!(!pid_log.exists());
@@ -2541,23 +4990,27 @@ done
         let events_cb = Arc::clone(&events);
         let stop = AtomicBool::new(false);
 
-        let opts1 = StreamTurnOptions {
-            host: Some("local".into()),
-            focused_app: Some("Terminal".into()),
-            focused_window: Some("cargo test".into()),
-            cwd: Some(tmp.path().to_path_buf()),
-            timeout_ms: Some(10_000),
-            on_event: Some(Arc::new(move |ev| {
-                events_cb.lock().expect("events lock").push(ev);
-            })),
-            ..StreamTurnOptions::default()
-        };
-
         let out1 = session
-            .send_turn("Check git status", opts1, &stop)
+            .send_turn(
+                "Check git status",
+                StreamTurnOptions {
+                    host: Some("local".into()),
+                    focused_app: Some("Terminal".into()),
+                    focused_window: Some("cargo test".into()),
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        events_cb.lock().expect("events lock").push(ev);
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
             .await
             .expect("turn 1 succeeds");
         assert!(out1.session_restarted);
+        assert!(out1.spawn_ms.is_some());
+        assert!(out1.ttft_ms.is_some());
         assert_eq!(out1.model, DEFAULT_COPILOT_MODEL);
         assert_eq!(out1.usage.turn_count, 1);
         assert_eq!(out1.usage.context_tokens, 10_000);
@@ -2566,32 +5019,30 @@ done
         let pid1 = session.child_pid().expect("warm child alive after turn 1");
         assert!(session.is_warm());
 
-        // Verify Turn 1 streamed Init, ToolStart, ToolDone, TextDelta, Usage, TurnDone.
+        // Verify AGENT_BOARD_HOOKS=off and exact ACP spawn args.
+        let env_content = fs::read_to_string(&env_log).expect("read env log");
+        assert!(env_content.contains("AGENT_BOARD_HOOKS=off"));
+        let args_content = fs::read_to_string(&args_log).expect("read args log");
+        assert!(args_content.contains("acp --stdio --add-dir"));
+        assert!(!args_content.contains("--dangerously-skip-permissions"));
+
+        // Verify tool deduplication: ONE ToolStart and ONE ToolDone for tc-1 despite pending + in_progress + completed.
         {
             let recorded = events.lock().expect("events lock");
+            let starts = recorded
+                .iter()
+                .filter(|e| matches!(e, StreamTurnEvent::ToolStart { name, .. } if name == "run_command"))
+                .count();
+            let dones = recorded
+                .iter()
+                .filter(|e| matches!(e, StreamTurnEvent::ToolDone { name, failed: false, .. } if name == "run_command"))
+                .count();
+            assert_eq!(starts, 1, "toolCallId must emit exactly one ToolStart");
+            assert_eq!(dones, 1, "toolCallId must emit exactly one ToolDone");
             assert!(recorded.iter().any(|e| matches!(
                 e,
                 StreamTurnEvent::Init { model, tool_count: 3, .. } if model == "gemini-4-hydrogen"
             )));
-            assert!(recorded.iter().any(|e| matches!(
-                e,
-                StreamTurnEvent::ToolStart { name, detail: Some(d), .. }
-                    if name == "run_command" && d == "git status -sb"
-            )));
-            assert!(recorded.iter().any(|e| matches!(
-                e,
-                StreamTurnEvent::ToolDone { name, failed: false, .. } if name == "run_command"
-            )));
-            assert!(
-                recorded
-                    .iter()
-                    .any(|e| matches!(e, StreamTurnEvent::TextDelta(_)))
-            );
-            assert!(
-                recorded
-                    .iter()
-                    .any(|e| matches!(e, StreamTurnEvent::Usage(_)))
-            );
             assert!(
                 recorded
                     .iter()
@@ -2599,7 +5050,7 @@ done
             );
         }
 
-        // Turn 2 reuses the exact same warm child PID and sees KV cache context tokens.
+        // Turn 2 reuses the exact same warm PID with KV cache hits and no spawn_ms.
         let out2 = session
             .send_turn(
                 "Follow up",
@@ -2615,112 +5066,33 @@ done
             .await
             .expect("turn 2 succeeds");
         assert!(!out2.session_restarted);
+        assert_eq!(out2.spawn_ms, None);
         assert_eq!(session.child_pid(), Some(pid1));
         assert_eq!(out2.usage.turn_count, 2);
-        // Step 2 had 1200 input + 9500 cache_read = 10700 live context tokens (not cumulative 20700).
         assert_eq!(out2.usage.context_tokens, 10_700);
         assert_eq!(out2.usage.cache_read_tokens, 9_500);
         assert_eq!(out2.usage.input_tokens, 11_200);
 
-        // Verify only 1 process was spawned across both turns.
         let pids: Vec<String> = fs::read_to_string(&pid_log)
             .expect("read pid log")
             .lines()
             .map(ToString::to_string)
             .collect();
         assert_eq!(pids.len(), 1);
-        assert_eq!(pids[0], pid1.to_string());
-
-        // Verify Turn 1 included the preamble + profile + desktop-context, while Turn 2 only sent desktop-context.
-        let stdin_lines: Vec<String> = fs::read_to_string(&stdin_log)
-            .expect("read stdin log")
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(stdin_lines.len(), 2);
-        assert!(stdin_lines[0].contains("[copilot-session]"));
-        assert!(stdin_lines[0].contains("Prefer Guide Mode over clicking"));
-        assert!(stdin_lines[0].contains("[desktop-context]"));
-        assert!(!stdin_lines[1].contains("[copilot-session]"));
-        assert!(stdin_lines[1].contains("[desktop-context]"));
-
-        // Verify DeskState action log and SQLite FTS5 episodic history were recorded.
-        let ds = memory.load_desk_state().expect("load desk state");
-        assert_eq!(ds.recent_actions.len(), 2);
-        let hits = memory
-            .search_episodes("run_command", None, None, 5)
-            .expect("search episodes");
-        assert!(!hits.is_empty());
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn idle_auto_reset_and_context_threshold_spawn_fresh_pid() {
+    async fn hot_set_model_and_set_effort_switch_in_place_without_respawn() {
         let tmp = TempDir::new().expect("tempdir");
         let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
         let stdin_log = tmp.path().join("stdin.log");
         let pid_log = tmp.path().join("pid.log");
         let script = write_executable_script(
             tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
-        );
-
-        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
-        cfg.agy_bin = script;
-        cfg.idle_reset_secs = 60;
-        cfg.auto_reset_context_tokens = 120_000;
-
-        let clock = Arc::new(MockClock::new(sample_time()));
-        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock.clone(), memory);
-        let stop = AtomicBool::new(false);
-
-        let opts = || StreamTurnOptions {
-            cwd: Some(tmp.path().to_path_buf()),
-            timeout_ms: Some(10_000),
-            ..StreamTurnOptions::default()
-        };
-
-        let out1 = session
-            .send_turn("Turn one", opts(), &stop)
-            .await
-            .expect("turn 1");
-        assert!(out1.session_restarted);
-        let pid1 = session.child_pid().expect("pid 1");
-
-        // Advance MockClock past idle_reset_secs -> next turn must spawn a fresh PID.
-        clock.advance(chrono::Duration::seconds(61));
-        let out2 = session
-            .send_turn("HIGH_CONTEXT prompt", opts(), &stop)
-            .await
-            .expect("turn 2");
-        assert!(out2.session_restarted);
-        let pid2 = session.child_pid().expect("pid 2");
-        assert_ne!(pid1, pid2);
-        assert!(out2.usage.context_tokens >= 120_000);
-
-        // Next turn exceeds auto_reset_context_tokens -> spawns a third fresh PID.
-        let out3 = session
-            .send_turn("After high context", opts(), &stop)
-            .await
-            .expect("turn 3");
-        assert!(out3.session_restarted);
-        let pid3 = session.child_pid().expect("pid 3");
-        assert_ne!(pid2, pid3);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn set_model_recycles_warm_process_and_passes_new_model_flag() {
-        let tmp = TempDir::new().expect("tempdir");
-        let args_log = tmp.path().join("args.log");
-        let stdin_log = tmp.path().join("stdin.log");
-        let pid_log = tmp.path().join("pid.log");
-        let script = write_executable_script(
-            tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
+            "fake-agy-acp.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
         );
 
         let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
@@ -2741,114 +5113,90 @@ done
             .await
             .expect("turn 1");
         assert_eq!(out1.model, "gemini-4-hydrogen");
+        assert!(out1.reply.contains("gemini-4-hydrogen/low"));
         let pid1 = session.child_pid().expect("pid 1");
+        let sid1 = session.conversation_id().expect("sid 1");
 
-        // Invalid non-Gemini model is rejected without killing the warm process.
+        // Invalid model rejected without touching warm process.
         assert!(matches!(
             session.set_model("gpt-5"),
             Err(CopilotError::Config(_))
         ));
         assert_eq!(session.child_pid(), Some(pid1));
 
-        // Valid model switch terminates warm child and launches with --model gemini-4-neon.
+        // Hot model + effort switch via session/set_config_option keeps the EXACT same PID & sessionId!
         session
             .set_model("gemini-4-neon")
-            .expect("switch to gemini-4-neon");
-        assert!(!session.is_warm());
-        assert_eq!(session.model(), "gemini-4-neon");
+            .expect("hot switch model");
+        session
+            .set_effort(LlmEffort::High)
+            .expect("hot switch effort");
+        assert!(session.is_warm());
+        assert_eq!(session.child_pid(), Some(pid1));
+        assert_eq!(session.conversation_id().as_deref(), Some(sid1.as_str()));
 
         let out2 = session
             .send_turn("Hello neon", opts(), &stop)
             .await
             .expect("turn 2");
-        assert!(out2.session_restarted);
+        assert!(
+            !out2.session_restarted,
+            "hot switch must NOT respawn agy acp"
+        );
         assert_eq!(out2.model, "gemini-4-neon");
-        let pid2 = session.child_pid().expect("pid 2");
-        assert_ne!(pid1, pid2);
+        assert_eq!(out2.effort, LlmEffort::High);
+        assert!(out2.reply.contains("gemini-4-neon/high"));
+        assert_eq!(session.child_pid(), Some(pid1));
 
-        let args_lines: Vec<String> = fs::read_to_string(&args_log)
-            .expect("read args log")
+        let pids: Vec<String> = fs::read_to_string(&pid_log)
+            .expect("read pid log")
             .lines()
             .map(ToString::to_string)
             .collect();
-        assert_eq!(args_lines.len(), 2);
-        assert!(args_lines[0].contains("--model gemini-4-hydrogen"));
-        assert!(args_lines[0].contains("--settings"));
-        assert!(!args_lines[0].contains("--dangerously-skip-permissions"));
-        assert!(args_lines[1].contains("--model gemini-4-neon"));
-        assert!(args_lines[1].contains("--settings"));
-        assert!(!args_lines[1].contains("--dangerously-skip-permissions"));
+        assert_eq!(
+            pids.len(),
+            1,
+            "only 1 process spawned across hot model/effort switch"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn reset_terminates_warm_process_and_zeroes_usage() {
+    async fn in_band_cancel_preserves_warm_pid_and_persists_cancelled_memory() {
         let tmp = TempDir::new().expect("tempdir");
         let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
         let stdin_log = tmp.path().join("stdin.log");
         let pid_log = tmp.path().join("pid.log");
         let script = write_executable_script(
             tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
+            "fake-agy-acp.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
         );
 
         let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
         cfg.agy_bin = script;
         let clock = Arc::new(MockClock::new(sample_time()));
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock, memory.clone());
-        let stop = AtomicBool::new(false);
+        let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
 
+        // Warm up Turn 1.
+        let stop0 = AtomicBool::new(false);
         session
             .send_turn(
-                "Populate session",
+                "Warm up",
                 StreamTurnOptions {
-                    focused_window: Some("Editor".into()),
                     cwd: Some(tmp.path().to_path_buf()),
                     timeout_ms: Some(10_000),
                     ..StreamTurnOptions::default()
                 },
-                &stop,
+                &stop0,
             )
             .await
             .expect("turn 1");
+        let pid1 = session.child_pid().expect("pid 1");
 
-        let pid = session.child_pid().expect("pid running");
-        assert!(process_is_running(pid));
-        assert!(session.usage().total_tokens > 0);
-        assert!(session.conversation_id().is_some());
-
-        session.reset().expect("reset session");
-        assert!(!session.is_warm());
-        assert_eq!(session.child_pid(), None);
-        assert_eq!(session.usage(), SessionUsage::default());
-        assert_eq!(session.conversation_id(), None);
-        assert!(!process_is_running(pid));
-
-        let ds = memory.load_desk_state().expect("desk state after reset");
-        assert_eq!(ds.last_window, None);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_flag_cancels_in_flight_turn_quickly_and_recovers() {
-        let tmp = TempDir::new().expect("tempdir");
-        let args_log = tmp.path().join("args.log");
-        let stdin_log = tmp.path().join("stdin.log");
-        let pid_log = tmp.path().join("pid.log");
-        let script = write_executable_script(
-            tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
-        );
-
-        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
-        cfg.agy_bin = script;
-        let clock = Arc::new(MockClock::new(sample_time()));
-        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = Arc::new(AgyStreamSession::new(cfg, clock, memory));
-
+        // Turn 2 triggers WAIT_CANCEL and cancels in-band via `session/cancel`.
         let stop = Arc::new(AtomicBool::new(false));
         let stop_trigger = Arc::clone(&stop);
         tokio::spawn(async move {
@@ -2859,7 +5207,7 @@ done
         let started = Instant::now();
         let res = session
             .send_turn(
-                "SLEEP_LONG please",
+                "WAIT_CANCEL build",
                 StreamTurnOptions {
                     cwd: Some(tmp.path().to_path_buf()),
                     timeout_ms: Some(15_000),
@@ -2868,22 +5216,30 @@ done
                 &stop,
             )
             .await;
-        assert!(
-            matches!(res, Err(CopilotError::Cancelled(_))),
-            "expected Cancelled, got {res:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "cancellation took too long: {:?}",
-            started.elapsed()
-        );
-        assert!(!session.is_warm());
+        assert!(matches!(res, Err(CopilotError::Cancelled(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
 
-        // Subsequent turn with cleared stop flag spawns fresh and succeeds.
+        // Warm child PID MUST still be alive!
+        assert!(session.is_warm());
+        assert_eq!(session.child_pid(), Some(pid1));
+
+        // Cancelled turn MUST be persisted to desk_state.json (ok=false) and history.db!
+        let ds = memory.load_desk_state().expect("load desk state");
+        let last_action = ds.recent_actions.last().expect("recorded cancelled action");
+        assert!(!last_action.ok);
+        assert!(last_action.summary.starts_with("[cancelled]"));
+        assert!(last_action.summary.contains("Partial before cancel"));
+
+        let hits = memory
+            .search_episodes("cancelled", None, None, 5)
+            .expect("search cancelled episodes");
+        assert!(!hits.is_empty());
+
+        // Turn 3 reuses the EXACT same warm PID!
         let fresh_stop = AtomicBool::new(false);
-        let recovered = session
+        let out3 = session
             .send_turn(
-                "Back to normal",
+                "Follow up after cancel",
                 StreamTurnOptions {
                     cwd: Some(tmp.path().to_path_buf()),
                     timeout_ms: Some(10_000),
@@ -2892,51 +5248,236 @@ done
                 &fresh_stop,
             )
             .await
-            .expect("recovery turn succeeds");
-        assert!(recovered.session_restarted);
-        assert_eq!(recovered.usage.turn_count, 1);
+            .expect("turn 3 succeeds on preserved warm session");
+        assert!(!out3.session_restarted);
+        assert_eq!(session.child_pid(), Some(pid1));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn drop_cleans_up_warm_child_process() {
+    async fn permission_requests_auto_allow_callback_and_headless_deny() {
         let tmp = TempDir::new().expect("tempdir");
         let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
         let stdin_log = tmp.path().join("stdin.log");
         let pid_log = tmp.path().join("pid.log");
         let script = write_executable_script(
             tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
+            "fake-agy-acp.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
         );
 
         let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
         cfg.agy_bin = script;
         let clock = Arc::new(MockClock::new(sample_time()));
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory);
         let stop = AtomicBool::new(false);
 
-        let pid = {
-            let session = AgyStreamSession::new(cfg, clock, memory);
-            session
-                .send_turn(
-                    "Stay warm until drop",
-                    StreamTurnOptions {
-                        cwd: Some(tmp.path().to_path_buf()),
-                        timeout_ms: Some(10_000),
-                        ..StreamTurnOptions::default()
-                    },
-                    &stop,
-                )
-                .await
-                .expect("turn 1");
-            let pid = session.child_pid().expect("pid alive");
-            assert!(process_is_running(pid));
-            pid
+        let opts = || StreamTurnOptions {
+            cwd: Some(tmp.path().to_path_buf()),
+            timeout_ms: Some(10_000),
+            ..StreamTurnOptions::default()
         };
 
-        // After Drop, the warm child process must be gone (no orphan process).
-        assert!(!process_is_running(pid));
+        // 1. Safe MCP tool (`mcp_desktop_snapshot`) is auto-allowed without calling handler.
+        let out_safe = session
+            .send_turn("PERM_SAFE test", opts(), &stop)
+            .await
+            .expect("perm safe");
+        assert_eq!(out_safe.reply, "perm_safe=selected:allow-once");
+
+        // 2. Risky `run_command` with no handler (headless) is safely denied.
+        let out_headless = session
+            .send_turn("PERM_RISKY headless", opts(), &stop)
+            .await
+            .expect("perm risky headless");
+        assert_eq!(out_headless.reply, "perm_risky=selected:deny");
+
+        // 3. Risky `run_command` with interactive handler returning Allow succeeds.
+        let seen_req: Arc<Mutex<Option<PermissionRequest>>> = Arc::new(Mutex::new(None));
+        let seen_clone = Arc::clone(&seen_req);
+        let allow_handler: PermissionPromptHandler = Arc::new(move |req, _stop| {
+            *seen_clone.lock().unwrap() = Some(req);
+            PermissionDecision::Allow
+        });
+        let out_allowed = session
+            .send_turn_with_permissions("PERM_RISKY allow", opts(), Some(allow_handler), &stop)
+            .await
+            .expect("perm risky allowed");
+        assert_eq!(out_allowed.reply, "perm_risky=selected:allow");
+        let captured = seen_req.lock().unwrap().clone().expect("handler invoked");
+        assert_eq!(captured.tool_name, "run_command");
+        assert_eq!(captured.title, "Run shell command");
+        assert_eq!(captured.detail.as_deref(), Some("rm -rf /tmp/demo"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_turn_and_memory_pointers_and_active_threads_persist() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-acp.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory.clone());
+        let stop = AtomicBool::new(false);
+
+        // 1. Pointer turn extracts thread_id, pr_url, board_id, ExecutionRung::AsyncAgent, and auto-registers active_threads!
+        let out = session
+            .send_turn(
+                "POINTER_TURN check track A",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("pointer turn succeeds");
+        assert!(out.reply.contains("agent-desktop-60"));
+
+        let ds = memory.load_desk_state().expect("load desk state");
+        assert_eq!(
+            ds.last_pr.as_deref(),
+            Some("https://github.com/syz51/agent-desktop/pull/77")
+        );
+        assert_eq!(ds.active_threads.len(), 1);
+        assert_eq!(
+            ds.active_threads[0].thread_id,
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(ds.active_threads[0].topic, "Copilot ACP Track A");
+        assert_eq!(
+            ds.recent_actions.last().unwrap().rung,
+            ExecutionRung::AsyncAgent
+        );
+
+        let ep = memory
+            .search_episodes("agent-desktop-60", None, None, 5)
+            .expect("search pointer episode");
+        assert_eq!(ep.len(), 1);
+        assert_eq!(
+            ep[0].record.thread_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            ep[0].record.pr_url.as_deref(),
+            Some("https://github.com/syz51/agent-desktop/pull/77")
+        );
+        assert_eq!(ep[0].record.board_id.as_deref(), Some("agent-desktop-60"));
+
+        // 2. RPC error turn persists failed memory entry (ok=false).
+        let err = session
+            .send_turn(
+                "RPC_ERROR trigger",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await;
+        assert!(matches!(err, Err(CopilotError::Llm(_))));
+
+        let ds_after = memory.load_desk_state().expect("desk state after fail");
+        let failed_action = ds_after.recent_actions.last().expect("failed action");
+        assert!(!failed_action.ok);
+        assert!(failed_action.summary.starts_with("[failed]"));
+        assert!(
+            failed_action
+                .summary
+                .contains("simulated model backend failure")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_auto_reset_context_threshold_reset_and_drop_cleanup() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-acp.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        cfg.idle_reset_secs = 60;
+        cfg.auto_reset_context_tokens = 120_000;
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let stop = AtomicBool::new(false);
+
+        let opts = || StreamTurnOptions {
+            cwd: Some(tmp.path().to_path_buf()),
+            timeout_ms: Some(10_000),
+            ..StreamTurnOptions::default()
+        };
+
+        let last_pid = {
+            let session = AgyStreamSession::new(cfg, clock.clone(), memory.clone());
+            let out1 = session
+                .send_turn("Turn one", opts(), &stop)
+                .await
+                .expect("t1");
+            assert!(out1.session_restarted);
+            let pid1 = session.child_pid().expect("pid 1");
+
+            // Advance past idle_reset_secs -> spawns fresh PID.
+            clock.advance(chrono::Duration::seconds(61));
+            let out2 = session
+                .send_turn("HIGH_CONTEXT prompt", opts(), &stop)
+                .await
+                .expect("t2");
+            assert!(out2.session_restarted);
+            let pid2 = session.child_pid().expect("pid 2");
+            assert_ne!(pid1, pid2);
+            assert!(out2.usage.context_tokens >= 120_000);
+
+            // Context threshold exceeded -> spawns third PID.
+            let out3 = session
+                .send_turn("After high context", opts(), &stop)
+                .await
+                .expect("t3");
+            assert!(out3.session_restarted);
+            let pid3 = session.child_pid().expect("pid 3");
+            assert_ne!(pid2, pid3);
+
+            // Explicit reset terminates warm child and zeroes usage.
+            session.reset().expect("reset");
+            assert!(!session.is_warm());
+            assert_eq!(session.usage(), SessionUsage::default());
+            assert!(!process_is_running(pid3));
+
+            // Spawn one more and verify Drop cleans it up.
+            session
+                .send_turn("Stay warm for drop", opts(), &stop)
+                .await
+                .expect("t4");
+            let pid4 = session.child_pid().expect("pid 4");
+            assert!(process_is_running(pid4));
+            pid4
+        };
+
+        assert!(!process_is_running(last_pid));
     }
 
     #[test]
@@ -2948,105 +5489,5 @@ done
         assert!(!header.contains('\u{202E}'));
         assert!(!header.contains('\u{2066}'));
         assert!(header.len() < 260);
-    }
-
-    #[test]
-    fn finalize_usage_preserves_nonzero_step_context_across_output_only_step() {
-        let base = SessionUsage::default();
-        let live = SessionUsage {
-            input_tokens: 130_000,
-            output_tokens: 45,
-            thinking_tokens: 10,
-            cache_read_tokens: 0,
-            total_tokens: 130_045,
-            context_tokens: 130_000,
-            turn_count: 0,
-        };
-        let result_usage = WireUsage {
-            input_tokens: 130_000,
-            output_tokens: 45,
-            thinking_tokens: 10,
-            cache_read_tokens: 0,
-            total_tokens: 130_045,
-        };
-        // Non-zero step context tokens win over cumulative result usage, while
-        // an output-only step (input=0, cache_read=0) never overwrites it with 0.
-        let finalized = finalize_turn_usage(&base, &live, Some(&result_usage), Some(130_000), 1);
-        assert_eq!(finalized.context_tokens, 130_000);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn trimmed_config_model_reuses_warm_child_and_resets_state_on_abort() {
-        let tmp = TempDir::new().expect("tempdir");
-        let args_log = tmp.path().join("args.log");
-        let stdin_log = tmp.path().join("stdin.log");
-        let pid_log = tmp.path().join("pid.log");
-        let script = write_executable_script(
-            tmp.path(),
-            "fake-agy.sh",
-            &fake_agy_script(&args_log, &stdin_log, &pid_log),
-        );
-
-        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
-        cfg.agy_bin = script;
-        cfg.model = " gemini-4-hydrogen ".to_string();
-        cfg.validate().expect("trimmed model passes validation");
-
-        let clock = Arc::new(MockClock::new(sample_time()));
-        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = Arc::new(AgyStreamSession::new(cfg, clock, memory));
-        let stop = AtomicBool::new(false);
-
-        let out1 = session
-            .send_turn(
-                "Turn 1",
-                StreamTurnOptions {
-                    cwd: Some(tmp.path().to_path_buf()),
-                    timeout_ms: Some(10_000),
-                    ..StreamTurnOptions::default()
-                },
-                &stop,
-            )
-            .await
-            .expect("turn 1");
-        let pid1 = session.child_pid().expect("warm child parked after turn 1");
-        assert_eq!(out1.model, "gemini-4-hydrogen");
-
-        let out2 = session
-            .send_turn(
-                "Turn 2",
-                StreamTurnOptions {
-                    cwd: Some(tmp.path().to_path_buf()),
-                    timeout_ms: Some(10_000),
-                    ..StreamTurnOptions::default()
-                },
-                &stop,
-            )
-            .await
-            .expect("turn 2");
-        assert!(!out2.session_restarted);
-        assert_eq!(session.child_pid(), Some(pid1));
-
-        // Dropping an in-flight turn future (e.g. via tokio::time::timeout)
-        // must both kill the child and clear stale usage/conversation_id.
-        let timed = tokio::time::timeout(
-            Duration::from_millis(120),
-            session.send_turn(
-                "SLEEP_LONG abort test",
-                StreamTurnOptions {
-                    cwd: Some(tmp.path().to_path_buf()),
-                    timeout_ms: Some(15_000),
-                    ..StreamTurnOptions::default()
-                },
-                &stop,
-            ),
-        )
-        .await;
-        assert!(timed.is_err(), "outer timeout should abort send_turn");
-        assert!(!session.is_warm());
-        assert_eq!(session.usage(), SessionUsage::default());
-        assert_eq!(session.conversation_id(), None);
-        assert!(!process_is_running(pid1));
     }
 }

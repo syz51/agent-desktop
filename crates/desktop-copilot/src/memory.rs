@@ -747,6 +747,38 @@ impl MemoryStore {
         Ok(hits)
     }
 
+    /// Run a passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
+    /// on `history.db`.
+    ///
+    /// Returns `Ok(())` without touching disk if `history.db` does not exist
+    /// yet or is configured as `:memory:`.
+    pub fn checkpoint_wal(&self) -> Result<(), CopilotError> {
+        if self.config.history_db_path == Path::new(":memory:") {
+            return Ok(());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none() && !self.config.history_db_path.exists() {
+            return Ok(());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let (busy, log_frames, checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        tracing::debug!(
+            busy,
+            log_frames,
+            checkpointed,
+            db = %self.config.history_db_path.display(),
+            "completed passive SQLite WAL checkpoint"
+        );
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(())
+    }
+
     fn ensure_db_open<'a>(
         &self,
         slot: &'a mut Option<Connection>,
@@ -2522,5 +2554,46 @@ mod tests {
             after_reset.preferred_model.as_deref(),
             Some("gemini-4-neon")
         );
+    }
+
+    #[test]
+    fn checkpoint_wal_is_noop_when_absent_and_succeeds_after_writes() {
+        let (_dir, clock, store) = make_store();
+        assert!(!store.config().history_db_path.exists());
+
+        // No-op when history.db does not exist yet (must not create the file).
+        store.checkpoint_wal().expect("noop checkpoint");
+        assert!(!store.config().history_db_path.exists());
+
+        // After recording an episode, WAL checkpoint succeeds and data remains searchable.
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Terminal".into()),
+                host: "local".into(),
+                summary: "Verified passive WAL checkpointing".into(),
+                thread_id: Some("t3-wal-1".into()),
+                pr_url: None,
+                board_id: Some("agent-desktop-60".into()),
+            })
+            .expect("record episode");
+        assert!(store.config().history_db_path.exists());
+
+        store.checkpoint_wal().expect("checkpoint active wal");
+
+        let hits = store
+            .search_episodes("checkpointing", None, None, 5)
+            .expect("search after checkpoint");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.thread_id.as_deref(), Some("t3-wal-1"));
+
+        // In-memory store is also a safe no-op.
+        let mut mem_cfg = CopilotConfig::with_memory_dir(_dir.path().join("wal-mem"));
+        mem_cfg.history_db_path = PathBuf::from(":memory:");
+        let mem_store = MemoryStore::new(mem_cfg, clock);
+        mem_store
+            .checkpoint_wal()
+            .expect("in-memory checkpoint noop");
     }
 }
