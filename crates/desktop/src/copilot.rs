@@ -395,7 +395,18 @@ async fn run_hud_coordinator(
     };
     use desktop_macos::hud::{HudCommand as MacHudCommand, HudStatusUpdate};
 
-    let client = Arc::new(DesktopClient::new_with_fleet(socket, fleet, "copilot-hud"));
+    let client = Arc::new(DesktopClient::new_with_fleet(
+        socket.clone(),
+        fleet.clone(),
+        "copilot-hud",
+    ));
+    // Dedicated out-of-band control client so Stop / overlay clear never block behind
+    // an in-flight local UDS RPC holding `client`'s connection mutex.
+    let control_client = Arc::new(DesktopClient::new_with_fleet(
+        socket,
+        fleet,
+        "copilot-hud-ctrl",
+    ));
     let clock = Arc::new(SystemClock);
     let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
     let llm = Arc::new(AgyRunBackend::from_config(&cfg));
@@ -451,6 +462,19 @@ async fn run_hud_coordinator(
 
     let mut active_turn_stop: Option<Arc<AtomicBool>> = None;
     let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut watcher_open = true;
+
+    let spawn_oob_stop = |ctrl: &Arc<DesktopClient>, target_host: &str| {
+        let ctrl = Arc::clone(ctrl);
+        let h = target_host.to_string();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                ctrl.call(Some(h.as_str()), RpcMethod::Stop),
+            )
+            .await;
+        });
+    };
 
     loop {
         tokio::select! {
@@ -462,6 +486,7 @@ async fn run_hud_coordinator(
                     MacHudCommand::Submit(prompt) => {
                         if let Some(prev_stop) = active_turn_stop.take() {
                             prev_stop.store(true, Ordering::Relaxed);
+                            spawn_oob_stop(&control_client, &host);
                         }
                         if let Some(prev_task) = active_turn_task.take() {
                             let _ = prev_task.await;
@@ -554,25 +579,28 @@ async fn run_hud_coordinator(
                         if let Some(stop) = &active_turn_stop {
                             stop.store(true, Ordering::Relaxed);
                         }
-                        let _ = client.call(Some(host.as_str()), RpcMethod::Stop).await;
+                        spawn_oob_stop(&control_client, &host);
                     }
                     MacHudCommand::ResetContext => {
                         if let Some(stop) = active_turn_stop.take() {
                             stop.store(true, Ordering::Relaxed);
+                            spawn_oob_stop(&control_client, &host);
                         }
                         if let Some(task) = active_turn_task.take() {
                             let _ = task.await;
                         }
                         let _ = engine.reset();
-                        let _ = client
-                            .call(
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            control_client.call(
                                 Some(host.as_str()),
                                 RpcMethod::Overlay(desktop_proto::OverlayParams {
                                     items: Vec::new(),
                                     clear: true,
                                 }),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                         let tracked = memory
                             .load_desk_state()
                             .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -589,31 +617,34 @@ async fn run_hud_coordinator(
                     MacHudCommand::Quit => {
                         if let Some(stop) = active_turn_stop.take() {
                             stop.store(true, Ordering::Relaxed);
+                            spawn_oob_stop(&control_client, &host);
                         }
                         break;
                     }
                 }
             }
-            maybe_ev = watcher_events.recv() => {
-                if let Some(ev) = maybe_ev {
-                    // Zero LLM tokens: show non-blocking HUD toast and update tracked thread badge.
-                    let tracked = memory
-                        .load_desk_state()
-                        .map(|s| count_active_tracked_threads(&s.active_threads))
-                        .unwrap_or(0);
-                    let is_working = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
-                    if !is_working {
-                        hud.set_status(HudStatusUpdate {
-                            working: false,
-                            phase_label: Some("Idle".into()),
-                            rung_hint: Some(ready_hint.clone()),
-                            token_count: 0,
-                            tracked_threads: tracked,
-                            reply_text: None,
-                        });
-                    }
-                    hud.show_toast(&ev.title, &ev.notification);
+            maybe_ev = watcher_events.recv(), if watcher_open => {
+                let Some(ev) = maybe_ev else {
+                    watcher_open = false;
+                    continue;
+                };
+                // Zero LLM tokens: show non-blocking HUD toast and update tracked thread badge.
+                let tracked = memory
+                    .load_desk_state()
+                    .map(|s| count_active_tracked_threads(&s.active_threads))
+                    .unwrap_or(0);
+                let is_working = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                if !is_working {
+                    hud.set_status(HudStatusUpdate {
+                        working: false,
+                        phase_label: Some("Idle".into()),
+                        rung_hint: Some(ready_hint.clone()),
+                        token_count: 0,
+                        tracked_threads: tracked,
+                        reply_text: None,
+                    });
                 }
+                hud.show_toast(&ev.title, &ev.notification);
             }
         }
     }
@@ -624,6 +655,7 @@ async fn run_hud_coordinator(
         let _ = task.await;
     }
     client.disconnect_all_remotes().await;
+    control_client.disconnect_all_remotes().await;
     hud.shutdown();
 }
 

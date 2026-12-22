@@ -28,8 +28,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use desktop_core::Clock;
 use desktop_proto::{
-    ActResult, ErrorCode, ListWindowsParams, OverlayParams, RpcError, RpcMethod, RpcResult,
-    ScreenshotResult, WindowInfo, sanitize_text,
+    ActResult, ErrorCode, ListWindowsParams, OverlayParams, PostAction, RpcError, RpcMethod,
+    RpcResult, ScreenshotResult, WindowInfo, sanitize_text,
 };
 use uuid::Uuid;
 
@@ -326,8 +326,7 @@ impl CopilotEngine {
         let mut last_budget = TokenBudgetEstimate::default();
         let mut steps_executed: usize = 0;
         let mut last_policy_denial: Option<String> = None;
-        let mut turn_rendered_overlays = false;
-        let mut overlay_host_used: Option<String> = None;
+        let mut overlay_hosts_rendered: Vec<String> = Vec::new();
         let mut non_trivial_summaries: Vec<String> = Vec::new();
         let mut last_thread_id: Option<String> = None;
         let mut last_board_id: Option<String> = None;
@@ -349,7 +348,7 @@ impl CopilotEngine {
                 escalated = true;
             }
 
-            let prompt = {
+            let mut prompt = {
                 let win = self
                     .window
                     .lock()
@@ -361,6 +360,14 @@ impl CopilotEngine {
                     focused_context.as_deref(),
                 )
             };
+            if opts.no_visual && !prompt.image_paths.is_empty() {
+                prompt.image_paths.clear();
+                prompt.budget = TokenBudgetEstimate::from_parts(
+                    prompt.budget.prefix_tokens,
+                    prompt.budget.dynamic_text_tokens,
+                    0,
+                );
+            }
             last_budget = prompt.budget;
 
             let req = LlmTurnRequest {
@@ -492,7 +499,11 @@ impl CopilotEngine {
                     last_policy_denial = None;
                     let target_host = resolve_target_host(host.as_deref(), &default_host);
 
-                    if opts.no_visual && matches!(method, RpcMethod::Screenshot(_)) {
+                    if matches!(method, RpcMethod::Stream(_)) {
+                        step_ok = false;
+                        consecutive_failures += 1;
+                        observation = "desktop_rpc does not support live stream subscriptions; use snapshot, list_windows, wait, or screenshot instead.".to_string();
+                    } else if opts.no_visual && rpc_method_requests_visual(method) {
                         step_ok = false;
                         consecutive_failures += 1;
                         observation = "no_visual mode is enabled; screenshot capture skipped. Use AX snapshot, list_windows, or CLI instead.".to_string();
@@ -519,11 +530,18 @@ impl CopilotEngine {
                                     focused_app.as_deref(),
                                     focused_window_title.as_deref(),
                                     &result,
+                                    opts.no_visual,
                                 )?;
                                 observation = obs;
-                                if matches!(method, RpcMethod::Overlay(_)) {
-                                    turn_rendered_overlays = true;
-                                    overlay_host_used = Some(target_host.to_string());
+                                if let RpcMethod::Overlay(params) = method {
+                                    if !params.items.is_empty() {
+                                        record_overlay_host(
+                                            &mut overlay_hosts_rendered,
+                                            target_host,
+                                        );
+                                    } else if params.clear {
+                                        overlay_hosts_rendered.retain(|h| h != target_host);
+                                    }
                                 }
                                 if let Ok(ds) = self.memory.set_last_pointers(
                                     Some(target_host),
@@ -574,13 +592,17 @@ impl CopilotEngine {
                     {
                         Ok(result) => {
                             consecutive_failures = 0;
-                            turn_rendered_overlays = !params.items.is_empty();
-                            overlay_host_used = Some(target_host.to_string());
+                            if !params.items.is_empty() {
+                                record_overlay_host(&mut overlay_hosts_rendered, target_host);
+                            } else if params.clear {
+                                overlay_hosts_rendered.retain(|h| h != target_host);
+                            }
                             let (obs, _) = self.process_rpc_result(
                                 target_host,
                                 focused_app.as_deref(),
                                 focused_window_title.as_deref(),
                                 &result,
+                                opts.no_visual,
                             )?;
                             observation = obs;
                             non_trivial_summaries.push(format!(
@@ -629,73 +651,79 @@ impl CopilotEngine {
                 CopilotAction::DryRunAct { host, params } => {
                     last_policy_denial = None;
                     let target_host = resolve_target_host(host.as_deref(), &default_host);
-                    let mut forced = params.clone();
-                    forced.dry_run = true;
-                    match self
-                        .desktop
-                        .call(Some(target_host), RpcMethod::Act(forced))
-                        .await
-                    {
-                        Ok(result) => {
-                            if let Some(cancel_err) = extract_act_cancellation(&result) {
-                                self.clear_scratch_best_effort();
-                                return Err(cancel_err);
+                    if opts.no_visual && post_action_is_visual(params.after) {
+                        step_ok = false;
+                        consecutive_failures += 1;
+                        observation = "no_visual mode is enabled; dry_run_act with screenshot/annotated post-action skipped.".to_string();
+                    } else {
+                        let mut forced = params.clone();
+                        forced.dry_run = true;
+                        match self
+                            .desktop
+                            .call(Some(target_host), RpcMethod::Act(forced))
+                            .await
+                        {
+                            Ok(result) => {
+                                if let Some(cancel_err) = extract_act_cancellation(&result) {
+                                    self.clear_scratch_best_effort();
+                                    return Err(cancel_err);
+                                }
+                                step_ok = !act_result_has_error(&result);
+                                if step_ok {
+                                    consecutive_failures = 0;
+                                    record_overlay_host(&mut overlay_hosts_rendered, target_host);
+                                    non_trivial_summaries.push(format!(
+                                        "previewed {} dry-run action step(s) on {target_host}",
+                                        params.steps.len()
+                                    ));
+                                } else {
+                                    consecutive_failures += 1;
+                                }
+                                let (obs, window_hint) = self.process_rpc_result(
+                                    target_host,
+                                    focused_app.as_deref(),
+                                    focused_window_title.as_deref(),
+                                    &result,
+                                    opts.no_visual,
+                                )?;
+                                observation = obs;
+                                if let Ok(ds) = self.memory.set_last_pointers(
+                                    Some(target_host),
+                                    window_hint.as_deref(),
+                                    None,
+                                    None,
+                                ) {
+                                    memory_bundle.desk_state = ds;
+                                }
+                                if let Ok(ds) = self.memory.record_action(
+                                    ExecutionRung::VisualGuide,
+                                    format!(
+                                        "dry_run_act ({} steps) on {target_host}",
+                                        params.steps.len()
+                                    ),
+                                    step_ok,
+                                ) {
+                                    memory_bundle.desk_state = ds;
+                                }
                             }
-                            step_ok = !act_result_has_error(&result);
-                            if step_ok {
-                                consecutive_failures = 0;
-                                turn_rendered_overlays = true;
-                                overlay_host_used = Some(target_host.to_string());
-                                non_trivial_summaries.push(format!(
-                                    "previewed {} dry-run action step(s) on {target_host}",
-                                    params.steps.len()
-                                ));
-                            } else {
+                            Err(err) => {
+                                if matches!(
+                                    err.code,
+                                    ErrorCode::StoppedByUser | ErrorCode::PausedByUser
+                                ) {
+                                    self.clear_scratch_best_effort();
+                                    return Err(CopilotError::from(err));
+                                }
+                                step_ok = false;
                                 consecutive_failures += 1;
-                            }
-                            let (obs, window_hint) = self.process_rpc_result(
-                                target_host,
-                                focused_app.as_deref(),
-                                focused_window_title.as_deref(),
-                                &result,
-                            )?;
-                            observation = obs;
-                            if let Ok(ds) = self.memory.set_last_pointers(
-                                Some(target_host),
-                                window_hint.as_deref(),
-                                None,
-                                None,
-                            ) {
-                                memory_bundle.desk_state = ds;
-                            }
-                            if let Ok(ds) = self.memory.record_action(
-                                ExecutionRung::VisualGuide,
-                                format!(
-                                    "dry_run_act ({} steps) on {target_host}",
-                                    params.steps.len()
-                                ),
-                                step_ok,
-                            ) {
-                                memory_bundle.desk_state = ds;
-                            }
-                        }
-                        Err(err) => {
-                            if matches!(
-                                err.code,
-                                ErrorCode::StoppedByUser | ErrorCode::PausedByUser
-                            ) {
-                                self.clear_scratch_best_effort();
-                                return Err(CopilotError::from(err));
-                            }
-                            step_ok = false;
-                            consecutive_failures += 1;
-                            observation = format!("dry_run_act error ({target_host}): {err}");
-                            if let Ok(ds) = self.memory.record_action(
-                                ExecutionRung::VisualGuide,
-                                format!("dry_run_act failed on {target_host}"),
-                                false,
-                            ) {
-                                memory_bundle.desk_state = ds;
+                                observation = format!("dry_run_act error ({target_host}): {err}");
+                                if let Ok(ds) = self.memory.record_action(
+                                    ExecutionRung::VisualGuide,
+                                    format!("dry_run_act failed on {target_host}"),
+                                    false,
+                                ) {
+                                    memory_bundle.desk_state = ds;
+                                }
                             }
                         }
                     }
@@ -708,12 +736,15 @@ impl CopilotEngine {
                     topic,
                 } => {
                     last_policy_denial = None;
-                    let target_host = resolve_target_host(host.as_deref(), &default_host);
+                    // T3 runs locally unless the action explicitly names a remote T3 host;
+                    // record the exact same host passed to `T3Runner` so `ThreadWatcher`
+                    // polls the same target rather than desktop RPC's `--host`.
+                    let t3_host = resolve_target_host(host.as_deref(), crate::DEFAULT_HOST);
                     let res = run_blocking_aware(|| {
                         self.t3.start_thread(
                             project,
                             thread_prompt,
-                            host.as_deref(),
+                            Some(t3_host),
                             topic.as_deref(),
                             stop,
                         )
@@ -723,7 +754,7 @@ impl CopilotEngine {
                             consecutive_failures = 0;
                             let tracked = TrackedThread {
                                 thread_id: summary.thread_id.clone(),
-                                host: target_host.to_string(),
+                                host: t3_host.to_string(),
                                 project: project.clone(),
                                 topic: topic
                                     .as_deref()
@@ -788,26 +819,27 @@ impl CopilotEngine {
                     host,
                 } => {
                     last_policy_denial = None;
-                    let target_host = resolve_target_host(host.as_deref(), &default_host);
+                    let existing = memory_bundle
+                        .desk_state
+                        .active_threads
+                        .iter()
+                        .find(|t| t.thread_id == *thread_id)
+                        .cloned();
+                    let t3_host = host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| existing.as_ref().map(|t| t.host.as_str()))
+                        .unwrap_or(crate::DEFAULT_HOST);
                     let res = run_blocking_aware(|| {
-                        self.t3
-                            .send_thread(thread_id, message, host.as_deref(), stop)
+                        self.t3.send_thread(thread_id, message, Some(t3_host), stop)
                     });
                     match res {
                         Ok(summary) => {
                             consecutive_failures = 0;
-                            let existing = memory_bundle
-                                .desk_state
-                                .active_threads
-                                .iter()
-                                .find(|t| t.thread_id == summary.thread_id)
-                                .cloned();
                             let tracked = TrackedThread {
                                 thread_id: summary.thread_id.clone(),
-                                host: existing
-                                    .as_ref()
-                                    .map(|t| t.host.clone())
-                                    .unwrap_or_else(|| target_host.to_string()),
+                                host: t3_host.to_string(),
                                 project: existing
                                     .as_ref()
                                     .map(|t| t.project.clone())
@@ -1114,20 +1146,19 @@ impl CopilotEngine {
                     message,
                     keep_overlays,
                 } => {
-                    if !keep_overlays
-                        && turn_rendered_overlays
-                        && let Some(ohost) = overlay_host_used.as_deref()
-                    {
-                        let _ = self
-                            .desktop
-                            .call(
-                                Some(ohost),
-                                RpcMethod::Overlay(OverlayParams {
-                                    items: Vec::new(),
-                                    clear: true,
-                                }),
-                            )
-                            .await;
+                    if !keep_overlays {
+                        for ohost in &overlay_hosts_rendered {
+                            let _ = self
+                                .desktop
+                                .call(
+                                    Some(ohost.as_str()),
+                                    RpcMethod::Overlay(OverlayParams {
+                                        items: Vec::new(),
+                                        clear: true,
+                                    }),
+                                )
+                                .await;
+                        }
                     }
 
                     self.clear_scratch_best_effort();
@@ -1257,6 +1288,7 @@ impl CopilotEngine {
         focused_app: Option<&str>,
         focused_window_title: Option<&str>,
         result: &RpcResult,
+        no_visual: bool,
     ) -> Result<(String, Option<String>), CopilotError> {
         match result {
             RpcResult::Status(st) => Ok((
@@ -1337,6 +1369,9 @@ impl CopilotEngine {
                 ))
             }
             RpcResult::Screenshot(shot) => {
+                if no_visual {
+                    return Ok(("screenshot skipped (no_visual mode)".to_string(), None));
+                }
                 let obs = self.ingest_screenshot(
                     host,
                     focused_app.unwrap_or("Display"),
@@ -1365,14 +1400,18 @@ impl CopilotEngine {
                 }
                 let snap_text = act.snapshot.as_ref().map(|s| s.render_compact());
                 if let Some(shot) = &act.screenshot {
-                    let shot_obs = self.ingest_screenshot(
-                        host,
-                        focused_app.unwrap_or("Display"),
-                        focused_window_title.unwrap_or(""),
-                        shot,
-                        snap_text.clone(),
-                    )?;
-                    parts.push(shot_obs);
+                    if no_visual {
+                        parts.push("screenshot skipped (no_visual mode)".to_string());
+                    } else {
+                        let shot_obs = self.ingest_screenshot(
+                            host,
+                            focused_app.unwrap_or("Display"),
+                            focused_window_title.unwrap_or(""),
+                            shot,
+                            snap_text.clone(),
+                        )?;
+                        parts.push(shot_obs);
+                    }
                 } else if let Some(compact) = snap_text {
                     let (bounded, _) = truncate_head_tail(compact.as_bytes(), 1500);
                     parts.push(bounded);
@@ -1398,14 +1437,18 @@ impl CopilotEngine {
                 )];
                 let snap_text = snapshot.as_ref().map(|s| s.render_compact());
                 if let Some(shot) = screenshot {
-                    let shot_obs = self.ingest_screenshot(
-                        host,
-                        focused_app.unwrap_or("Display"),
-                        focused_window_title.unwrap_or(""),
-                        shot,
-                        snap_text.clone(),
-                    )?;
-                    parts.push(shot_obs);
+                    if no_visual {
+                        parts.push("screenshot skipped (no_visual mode)".to_string());
+                    } else {
+                        let shot_obs = self.ingest_screenshot(
+                            host,
+                            focused_app.unwrap_or("Display"),
+                            focused_window_title.unwrap_or(""),
+                            shot,
+                            snap_text.clone(),
+                        )?;
+                        parts.push(shot_obs);
+                    }
                 } else if let Some(compact) = snap_text {
                     let (bounded, _) = truncate_head_tail(compact.as_bytes(), 1500);
                     parts.push(bounded);
@@ -1570,6 +1613,25 @@ fn resolve_target_host<'a>(explicit: Option<&'a str>, default_host: &'a str) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_host)
+}
+
+fn post_action_is_visual(after: PostAction) -> bool {
+    matches!(after, PostAction::Screenshot | PostAction::Annotated)
+}
+
+fn rpc_method_requests_visual(method: &RpcMethod) -> bool {
+    match method {
+        RpcMethod::Screenshot(_) => true,
+        RpcMethod::Act(params) => post_action_is_visual(params.after),
+        RpcMethod::Wait(params) => post_action_is_visual(params.after),
+        _ => false,
+    }
+}
+
+fn record_overlay_host(hosts: &mut Vec<String>, host: &str) {
+    if !hosts.iter().any(|h| h == host) {
+        hosts.push(host.to_string());
+    }
 }
 
 fn select_focused_window(windows: &[WindowInfo]) -> Option<&WindowInfo> {
@@ -2345,5 +2407,378 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.thread_id.as_deref(), Some("t3-1"));
+    }
+
+    struct HostRecordingOverlayDesktop {
+        calls: Mutex<Vec<(String, String)>>,
+        paused_act: bool,
+        stopped_rpc: bool,
+    }
+
+    impl DesktopTransport for HostRecordingOverlayDesktop {
+        fn call<'a>(&'a self, host: Option<&'a str>, method: RpcMethod) -> DesktopCallFuture<'a> {
+            let h = host.unwrap_or("local").to_string();
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((h, rpc_method_name(&method).to_string()));
+                if self.stopped_rpc && !matches!(method, RpcMethod::ListWindows(_)) {
+                    return Err(RpcError::new(ErrorCode::StoppedByUser, "double esc"));
+                }
+                match method {
+                    RpcMethod::ListWindows(_) => Ok(RpcResult::Windows {
+                        displays: vec![],
+                        windows: vec![],
+                    }),
+                    RpcMethod::Overlay(params) => Ok(RpcResult::Overlay {
+                        active: params.items.len(),
+                        ids: vec![],
+                        cleared: params.clear,
+                    }),
+                    RpcMethod::Act(params) => Ok(RpcResult::Act(Box::new(ActResult {
+                        completed: 0,
+                        total: params.steps.len(),
+                        stopped_early: false,
+                        paused_early: self.paused_act,
+                        paused_step: self.paused_act.then_some(0),
+                        dry_run: params.dry_run,
+                        error: self
+                            .paused_act
+                            .then(|| RpcError::new(ErrorCode::PausedByUser, "mouse moved")),
+                        duration_ms: 2,
+                        steps: vec![],
+                        snapshot: None,
+                        screenshot: None,
+                        released: false,
+                    }))),
+                    _ => Err(RpcError::new(ErrorCode::InvalidInput, "unexpected")),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_enforces_no_visual_stream_rejection_yield_pause_multi_host_overlay_and_t3_host()
+    {
+        use desktop_proto::{StreamParams, WaitCondition, WaitParams};
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(t0()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+
+        // 1. Capture one frame in a visual turn, then verify a subsequent `--no-visual` turn
+        //    strips pre-existing image_paths AND blocks Screenshot, Wait(after=Annotated),
+        //    DryRunAct(after=Screenshot), and Stream RPCs.
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::BackgroundAx,
+                escalate_effort: false,
+                action: CopilotAction::DesktopRpc {
+                    host: None,
+                    method: RpcMethod::Screenshot(ScreenshotParams {
+                        target: ScreenshotTarget::Display { index: None },
+                        annotate: false,
+                        format: ImageFormat::Png,
+                        if_changed_since: None,
+                        focus_mode: Default::default(),
+                    }),
+                },
+            },
+            LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::DirectReply,
+                escalate_effort: false,
+                action: CopilotAction::Respond {
+                    message: "Captured.".into(),
+                    keep_overlays: false,
+                },
+            },
+            // Turn 2 (no_visual = true): tries Stream, Wait(Annotated), DryRunAct(Screenshot), then Respond.
+            LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::BackgroundAx,
+                escalate_effort: false,
+                action: CopilotAction::DesktopRpc {
+                    host: None,
+                    method: RpcMethod::Stream(StreamParams::default()),
+                },
+            },
+            LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::BackgroundAx,
+                escalate_effort: false,
+                action: CopilotAction::DesktopRpc {
+                    host: None,
+                    method: RpcMethod::Wait(WaitParams {
+                        condition: WaitCondition::FocusedApp {
+                            app: "Notes".into(),
+                        },
+                        timeout_ms: 1000,
+                        after: PostAction::Annotated,
+                    }),
+                },
+            },
+            LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::VisualGuide,
+                escalate_effort: false,
+                action: CopilotAction::DryRunAct {
+                    host: None,
+                    params: ActParams {
+                        steps: vec![ActionStep::Sleep {
+                            ms: 10,
+                            confirm: false,
+                        }],
+                        after: PostAction::Screenshot,
+                        dry_run: true,
+                        ..ActParams::default()
+                    },
+                },
+            },
+            LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::DirectReply,
+                escalate_effort: false,
+                action: CopilotAction::Respond {
+                    message: "No-visual honored.".into(),
+                    keep_overlays: false,
+                },
+            },
+        ]));
+
+        let engine = CopilotEngine::new(
+            cfg.clone(),
+            clock.clone(),
+            memory.clone(),
+            llm.clone(),
+            Arc::new(RecordingCli::new(0)),
+            Arc::new(MockT3::new()),
+            Arc::new(MockDesktop::new()),
+        );
+        let stop = AtomicBool::new(false);
+        let _ = engine
+            .run_turn("take screenshot", TurnOptions::default(), &stop)
+            .await
+            .unwrap();
+        assert_eq!(engine.active_frame_count(), 1);
+
+        let res2 = engine
+            .run_turn(
+                "text-only question",
+                TurnOptions {
+                    no_visual: true,
+                    ..TurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.reply, "No-visual honored.");
+        let reqs = llm.requests();
+        // Every request during Turn 2 must have 0 attached image paths and 0 vision tokens!
+        for req in &reqs[2..] {
+            assert!(req.prompt.image_paths.is_empty());
+            assert_eq!(req.prompt.budget.vision_tokens, 0);
+        }
+        assert!(
+            reqs[3]
+                .prompt
+                .dynamic_suffix
+                .contains("does not support live stream")
+        );
+        assert!(reqs[4].prompt.dynamic_suffix.contains("no_visual"));
+        assert!(reqs[5].prompt.dynamic_suffix.contains("no_visual"));
+
+        // 2. Yield-pause (ActResult paused_early) and StoppedByUser RPC error halt turn immediately.
+        let paused_desktop = Arc::new(HostRecordingOverlayDesktop {
+            calls: Mutex::new(Vec::new()),
+            paused_act: true,
+            stopped_rpc: false,
+        });
+        let paused_engine = CopilotEngine::new(
+            cfg.clone(),
+            clock.clone(),
+            memory.clone(),
+            Arc::new(ScriptedLlm::new(vec![LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::VisualGuide,
+                escalate_effort: false,
+                action: CopilotAction::DryRunAct {
+                    host: None,
+                    params: ActParams {
+                        steps: vec![ActionStep::Sleep {
+                            ms: 10,
+                            confirm: false,
+                        }],
+                        dry_run: true,
+                        ..ActParams::default()
+                    },
+                },
+            }])),
+            Arc::new(RecordingCli::new(0)),
+            Arc::new(MockT3::new()),
+            paused_desktop,
+        );
+        let err = paused_engine
+            .run_turn("preview", TurnOptions::default(), &stop)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CopilotError::Cancelled(_)));
+
+        let stopped_desktop = Arc::new(HostRecordingOverlayDesktop {
+            calls: Mutex::new(Vec::new()),
+            paused_act: false,
+            stopped_rpc: true,
+        });
+        let stopped_engine = CopilotEngine::new(
+            cfg.clone(),
+            clock.clone(),
+            memory.clone(),
+            Arc::new(ScriptedLlm::new(vec![LlmTurnResponse {
+                thought: None,
+                rung: ExecutionRung::BackgroundAx,
+                escalate_effort: false,
+                action: CopilotAction::DesktopRpc {
+                    host: None,
+                    method: RpcMethod::Snapshot(SnapshotParams::default()),
+                },
+            }])),
+            Arc::new(RecordingCli::new(0)),
+            Arc::new(MockT3::new()),
+            stopped_desktop,
+        );
+        let err = stopped_engine
+            .run_turn("snap", TurnOptions::default(), &stop)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CopilotError::Cancelled(_)));
+
+        // 3. Multi-host overlays clear EVERY host rendered in the turn, AND StartT3Thread with
+        //    host=None under `--host pro` persists host="local" so LocalT3Runner/ThreadWatcher match,
+        //    AND confirm_cli callback allows destructive command when approved.
+        let multi_desktop = Arc::new(HostRecordingOverlayDesktop {
+            calls: Mutex::new(Vec::new()),
+            paused_act: false,
+            stopped_rpc: false,
+        });
+        let cli = Arc::new(RecordingCli::new(0));
+        let multi_engine = CopilotEngine::new(
+            cfg,
+            clock,
+            memory.clone(),
+            Arc::new(ScriptedLlm::new(vec![
+                LlmTurnResponse {
+                    thought: None,
+                    rung: ExecutionRung::VisualGuide,
+                    escalate_effort: false,
+                    action: CopilotAction::GuideOverlay {
+                        host: Some("pro".into()),
+                        params: OverlayParams {
+                            items: vec![OverlayItem {
+                                id: Some("o1".into()),
+                                target: OverlayTarget::Point { x: 10.0, y: 10.0 },
+                                label: Some("Pro".into()),
+                                color: None,
+                                style: OverlayStyle::Pointer,
+                                ttl_ms: None,
+                                dismissible: false,
+                            }],
+                            clear: false,
+                        },
+                    },
+                },
+                LlmTurnResponse {
+                    thought: None,
+                    rung: ExecutionRung::VisualGuide,
+                    escalate_effort: false,
+                    action: CopilotAction::GuideOverlay {
+                        host: Some("air".into()),
+                        params: OverlayParams {
+                            items: vec![OverlayItem {
+                                id: Some("o2".into()),
+                                target: OverlayTarget::Point { x: 20.0, y: 20.0 },
+                                label: Some("Air".into()),
+                                color: None,
+                                style: OverlayStyle::Pointer,
+                                ttl_ms: None,
+                                dismissible: false,
+                            }],
+                            clear: false,
+                        },
+                    },
+                },
+                LlmTurnResponse {
+                    thought: None,
+                    rung: ExecutionRung::AsyncAgent,
+                    escalate_effort: false,
+                    action: CopilotAction::StartT3Thread {
+                        project: "agent-desktop".into(),
+                        prompt: "Run checks".into(),
+                        host: None,
+                        topic: Some("remote-desktop-local-t3".into()),
+                    },
+                },
+                LlmTurnResponse {
+                    thought: None,
+                    rung: ExecutionRung::Cli,
+                    escalate_effort: false,
+                    action: CopilotAction::RunCli {
+                        command: "rm -rf /tmp/approved-demo".into(),
+                        cwd: None,
+                        confirm: true,
+                    },
+                },
+                LlmTurnResponse {
+                    thought: None,
+                    rung: ExecutionRung::DirectReply,
+                    escalate_effort: false,
+                    action: CopilotAction::Respond {
+                        message: "Done.".into(),
+                        keep_overlays: false,
+                    },
+                },
+            ])),
+            cli.clone(),
+            Arc::new(MockT3::new()),
+            multi_desktop.clone(),
+        );
+
+        let multi_outcome = multi_engine
+            .run_turn(
+                "guide pro and air",
+                TurnOptions {
+                    host: Some("pro".into()),
+                    confirm_cli: Some(Arc::new(|cmd| cmd.contains("approved-demo"))),
+                    ..TurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_outcome.reply, "Done.");
+        assert_eq!(
+            multi_outcome.tracked_threads_delta[0].host, "local",
+            "StartT3Thread with host=None must track local T3 host even when desktop --host is pro"
+        );
+        assert_eq!(
+            cli.commands(),
+            vec!["rm -rf /tmp/approved-demo".to_string()]
+        );
+
+        let calls = multi_desktop.calls.lock().unwrap().clone();
+        // Expect overlay calls on both pro and air, followed by clear overlays on BOTH pro and air!
+        let pro_overlays = calls
+            .iter()
+            .filter(|(h, m)| h == "pro" && m == "overlay")
+            .count();
+        let air_overlays = calls
+            .iter()
+            .filter(|(h, m)| h == "air" && m == "overlay")
+            .count();
+        assert_eq!(pro_overlays, 2, "pro overlay must be rendered and cleared");
+        assert_eq!(air_overlays, 2, "air overlay must be rendered and cleared");
     }
 }
