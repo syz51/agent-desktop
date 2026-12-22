@@ -869,7 +869,12 @@ fn run_process(
     })
 }
 
-fn terminate_child_tree(child: &mut std::process::Child) {
+pub(crate) fn terminate_child_tree(child: &mut std::process::Child) {
+    // If the child has already been reaped, never signal `-pgid` (the PID may
+    // have been recycled by the OS for an unrelated process group).
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(unix)]
     {
         let pgid = child.id();
