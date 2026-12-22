@@ -1004,6 +1004,11 @@ pub enum ActionStep {
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
     },
+    OpenUrl {
+        url: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
     FocusWindow {
         window_id: u32,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1063,6 +1068,7 @@ impl ActionStep {
             | Self::SetText { confirm, .. }
             | Self::Key { confirm, .. }
             | Self::OpenApp { confirm, .. }
+            | Self::OpenUrl { confirm, .. }
             | Self::FocusWindow { confirm, .. }
             | Self::Menu { confirm, .. }
             | Self::ReadText { confirm, .. }
@@ -1084,6 +1090,7 @@ impl ActionStep {
             | Self::SetText { confirm, .. }
             | Self::Key { confirm, .. }
             | Self::OpenApp { confirm, .. }
+            | Self::OpenUrl { confirm, .. }
             | Self::FocusWindow { confirm, .. }
             | Self::Menu { confirm, .. }
             | Self::ReadText { confirm, .. }
@@ -1212,7 +1219,7 @@ pub struct ReadTextResult {
 }
 
 /// Target geometry for a Guide Mode click-through overlay annotation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum OverlayTarget {
     /// Accessibility ref (e.g. `"@e5"`) resolved to live screen bounds by the daemon.
@@ -1229,6 +1236,100 @@ pub enum OverlayTarget {
     },
     /// Explicit point in global display points (top-left origin).
     Point { x: f64, y: f64 },
+}
+
+impl<'de> Deserialize<'de> for OverlayTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, Visitor};
+
+        const FIELDS: &[&str] = &["ref", "x", "y", "width", "height"];
+
+        struct OverlayTargetVisitor;
+
+        impl<'de> Visitor<'de> for OverlayTargetVisitor {
+            type Value = OverlayTarget;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .write_str("an overlay target object: {ref}, {x, y, width, height}, or {x, y}")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut ref_id: Option<String> = None;
+                let mut x: Option<f64> = None;
+                let mut y: Option<f64> = None;
+                let mut width: Option<f64> = None;
+                let mut height: Option<f64> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "ref" => {
+                            if ref_id.is_some() {
+                                return Err(de::Error::duplicate_field("ref"));
+                            }
+                            ref_id = Some(map.next_value()?);
+                        }
+                        "x" => {
+                            if x.is_some() {
+                                return Err(de::Error::duplicate_field("x"));
+                            }
+                            x = Some(map.next_value()?);
+                        }
+                        "y" => {
+                            if y.is_some() {
+                                return Err(de::Error::duplicate_field("y"));
+                            }
+                            y = Some(map.next_value()?);
+                        }
+                        "width" => {
+                            if width.is_some() {
+                                return Err(de::Error::duplicate_field("width"));
+                            }
+                            width = Some(map.next_value()?);
+                        }
+                        "height" => {
+                            if height.is_some() {
+                                return Err(de::Error::duplicate_field("height"));
+                            }
+                            height = Some(map.next_value()?);
+                        }
+                        other => return Err(de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                match (ref_id, x, y, width, height) {
+                    (Some(ref_id), None, None, None, None) => Ok(OverlayTarget::Ref { ref_id }),
+                    (None, Some(x), Some(y), Some(width), Some(height)) => {
+                        Ok(OverlayTarget::Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        })
+                    }
+                    (None, Some(x), Some(y), None, None) => Ok(OverlayTarget::Point { x, y }),
+                    (Some(_), ..) => Err(de::Error::custom(
+                        "overlay target cannot combine 'ref' with coordinate fields",
+                    )),
+                    (None, Some(_), Some(_), Some(_), None)
+                    | (None, Some(_), Some(_), None, Some(_)) => Err(de::Error::custom(
+                        "overlay rect target requires both 'width' and 'height'",
+                    )),
+                    _ => Err(de::Error::custom(
+                        "overlay target must be {ref}, {x, y, width, height}, or {x, y}",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(OverlayTargetVisitor)
+    }
 }
 
 /// Visual rendering style for a Guide Mode overlay item.
@@ -1383,6 +1484,7 @@ pub fn parse_overlay_color(raw: &str) -> Result<OverlayColor, RpcError> {
 
 /// One live Guide Mode screen annotation item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverlayItem {
     /// Optional stable caller-assigned ID for updating or replacing an existing overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1394,9 +1496,12 @@ pub struct OverlayItem {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    /// Auto-expire time in milliseconds (1..=300000). Omit to keep until cleared.
+    /// Auto-expire time in milliseconds (1..=300000). Defaults to 15000 ms unless `sticky: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
+    /// Keep the overlay persistent until explicitly cleared or dismissed (cannot combine with `ttl_ms`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sticky: bool,
     /// Allow the user to dismiss a callout badge via a hover close button without stealing focus.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dismissible: bool,

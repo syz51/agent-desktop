@@ -356,6 +356,7 @@ impl ThreadWatcher {
                             color: Some(overlay_color_for_status(new_status).to_string()),
                             style: OverlayStyle::Callout,
                             ttl_ms: Some(self.config.overlay_ttl_ms.clamp(1, 300_000)),
+                            sticky: false,
                             dismissible: true,
                         }],
                         clear: false,

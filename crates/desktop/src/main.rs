@@ -147,9 +147,9 @@ enum Command {
         #[arg(long)]
         max_events: Option<usize>,
     },
-    /// Execute one or more UI action steps from a JSON array.
+    /// Execute one or more UI action steps from a JSON array (click, set_text, key, open_app, open_url, ...).
     Act {
-        /// JSON array of ActionStep objects (e.g. '[{"op":"key","combo":"Return"}]').
+        /// JSON array of ActionStep objects (e.g. '[{"op":"open_url","url":"https://example.com"}]').
         steps_json: String,
         #[arg(long, value_enum, default_value = "none")]
         after: CliPostAction,
@@ -225,9 +225,12 @@ enum Command {
         /// Named color (red, blue, green, amber, ...) or hex (#RRGGBB).
         #[arg(long)]
         color: Option<String>,
-        /// Auto-expire after this many milliseconds (1..=300000).
+        /// Auto-expire after this many milliseconds (1..=300000; default 15000 unless --sticky).
         #[arg(long)]
         ttl_ms: Option<u64>,
+        /// Keep the overlay visible until explicitly cleared or dismissed (cannot combine with --ttl-ms).
+        #[arg(long, conflicts_with = "ttl_ms")]
+        sticky: bool,
         /// Show a small non-activating close button so the user can dismiss the overlay.
         #[arg(long)]
         dismissible: bool,
@@ -1206,6 +1209,7 @@ async fn run_cli_command(
             label,
             color,
             ttl_ms,
+            sticky,
             dismissible,
         } => {
             let items = if let Some(raw_json) = items_json {
@@ -1230,6 +1234,7 @@ async fn run_cli_command(
                     label,
                     color,
                     ttl_ms,
+                    sticky,
                     dismissible,
                 }]
             } else {
