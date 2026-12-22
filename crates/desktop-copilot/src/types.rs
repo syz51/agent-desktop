@@ -127,13 +127,13 @@ pub struct CopilotConfig {
     pub idle_reset_secs: u64,
     /// Maximum number of recent action entries kept in `DeskState`.
     pub max_action_log: usize,
-    /// Default reasoning effort level passed to `agy --effort`.
+    /// Default reasoning effort level (`thought_level`) configured on `agy acp`.
     pub default_effort: LlmEffort,
     /// Default desktop host alias (`"local"` or a configured fleet peer).
     pub default_host: String,
     /// Optional global hotkey binding for summoning the copilot HUD.
     pub hotkey: Option<String>,
-    /// Path to the official unmodified `agy` CLI binary used for warm `stream-json` sessions.
+    /// Path to the official unmodified `agy` CLI binary used for warm `agy acp --stdio` sessions.
     pub agy_bin: PathBuf,
     /// Opt-in flag to pass `--dangerously-skip-permissions` to `agy` (disables the OS terminal
     /// sandbox; never enabled by default).
@@ -685,7 +685,7 @@ impl fmt::Display for ExecutionRung {
     }
 }
 
-/// Reasoning effort budget passed to `agy --effort`.
+/// Reasoning effort budget (`thought_level`) configured on `agy acp`.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]

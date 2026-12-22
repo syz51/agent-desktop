@@ -347,16 +347,20 @@ pub fn is_auto_allowed_permission(
         return true;
     }
 
-    // 3. Read-only inspection tools.
+    // 3. Read-only inspection tools (for MCP resource tools, also verify
+    //    `ServerName` when provided so untrusted MCP servers cannot bypass approval).
+    if matches!(name, "list_resources" | "read_resource") {
+        return match extract_mcp_server_name(args) {
+            Some(server) => matches!(
+                server.as_str(),
+                "desktop" | "t3-code" | "board" | "gemini-notebook"
+            ),
+            None => true,
+        };
+    }
     if matches!(
         name,
-        "read_file"
-            | "find_by_name"
-            | "grep_search"
-            | "list_dir"
-            | "view_file_outline"
-            | "list_resources"
-            | "read_resource"
+        "read_file" | "find_by_name" | "grep_search" | "list_dir" | "view_file_outline"
     ) {
         return true;
     }
@@ -479,7 +483,15 @@ fn is_path_strictly_inside_dir(target: &Path, dir: &Path) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
     }
-    let Some(canonical_root) = resolve_canonical_path_safe(dir) else {
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        cwd.join(dir)
+    };
+    let Some(canonical_root) = resolve_canonical_path_safe(&abs_dir) else {
         return false;
     };
     let Some(canonical_target) = resolve_canonical_path_safe(target) else {
@@ -1213,24 +1225,23 @@ pub(crate) fn classify_execution_rung(
 
     for tool in tools {
         let lower = tool.name.trim().to_ascii_lowercase();
-        let first_input = tool.inputs.first();
 
-        if is_visual_guide_tool(&lower, first_input) {
+        if is_visual_guide_tool(&lower, &tool.inputs) {
             has_visual_guide = true;
             all_memory_only = false;
             continue;
         }
-        if is_async_agent_tool(&lower, first_input) {
+        if is_async_agent_tool(&lower, &tool.inputs) {
             has_async_agent = true;
             all_memory_only = false;
             continue;
         }
-        if is_background_ax_tool(&lower, first_input) {
+        if is_background_ax_tool(&lower, &tool.inputs) {
             has_background_ax = true;
             all_memory_only = false;
             continue;
         }
-        if !is_memory_dir_tool(&lower, first_input, memory_dir) {
+        if !is_memory_dir_tool(&lower, &tool.inputs, memory_dir) {
             all_memory_only = false;
         }
     }
@@ -1248,59 +1259,62 @@ pub(crate) fn classify_execution_rung(
     }
 }
 
-fn is_visual_guide_tool(lower_name: &str, input: Option<&Value>) -> bool {
+fn is_visual_guide_tool(lower_name: &str, inputs: &[Value]) -> bool {
     if matches!(
         lower_name,
         "mcp_desktop_screenshot" | "mcp_desktop_overlay" | "desktop_screenshot" | "desktop_overlay"
     ) {
         return true;
     }
-    if lower_name == "call_mcp_tool"
-        && extract_mcp_server_name(input).as_deref() == Some("desktop")
-        && matches!(
-            extract_mcp_tool_name(input).as_deref(),
-            Some("screenshot" | "overlay")
-        )
-    {
-        return true;
+    if lower_name == "call_mcp_tool" {
+        return inputs.iter().any(|input| {
+            extract_mcp_server_name(Some(input)).as_deref() == Some("desktop")
+                && matches!(
+                    extract_mcp_tool_name(Some(input)).as_deref(),
+                    Some("screenshot" | "overlay")
+                )
+        });
     }
     false
 }
 
-fn is_background_ax_tool(lower_name: &str, input: Option<&Value>) -> bool {
+fn is_background_ax_tool(lower_name: &str, inputs: &[Value]) -> bool {
     if lower_name.starts_with("mcp_desktop_") || lower_name.starts_with("desktop_") {
         return true;
     }
-    if lower_name == "call_mcp_tool" && extract_mcp_server_name(input).as_deref() == Some("desktop")
-    {
-        return true;
+    if lower_name == "call_mcp_tool" {
+        return inputs
+            .iter()
+            .any(|input| extract_mcp_server_name(Some(input)).as_deref() == Some("desktop"));
     }
     false
 }
 
-fn is_async_agent_tool(lower_name: &str, input: Option<&Value>) -> bool {
+fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
     if lower_name.starts_with("mcp_t3-code_") || lower_name.starts_with("t3_") {
         return true;
     }
-    if lower_name == "call_mcp_tool" && extract_mcp_server_name(input).as_deref() == Some("t3-code")
-    {
-        return true;
+    if lower_name == "call_mcp_tool" {
+        return inputs
+            .iter()
+            .any(|input| extract_mcp_server_name(Some(input)).as_deref() == Some("t3-code"));
     }
-    if lower_name == "run_command"
-        && let Some(cmd) = extract_command_line(input)
-        && command_invokes_binary(&cmd, "t3")
-    {
-        return true;
+    if lower_name == "run_command" {
+        return inputs.iter().any(|input| {
+            extract_command_line(Some(input)).is_some_and(|cmd| command_invokes_binary(&cmd, "t3"))
+        });
     }
     false
 }
 
-fn is_memory_dir_tool(lower_name: &str, input: Option<&Value>, memory_dir: &Path) -> bool {
+fn is_memory_dir_tool(lower_name: &str, inputs: &[Value], memory_dir: &Path) -> bool {
     if !(is_file_write_tool(lower_name) || lower_name == "read_file") {
         return false;
     }
-    extract_file_target_path(input)
-        .is_some_and(|path| is_path_strictly_inside_dir(&path, memory_dir))
+    inputs.iter().any(|input| {
+        extract_file_target_path(Some(input))
+            .is_some_and(|path| is_path_strictly_inside_dir(&path, memory_dir))
+    })
 }
 
 fn extract_command_line(input: Option<&Value>) -> Option<String> {
@@ -1347,17 +1361,22 @@ pub(crate) fn extract_memory_pointers(
 ) -> ExtractedMemoryPointers {
     let mut out = ExtractedMemoryPointers::default();
     let mut seen_threads: HashSet<String> = HashSet::new();
-    let mut text_corpus: Vec<String> = Vec::new();
+    let mut tool_text_corpus: Vec<String> = Vec::new();
 
     for tool in tools {
         let lower = tool.name.trim().to_ascii_lowercase();
-        let is_t3 = is_async_agent_tool(&lower, tool.inputs.first());
+        let is_t3 = is_async_agent_tool(&lower, &tool.inputs);
         let is_board = lower.starts_with("mcp_board_")
             || (lower == "call_mcp_tool"
-                && extract_mcp_server_name(tool.inputs.first()).as_deref() == Some("board"))
+                && tool
+                    .inputs
+                    .iter()
+                    .any(|i| extract_mcp_server_name(Some(i)).as_deref() == Some("board")))
             || (lower == "run_command"
-                && extract_command_line(tool.inputs.first())
-                    .is_some_and(|c| command_invokes_binary(&c, "board")));
+                && tool.inputs.iter().any(|i| {
+                    extract_command_line(Some(i))
+                        .is_some_and(|c| command_invokes_binary(&c, "board"))
+                }));
 
         for val in tool.inputs.iter().chain(tool.outputs.iter()) {
             if is_t3 {
@@ -1371,19 +1390,27 @@ pub(crate) fn extract_memory_pointers(
             if is_board && out.board_id.is_none() {
                 out.board_id = find_board_id_in_value(val);
             }
-            collect_strings_from_value(val, &mut text_corpus);
+            collect_strings_from_value(val, &mut tool_text_corpus);
         }
     }
 
-    text_corpus.push(reply.to_string());
-    text_corpus.push(prompt.to_string());
-
-    for text in &text_corpus {
+    // Prioritize reply and prompt ahead of raw tool output when scanning text
+    // (and never scan arbitrary non-board tool outputs for heuristic board IDs).
+    for text in [reply, prompt] {
         if out.pr_url.is_none() {
             out.pr_url = extract_github_pr_url(text);
         }
         if out.board_id.is_none() {
             out.board_id = extract_board_task_id(text);
+        }
+        if out.thread_id.is_none() {
+            out.thread_id = extract_t3_thread_id_from_text(text);
+        }
+    }
+
+    for text in &tool_text_corpus {
+        if out.pr_url.is_none() {
+            out.pr_url = extract_github_pr_url(text);
         }
         if out.thread_id.is_none() {
             out.thread_id = extract_t3_thread_id_from_text(text);
@@ -1472,11 +1499,26 @@ fn collect_t3_threads_from_value(
                 .map(ToString::to_string);
             let host = map
                 .get("host")
-                .or_else(|| map.get("environmentId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(|raw| {
+                    if raw.eq_ignore_ascii_case("environment-local") {
+                        "local".to_string()
+                    } else {
+                        raw.to_string()
+                    }
+                })
+                .or_else(|| {
+                    map.get("environmentId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| {
+                            s.eq_ignore_ascii_case("environment-local")
+                                || s.eq_ignore_ascii_case("local")
+                        })
+                        .map(|_| "local".to_string())
+                });
 
             if let Some(tid) = direct_id
                 && (title.is_some() || status.is_some())
@@ -1689,9 +1731,10 @@ fn is_board_task_id_token(tok: &str) -> bool {
         return false;
     }
     // Require a multi-segment repo slug (e.g. `agent-desktop-60`) or explicit
-    // `board-<N>` / `task-<N>`, while rejecting model/protocol/date prefixes.
+    // `board-<N>` / `task-<N>`, while rejecting model/protocol/diagnostic prefixes.
     const REJECT_PREFIXES: &[&str] = &[
-        "gemini", "claude", "gpt", "utf", "sha", "iso", "rfc", "http", "https", "t3", "pr",
+        "gemini", "claude", "gpt", "utf", "sha", "iso", "rfc", "http", "https", "t3", "pr", "acp",
+        "exit", "aria", "pull", "line", "step", "test", "code",
     ];
     let first_seg = prefix.split('-').next().unwrap_or(prefix);
     if REJECT_PREFIXES.contains(&first_seg) {
@@ -1726,6 +1769,17 @@ struct WarmProcess {
     preamble_sent: bool,
     turns_completed: usize,
     tool_count: usize,
+    terminated: bool,
+}
+
+impl Drop for WarmProcess {
+    fn drop(&mut self) {
+        if !self.terminated {
+            self.terminated = true;
+            drop(self.stdin_tx.take());
+            run_blocking_aware(|| terminate_child_tree(&mut self.child));
+        }
+    }
 }
 
 impl WarmProcess {
@@ -1869,6 +1923,7 @@ impl WarmProcess {
             preamble_sent: false,
             turns_completed: 0,
             tool_count: 0,
+            terminated: false,
         })
     }
 
@@ -2055,10 +2110,13 @@ impl WarmProcess {
     }
 
     fn terminate(mut self) {
-        // Drop stdin channel first so the writer thread closes stdin cleanly
-        // before signaling the process group.
-        drop(self.stdin_tx.take());
-        terminate_child_tree(&mut self.child);
+        if !self.terminated {
+            self.terminated = true;
+            // Drop stdin channel first so the writer thread closes stdin cleanly
+            // before signaling the process group.
+            drop(self.stdin_tx.take());
+            terminate_child_tree(&mut self.child);
+        }
     }
 }
 
@@ -2147,6 +2205,7 @@ pub struct AgyStreamSession {
     state: Mutex<SessionState>,
     permission_handler: Mutex<Option<PermissionPromptHandler>>,
     turn_lock: tokio::sync::Mutex<()>,
+    cancel_grace_timeout: Duration,
 }
 
 impl fmt::Debug for AgyStreamSession {
@@ -2225,6 +2284,7 @@ impl AgyStreamSession {
             }),
             permission_handler: Mutex::new(None),
             turn_lock: tokio::sync::Mutex::new(()),
+            cancel_grace_timeout: CANCEL_GRACE_TIMEOUT,
         }
     }
 
@@ -2241,6 +2301,12 @@ impl AgyStreamSession {
         if let Ok(mut guard) = self.permission_handler.lock() {
             *guard = handler;
         }
+    }
+
+    #[cfg(test)]
+    fn with_cancel_grace_timeout(mut self, timeout: Duration) -> Self {
+        self.cancel_grace_timeout = timeout;
+        self
     }
 
     /// Borrow the base [`CopilotConfig`].
@@ -2620,12 +2686,16 @@ impl AgyStreamSession {
         };
 
         // If a warm process was checked out with a pending model/effort update
-        // (e.g. changed while a previous turn was finishing), sync it in-place.
-        if let Some(mut warm) = maybe_warm.take() {
+        // (e.g. changed while a previous turn was finishing), guard it immediately
+        // so dropping the future mid-RPC cleans up both the child and SessionState,
+        // and sync the config options in-place.
+        let mut synced_warm: Option<ActiveWarmGuard<'_>> = None;
+        if let Some(warm) = maybe_warm.take() {
+            let mut guarded = ActiveWarmGuard::new(self, turn_generation, warm);
             let mut sync_ok = true;
-            if warm.model != validated_model {
+            if guarded.as_mut().model != validated_model {
                 match send_config_option_async(
-                    &mut warm,
+                    guarded.as_mut(),
                     "model",
                     &validated_model,
                     stop,
@@ -2634,10 +2704,9 @@ impl AgyStreamSession {
                 )
                 .await
                 {
-                    Ok(()) => warm.model = validated_model.clone(),
+                    Ok(()) => guarded.as_mut().model = validated_model.clone(),
                     Err(RpcWaitError::Cancelled) => {
-                        run_blocking_aware(move || warm.terminate());
-                        self.clear_session_state_if_generation(turn_generation);
+                        drop(guarded);
                         self.record_turn_memory(
                             &target_host,
                             opts.focused_app.as_deref(),
@@ -2658,9 +2727,9 @@ impl AgyStreamSession {
                     }
                 }
             }
-            if sync_ok && warm.effort != effort {
+            if sync_ok && guarded.as_mut().effort != effort {
                 match send_config_option_async(
-                    &mut warm,
+                    guarded.as_mut(),
                     "thought_level",
                     effort.as_str(),
                     stop,
@@ -2669,10 +2738,9 @@ impl AgyStreamSession {
                 )
                 .await
                 {
-                    Ok(()) => warm.effort = effort,
+                    Ok(()) => guarded.as_mut().effort = effort,
                     Err(RpcWaitError::Cancelled) => {
-                        run_blocking_aware(move || warm.terminate());
-                        self.clear_session_state_if_generation(turn_generation);
+                        drop(guarded);
                         self.record_turn_memory(
                             &target_host,
                             opts.focused_app.as_deref(),
@@ -2695,18 +2763,17 @@ impl AgyStreamSession {
             }
 
             if sync_ok {
-                maybe_warm = Some(warm);
+                synced_warm = Some(guarded);
             } else {
-                run_blocking_aware(move || warm.terminate());
-                self.clear_session_state_if_generation(turn_generation);
+                drop(guarded);
                 base_usage = SessionUsage::default();
                 conversation_id = None;
             }
         }
 
         let mut spawn_ms: Option<u64> = None;
-        let (mut guard_warm, mut session_restarted) = match maybe_warm {
-            Some(warm) => (ActiveWarmGuard::new(self, turn_generation, warm), false),
+        let (mut guard_warm, mut session_restarted) = match synced_warm {
+            Some(guarded) => (guarded, false),
             None => {
                 emit(StreamTurnEvent::Phase(format!(
                     "Starting {} session…",
@@ -3011,7 +3078,7 @@ impl AgyStreamSession {
             // Trigger ONE in-band `session/cancel` notification when `stop` trips.
             if !cancel_sent && stop.load(Ordering::Relaxed) {
                 cancel_sent = true;
-                cancel_deadline = Some(now_instant + CANCEL_GRACE_TIMEOUT);
+                cancel_deadline = Some(now_instant + self.cancel_grace_timeout);
                 let cancel_frame = json!({
                     "jsonrpc": "2.0",
                     "method": "session/cancel",
@@ -3323,9 +3390,11 @@ impl AgyStreamSession {
                             }
                         }
                         "usage_update" => {
-                            if let Some(used) = update.get("used").and_then(Value::as_u64)
-                                && used > 0
-                            {
+                            let used_this_event = update
+                                .get("used")
+                                .and_then(Value::as_u64)
+                                .filter(|&u| u > 0);
+                            if let Some(used) = used_this_event {
                                 latest_used_context = Some(used);
                             }
                             if let Some(raw_usage) = update
@@ -3336,9 +3405,7 @@ impl AgyStreamSession {
                                     serde_json::from_value::<AcpUsage>(raw_usage.clone())
                                 && parsed_usage.is_non_zero()
                             {
-                                if latest_used_context.is_none()
-                                    && parsed_usage.context_tokens() > 0
-                                {
+                                if used_this_event.is_none() && parsed_usage.context_tokens() > 0 {
                                     latest_used_context = Some(parsed_usage.context_tokens());
                                 }
                                 latest_turn_usage = Some(parsed_usage);
@@ -3723,7 +3790,8 @@ impl AgyStreamSession {
     ) {
         let pointers = extract_memory_pointers(tool_records, prompt, outcome_text);
 
-        // Auto-register any clearly observed T3 threads in `desk_state.json::active_threads`.
+        // Auto-register actively running observed T3 threads (or update status of
+        // already-tracked threads) in `desk_state.json::active_threads`.
         if !pointers.observed_threads.is_empty() {
             let existing_threads = self
                 .memory
@@ -3734,6 +3802,16 @@ impl AgyStreamSession {
                 let prev = existing_threads
                     .iter()
                     .find(|t| t.thread_id == obs.thread_id);
+                let effective_status = obs
+                    .status
+                    .clone()
+                    .or_else(|| prev.map(|p| p.status.clone()))
+                    .unwrap_or_else(|| "running".to_string());
+                // Only insert brand-new threads if they are actively running;
+                // never pollute `active_threads` with historical completed/archived listings.
+                if prev.is_none() && !is_actively_running_t3_status(&effective_status) {
+                    continue;
+                }
                 let tracked = TrackedThread {
                     thread_id: obs.thread_id.clone(),
                     host: obs
@@ -3751,11 +3829,7 @@ impl AgyStreamSession {
                         .clone()
                         .or_else(|| prev.map(|p| p.topic.clone()))
                         .unwrap_or_else(|| sanitize_text(prompt, 64)),
-                    status: obs
-                        .status
-                        .clone()
-                        .or_else(|| prev.map(|p| p.status.clone()))
-                        .unwrap_or_else(|| "running".to_string()),
+                    status: effective_status,
                     updated_at: self.clock.now(),
                 };
                 if let Err(err) = self.memory.upsert_tracked_thread(tracked) {
@@ -4234,6 +4308,19 @@ fn partial_or_default<'a>(streamed: &'a str, fallback: &'a str) -> &'a str {
     } else {
         trimmed
     }
+}
+
+fn is_actively_running_t3_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "running"
+            | "working"
+            | "waiting_for_children"
+            | "in_progress"
+            | "pending"
+            | "active"
+            | "started"
+    )
 }
 
 fn resolve_session_cwd(override_cwd: Option<&Path>) -> PathBuf {
@@ -5489,5 +5576,295 @@ done
         assert!(!header.contains('\u{202E}'));
         assert!(!header.contains('\u{2066}'));
         assert!(header.len() < 260);
+    }
+
+    #[test]
+    fn review_regressions_permission_resources_relative_mem_dir_multi_inputs_and_pointers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("mem");
+        fs::create_dir_all(&mem_dir).expect("mkdir mem");
+
+        // 1. list_resources / read_resource reject untrusted MCP ServerName, allow trusted.
+        assert!(is_auto_allowed_permission(
+            "read_resource",
+            Some(&json!({"ServerName": "desktop", "Uri": "desktop://status"})),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "read_resource",
+            Some(&json!({"ServerName": "evil-mcp", "Uri": "file:///etc/passwd"})),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "list_resources",
+            Some(&json!({"ServerName": "untrusted"})),
+            &mem_dir,
+            false
+        ));
+
+        // 2. ExecutionRung::Memory and streamed tool.inputs (`{}` followed by populated args).
+        let profile = mem_dir.join("profile.md");
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "edit_file".into(),
+                    inputs: vec![json!({}), json!({"Path": profile.to_string_lossy()})],
+                    outputs: vec![],
+                }],
+                &mem_dir
+            ),
+            ExecutionRung::Memory
+        );
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "call_mcp_tool".into(),
+                    inputs: vec![
+                        json!({}),
+                        json!({"ServerName": "desktop", "ToolName": "snapshot"})
+                    ],
+                    outputs: vec![],
+                }],
+                &mem_dir
+            ),
+            ExecutionRung::BackgroundAx
+        );
+
+        // 3. Noisy shell output tokens like `exit-code-1` / `acp-session-123` never hijack board_id.
+        let noisy_tools = vec![ToolInvocationRecord {
+            name: "run_command".into(),
+            inputs: vec![json!({"CommandLine": "cargo test"})],
+            outputs: vec![json!(
+                "exit-code-1 acp-session-12345 aria-level-2 pull-request-42"
+            )],
+        }];
+        let ptrs = extract_memory_pointers(&noisy_tools, "Check agent-desktop-60", "Done");
+        assert_eq!(ptrs.board_id.as_deref(), Some("agent-desktop-60"));
+
+        let ptrs_no_board = extract_memory_pointers(&noisy_tools, "Run tests", "All good");
+        assert_eq!(ptrs_no_board.board_id, None);
+
+        // 4. T3 thread host normalization (`environment-local` -> `local`, UUID dropped to fallback).
+        let t3_tools = vec![ToolInvocationRecord {
+            name: "mcp_t3-code_t3_thread_list".into(),
+            inputs: vec![json!({})],
+            outputs: vec![json!([
+                {
+                    "threadId": "22222222-2222-2222-2222-222222222222",
+                    "environmentId": "environment-local",
+                    "title": "Active thread",
+                    "status": "running"
+                },
+                {
+                    "threadId": "33333333-3333-3333-3333-333333333333",
+                    "environmentId": "env-uuid-9999",
+                    "title": "Archived thread",
+                    "status": "archived"
+                }
+            ])],
+        }];
+        let t3_ptrs = extract_memory_pointers(&t3_tools, "list threads", "listed");
+        assert_eq!(t3_ptrs.observed_threads.len(), 2);
+        assert_eq!(
+            t3_ptrs.observed_threads[0].host.as_deref(),
+            Some("local"),
+            "environment-local must normalize to local"
+        );
+        assert_eq!(
+            t3_ptrs.observed_threads[1].host, None,
+            "opaque environmentId UUID must not be stored as TrackedThread.host"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_regressions_cancel_hard_kill_future_abort_perm_cancel_and_config_fallback() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+
+        // Custom fake ACP script supporting:
+        // - SLEEP_IGNORE_CANCEL (ignores session/cancel to test hard-kill grace fallback)
+        // - MULTI_USAGE_NO_USED (two usage_update frames omitting `used` to test live context update)
+        // - FAIL_MODEL_SWITCH (returns JSON-RPC error on set_config_option for gemini-4-carbon)
+        // - PERM_BLOCKED (sends permission request and echoes outcome)
+        let custom_script = write_executable_script(
+            tmp.path(),
+            "fake-acp-edge.sh",
+            &format!(
+                r###"#!/bin/sh
+set -u
+PID=$$
+printf '%s\n' "$PID" >> "{pid_log}"
+printf '%s\n' "$*" >> "{args_log}"
+printf 'AGENT_BOARD_HOOKS=%s\n' "${{AGENT_BOARD_HOOKS:-unset}}" >> "{env_log}"
+SESSION_ID="acp-edge-$PID"
+MODEL="gemini-4-hydrogen"
+
+extract_id() {{
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+extract_str() {{
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"
+}}
+
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '%s\n' "$line" >> "{stdin_log}"
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s"}}}}\n' "$ID" "$SESSION_ID"
+      ;;
+    session/set_config_option)
+      CFG_ID="$(extract_str "$line" "configId")"
+      CFG_VAL="$(extract_str "$line" "value")"
+      if [ "$CFG_ID" = "model" ] && [ "$CFG_VAL" = "gemini-4-carbon" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32001,"message":"live switch unsupported"}}}}\n' "$ID"
+      else
+        if [ "$CFG_ID" = "model" ]; then MODEL="$CFG_VAL"; fi
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$ID"
+      fi
+      ;;
+    session/prompt)
+      case "$line" in
+        *'SLEEP_IGNORE_CANCEL","type":"text"'*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ignoring cancel"}}}}}}}}\n' "$SESSION_ID"
+          sleep 30
+          ;;
+        *'MULTI_USAGE_NO_USED","type":"text"'*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":5000,"outputTokens":10,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":5010}}}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":135000,"outputTokens":20,"cachedReadTokens":5000,"thoughtTokens":0,"totalTokens":135020}}}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"multi-usage ok"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":135000,"outputTokens":20,"cachedReadTokens":5000,"thoughtTokens":0,"totalTokens":135020}}}}}}\n' "$ID"
+          ;;
+        *'PERM_BLOCKED","type":"text"'*)
+          printf '{{"jsonrpc":"2.0","id":"pb-1","method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-pb","name":"run_command","title":"Blocked command","args":{{"CommandLine":"sleep 1"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n' "$SESSION_ID"
+          IFS= read -r perm_resp
+          printf '%s\n' "$perm_resp" >> "{stdin_log}"
+          OUTCOME="$(extract_str "$perm_resp" "outcome")"
+          if [ "$OUTCOME" = "cancelled" ]; then
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$ID"
+          else
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"outcome=%s"}}}}}}}}\n' "$SESSION_ID" "$OUTCOME"
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$ID"
+          fi
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok %s"}}}}}}}}\n' "$SESSION_ID" "$MODEL"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":100,"outputTokens":5,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":105}}}}}}\n' "$ID"
+          ;;
+      esac
+      ;;
+  esac
+done
+"###,
+                pid_log = pid_log.display(),
+                args_log = args_log.display(),
+                env_log = env_log.display(),
+                stdin_log = stdin_log.display(),
+            ),
+        );
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = custom_script;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = Arc::new(
+            AgyStreamSession::new(cfg, clock, memory.clone())
+                .with_cancel_grace_timeout(Duration::from_millis(250)),
+        );
+        let opts = || StreamTurnOptions {
+            cwd: Some(tmp.path().to_path_buf()),
+            timeout_ms: Some(10_000),
+            ..StreamTurnOptions::default()
+        };
+
+        // 1. Multi-step usage_update without `used` updates context_tokens to 140,000 (not stuck at 5,000).
+        let stop0 = AtomicBool::new(false);
+        let mu = session
+            .send_turn("MULTI_USAGE_NO_USED", opts(), &stop0)
+            .await
+            .expect("multi usage");
+        assert_eq!(mu.usage.context_tokens, 140_000);
+        let pid1 = session.child_pid().expect("pid 1");
+
+        // 2. Live set_model RPC error cleanly falls back to terminating warm child for respawn.
+        session
+            .set_model("gemini-4-carbon")
+            .expect("set_model falls back cleanly");
+        assert!(!session.is_warm());
+        assert!(!process_is_running(pid1));
+        session
+            .set_model("gemini-4-hydrogen")
+            .expect("back to hydrogen");
+
+        // 3. SLEEP_IGNORE_CANCEL triggers hard-kill fallback after cancel grace timeout & persists cancelled memory.
+        let stop_hard = Arc::new(AtomicBool::new(false));
+        let trigger_hard = Arc::clone(&stop_hard);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger_hard.store(true, Ordering::Relaxed);
+        });
+        let res_hard = session
+            .send_turn("SLEEP_IGNORE_CANCEL", opts(), &stop_hard)
+            .await;
+        assert!(matches!(res_hard, Err(CopilotError::Cancelled(_))));
+        assert!(!session.is_warm());
+
+        // 4. Future drop/abort cleans up child process and clears SessionState.
+        let stop_abort = AtomicBool::new(false);
+        let _ = session
+            .send_turn("warm before abort", opts(), &stop_abort)
+            .await
+            .expect("warm up");
+        let pid_abort = session.child_pid().expect("pid before abort");
+        let timed = tokio::time::timeout(
+            Duration::from_millis(120),
+            session.send_turn("SLEEP_IGNORE_CANCEL", opts(), &stop_abort),
+        )
+        .await;
+        assert!(timed.is_err());
+        assert!(!session.is_warm());
+        assert_eq!(session.usage(), SessionUsage::default());
+        assert!(!process_is_running(pid_abort));
+
+        // 5. Stop flag tripping during a blocked PermissionPromptHandler cancels cleanly!
+        let stop_perm = Arc::new(AtomicBool::new(false));
+        let trigger_perm = Arc::clone(&stop_perm);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger_perm.store(true, Ordering::Relaxed);
+        });
+        let blocking_handler: PermissionPromptHandler = Arc::new(|_req, handler_stop| {
+            let start = Instant::now();
+            while !handler_stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_millis(15));
+            }
+            PermissionDecision::Cancel
+        });
+        let perm_res = session
+            .send_turn_with_permissions("PERM_BLOCKED", opts(), Some(blocking_handler), &stop_perm)
+            .await;
+        assert!(matches!(perm_res, Err(CopilotError::Cancelled(_))));
+
+        // 6. Explicit PermissionDecision::Deny works cleanly.
+        let stop_deny = AtomicBool::new(false);
+        let deny_handler: PermissionPromptHandler =
+            Arc::new(|_req, _stop| PermissionDecision::Deny);
+        let denied = session
+            .send_turn_with_permissions("PERM_BLOCKED", opts(), Some(deny_handler), &stop_deny)
+            .await
+            .expect("explicit deny completes turn");
+        assert_eq!(denied.reply, "outcome=selected");
     }
 }
