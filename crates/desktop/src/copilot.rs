@@ -690,6 +690,7 @@ async fn run_hud_coordinator(
                             }
                         }));
                     }
+                    MacHudCommand::SelectModel(_) => {}
                     MacHudCommand::StopActiveTurn => {
                         if let Some(stop) = &active_turn_stop {
                             stop.store(true, Ordering::Relaxed);
