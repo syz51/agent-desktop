@@ -1,0 +1,2457 @@
+//! Lean, pointers-only Tiered Memory Engine for `desktop-copilot`.
+//!
+//! Storage layout (all initialized lazily — constructing [`MemoryStore`] never
+//! touches disk, and read-only lookups never create stray files):
+//!
+//! 1. **`profile.md`** (`config.profile_path`): standing user preferences &
+//!    operating rules, kept concise (warning past 4 KB), updated atomically
+//!    with unified diff previews.
+//! 2. **Lazy Playbooks** (`config.playbooks_dir/<slug>.md`): loaded strictly on
+//!    demand when the focused app bundle ID, focused app name, explicit
+//!    `triggers:` front-matter, or prompt keyword matches — 0 bytes loaded when
+//!    unmatched, capped at 8 KB total.
+//! 3. **`DeskState`** (`config.desk_state_path`): atomic JSON snapshot of
+//!    tracked async threads, rolling last-`N` action log (default 10), and
+//!    transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`).
+//! 4. **SQLite FTS5 Episodic Archive** (`config.history_db_path`): compact
+//!    completed-task summaries + pointers queried strictly on demand via
+//!    [`MemoryStore::search_episodes`] and never dumped into [`MemoryBundle`].
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use desktop_core::Clock;
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::types::{
+    ActionLogEntry, CopilotConfig, CopilotError, DeskState, EpisodicRecord, ExecutionRung,
+    LoadedPlaybook, MemoryBundle, MemorySearchHit, TrackedThread,
+};
+
+/// Recommended maximum size of `profile.md` before returning a size warning.
+pub const PROFILE_SIZE_WARNING_BYTES: usize = 4 * 1024;
+/// Maximum combined byte size of lazy playbooks returned by a single lookup.
+pub const MAX_LOADED_PLAYBOOKS_BYTES: usize = 8 * 1024;
+/// Maximum allowed byte length for a playbook filename slug.
+const MAX_SLUG_LEN: usize = 128;
+/// Maximum front-matter bytes scanned when checking a playbook's `triggers:`.
+const MAX_FRONT_MATTER_SCAN_BYTES: usize = 4 * 1024;
+/// Maximum FTS5 search tokens extracted from a user query.
+const MAX_SEARCH_TOKENS: usize = 32;
+
+/// Starter template returned by [`MemoryStore::load_profile`] when `profile.md`
+/// does not yet exist on disk.
+pub const DEFAULT_PROFILE_TEMPLATE: &str = "\
+# Copilot Profile
+
+Standing preferences and operating rules for the always-on desktop collaborator.
+Keep this file concise (under 4 KB) and pointer-oriented; live project state belongs in git, board, and T3 threads.
+
+## Standing Rules
+";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Result of attempting to append a standing rule to `profile.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileUpdate {
+    pub path: PathBuf,
+    pub added: bool,
+    pub diff: String,
+    pub size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_warning: Option<String>,
+}
+
+/// Persistent tiered memory store backed by atomic private files and SQLite FTS5.
+pub struct MemoryStore {
+    config: CopilotConfig,
+    clock: Arc<dyn Clock>,
+    profile_lock: Mutex<()>,
+    desk_state_lock: Mutex<()>,
+    db: Mutex<Option<Connection>>,
+}
+
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryStore")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryStore {
+    /// Create a new memory store using the given configuration and injectable clock.
+    ///
+    /// This constructor performs no disk I/O; backing files and SQLite tables
+    /// are initialized lazily on first write (or on first read of existing files).
+    #[must_use]
+    pub fn new(config: CopilotConfig, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            config,
+            clock,
+            profile_lock: Mutex::new(()),
+            desk_state_lock: Mutex::new(()),
+            db: Mutex::new(None),
+        }
+    }
+
+    /// Borrow the store's [`CopilotConfig`].
+    #[must_use]
+    pub fn config(&self) -> &CopilotConfig {
+        &self.config
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 1: profile.md
+    // -----------------------------------------------------------------------
+
+    /// Read `profile.md`, or return [`DEFAULT_PROFILE_TEMPLATE`] if it does not
+    /// exist on disk (without creating the file).
+    pub fn load_profile(&self) -> Result<String, CopilotError> {
+        match fs::read_to_string(&self.config.profile_path) {
+            Ok(content) => Ok(content),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Ok(DEFAULT_PROFILE_TEMPLATE.to_string())
+            }
+            Err(err) => Err(CopilotError::Memory(format!(
+                "read profile {}: {err}",
+                self.config.profile_path.display()
+            ))),
+        }
+    }
+
+    /// Ensure `profile.md` exists on disk, writing [`DEFAULT_PROFILE_TEMPLATE`]
+    /// atomically without clobbering an existing file (`0600` on Unix).
+    pub fn ensure_profile(&self) -> Result<PathBuf, CopilotError> {
+        let _guard = self
+            .profile_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("profile lock poisoned".into()))?;
+        atomic_create_if_missing_private(
+            &self.config.profile_path,
+            DEFAULT_PROFILE_TEMPLATE.as_bytes(),
+        )?;
+        Ok(self.config.profile_path.clone())
+    }
+
+    /// Validate, deduplicate, and atomically append a standing rule to `profile.md`.
+    pub fn append_profile_rule(&self, rule: &str) -> Result<ProfileUpdate, CopilotError> {
+        let normalized = validate_profile_rule(rule)?;
+        let _guard = self
+            .profile_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("profile lock poisoned".into()))?;
+
+        let before = match fs::read_to_string(&self.config.profile_path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                DEFAULT_PROFILE_TEMPLATE.to_string()
+            }
+            Err(err) => {
+                return Err(CopilotError::Memory(format!(
+                    "read profile {}: {err}",
+                    self.config.profile_path.display()
+                )));
+            }
+        };
+
+        if profile_contains_rule(&before, &normalized) {
+            let size_bytes = before.len();
+            return Ok(ProfileUpdate {
+                path: self.config.profile_path.clone(),
+                added: false,
+                diff: String::new(),
+                size_bytes,
+                size_warning: profile_size_warning(size_bytes),
+            });
+        }
+
+        let mut after = before.clone();
+        if !after.is_empty() && !after.ends_with('\n') {
+            after.push('\n');
+        }
+        after.push_str("- ");
+        after.push_str(&normalized);
+        after.push('\n');
+
+        atomic_write_private(&self.config.profile_path, after.as_bytes())?;
+
+        let label = self
+            .config
+            .profile_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("profile.md");
+        let diff = unified_diff(label, &before, &after);
+        let size_bytes = after.len();
+
+        Ok(ProfileUpdate {
+            path: self.config.profile_path.clone(),
+            added: true,
+            diff,
+            size_bytes,
+            size_warning: profile_size_warning(size_bytes),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 2: Lazy Playbooks
+    // -----------------------------------------------------------------------
+
+    /// Validate `slug` and atomically write `<playbooks_dir>/<slug>.md` (`0600`).
+    pub fn save_playbook(&self, slug: &str, content: &str) -> Result<PathBuf, CopilotError> {
+        validate_playbook_slug(slug)?;
+        if content.trim().is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "playbook content must not be empty".into(),
+            ));
+        }
+
+        let path = self.config.playbooks_dir.join(format!("{slug}.md"));
+        atomic_write_private(&path, content.as_bytes())?;
+        Ok(path)
+    }
+
+    /// List available playbook slugs in sorted order (returns empty when directory is absent).
+    pub fn list_playbooks(&self) -> Result<Vec<String>, CopilotError> {
+        let entries = match fs::read_dir(&self.config.playbooks_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(CopilotError::Memory(format!(
+                    "read playbooks dir {}: {err}",
+                    self.config.playbooks_dir.display()
+                )));
+            }
+        };
+
+        let mut slugs = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                CopilotError::Memory(format!(
+                    "iterate playbooks dir {}: {err}",
+                    self.config.playbooks_dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(slug) = file_name.strip_suffix(".md") else {
+                continue;
+            };
+            if validate_playbook_slug(slug).is_ok() {
+                slugs.push(slug.to_string());
+            }
+        }
+        slugs.sort();
+        Ok(slugs)
+    }
+
+    /// Load ONLY playbooks matching `focused_bundle_id`, `focused_app`, explicit
+    /// `triggers:` front-matter, or a prompt keyword matching the playbook slug.
+    ///
+    /// Returns an empty `Vec` (0 bytes loaded) when nothing matches, and caps
+    /// total loaded content at [`MAX_LOADED_PLAYBOOKS_BYTES`].
+    pub fn load_matching_playbooks(
+        &self,
+        focused_app: Option<&str>,
+        focused_bundle_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<Vec<LoadedPlaybook>, CopilotError> {
+        let slugs = self.list_playbooks()?;
+        if slugs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let app_clean = focused_app.map(str::trim).filter(|s| !s.is_empty());
+        let bundle_clean = focused_bundle_id.map(str::trim).filter(|s| !s.is_empty());
+        let prompt_lower = prompt.to_lowercase();
+
+        let mut matched: Vec<(u8, String, String, PathBuf)> = Vec::new();
+        for slug in slugs {
+            let path = self.config.playbooks_dir.join(format!("{slug}.md"));
+
+            if let Some(bundle_id) = bundle_clean
+                && slug.eq_ignore_ascii_case(bundle_id)
+            {
+                matched.push((0, slug, format!("bundle_id:{bundle_id}"), path));
+                continue;
+            }
+
+            if let Some(app_name) = app_clean
+                && slug_matches_app(&slug, app_name)
+            {
+                matched.push((1, slug, format!("app:{app_name}"), path));
+                continue;
+            }
+
+            if let Some(trigger) =
+                match_front_matter_triggers(&path, app_clean, bundle_clean, &prompt_lower)?
+            {
+                matched.push((2, slug, format!("trigger:{trigger}"), path));
+                continue;
+            }
+
+            if slug_matches_prompt(&slug, &prompt_lower) {
+                let trigger = format!("slug:{slug}");
+                matched.push((3, slug, trigger, path));
+            }
+        }
+
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut loaded = Vec::new();
+        let mut total_bytes: usize = 0;
+
+        for (_priority, slug, trigger, path) in matched {
+            let content = match fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CopilotError::Memory(format!(
+                        "read playbook {}: {err}",
+                        path.display()
+                    )));
+                }
+            };
+
+            if total_bytes.saturating_add(content.len()) <= MAX_LOADED_PLAYBOOKS_BYTES {
+                total_bytes += content.len();
+                loaded.push(LoadedPlaybook {
+                    slug,
+                    trigger,
+                    content,
+                });
+            } else if loaded.is_empty() {
+                let truncated = truncate_utf8_to_budget(&content, MAX_LOADED_PLAYBOOKS_BYTES);
+                loaded.push(LoadedPlaybook {
+                    slug,
+                    trigger,
+                    content: truncated,
+                });
+                break;
+            }
+        }
+
+        Ok(loaded)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 3: DeskState
+    // -----------------------------------------------------------------------
+
+    /// Load `DeskState` from `desk_state.json`, returning [`DeskState::default`]
+    /// if the file does not exist (without writing to disk).
+    pub fn load_desk_state(&self) -> Result<DeskState, CopilotError> {
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        self.load_desk_state_unlocked()
+    }
+
+    /// Persist `DeskState` atomically (`0600` on Unix).
+    ///
+    /// Enforces `config.max_action_log` on `recent_actions` if needed.
+    pub fn save_desk_state(&self, state: &DeskState) -> Result<(), CopilotError> {
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        if state.recent_actions.len() > self.config.max_action_log {
+            let mut capped = state.clone();
+            cap_action_log(&mut capped.recent_actions, self.config.max_action_log);
+            self.save_desk_state_unlocked(&capped)
+        } else {
+            self.save_desk_state_unlocked(state)
+        }
+    }
+
+    /// Insert or update a tracked async coding thread by `thread_id`.
+    pub fn upsert_tracked_thread(
+        &self,
+        mut thread: TrackedThread,
+    ) -> Result<DeskState, CopilotError> {
+        let trimmed_id = thread.thread_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "tracked thread_id must not be empty".into(),
+            ));
+        }
+        thread.thread_id = trimmed_id.to_string();
+
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+
+        if let Some(existing) = state
+            .active_threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread.thread_id)
+        {
+            *existing = thread;
+        } else {
+            state.active_threads.push(thread);
+        }
+
+        state.updated_at = Some(self.clock.now());
+        self.save_desk_state_unlocked(&state)?;
+        Ok(state)
+    }
+
+    /// Update the `status` and `updated_at` timestamp of an existing tracked thread.
+    ///
+    /// Returns `Ok(None)` without rewriting disk if `thread_id` is not tracked.
+    pub fn update_thread_status(
+        &self,
+        thread_id: &str,
+        status: &str,
+    ) -> Result<Option<TrackedThread>, CopilotError> {
+        let thread_id = thread_id.trim();
+        let status = status.trim();
+        if thread_id.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "thread_id must not be empty".into(),
+            ));
+        }
+        if status.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "thread status must not be empty".into(),
+            ));
+        }
+
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let now = self.clock.now();
+
+        let updated = match state
+            .active_threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread_id)
+        {
+            Some(entry) => {
+                entry.status = status.to_string();
+                entry.updated_at = now;
+                entry.clone()
+            }
+            None => return Ok(None),
+        };
+
+        state.updated_at = Some(now);
+        self.save_desk_state_unlocked(&state)?;
+        Ok(Some(updated))
+    }
+
+    /// Append a one-line action entry stamped with the store's clock and cap
+    /// `recent_actions` to `config.max_action_log` (default 10).
+    pub fn record_action(
+        &self,
+        rung: ExecutionRung,
+        summary: impl Into<String>,
+        ok: bool,
+    ) -> Result<DeskState, CopilotError> {
+        let summary = collapse_to_one_line(&summary.into());
+        if summary.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "action summary must not be empty".into(),
+            ));
+        }
+
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let now = self.clock.now();
+
+        state.recent_actions.push(ActionLogEntry {
+            timestamp: now,
+            rung,
+            summary,
+            ok,
+        });
+        cap_action_log(&mut state.recent_actions, self.config.max_action_log);
+        state.updated_at = Some(now);
+
+        self.save_desk_state_unlocked(&state)?;
+        Ok(state)
+    }
+
+    /// Update any provided transient pointers (`host`, `window`, `pr`, `file`).
+    ///
+    /// Omitted (`None`) arguments leave the existing pointer unchanged; a
+    /// `Some("")` (empty/whitespace) argument clears that individual pointer.
+    pub fn set_last_pointers(
+        &self,
+        host: Option<&str>,
+        window: Option<&str>,
+        pr: Option<&str>,
+        file: Option<&str>,
+    ) -> Result<DeskState, CopilotError> {
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+
+        if let Some(v) = host {
+            state.last_host = non_empty_trimmed(v);
+        }
+        if let Some(v) = window {
+            state.last_window = non_empty_trimmed(v);
+        }
+        if let Some(v) = pr {
+            state.last_pr = non_empty_trimmed(v);
+        }
+        if let Some(v) = file {
+            state.last_file = non_empty_trimmed(v);
+        }
+        state.updated_at = Some(self.clock.now());
+
+        self.save_desk_state_unlocked(&state)?;
+        Ok(state)
+    }
+
+    /// Clear transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`)
+    /// while preserving `active_threads` and `recent_actions`.
+    pub fn clear_transient_pointers(&self) -> Result<DeskState, CopilotError> {
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+
+        state.last_host = None;
+        state.last_window = None;
+        state.last_pr = None;
+        state.last_file = None;
+        state.updated_at = Some(self.clock.now());
+
+        self.save_desk_state_unlocked(&state)?;
+        Ok(state)
+    }
+
+    fn load_desk_state_unlocked(&self) -> Result<DeskState, CopilotError> {
+        match fs::read_to_string(&self.config.desk_state_path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+                CopilotError::Memory(format!(
+                    "parse desk_state {}: {err}",
+                    self.config.desk_state_path.display()
+                ))
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(DeskState::default()),
+            Err(err) => Err(CopilotError::Memory(format!(
+                "read desk_state {}: {err}",
+                self.config.desk_state_path.display()
+            ))),
+        }
+    }
+
+    fn save_desk_state_unlocked(&self, state: &DeskState) -> Result<(), CopilotError> {
+        let bytes = serde_json::to_vec_pretty(state)
+            .map_err(|err| CopilotError::Memory(format!("serialize desk_state: {err}")))?;
+        atomic_write_private(&self.config.desk_state_path, &bytes)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 4: SQLite FTS5 Episodic History
+    // -----------------------------------------------------------------------
+
+    /// Insert a completed episodic record into `history.db` (lazily creating
+    /// the database, WAL mode, `0600` permissions, and FTS5 tables/triggers).
+    pub fn record_episode(&self, record: &EpisodicRecord) -> Result<(), CopilotError> {
+        let summary = record.summary.trim();
+        if summary.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "episodic record summary must not be empty".into(),
+            ));
+        }
+        let host = record.host.trim();
+        if host.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "episodic record host must not be empty".into(),
+            ));
+        }
+
+        let app = record.app.as_deref().and_then(non_empty_trimmed);
+        let thread_id = record.thread_id.as_deref().and_then(non_empty_trimmed);
+        let pr_url = record.pr_url.as_deref().and_then(non_empty_trimmed);
+        let board_id = record.board_id.as_deref().and_then(non_empty_trimmed);
+        let timestamp = format_utc_sortable(record.timestamp);
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+
+        conn.execute(
+            "INSERT INTO episodes (timestamp, app, host, summary, thread_id, pr_url, board_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![timestamp, app, host, summary, thread_id, pr_url, board_id],
+        )?;
+
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(())
+    }
+
+    /// Search episodic history via FTS5 `bm25` ranking with safe query
+    /// sanitization and optional case-insensitive `app` and `host` filters.
+    pub fn search_episodes(
+        &self,
+        query: &str,
+        app: Option<&str>,
+        host: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchHit>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(fts_query) = sanitize_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+
+        let app_filter = app.and_then(non_empty_trimmed);
+        let host_filter = host.and_then(non_empty_trimmed);
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+
+        // Do not create an empty database file on disk during a read-only search.
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                 e.id,
+                 e.timestamp,
+                 e.app,
+                 e.host,
+                 e.summary,
+                 e.thread_id,
+                 e.pr_url,
+                 e.board_id,
+                 bm25(episodes_fts) AS rank
+             FROM episodes_fts
+             JOIN episodes AS e ON e.id = episodes_fts.rowid
+             WHERE episodes_fts MATCH ?1
+               AND (?2 IS NULL OR LOWER(e.app) = LOWER(?2))
+               AND (?3 IS NULL OR LOWER(e.host) = LOWER(?3))
+             ORDER BY rank ASC, e.timestamp DESC, e.id DESC
+             LIMIT ?4",
+        )?;
+
+        let rows = stmt.query_map(
+            params![fts_query, app_filter, host_filter, limit_i64],
+            |row| {
+                let id: i64 = row.get(0)?;
+                let ts_raw: String = row.get(1)?;
+                let app: Option<String> = row.get(2)?;
+                let host: String = row.get(3)?;
+                let summary: String = row.get(4)?;
+                let thread_id: Option<String> = row.get(5)?;
+                let pr_url: Option<String> = row.get(6)?;
+                let board_id: Option<String> = row.get(7)?;
+                let rank: f64 = row.get(8)?;
+                Ok((
+                    id, ts_raw, app, host, summary, thread_id, pr_url, board_id, rank,
+                ))
+            },
+        )?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            let (id, ts_raw, app, host, summary, thread_id, pr_url, board_id, rank) = row?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid episode timestamp {ts_raw:?} for row {id}: {err}"
+                    ))
+                })?;
+            hits.push(MemorySearchHit {
+                record: EpisodicRecord {
+                    id,
+                    timestamp,
+                    app,
+                    host,
+                    summary,
+                    thread_id,
+                    pr_url,
+                    board_id,
+                },
+                rank,
+            });
+        }
+
+        Ok(hits)
+    }
+
+    fn ensure_db_open<'a>(
+        &self,
+        slot: &'a mut Option<Connection>,
+    ) -> Result<&'a Connection, CopilotError> {
+        if slot.is_none() {
+            let conn = open_and_init_history_db(&self.config.history_db_path)?;
+            *slot = Some(conn);
+        }
+        slot.as_ref()
+            .ok_or_else(|| CopilotError::Memory("failed to initialize history db".into()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified loader (NEVER dumps SQLite history!)
+    // -----------------------------------------------------------------------
+
+    /// Load `profile.md`, strictly matching lazy playbooks, and `DeskState`.
+    ///
+    /// Episodic history (`history.db`) is intentionally excluded from
+    /// [`MemoryBundle`] and only queried on demand via [`Self::search_episodes`].
+    pub fn load_bundle(
+        &self,
+        focused_app: Option<&str>,
+        focused_bundle_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<MemoryBundle, CopilotError> {
+        let profile = self.load_profile()?;
+        let playbooks = self.load_matching_playbooks(focused_app, focused_bundle_id, prompt)?;
+        let desk_state = self.load_desk_state()?;
+        Ok(MemoryBundle {
+            profile,
+            playbooks,
+            desk_state,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profile validation, deduplication, and unified diff helpers
+// ---------------------------------------------------------------------------
+
+fn validate_profile_rule(rule: &str) -> Result<String, CopilotError> {
+    if rule.chars().any(is_forbidden_rule_char) {
+        return Err(CopilotError::InvalidInput(
+            "profile rule must not contain control or bidirectional characters".into(),
+        ));
+    }
+
+    let trimmed = rule.trim();
+    let stripped = if trimmed == "-" || trimmed == "*" {
+        ""
+    } else {
+        trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .map_or(trimmed, str::trim)
+    };
+
+    if stripped.is_empty() {
+        return Err(CopilotError::InvalidInput(
+            "profile rule must not be empty".into(),
+        ));
+    }
+    Ok(stripped.to_string())
+}
+
+fn is_forbidden_rule_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn profile_contains_rule(profile: &str, normalized_rule: &str) -> bool {
+    let needle = normalized_rule.to_lowercase();
+    profile.lines().any(|line| {
+        let trimmed = line.trim();
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .map_or(trimmed, str::trim);
+        body.to_lowercase() == needle
+    })
+}
+
+fn profile_size_warning(size_bytes: usize) -> Option<String> {
+    if size_bytes > PROFILE_SIZE_WARNING_BYTES {
+        Some(format!(
+            "profile.md is {size_bytes} bytes (exceeds {PROFILE_SIZE_WARNING_BYTES}-byte recommended limit); move app-specific rules into lazy playbooks"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Generate a compact unified diff between `before` and `after` (append-focused
+/// with up to 3 lines of leading and trailing context).
+fn unified_diff(label: &str, before: &str, after: &str) -> String {
+    if before == after {
+        return String::new();
+    }
+
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let ctx_before = prefix.saturating_sub(3);
+    let old_change_end = old_lines.len() - suffix;
+    let new_change_end = new_lines.len() - suffix;
+    let ctx_after_count = suffix.min(3);
+
+    let old_count = (old_change_end - ctx_before) + ctx_after_count;
+    let new_count = (new_change_end - ctx_before) + ctx_after_count;
+    let old_start = if old_count == 0 {
+        ctx_before
+    } else {
+        ctx_before + 1
+    };
+    let new_start = if new_count == 0 {
+        ctx_before
+    } else {
+        ctx_before + 1
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!("--- a/{label}\n"));
+    out.push_str(&format!("+++ b/{label}\n"));
+    out.push_str(&format!(
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    ));
+
+    for line in &old_lines[ctx_before..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[prefix..old_change_end] {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &new_lines[prefix..new_change_end] {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[old_change_end..old_change_end + ctx_after_count] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Playbook slug validation, front-matter parsing, and matching helpers
+// ---------------------------------------------------------------------------
+
+fn validate_playbook_slug(slug: &str) -> Result<(), CopilotError> {
+    if slug.is_empty() || slug.len() > MAX_SLUG_LEN {
+        return Err(CopilotError::InvalidInput(format!(
+            "playbook slug must be 1..={MAX_SLUG_LEN} ASCII characters"
+        )));
+    }
+    if slug.starts_with('.') || slug.ends_with('.') || slug.contains("..") {
+        return Err(CopilotError::InvalidInput(format!(
+            "invalid playbook slug {slug:?}: leading/trailing dots and '..' are not allowed"
+        )));
+    }
+    if !slug
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || !slug.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(CopilotError::InvalidInput(format!(
+            "invalid playbook slug {slug:?}: must contain only [a-zA-Z0-9._-] with at least one alphanumeric character"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_name(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_sep = true;
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_sep = false;
+        } else if !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn slug_matches_app(slug: &str, app_name: &str) -> bool {
+    let norm_app = normalize_name(app_name);
+    if norm_app.is_empty() {
+        return false;
+    }
+    let norm_slug = normalize_name(slug);
+    if norm_slug == norm_app {
+        return true;
+    }
+    // Also match e.g. `VisualStudioCode` against `Visual Studio Code`, while
+    // avoiding dotted bundle IDs like `com.apple.Safari` matching `Safari`.
+    if !slug.contains('.') {
+        let compact_slug: String = slug
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let compact_app: String = app_name
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !compact_slug.is_empty() && compact_slug == compact_app {
+            return true;
+        }
+    }
+    false
+}
+
+fn slug_matches_prompt(slug: &str, prompt_lower: &str) -> bool {
+    if prompt_lower.trim().is_empty() {
+        return false;
+    }
+    let slug_lower = slug.to_lowercase();
+    if contains_with_boundaries(prompt_lower, &slug_lower) {
+        return true;
+    }
+    // For multi-word non-bundle slugs like `pr-triage` or `pr_triage`, also
+    // match the space-separated phrase `"pr triage"` on word boundaries.
+    if !slug_lower.contains('.') && slug_lower.contains(['-', '_']) {
+        let spaced = slug_lower.replace(['-', '_'], " ");
+        let collapsed = collapse_spaces(&spaced);
+        if !collapsed.is_empty() && contains_with_boundaries(prompt_lower, &collapsed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_front_matter_triggers(
+    path: &Path,
+    focused_app: Option<&str>,
+    focused_bundle_id: Option<&str>,
+    prompt_lower: &str,
+) -> Result<Option<String>, CopilotError> {
+    let triggers = read_front_matter_triggers(path)?;
+    if triggers.is_empty() {
+        return Ok(None);
+    }
+
+    for trigger in triggers {
+        if let Some(bundle_id) = focused_bundle_id
+            && trigger.eq_ignore_ascii_case(bundle_id)
+        {
+            return Ok(Some(trigger));
+        }
+        if let Some(app_name) = focused_app {
+            let norm_app = normalize_name(app_name);
+            if trigger.eq_ignore_ascii_case(app_name)
+                || (!norm_app.is_empty() && normalize_name(&trigger) == norm_app)
+            {
+                return Ok(Some(trigger));
+            }
+        }
+        let trigger_lower = trigger.to_lowercase();
+        if !prompt_lower.trim().is_empty() && contains_with_boundaries(prompt_lower, &trigger_lower)
+        {
+            return Ok(Some(trigger));
+        }
+    }
+    Ok(None)
+}
+
+/// Read only the YAML front-matter header (strictly bounded to
+/// [`MAX_FRONT_MATTER_SCAN_BYTES`]) and extract any `triggers:` entries
+/// without loading the playbook body.
+fn read_front_matter_triggers(path: &Path) -> Result<Vec<String>, CopilotError> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CopilotError::Memory(format!(
+                "open playbook {}: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    // Fast path: check first 4 bytes before reading up to MAX_FRONT_MATTER_SCAN_BYTES.
+    let mut probe = [0u8; 4];
+    let probe_len = file.read(&mut probe).map_err(|err| {
+        CopilotError::Memory(format!("read playbook header {}: {err}", path.display()))
+    })?;
+    if probe_len < 3 || &probe[..3] != b"---" {
+        return Ok(Vec::new());
+    }
+
+    let mut raw = Vec::with_capacity(probe_len + 256);
+    raw.extend_from_slice(&probe[..probe_len]);
+    let remaining = MAX_FRONT_MATTER_SCAN_BYTES.saturating_sub(probe_len) as u64;
+    file.take(remaining).read_to_end(&mut raw).map_err(|err| {
+        CopilotError::Memory(format!("read playbook header {}: {err}", path.display()))
+    })?;
+
+    let header_text = String::from_utf8_lossy(&raw);
+    let mut lines = header_text.lines();
+    let Some(first_line) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    if first_line.trim() != "---" {
+        return Ok(Vec::new());
+    }
+
+    let mut triggers = Vec::new();
+    let mut in_triggers_list = false;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "triggers:") {
+            let value = strip_yaml_inline_comment(rest).trim();
+            if value.is_empty() {
+                in_triggers_list = true;
+            } else {
+                in_triggers_list = false;
+                parse_inline_triggers(value, &mut triggers);
+            }
+            continue;
+        }
+
+        if in_triggers_list {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let item = strip_yaml_inline_comment(item);
+                if let Some(cleaned) = clean_trigger_value(item) {
+                    triggers.push(cleaned);
+                }
+            } else {
+                in_triggers_list = false;
+            }
+        }
+    }
+
+    Ok(triggers)
+}
+
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '#' if !in_single && !in_double && prev_ws => {
+                return &raw[..idx];
+            }
+            _ => {
+                prev_ws = ch.is_whitespace();
+            }
+        }
+    }
+    raw
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_inline_triggers(raw: &str, out: &mut Vec<String>) {
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = 0;
+
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ',' if !in_single && !in_double => {
+                if let Some(cleaned) = clean_trigger_value(&inner[start..idx]) {
+                    out.push(cleaned);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(cleaned) = clean_trigger_value(&inner[start..]) {
+        out.push(cleaned);
+    }
+}
+
+fn clean_trigger_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(unquoted.to_string())
+    }
+}
+
+/// Case-sensitive boundary-aware match (caller passes lowercased strings).
+fn contains_with_boundaries(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let first_alnum = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let last_alnum = needle.chars().last().is_some_and(char::is_alphanumeric);
+
+    let mut search_from = 0;
+    while let Some(rel) = haystack[search_from..].find(needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+
+        let start_ok = !first_alnum
+            || start == 0
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let end_ok = !last_alnum
+            || end == haystack.len()
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+
+        if start_ok && end_ok {
+            return true;
+        }
+        // Advance by one UTF-8 character so overlapping occurrences are checked.
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    false
+}
+
+fn truncate_utf8_to_budget(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content.to_string();
+    }
+    const SUFFIX: &str = "\n...[truncated]\n";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        return content[..end].to_string();
+    }
+    let mut end = max_bytes - SUFFIX.len();
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&content[..end]);
+    out.push_str(SUFFIX);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DeskState helpers
+// ---------------------------------------------------------------------------
+
+fn cap_action_log(actions: &mut Vec<ActionLogEntry>, max_len: usize) {
+    if max_len == 0 {
+        actions.clear();
+    } else if actions.len() > max_len {
+        let excess = actions.len() - max_len;
+        actions.drain(0..excess);
+    }
+}
+
+fn collapse_to_one_line(input: &str) -> String {
+    let single = input.replace(['\r', '\n'], " ");
+    collapse_spaces(&single)
+}
+
+fn collapse_spaces(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn non_empty_trimmed(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite FTS5 helpers
+// ---------------------------------------------------------------------------
+
+fn format_utc_sortable(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+/// Convert arbitrary user text into a safe FTS5 `MATCH` expression.
+///
+/// Extracts alphanumeric tokens (keeping Unicode combining marks attached to
+/// preceding characters so NFD-decomposed words like macOS `"re\u{0301}sume\u{0301}"`
+/// stay a single token for SQLite's `unicode61` tokenizer), double-quotes each
+/// token so reserved words (`AND`, `OR`, `NOT`, `NEAR`) and punctuation
+/// (`foo-bar`, `PR #37`, `C++`, quotes) never trigger FTS5 syntax errors, and
+/// returns `None` when no searchable tokens remain.
+pub(crate) fn sanitize_fts5_query(query: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+
+    for ch in query.chars() {
+        if ch.is_alphanumeric() || (!current.is_empty() && is_unicode_combining_mark(ch)) {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+            if tokens.len() >= MAX_SEARCH_TOKENS {
+                break;
+            }
+        }
+    }
+    if !current.is_empty() && tokens.len() < MAX_SEARCH_TOKENS {
+        tokens.push(current);
+    }
+
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let quoted: Vec<String> = tokens
+        .into_iter()
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect();
+    Some(quoted.join(" "))
+}
+
+fn is_unicode_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn open_and_init_history_db(path: &Path) -> Result<Connection, CopilotError> {
+    let is_memory = path == Path::new(":memory:");
+    if !is_memory {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_private(parent)?;
+        }
+        precreate_private_file_if_missing(path)?;
+    }
+
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "busy_timeout", 5_000_i64)?;
+    if !is_memory {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS episodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            app TEXT,
+            host TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            thread_id TEXT,
+            pr_url TEXT,
+            board_id TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_episodes_app ON episodes(app);
+        CREATE INDEX IF NOT EXISTS idx_episodes_host ON episodes(host);
+        CREATE INDEX IF NOT EXISTS idx_episodes_timestamp ON episodes(timestamp);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+            summary,
+            app,
+            host,
+            thread_id,
+            pr_url,
+            board_id,
+            content='episodes',
+            content_rowid='id',
+            tokenize='unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
+            INSERT INTO episodes_fts(rowid, summary, app, host, thread_id, pr_url, board_id)
+            VALUES (new.id, new.summary, new.app, new.host, new.thread_id, new.pr_url, new.board_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
+            INSERT INTO episodes_fts(episodes_fts, rowid, summary, app, host, thread_id, pr_url, board_id)
+            VALUES ('delete', old.id, old.summary, old.app, old.host, old.thread_id, old.pr_url, old.board_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON episodes BEGIN
+            INSERT INTO episodes_fts(episodes_fts, rowid, summary, app, host, thread_id, pr_url, board_id)
+            VALUES ('delete', old.id, old.summary, old.app, old.host, old.thread_id, old.pr_url, old.board_id);
+            INSERT INTO episodes_fts(rowid, summary, app, host, thread_id, pr_url, board_id)
+            VALUES (new.id, new.summary, new.app, new.host, new.thread_id, new.pr_url, new.board_id);
+        END;",
+    )?;
+
+    if !is_memory {
+        tighten_sqlite_permissions(path);
+    }
+
+    Ok(conn)
+}
+
+// ---------------------------------------------------------------------------
+// Private atomic file I/O helpers
+// ---------------------------------------------------------------------------
+
+fn create_dir_all_private(dir: &Path) -> Result<(), CopilotError> {
+    if dir.exists() {
+        return Ok(());
+    }
+    // Collect missing directory components so we only set 0700 on directories we create.
+    let mut to_create = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    to_create.reverse();
+
+    for path in to_create {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(CopilotError::Memory(format!(
+                        "create directory {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(CopilotError::Memory(format!(
+                        "create directory {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn precreate_private_file_if_missing(path: &Path) -> Result<(), CopilotError> {
+    if path.exists() {
+        return Ok(());
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(file) => {
+            set_file_mode_0600(&file)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(CopilotError::Memory(format!(
+            "create private file {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Atomically create `path` with `0600` permissions ONLY if it does not already
+/// exist, avoiding overwriting a file created concurrently by another process.
+fn atomic_create_if_missing_private(path: &Path, bytes: &[u8]) -> Result<(), CopilotError> {
+    if path.exists() {
+        return Ok(());
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        create_dir_all_private(dir)?;
+    }
+
+    let tmp_path = write_private_temp_file(path, bytes)?;
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Fallback for filesystems that disallow hard links: still atomic no-clobber.
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(path) {
+                Ok(mut file) => {
+                    set_file_mode_0600(&file)?;
+                    file.write_all(bytes).map_err(|io_err| {
+                        CopilotError::Memory(format!("write {}: {io_err}", path.display()))
+                    })?;
+                    file.sync_all().map_err(|io_err| {
+                        CopilotError::Memory(format!("sync {}: {io_err}", path.display()))
+                    })?;
+                    Ok(())
+                }
+                Err(open_err) if open_err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(open_err) => Err(CopilotError::Memory(format!(
+                    "create {}: {open_err}",
+                    path.display()
+                ))),
+            }
+        }
+        Err(err) => Err(CopilotError::Memory(format!(
+            "link {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), CopilotError> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        create_dir_all_private(dir)?;
+    }
+
+    let tmp_path = write_private_temp_file(path, bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CopilotError::Memory(format!(
+            "rename {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_private_temp_file(target_path: &Path, bytes: &[u8]) -> Result<PathBuf, CopilotError> {
+    let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("copilot");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        CopilotError::Memory(format!("create temp file {}: {err}", tmp_path.display()))
+    })?;
+
+    if let Err(err) = set_file_mode_0600(&file)
+        .and_then(|()| {
+            file.write_all(bytes).map_err(|io_err| {
+                CopilotError::Memory(format!("write temp file {}: {io_err}", tmp_path.display()))
+            })
+        })
+        .and_then(|()| {
+            file.sync_all().map_err(|io_err| {
+                CopilotError::Memory(format!("sync temp file {}: {io_err}", tmp_path.display()))
+            })
+        })
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(tmp_path)
+}
+
+#[cfg(unix)]
+fn set_file_mode_0600(file: &fs::File) -> Result<(), CopilotError> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|err| CopilotError::Memory(format!("chmod 0600 temp file: {err}")))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode_0600(_file: &fs::File) -> Result<(), CopilotError> {
+    Ok(())
+}
+
+fn tighten_sqlite_permissions(db_path: &Path) {
+    if db_path == Path::new(":memory:") {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        let _ = fs::set_permissions(db_path, perms.clone());
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = OsString::from(db_path.as_os_str());
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                let _ = fs::set_permissions(sidecar_path, perms.clone());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::{Duration, TimeZone, Utc};
+    use desktop_core::clock::MockClock;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn test_clock() -> Arc<MockClock> {
+        Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2026, 12, 23, 2, 0, 0)
+                .single()
+                .expect("valid timestamp"),
+        ))
+    }
+
+    fn make_store() -> (TempDir, Arc<MockClock>, MemoryStore) {
+        let dir = TempDir::new().expect("create tempdir");
+        let clock = test_clock();
+        let cfg = CopilotConfig::with_memory_dir(dir.path().join("copilot"));
+        let store = MemoryStore::new(cfg, clock.clone());
+        (dir, clock, store)
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).expect("stat file").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn load_profile_returns_default_without_writing_disk_until_ensured() {
+        let (_dir, _clock, store) = make_store();
+        assert!(!store.config().profile_path.exists());
+
+        let profile = store.load_profile().expect("load default profile");
+        assert_eq!(profile, DEFAULT_PROFILE_TEMPLATE);
+        assert!(
+            !store.config().profile_path.exists(),
+            "load_profile must not write profile.md"
+        );
+
+        let path = store.ensure_profile().expect("ensure profile");
+        assert_eq!(path, store.config().profile_path);
+        assert!(path.exists());
+        assert_eq!(
+            fs::read_to_string(&path).expect("read written profile"),
+            DEFAULT_PROFILE_TEMPLATE
+        );
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600);
+    }
+
+    #[test]
+    fn append_profile_rule_validates_dedups_diffs_and_warns_past_4kb() {
+        let (_dir, _clock, store) = make_store();
+
+        // Reject empty, whitespace, control chars, and bidi overrides.
+        for bad in [
+            "",
+            "   ",
+            "-   ",
+            "line1\nline2",
+            "tab\there",
+            "esc\x1b[31mred",
+            "bidi\u{202E}spoof",
+            "lri\u{2066}hidden",
+            "alm\u{061C}hidden",
+        ] {
+            assert!(
+                matches!(
+                    store.append_profile_rule(bad),
+                    Err(CopilotError::InvalidInput(_))
+                ),
+                "expected InvalidInput for {bad:?}"
+            );
+        }
+        assert!(!store.config().profile_path.exists());
+
+        // First append creates profile.md atomically with 0600 and unified diff.
+        let first = store
+            .append_profile_rule("Prefer Guide Mode over clicking in browsers")
+            .expect("append first rule");
+        assert!(first.added);
+        assert_eq!(first.path, store.config().profile_path);
+        assert!(first.diff.contains("--- a/profile.md\n+++ b/profile.md\n"));
+        assert!(
+            first
+                .diff
+                .contains("+- Prefer Guide Mode over clicking in browsers\n")
+        );
+        assert!(first.size_warning.is_none());
+        #[cfg(unix)]
+        assert_eq!(file_mode(&first.path), 0o600);
+
+        // Deduplicates exact, case-variant, and bullet-prefixed duplicates.
+        for dup in [
+            "Prefer Guide Mode over clicking in browsers",
+            "  prefer guide mode over clicking in browsers  ",
+            "- Prefer Guide Mode over clicking in browsers",
+        ] {
+            let res = store.append_profile_rule(dup).expect("dedup rule");
+            assert!(!res.added, "expected duplicate for {dup:?}");
+            assert!(res.diff.is_empty());
+            assert_eq!(res.size_bytes, first.size_bytes);
+        }
+
+        // Appending a large rule past 4 KB emits a size warning.
+        let large_rule = "x".repeat(PROFILE_SIZE_WARNING_BYTES);
+        let warned = store
+            .append_profile_rule(&large_rule)
+            .expect("append large rule");
+        assert!(warned.added);
+        assert!(warned.size_bytes > PROFILE_SIZE_WARNING_BYTES);
+        let warning = warned.size_warning.expect("expected 4 KB size warning");
+        assert!(warning.contains("4096"));
+
+        // Verify no leftover temp files in directory.
+        let parent = store.config().profile_path.parent().expect("parent dir");
+        let leftovers: Vec<_> = fs::read_dir(parent)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn playbooks_reject_path_traversal_and_unsafe_slugs() {
+        let (_dir, _clock, store) = make_store();
+
+        for bad_slug in [
+            "",
+            ".",
+            "..",
+            "-",
+            "_",
+            "---",
+            "-_-",
+            "../escape",
+            "sub/dir",
+            "sub\\dir",
+            ".hidden",
+            "trailing.",
+            "foo..bar",
+            "has space",
+            "semi;colon",
+            "null\0byte",
+            &"a".repeat(MAX_SLUG_LEN + 1),
+        ] {
+            assert!(
+                matches!(
+                    store.save_playbook(bad_slug, "# Content\nBody"),
+                    Err(CopilotError::InvalidInput(_))
+                ),
+                "expected InvalidInput for slug {bad_slug:?}"
+            );
+        }
+
+        // Reject empty content.
+        assert!(matches!(
+            store.save_playbook("valid-slug", "   \n  "),
+            Err(CopilotError::InvalidInput(_))
+        ));
+
+        // Valid slugs including bundle IDs succeed with 0600 permissions.
+        let p1 = store
+            .save_playbook("com.apple.Xcode", "# Xcode\nCheck schemes.")
+            .expect("save bundle playbook");
+        let p2 = store
+            .save_playbook("pr-triage", "# PR Triage\nCheck CI first.")
+            .expect("save slug playbook");
+        #[cfg(unix)]
+        {
+            assert_eq!(file_mode(&p1), 0o600);
+            assert_eq!(file_mode(&p2), 0o600);
+        }
+
+        assert_eq!(
+            store.list_playbooks().expect("list playbooks"),
+            vec!["com.apple.Xcode".to_string(), "pr-triage".to_string()]
+        );
+    }
+
+    #[test]
+    fn lazy_playbooks_zero_bytes_on_miss_and_selective_hit_with_cap() {
+        let (_dir, _clock, store) = make_store();
+
+        store
+            .save_playbook("com.apple.Xcode", "# Xcode Playbook\nUse swift test.")
+            .expect("save xcode playbook");
+        store
+            .save_playbook(
+                "visual-studio-code",
+                "# VS Code Playbook\nUse Command Palette.",
+            )
+            .expect("save vscode playbook");
+        store
+            .save_playbook(
+                "release-flow",
+                "---\ntriggers:\n  - deploy\n  - \"canary rollout\"\n---\n# Release Flow\nVerify tags first.\n",
+            )
+            .expect("save release playbook");
+        store
+            .save_playbook(
+                "ci-doctor",
+                "---\ntriggers: [ci, \"build red\"]\n---\n# CI Doctor\nInspect failed logs.\n",
+            )
+            .expect("save ci playbook");
+
+        // 1. Unmatched context => 0 playbooks, 0 bytes loaded!
+        let miss = store
+            .load_matching_playbooks(
+                Some("Finder"),
+                Some("com.apple.finder"),
+                "Rename my special screenshots folder",
+            )
+            .expect("unmatched load");
+        assert!(
+            miss.is_empty(),
+            "expected zero playbooks on miss (including no 'ci' substring match in 'special'), got {miss:?}"
+        );
+
+        // 2. Focused bundle ID match.
+        let by_bundle = store
+            .load_matching_playbooks(Some("Xcode"), Some("com.apple.Xcode"), "hello")
+            .expect("bundle match");
+        assert_eq!(by_bundle.len(), 1);
+        assert_eq!(by_bundle[0].slug, "com.apple.Xcode");
+        assert_eq!(by_bundle[0].trigger, "bundle_id:com.apple.Xcode");
+
+        // 3. Focused app name match (case-insensitive normalized).
+        let by_app = store
+            .load_matching_playbooks(Some("Visual Studio Code"), None, "open settings")
+            .expect("app match");
+        assert_eq!(by_app.len(), 1);
+        assert_eq!(by_app[0].slug, "visual-studio-code");
+        assert_eq!(by_app[0].trigger, "app:Visual Studio Code");
+
+        // 4. Explicit front-matter triggers match in prompt.
+        let by_trigger = store
+            .load_matching_playbooks(None, None, "Prepare the Canary Rollout checklist")
+            .expect("trigger match");
+        assert_eq!(by_trigger.len(), 1);
+        assert_eq!(by_trigger[0].slug, "release-flow");
+        assert_eq!(by_trigger[0].trigger, "trigger:canary rollout");
+
+        // 5. Inline list trigger with word boundary.
+        let by_inline = store
+            .load_matching_playbooks(None, None, "Why is CI failing?")
+            .expect("inline trigger match");
+        assert_eq!(by_inline.len(), 1);
+        assert_eq!(by_inline[0].slug, "ci-doctor");
+        assert_eq!(by_inline[0].trigger, "trigger:ci");
+
+        // 6. Slug keyword match (space-separated phrase).
+        let by_slug = store
+            .load_matching_playbooks(None, None, "help with visual studio code keybindings")
+            .expect("slug phrase match");
+        assert_eq!(by_slug.len(), 1);
+        assert_eq!(by_slug[0].slug, "visual-studio-code");
+        assert_eq!(by_slug[0].trigger, "slug:visual-studio-code");
+
+        // 7. Total loaded bytes cap (8 KB) enforces ceiling across multiple & single oversized playbooks.
+        let chunk_5kb = format!("# Big A\n{}\n", "a".repeat(5 * 1024));
+        let chunk_5kb_b = format!("# Big B\n{}\n", "b".repeat(5 * 1024));
+        store
+            .save_playbook(
+                "cap-one",
+                &format!("---\ntriggers: [captest]\n---\n{chunk_5kb}"),
+            )
+            .expect("save cap-one");
+        store
+            .save_playbook(
+                "cap-two",
+                &format!("---\ntriggers: [captest]\n---\n{chunk_5kb_b}"),
+            )
+            .expect("save cap-two");
+        let capped = store
+            .load_matching_playbooks(None, None, "run captest now")
+            .expect("capped load");
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].slug, "cap-one");
+        let total_bytes: usize = capped.iter().map(|p| p.content.len()).sum();
+        assert!(total_bytes <= MAX_LOADED_PLAYBOOKS_BYTES);
+
+        // Single oversized playbook (> 8 KB) with multi-byte UTF-8 is truncated safely within budget.
+        let huge = format!("---\ntriggers: [hugetest]\n---\n{}", "界".repeat(4000));
+        store.save_playbook("huge-utf8", &huge).expect("save huge");
+        let huge_loaded = store
+            .load_matching_playbooks(None, None, "hugetest")
+            .expect("huge load");
+        assert_eq!(huge_loaded.len(), 1);
+        assert!(huge_loaded[0].content.len() <= MAX_LOADED_PLAYBOOKS_BYTES);
+        assert!(huge_loaded[0].content.ends_with("...[truncated]\n"));
+    }
+
+    #[test]
+    fn desk_state_persists_threads_rolling_action_cap_and_pointers() {
+        let (_dir, clock, store) = make_store();
+
+        // Missing file loads empty default without creating file on disk.
+        let initial = store.load_desk_state().expect("load empty desk state");
+        assert_eq!(initial, DeskState::default());
+        assert!(!store.config().desk_state_path.exists());
+
+        // Upsert & update tracked thread.
+        let t1 = TrackedThread {
+            thread_id: "t3-001".into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: "memory engine".into(),
+            status: "running".into(),
+            updated_at: clock.now(),
+        };
+        let state = store
+            .upsert_tracked_thread(t1.clone())
+            .expect("upsert thread");
+        assert_eq!(state.active_threads.len(), 1);
+        assert_eq!(state.updated_at, Some(clock.now()));
+        #[cfg(unix)]
+        assert_eq!(file_mode(&store.config().desk_state_path), 0o600);
+
+        clock.advance(Duration::seconds(30));
+        let updated = store
+            .update_thread_status("t3-001", "completed")
+            .expect("update status")
+            .expect("thread existed");
+        assert_eq!(updated.status, "completed");
+        assert_eq!(updated.updated_at, clock.now());
+
+        assert_eq!(
+            store
+                .update_thread_status("non-existent", "idle")
+                .expect("missing thread status"),
+            None
+        );
+
+        // Record 15 actions -> strictly capped to default 10 (keeps newest 10 in order).
+        for idx in 1..=15 {
+            clock.advance(Duration::seconds(1));
+            store
+                .record_action(
+                    ExecutionRung::Cli,
+                    format!("step-{idx}\nmultiline"),
+                    idx % 2 == 0,
+                )
+                .expect("record action");
+        }
+        let reloaded = store.load_desk_state().expect("reload desk state");
+        assert_eq!(reloaded.recent_actions.len(), 10);
+        assert_eq!(reloaded.recent_actions[0].summary, "step-6 multiline");
+        assert_eq!(reloaded.recent_actions[9].summary, "step-15 multiline");
+
+        // Set and selectively update pointers, then clear transient pointers.
+        let with_ptrs = store
+            .set_last_pointers(
+                Some("local"),
+                Some("Xcode"),
+                Some("https://github.com/example/repo/pull/37"),
+                Some("crates/desktop-copilot/src/memory.rs"),
+            )
+            .expect("set pointers");
+        assert_eq!(with_ptrs.last_host.as_deref(), Some("local"));
+        assert_eq!(with_ptrs.last_window.as_deref(), Some("Xcode"));
+        assert_eq!(
+            with_ptrs.last_pr.as_deref(),
+            Some("https://github.com/example/repo/pull/37")
+        );
+        assert_eq!(
+            with_ptrs.last_file.as_deref(),
+            Some("crates/desktop-copilot/src/memory.rs")
+        );
+
+        // Partial update preserves untouched pointers.
+        let partial = store
+            .set_last_pointers(None, Some("Terminal"), None, None)
+            .expect("partial pointer update");
+        assert_eq!(partial.last_host.as_deref(), Some("local"));
+        assert_eq!(partial.last_window.as_deref(), Some("Terminal"));
+        assert_eq!(
+            partial.last_pr.as_deref(),
+            Some("https://github.com/example/repo/pull/37")
+        );
+
+        // Clear transient pointers preserves active_threads & recent_actions.
+        let cleared = store
+            .clear_transient_pointers()
+            .expect("clear transient pointers");
+        assert_eq!(cleared.last_host, None);
+        assert_eq!(cleared.last_window, None);
+        assert_eq!(cleared.last_pr, None);
+        assert_eq!(cleared.last_file, None);
+        assert_eq!(cleared.active_threads.len(), 1);
+        assert_eq!(cleared.recent_actions.len(), 10);
+    }
+
+    #[test]
+    fn sqlite_fts5_records_sanitizes_special_queries_and_filters_app_host() {
+        let (_dir, clock, store) = make_store();
+
+        // Searching before any episode is recorded returns empty without creating history.db.
+        let empty = store
+            .search_episodes("anything", None, None, 10)
+            .expect("search empty");
+        assert!(empty.is_empty());
+        assert!(!store.config().history_db_path.exists());
+
+        let t0 = clock.now();
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: t0,
+                app: Some("Xcode".into()),
+                host: "local".into(),
+                summary: "Fixed foo-bar C++ template linker error in PR #37".into(),
+                thread_id: Some("t3-alpha".into()),
+                pr_url: Some("https://github.com/example/repo/pull/37".into()),
+                board_id: Some("agent-desktop-43".into()),
+            })
+            .expect("record episode 1");
+
+        clock.advance(Duration::seconds(10));
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Terminal".into()),
+                host: "peer-linux".into(),
+                summary: "Reviewed PR #37 cargo clippy and foo-bar tests on Linux".into(),
+                thread_id: Some("t3-beta".into()),
+                pr_url: Some("https://github.com/example/repo/pull/37".into()),
+                board_id: Some("agent-desktop-43".into()),
+            })
+            .expect("record episode 2");
+
+        clock.advance(Duration::seconds(10));
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: None,
+                host: "local".into(),
+                summary: "Discussed NOT AND OR NEAR operator edge cases".into(),
+                thread_id: None,
+                pr_url: None,
+                board_id: None,
+            })
+            .expect("record episode 3");
+
+        #[cfg(unix)]
+        assert_eq!(file_mode(&store.config().history_db_path), 0o600);
+
+        // Special-character and FTS5-operator queries never crash and return expected hits.
+        let hit_hyphen = store
+            .search_episodes("foo-bar", None, None, 10)
+            .expect("search foo-bar");
+        assert_eq!(hit_hyphen.len(), 2);
+        assert!(
+            hit_hyphen
+                .iter()
+                .all(|h| h.rank.is_finite() && h.record.id > 0)
+        );
+
+        let hit_pr = store
+            .search_episodes("PR #37", None, None, 10)
+            .expect("search PR #37");
+        assert_eq!(hit_pr.len(), 2);
+
+        let hit_cpp = store
+            .search_episodes("C++", None, None, 10)
+            .expect("search C++");
+        assert_eq!(hit_cpp.len(), 1);
+        assert_eq!(hit_cpp[0].record.app.as_deref(), Some("Xcode"));
+
+        let hit_ops = store
+            .search_episodes(
+                "NOT AND OR NEAR \"unclosed (parens) * ^ : ?",
+                None,
+                None,
+                10,
+            )
+            .expect("search FTS5 reserved operators");
+        assert!(hit_ops.is_empty()); // contains extra words not in episode 3, must not crash
+
+        let hit_ops_exact = store
+            .search_episodes("NOT AND OR NEAR", None, None, 10)
+            .expect("search reserved words");
+        assert_eq!(hit_ops_exact.len(), 1);
+        assert!(
+            hit_ops_exact[0]
+                .record
+                .summary
+                .contains("operator edge cases")
+        );
+
+        // Punctuation-only and empty queries return empty without crashing.
+        for empty_q in ["", "   ", "---", "###", "+++", "\"\"\"", "()*:^"] {
+            let res = store
+                .search_episodes(empty_q, None, None, 10)
+                .expect("punctuation-only query must not error");
+            assert!(res.is_empty(), "expected empty for {empty_q:?}");
+        }
+
+        // Case-insensitive app & host filtering.
+        let by_app = store
+            .search_episodes("PR #37", Some("xcode"), None, 10)
+            .expect("filter by app");
+        assert_eq!(by_app.len(), 1);
+        assert_eq!(by_app[0].record.thread_id.as_deref(), Some("t3-alpha"));
+
+        let by_host = store
+            .search_episodes("PR #37", None, Some("PEER-LINUX"), 10)
+            .expect("filter by host");
+        assert_eq!(by_host.len(), 1);
+        assert_eq!(by_host[0].record.thread_id.as_deref(), Some("t3-beta"));
+
+        // Limit enforcement.
+        let limited = store
+            .search_episodes("PR #37", None, None, 1)
+            .expect("limit 1");
+        assert_eq!(limited.len(), 1);
+        assert!(
+            store
+                .search_episodes("PR #37", None, None, 0)
+                .expect("limit 0")
+                .is_empty()
+        );
+
+        // Verify WAL journal mode is active.
+        let conn = Connection::open(&store.config().history_db_path).expect("reopen db");
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .expect("query journal_mode");
+        assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn load_bundle_combines_profile_playbooks_desk_state_without_dumping_history() {
+        let (_dir, clock, store) = make_store();
+
+        store
+            .append_profile_rule("Use concise replies")
+            .expect("append rule");
+        store
+            .save_playbook("notes", "# Notes\nKeep bullet lists short.")
+            .expect("save notes playbook");
+        store
+            .record_action(ExecutionRung::Memory, "Saved profile rule", true)
+            .expect("record action");
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Notes".into()),
+                host: "local".into(),
+                summary: "SECRET_EPISODE_MUST_NOT_AUTO_INJECT".into(),
+                thread_id: None,
+                pr_url: None,
+                board_id: None,
+            })
+            .expect("record episode");
+
+        let bundle = store
+            .load_bundle(Some("Notes"), Some("com.apple.Notes"), "organize my list")
+            .expect("load bundle");
+
+        assert!(bundle.profile.contains("Use concise replies"));
+        assert_eq!(bundle.playbooks.len(), 1);
+        assert_eq!(bundle.playbooks[0].slug, "notes");
+        assert_eq!(bundle.desk_state.recent_actions.len(), 1);
+
+        let serialized = serde_json::to_string(&bundle).expect("serialize bundle");
+        assert!(
+            !serialized.contains("SECRET_EPISODE_MUST_NOT_AUTO_INJECT"),
+            "MemoryBundle must never dump SQLite episodic history"
+        );
+    }
+
+    #[test]
+    fn memory_store_is_send_sync_and_handles_edge_cases() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MemoryStore>();
+
+        let (_dir, clock, store) = make_store();
+
+        // profile.md without trailing newline still appends cleanly.
+        atomic_write_private(&store.config().profile_path, b"# Custom\n- Rule One")
+            .expect("seed custom profile");
+        let upd = store
+            .append_profile_rule("Rule Two")
+            .expect("append to no-newline profile");
+        assert!(upd.added);
+        assert_eq!(
+            store.load_profile().expect("reload profile"),
+            "# Custom\n- Rule One\n- Rule Two\n"
+        );
+
+        // record_episode rejects empty summary or empty host.
+        assert!(matches!(
+            store.record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: None,
+                host: "local".into(),
+                summary: "   ".into(),
+                thread_id: None,
+                pr_url: None,
+                board_id: None,
+            }),
+            Err(CopilotError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: None,
+                host: "  ".into(),
+                summary: "valid".into(),
+                thread_id: None,
+                pr_url: None,
+                board_id: None,
+            }),
+            Err(CopilotError::InvalidInput(_))
+        ));
+
+        // FTS5 indexes pointer columns (board_id, thread_id, pr_url) too.
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Terminal".into()),
+                host: "local".into(),
+                summary: "Completed verification".into(),
+                thread_id: Some("t3-unique-thread-99".into()),
+                pr_url: Some("https://github.com/example/repo/pull/888".into()),
+                board_id: Some("agent-desktop-999".into()),
+            })
+            .expect("record pointer episode");
+
+        assert_eq!(
+            store
+                .search_episodes("agent-desktop-999", None, None, 5)
+                .expect("search board_id")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_episodes("t3-unique-thread-99", None, None, 5)
+                .expect("search thread_id")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_episodes("pull/888", None, None, 5)
+                .expect("search pr_url")
+                .len(),
+            1
+        );
+
+        // save_desk_state caps recent_actions if caller passes more than max_action_log.
+        let mut oversized = DeskState::default();
+        for i in 0..15 {
+            oversized.recent_actions.push(ActionLogEntry {
+                timestamp: clock.now(),
+                rung: ExecutionRung::Cli,
+                summary: format!("act-{i}"),
+                ok: true,
+            });
+        }
+        store
+            .save_desk_state(&oversized)
+            .expect("save oversized desk state");
+        let loaded = store.load_desk_state().expect("load capped desk state");
+        assert_eq!(loaded.recent_actions.len(), 10);
+        assert_eq!(loaded.recent_actions[0].summary, "act-5");
+        assert_eq!(loaded.recent_actions[9].summary, "act-14");
+    }
+
+    #[test]
+    fn review_regression_tests_nfd_yaml_comments_in_memory_and_no_clobber() {
+        let (_dir, clock, store) = make_store();
+
+        // 1. ensure_profile never clobbers an existing profile.md.
+        store
+            .append_profile_rule("Keep existing rules")
+            .expect("create profile with rule");
+        store.ensure_profile().expect("ensure existing profile");
+        assert!(
+            store
+                .load_profile()
+                .expect("reload")
+                .contains("Keep existing rules")
+        );
+
+        // 2. upsert_tracked_thread trims thread_id and updates existing entries in place.
+        let t1 = TrackedThread {
+            thread_id: "  t3-trim  ".into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: "v1".into(),
+            status: "running".into(),
+            updated_at: clock.now(),
+        };
+        let s1 = store.upsert_tracked_thread(t1).expect("upsert trimmed");
+        assert_eq!(s1.active_threads.len(), 1);
+        assert_eq!(s1.active_threads[0].thread_id, "t3-trim");
+
+        let t1_v2 = TrackedThread {
+            thread_id: "t3-trim".into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: "v2".into(),
+            status: "idle".into(),
+            updated_at: clock.now(),
+        };
+        let s2 = store.upsert_tracked_thread(t1_v2).expect("overwrite v2");
+        assert_eq!(s2.active_threads.len(), 1);
+        assert_eq!(s2.active_threads[0].topic, "v2");
+
+        let st = store
+            .update_thread_status(" t3-trim ", "done")
+            .expect("update trimmed status")
+            .expect("must match trimmed thread_id");
+        assert_eq!(st.status, "done");
+
+        // 3. set_last_pointers clears a single pointer when given Some("").
+        store
+            .set_last_pointers(Some("local"), Some("Xcode"), Some("pr-1"), Some("a.rs"))
+            .expect("set all pointers");
+        let after_clear_one = store
+            .set_last_pointers(None, Some(""), None, None)
+            .expect("clear only window");
+        assert_eq!(after_clear_one.last_host.as_deref(), Some("local"));
+        assert_eq!(after_clear_one.last_window, None);
+        assert_eq!(after_clear_one.last_pr.as_deref(), Some("pr-1"));
+        assert_eq!(after_clear_one.last_file.as_deref(), Some("a.rs"));
+
+        // 4. Front-matter YAML inline comments, quoted commas, app/bundle triggers, and empty-norm guard.
+        store
+            .save_playbook(
+                "yaml-comments",
+                "---\ntriggers: # comment after key\n  - deploy # inline comment\n  - com.example.CustomApp\n---\n# Deploy\n",
+            )
+            .expect("save yaml-comments");
+        store
+            .save_playbook(
+                "quoted-comma",
+                "---\ntriggers: [\"build, test\", \"Custom App\"] # trailing comment\n---\n# Quoted\n",
+            )
+            .expect("save quoted-comma");
+        store
+            .save_playbook(
+                "symbol-trigger",
+                "---\ntriggers: [\"+++\"]\n---\n# Symbol\n",
+            )
+            .expect("save symbol-trigger");
+
+        let hit_comment_list = store
+            .load_matching_playbooks(None, None, "please deploy now")
+            .expect("comment list trigger");
+        assert_eq!(hit_comment_list.len(), 1);
+        assert_eq!(hit_comment_list[0].slug, "yaml-comments");
+
+        let hit_bundle_fm = store
+            .load_matching_playbooks(None, Some("com.example.CustomApp"), "unrelated")
+            .expect("front-matter bundle trigger");
+        assert_eq!(hit_bundle_fm.len(), 1);
+        assert_eq!(hit_bundle_fm[0].slug, "yaml-comments");
+
+        let hit_quoted_comma = store
+            .load_matching_playbooks(None, None, "run build, test pipeline")
+            .expect("quoted comma trigger");
+        assert_eq!(hit_quoted_comma.len(), 1);
+        assert_eq!(hit_quoted_comma[0].slug, "quoted-comma");
+
+        let hit_app_fm = store
+            .load_matching_playbooks(Some("Custom App"), None, "unrelated")
+            .expect("front-matter app trigger");
+        assert_eq!(hit_app_fm.len(), 1);
+        assert_eq!(hit_app_fm[0].slug, "quoted-comma");
+
+        // Symbol-only focused_app must NOT false-match symbol-only trigger via empty normalize_name.
+        let no_symbol_false_hit = store
+            .load_matching_playbooks(Some("🎉"), None, "unrelated")
+            .expect("symbol-only app");
+        assert!(no_symbol_false_hit.is_empty());
+
+        // 5. FTS5 search handles NFC and macOS NFD combining marks + :memory: SQLite mode.
+        let mut mem_cfg = CopilotConfig::with_memory_dir(_dir.path().join("in-mem-copilot"));
+        mem_cfg.history_db_path = PathBuf::from(":memory:");
+        let mem_store = MemoryStore::new(mem_cfg, clock.clone());
+        mem_store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Pages".into()),
+                host: "local".into(),
+                summary: "Edited café résumé layout".into(),
+                thread_id: None,
+                pr_url: None,
+                board_id: None,
+            })
+            .expect("record in-memory episode");
+
+        // Query using NFD decomposed "re\u{0301}sume\u{0301}" (macOS standard).
+        let nfd_hits = mem_store
+            .search_episodes("re\u{0301}sume\u{0301}", None, None, 5)
+            .expect("search NFD");
+        assert_eq!(nfd_hits.len(), 1);
+        assert!(nfd_hits[0].record.summary.contains("résumé"));
+
+        let ascii_hits = mem_store
+            .search_episodes("resume", None, None, 5)
+            .expect("search ASCII");
+        assert_eq!(ascii_hits.len(), 1);
+    }
+}
