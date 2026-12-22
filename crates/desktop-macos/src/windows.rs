@@ -338,6 +338,15 @@ pub(crate) fn open_command_args(
     args
 }
 
+pub fn default_url_app(url: &str) -> Option<AppInfo> {
+    let trimmed = desktop_proto::validate_open_url(url).ok()?;
+    let ns_str = NSString::from_str(trimmed);
+    let ns_url = NSURL::URLWithString(&ns_str)?;
+    let app_url = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&ns_url)?;
+    let path = app_url.path()?;
+    bundle_info_from_path(Path::new(&path.to_string()))
+}
+
 pub(crate) fn open_url_command_args(url: &str, background: bool) -> Vec<String> {
     let mut args = Vec::with_capacity(3);
     if background {
@@ -1302,5 +1311,7 @@ mod tests {
             open_url("file:///etc/passwd", false).unwrap_err().code,
             ErrorCode::InvalidInput
         );
+        // Invalid schemes do not resolve a default URL handler either.
+        assert!(default_url_app("file:///etc/passwd").is_none());
     }
 }

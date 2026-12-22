@@ -1765,6 +1765,55 @@ impl DesktopEngine {
         self.ensure_app_allowed_by_query_with_options(query, policy, false)
     }
 
+    fn check_open_url_policy_read_only(
+        &self,
+        url: &str,
+        policy: &PolicyConfig,
+    ) -> Result<bool, RpcError> {
+        if let Some(app) = self.backend.default_url_app(url)? {
+            return self.check_app_policy_read_only(&app, policy, false);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .phase
+            .active_lease()
+            .and_then(|l| l.scoped_apps.as_ref())
+            .is_some()
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                "open_url cannot verify the default browser against this session's requested app scope",
+                "Call session_start without an apps restriction (or use open_app on an allowed browser) to open URLs.",
+            ));
+        }
+        Ok(false)
+    }
+
+    fn ensure_open_url_allowed(
+        &self,
+        url: &str,
+        policy: &PolicyConfig,
+        already_confirmed: bool,
+    ) -> Result<(), RpcError> {
+        if let Some(app) = self.backend.default_url_app(url)? {
+            return self.ensure_app_allowed_with_options(&app, policy, false, already_confirmed);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .phase
+            .active_lease()
+            .and_then(|l| l.scoped_apps.as_ref())
+            .is_some()
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                "open_url cannot verify the default browser against this session's requested app scope",
+                "Call session_start without an apps restriction (or use open_app on an allowed browser) to open URLs.",
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_read_text_allowed_with_options(
         &self,
         ref_id: Option<&str>,
@@ -3235,6 +3284,7 @@ impl DesktopEngine {
             }
             ActionStep::OpenUrl { url, .. } => {
                 let trimmed = validate_open_url(url)?;
+                let policy_confirm = self.check_open_url_policy_read_only(trimmed, policy)?;
                 let safe_url = sanitize_text(trimmed, 120);
                 let target_label = format!("open_url {safe_url}");
                 Ok(StepPlan {
@@ -3243,7 +3293,7 @@ impl DesktopEngine {
                     preview_bounds: None,
                     preview_point: None,
                     overlay_geometries: Vec::new(),
-                    requires_policy_confirm: false,
+                    requires_policy_confirm: policy_confirm,
                 })
             }
             ActionStep::FocusWindow { window_id, .. } => {
@@ -3724,6 +3774,7 @@ impl DesktopEngine {
             }
             ActionStep::OpenUrl { url, .. } => {
                 let trimmed = validate_open_url(&url)?;
+                self.ensure_open_url_allowed(trimmed, policy, already_confirmed)?;
                 let background = focus_mode == FocusMode::Background;
                 self.backend.open_url(trimmed, background)?;
                 let safe_url = sanitize_text(trimmed, 160);

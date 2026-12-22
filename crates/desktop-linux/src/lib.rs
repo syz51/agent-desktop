@@ -457,8 +457,9 @@ impl PlatformBackend for LinuxBackend {
         })
     }
 
-    fn open_url(&self, url: &str, _background: bool) -> Result<(), RpcError> {
+    fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
         let trimmed = desktop_proto::validate_open_url(url)?;
+        ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
         if !command_exists("xdg-open") {
             return Err(RpcError::with_next(
                 ErrorCode::BackendError,
@@ -847,6 +848,20 @@ fn ensure_hid_allowed_in_focus_mode(
         return Err(RpcError::with_next(
             ErrorCode::RequiresFocus,
             format!("{op} requires physical input on an interactive Linux session"),
+            "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_open_url_allowed_in_focus_mode(
+    session: &SessionKind,
+    background: bool,
+) -> Result<(), RpcError> {
+    if background && !matches!(session, SessionKind::HeadlessXvfb { .. }) {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            "opening a URL with xdg-open on an interactive Linux session may steal foreground focus",
             "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
         ));
     }
@@ -1733,5 +1748,35 @@ mod linux_live_tests {
             .unwrap();
         assert_eq!(shot.width, 800);
         assert_eq!(shot.height, 600);
+    }
+
+    #[test]
+    fn open_url_focus_mode_guard_blocks_background_on_interactive_sessions_only() {
+        let interactive_x11 = SessionKind::X11 {
+            display: ":0".into(),
+        };
+        let interactive_wayland = SessionKind::Wayland {
+            wayland_display: "wayland-0".into(),
+            x11_display: Some(":0".into()),
+        };
+        let headless = SessionKind::HeadlessXvfb {
+            display: ":99".into(),
+        };
+
+        assert_eq!(
+            ensure_open_url_allowed_in_focus_mode(&interactive_x11, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        assert_eq!(
+            ensure_open_url_allowed_in_focus_mode(&interactive_wayland, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        assert!(ensure_open_url_allowed_in_focus_mode(&interactive_x11, false).is_ok());
+        assert!(ensure_open_url_allowed_in_focus_mode(&interactive_wayland, false).is_ok());
+        assert!(ensure_open_url_allowed_in_focus_mode(&headless, true).is_ok());
     }
 }

@@ -530,9 +530,17 @@ pub fn validate_open_url(url: &str) -> Result<&str, RpcError> {
             "Percent-encode spaces and remove control characters before calling open_url.",
         ));
     }
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    let rest = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
         &trimmed[7..]
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
         &trimmed[8..]
     } else {
         return Err(RpcError::with_next(
@@ -1312,6 +1320,10 @@ mod tests {
             "apple-script://run",
             "ftp://example.com/file",
             "example.com",
+            // Multi-byte UTF-8 inputs where byte offset 7 or 8 falls mid-character must not panic.
+            "中文测试",
+            "café12é",
+            "🚀🎉🔥",
         ] {
             let err = validate_open_url(invalid)
                 .expect_err(&format!("expected invalid URL {invalid:?} to be rejected"));

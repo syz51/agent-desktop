@@ -282,6 +282,10 @@ mod macos_backend {
             windows::open_app(app, focus_mode)
         }
 
+        fn default_url_app(&self, url: &str) -> Result<Option<AppInfo>, RpcError> {
+            Ok(windows::default_url_app(url))
+        }
+
         fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
             windows::open_url(url, background)
         }

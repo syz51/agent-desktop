@@ -238,6 +238,10 @@ pub trait PlatformBackend: Send + Sync {
     fn app_at_point(&self, point: Point) -> Result<Option<AppInfo>, RpcError>;
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError>;
     fn open_app(&self, app: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError>;
+    /// Resolve the OS default application that handles `url`, if discoverable, for policy checks.
+    fn default_url_app(&self, _url: &str) -> Result<Option<AppInfo>, RpcError> {
+        Ok(None)
+    }
     /// Open an already-validated `http://` or `https://` URL in the OS default browser.
     fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
         let _ = (url, background);
