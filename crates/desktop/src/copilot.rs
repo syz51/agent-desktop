@@ -115,6 +115,7 @@ async fn fetch_focused_context(client: &DesktopClient, host: &str) -> FocusedCon
 }
 
 /// Derive a compact chip label for the HUD header/footer (e.g. `"Hydrogen"`, `"Carbon"`, `"Neon"`).
+#[cfg(any(target_os = "macos", test))]
 fn hud_chip_model_label(slug: &str) -> String {
     let display = display_model_name(slug);
     display
@@ -127,11 +128,13 @@ fn hud_chip_model_label(slug: &str) -> String {
 }
 
 /// Ordered live activity-line tracker for a single streaming Copilot turn.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default)]
 struct HudActivityTracker {
     entries: Vec<(Option<usize>, String)>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl HudActivityTracker {
     fn new_starting() -> Self {
         Self {
@@ -1386,6 +1389,17 @@ mod tests {
                 "✓ run_command: git status -sb (0.2s)",
                 "✗ run_command: cargo test",
                 "✗ Stopped by user"
+            ]
+        );
+
+        let mut err_tracker = HudActivityTracker::new_starting();
+        err_tracker.on_init("gemini-4-neon", 12);
+        err_tracker.on_tool_start(1, "run_command", Some("cargo clippy"));
+        assert_eq!(
+            err_tracker.finish_error_lines(),
+            vec![
+                "✓ Session ready (Neon (Smart), 12 tools)",
+                "✗ run_command: cargo clippy"
             ]
         );
     }
