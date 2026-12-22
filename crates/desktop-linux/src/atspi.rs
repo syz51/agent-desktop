@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use desktop_core::tree::{
@@ -20,12 +21,34 @@ use zbus::{Connection, OwnedObjectPath, Proxy};
 const DEFAULT_MAX_DEPTH: usize = 24;
 const DEFAULT_MAX_NODES: usize = 250;
 const WALK_BUDGET: Duration = Duration::from_millis(250);
+const ATSPI_LIVENESS_TIMEOUT: Duration = Duration::from_millis(150);
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
 const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 
-/// Cached AT-SPI2 bus address resolved from `org.a11y.Bus.GetAddress` so hot calls avoid a
-/// redundant session D-Bus connection + GetAddress round-trip on every snapshot/action.
+/// Cached AT-SPI2 bus address resolved from `org.a11y.Bus.GetAddress` so reconnects avoid a
+/// redundant session D-Bus round-trip while the accessibility bus stays at the same socket.
 static CACHED_ATSPI_ADDR: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct CachedAtSpiConn<C> {
+    generation: u64,
+    env_addr: Option<String>,
+    runtime_id: tokio::runtime::Id,
+    conn: C,
+}
+
+static NEXT_CONN_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Persistent AT-SPI2 `zbus::Connection` cache keyed by `(AT_SPI_BUS_ADDRESS, runtime_id)` so hot
+/// snapshots and semantic actions reuse a single multiplexed D-Bus connection instead of opening
+/// a new socket + Hello handshake on every call.
+static CACHED_ATSPI_CONN: Mutex<Option<CachedAtSpiConn<Connection>>> = Mutex::new(None);
+
+tokio::task_local! {
+    /// Only persist `zbus::Connection` handles created on a long-lived ambient Tokio runtime
+    /// (never on a throwaway per-call `current_thread` runtime dropped when `block_on_dbus` exits).
+    static ALLOW_CONN_CACHE: bool;
+}
 
 /// Outcome of an AT-SPI2 snapshot attempt so callers only fall back when the bus is unavailable.
 pub enum AtSpiSnapshotResult {
@@ -111,13 +134,13 @@ where
     T: Send,
 {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(fut))
+        tokio::task::block_in_place(|| handle.block_on(ALLOW_CONN_CACHE.scope(true, fut)))
     } else {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("tokio runtime: {e}")))?;
-        rt.block_on(fut)
+        rt.block_on(ALLOW_CONN_CACHE.scope(false, fut))
     }
 }
 
@@ -144,11 +167,110 @@ pub fn is_atspi_available() -> bool {
     block_on_dbus(async { connect_atspi_bus().await.map(|_| true) }).unwrap_or(false)
 }
 
-async fn connect_atspi_bus() -> Result<Connection, RpcError> {
-    if let Ok(addr) = std::env::var("AT_SPI_BUS_ADDRESS")
-        && !addr.trim().is_empty()
-    {
-        return ConnBuilder::address(addr.trim())
+/// Verify that a cached AT-SPI2 `zbus::Connection` is still open and responsive to D-Bus `Peer.Ping`.
+async fn is_atspi_conn_alive(conn: &Connection) -> bool {
+    if conn.is_closed() {
+        return false;
+    }
+    tokio::time::timeout(
+        ATSPI_LIVENESS_TIMEOUT,
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Peer"),
+            "Ping",
+            &(),
+        ),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+fn evict_closed_atspi_conn(conn: &Connection) {
+    if !conn.is_closed() {
+        return;
+    }
+    let evicted = {
+        let mut guard = CACHED_ATSPI_CONN.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|c| c.conn.is_closed()) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    };
+    if evicted {
+        *CACHED_ATSPI_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+async fn get_or_connect_cached<C, AliveFn, AliveFut, ConnFn, ConnFut, EvictFn>(
+    cache: &Mutex<Option<CachedAtSpiConn<C>>>,
+    env_addr: Option<String>,
+    runtime_id: tokio::runtime::Id,
+    cacheable: bool,
+    is_alive: AliveFn,
+    connect: ConnFn,
+    on_dead_evict: EvictFn,
+) -> Result<C, RpcError>
+where
+    C: Clone,
+    AliveFn: FnOnce(C) -> AliveFut,
+    AliveFut: std::future::Future<Output = bool>,
+    ConnFn: FnOnce() -> ConnFut,
+    ConnFut: std::future::Future<Output = Result<C, RpcError>>,
+    EvictFn: FnOnce(),
+{
+    let candidate = if cacheable {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|c| c.env_addr == env_addr && c.runtime_id == runtime_id)
+            .map(|c| (c.generation, c.conn.clone()))
+    } else {
+        None
+    };
+
+    if let Some((candidate_gen, conn)) = candidate {
+        if is_alive(conn.clone()).await {
+            return Ok(conn);
+        }
+        // Only evict and invalidate the cached bus address if this exact connection generation
+        // is still in the slot (a concurrent caller may already have replaced it with a live one).
+        let evicted = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|c| c.generation == candidate_gen)
+            {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if evicted {
+            on_dead_evict();
+        }
+    }
+
+    let fresh = connect().await?;
+    if cacheable {
+        let generation = NEXT_CONN_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedAtSpiConn {
+            generation,
+            env_addr,
+            runtime_id,
+            conn: fresh.clone(),
+        });
+    }
+    Ok(fresh)
+}
+
+async fn dial_atspi_bus(env_addr: Option<&str>) -> Result<Connection, RpcError> {
+    if let Some(addr) = env_addr {
+        return ConnBuilder::address(addr)
             .build()
             .await
             .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("AT-SPI connect: {e}")));
@@ -192,6 +314,28 @@ async fn connect_atspi_bus() -> Result<Connection, RpcError> {
         .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("AT-SPI connect: {e}")))?;
     *CACHED_ATSPI_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = Some(trimmed.to_string());
     Ok(conn)
+}
+
+async fn connect_atspi_bus() -> Result<Connection, RpcError> {
+    let env_addr = std::env::var("AT_SPI_BUS_ADDRESS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let runtime_id = tokio::runtime::Handle::current().id();
+    let cacheable = ALLOW_CONN_CACHE.try_with(|v| *v).unwrap_or(false);
+    let dial_env = env_addr.clone();
+    get_or_connect_cached(
+        &CACHED_ATSPI_CONN,
+        env_addr,
+        runtime_id,
+        cacheable,
+        |conn| async move { is_atspi_conn_alive(&conn).await },
+        || async move { dial_atspi_bus(dial_env.as_deref()).await },
+        || {
+            *CACHED_ATSPI_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        },
+    )
+    .await
 }
 
 /// Take an AT-SPI2 accessibility snapshot.
@@ -615,10 +759,10 @@ pub fn do_action(entry: &AtSpiRefEntry) -> Result<bool, RpcError> {
         let conn = connect_atspi_bus().await?;
         let proxy =
             uncached_proxy(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Action").await?;
-        let ok: bool = proxy
-            .call("DoAction", &(0i32,))
-            .await
-            .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("DoAction failed: {e}")))?;
+        let ok: bool = proxy.call("DoAction", &(0i32,)).await.map_err(|e| {
+            evict_closed_atspi_conn(&conn);
+            RpcError::new(ErrorCode::BackendError, format!("DoAction failed: {e}"))
+        })?;
         Ok(ok)
     })
 }
@@ -644,6 +788,7 @@ pub fn set_editable_text(entry: &AtSpiRefEntry, text: &str) -> Result<bool, RpcE
             .call("SetTextContents", &(text_owned,))
             .await
             .map_err(|e| {
+                evict_closed_atspi_conn(&conn);
                 RpcError::new(
                     ErrorCode::BackendError,
                     format!("SetTextContents failed: {e}"),
@@ -750,6 +895,7 @@ pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
         )
         .await?;
         let _: bool = proxy.call("DoAction", &(0i32,)).await.map_err(|e| {
+            evict_closed_atspi_conn(&conn);
             RpcError::new(
                 ErrorCode::BackendError,
                 format!("menu DoAction failed: {e}"),
@@ -1152,6 +1298,201 @@ mod tests {
         assert_eq!(
             store.resolve(&snap_d.root.ref_id).unwrap().app.name,
             "Terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn atspi_connection_cache_reuses_live_evicts_dead_and_respects_env_and_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct FakeConn {
+            id: usize,
+            alive: Arc<AtomicBool>,
+        }
+
+        let cache: Mutex<Option<CachedAtSpiConn<FakeConn>>> = Mutex::new(None);
+        let rt_id = tokio::runtime::Handle::current().id();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let evictions = Arc::new(AtomicUsize::new(0));
+
+        let dial_one = |dials: Arc<AtomicUsize>| async move {
+            let id = dials.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(FakeConn {
+                id,
+                alive: Arc::new(AtomicBool::new(true)),
+            })
+        };
+
+        // 1. Initial call dials and populates cache.
+        let c1 = get_or_connect_cached(
+            &cache,
+            None,
+            rt_id,
+            true,
+            |c: FakeConn| async move { c.alive.load(Ordering::SeqCst) },
+            || dial_one(Arc::clone(&dials)),
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c1.id, 1);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        // 2. Second call while alive reuses c1 without dialing again.
+        let c2 = get_or_connect_cached(
+            &cache,
+            None,
+            rt_id,
+            true,
+            |c: FakeConn| async move { c.alive.load(Ordering::SeqCst) },
+            || dial_one(Arc::clone(&dials)),
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c2.id, 1);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert_eq!(evictions.load(Ordering::SeqCst), 0);
+
+        // 3. When c1 dies, liveness probe fails -> evicts stale address & reconnects as c3.
+        c1.alive.store(false, Ordering::SeqCst);
+        let c3 = get_or_connect_cached(
+            &cache,
+            None,
+            rt_id,
+            true,
+            |c: FakeConn| async move { c.alive.load(Ordering::SeqCst) },
+            || dial_one(Arc::clone(&dials)),
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c3.id, 2);
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+
+        // 4. Changing AT_SPI_BUS_ADDRESS does not reuse the previous address's connection.
+        let c4 = get_or_connect_cached(
+            &cache,
+            Some("unix:path=/tmp/custom-atspi".into()),
+            rt_id,
+            true,
+            |c: FakeConn| async move { c.alive.load(Ordering::SeqCst) },
+            || dial_one(Arc::clone(&dials)),
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c4.id, 3);
+        assert_eq!(dials.load(Ordering::SeqCst), 3);
+
+        // 5. A distinct Tokio runtime ID never reuses a connection tied to another runtime.
+        let other_rt_id = std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .handle()
+                .id()
+        })
+        .join()
+        .unwrap();
+        assert_ne!(rt_id, other_rt_id);
+        let c5 = get_or_connect_cached(
+            &cache,
+            Some("unix:path=/tmp/custom-atspi".into()),
+            other_rt_id,
+            true,
+            |c: FakeConn| async move { c.alive.load(Ordering::SeqCst) },
+            || dial_one(Arc::clone(&dials)),
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c5.id, 4);
+        assert_eq!(dials.load(Ordering::SeqCst), 4);
+
+        // 6. Non-cacheable throwaway runtime calls neither read nor overwrite the cache.
+        let uncached = get_or_connect_cached(
+            &cache,
+            Some("unix:path=/tmp/custom-atspi".into()),
+            other_rt_id,
+            false,
+            |c: FakeConn| async move { c.alive.load(Ordering::SeqCst) },
+            || dial_one(Arc::clone(&dials)),
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(uncached.id, 5);
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().conn.id, 4);
+
+        // 7. A slow liveness failure on a stale generation must NOT evict a concurrently replaced
+        //    healthy connection or run `on_dead_evict`.
+        let stale_evictions = Arc::new(AtomicUsize::new(0));
+        let cache_arc = Arc::new(Mutex::new(Some(CachedAtSpiConn {
+            generation: 100,
+            env_addr: None,
+            runtime_id: rt_id,
+            conn: FakeConn {
+                id: 10,
+                alive: Arc::new(AtomicBool::new(false)),
+            },
+        })));
+        let cache_for_alive = Arc::clone(&cache_arc);
+        let stale_ev_clone = Arc::clone(&stale_evictions);
+        let replaced_during_probe = get_or_connect_cached(
+            &cache_arc,
+            None,
+            rt_id,
+            true,
+            move |_stale: FakeConn| async move {
+                // Simulate concurrent caller B already replacing generation 100 with live 101.
+                *cache_for_alive.lock().unwrap() = Some(CachedAtSpiConn {
+                    generation: 101,
+                    env_addr: None,
+                    runtime_id: rt_id,
+                    conn: FakeConn {
+                        id: 11,
+                        alive: Arc::new(AtomicBool::new(true)),
+                    },
+                });
+                false
+            },
+            || async {
+                Err::<FakeConn, _>(RpcError::new(
+                    ErrorCode::BackendError,
+                    "simulated dial fail",
+                ))
+            },
+            move || {
+                stale_ev_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(replaced_during_probe.is_err());
+        assert_eq!(
+            stale_evictions.load(Ordering::SeqCst),
+            0,
+            "stale liveness failure must not run on_dead_evict after concurrent replacement"
+        );
+        assert_eq!(
+            cache_arc.lock().unwrap().as_ref().unwrap().conn.id,
+            11,
+            "concurrently installed healthy connection must stay cached"
         );
     }
 }

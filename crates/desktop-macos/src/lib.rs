@@ -24,8 +24,8 @@ mod macos_backend {
     use std::time::Duration;
 
     use desktop_core::{
-        AnnotateBox, EscKillSwitch, PlatformBackend, RawScreenshot, ResolvedRef, StepExecInfo,
-        Timestamp, VisualSample,
+        AnnotateBox, EscKillSwitch, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef,
+        StepExecInfo, Timestamp, VisualSample, VisualSource,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
@@ -198,11 +198,31 @@ mod macos_backend {
             capture::capture(&self.stream, target, format, annotate, focus_mode)
         }
 
+        fn capture_raw_frame(
+            &self,
+            target: &ScreenshotTarget,
+            focus_mode: FocusMode,
+        ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
+            if focus_mode == FocusMode::Foreground {
+                return Ok(None);
+            }
+            capture::capture_raw_frame(&self.stream, target, focus_mode)
+                .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>))
+        }
+
         fn capture_visual_signature(
             &self,
             target: &ScreenshotTarget,
         ) -> Result<VisualSample, RpcError> {
-            capture::capture_visual_signature(&self.stream, target)
+            capture::capture_visual_signature(&self.stream, target, None)
+        }
+
+        fn capture_visual_signature_for_source(
+            &self,
+            target: &ScreenshotTarget,
+            preferred: Option<VisualSource>,
+        ) -> Result<VisualSample, RpcError> {
+            capture::capture_visual_signature(&self.stream, target, preferred)
         }
 
         fn wait_for_ui_event(&self, pid: Option<u32>, timeout: Duration) {

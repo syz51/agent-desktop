@@ -67,22 +67,19 @@ struct OutputIvars {
     stream_id: u64,
 }
 
-/// Verify that ScreenCaptureKit marked this sample buffer `SCFrameStatus::Complete` (rejecting
-/// `Blank`, `Idle`, `Suspended`, `Started`, or `Stopped` buffers).
-fn is_complete_frame(sample_buffer: &CMSampleBuffer) -> bool {
+/// Extract the ScreenCaptureKit `SCFrameStatus` from a sample buffer's attachment dictionary.
+fn sample_frame_status(sample_buffer: &CMSampleBuffer) -> Option<SCFrameStatus> {
     // SAFETY: `sample_buffer` is a valid CMSampleBuffer passed by ScreenCaptureKit; `false` does
     // not mutate the sample buffer.
-    let Some(attachments) = (unsafe { sample_buffer.sample_attachments_array(false) }) else {
-        return false;
-    };
+    let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
     if attachments.is_empty() {
-        return false;
+        return None;
     }
     // SAFETY: Index 0 is in bounds because `attachments` is non-empty, and ScreenCaptureKit
     // attaches a CFDictionary<SCStreamFrameInfo, id> as element 0.
     let dict_ptr = unsafe { attachments.value_at_index(0) }.cast::<CFDictionary>();
     if dict_ptr.is_null() {
-        return false;
+        return None;
     }
     // SAFETY: `SCStreamFrameInfoStatus` is a static Objective-C NSString/CFString key.
     let status_key = unsafe { SCStreamFrameInfoStatus };
@@ -90,11 +87,11 @@ fn is_complete_frame(sample_buffer: &CMSampleBuffer) -> bool {
     // SAFETY: `dict_ptr` is a valid CFDictionary borrowed from `attachments` for this call.
     let val_ptr = unsafe { (*dict_ptr).value(key_ptr) };
     if val_ptr.is_null() {
-        return false;
+        return None;
     }
     // SAFETY: `SCStreamFrameInfoStatus` value is an `NSNumber` wrapping `SCFrameStatus` (`NSInteger`).
     let status_num = unsafe { &*(val_ptr.cast::<NSNumber>()) };
-    SCFrameStatus(status_num.integerValue()) == SCFrameStatus::Complete
+    Some(SCFrameStatus(status_num.integerValue()))
 }
 
 define_class!(
@@ -140,8 +137,22 @@ define_class!(
             if ivars.slot.stopped.load(Ordering::SeqCst) {
                 return;
             }
-            if !is_complete_frame(sample_buffer) {
-                return;
+            match sample_frame_status(sample_buffer) {
+                Some(SCFrameStatus::Complete) => {}
+                Some(SCFrameStatus::Idle) => {
+                    // ScreenCaptureKit explicitly confirmed the target has not changed since the
+                    // last complete frame: refresh freshness timestamp so static windows stay
+                    // warm instead of expiring and falling back to one-shot captures.
+                    let cur_gen = ivars.slot.mutation_gen.load(Ordering::SeqCst);
+                    if let Ok(mut guard) = ivars.slot.latest.lock()
+                        && let Some(frame) = guard.as_mut()
+                        && frame.mutation_gen == cur_gen
+                    {
+                        frame.arrived_at = Instant::now();
+                    }
+                    return;
+                }
+                _ => return,
             }
 
             // Stamp arrival time and mutation generation BEFORE pixel copy so an in-flight

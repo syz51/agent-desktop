@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FocusMode, ImageFormat, KeyCombo,
@@ -9,10 +10,59 @@ use desktop_proto::{
 };
 
 use crate::backend::{
-    AnnotateBox, PlatformBackend, RawScreenshot, ResolvedRef, StepExecInfo, Timestamp, VisualSample,
+    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef, StepExecInfo, Timestamp,
+    VisualSample, VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::EscKillSwitch;
+
+/// Two-party timed rendezvous used by concurrency tests to prove two operations overlap in time
+/// (fails fast on timeout instead of deadlocking if execution ever regresses to sequential).
+pub struct OverlapRendezvous {
+    state: Mutex<(usize, bool)>,
+    cv: Condvar,
+    timeout: StdDuration,
+}
+
+impl OverlapRendezvous {
+    #[must_use]
+    pub fn new(timeout: StdDuration) -> Self {
+        Self {
+            state: Mutex::new((0, false)),
+            cv: Condvar::new(),
+            timeout,
+        }
+    }
+
+    /// Block until a second thread arrives within `timeout`; returns `true` iff both overlapped.
+    pub fn arrive(&self) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 += 1;
+        if guard.0 >= 2 {
+            guard.1 = true;
+            self.cv.notify_all();
+            return true;
+        }
+        let deadline = Instant::now() + self.timeout;
+        while !guard.1 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (g, _) = self
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap();
+            guard = g;
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn overlapped(&self) -> bool {
+        self.state.lock().unwrap().1
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct MockState {
@@ -28,7 +78,10 @@ pub struct MockState {
     pub open_app_calls: Vec<(String, FocusMode)>,
     pub snapshot_calls: Vec<SnapshotParams>,
     pub capture_calls: Vec<(ScreenshotTarget, bool)>,
+    pub capture_raw_calls: usize,
     pub visual_sig_calls: usize,
+    pub visual_sig_sources: Vec<Option<VisualSource>>,
+    pub scripted_visual_samples: std::collections::VecDeque<VisualSample>,
     pub ui_event_waits: Vec<Option<u32>>,
     pub hover_calls: Vec<(Point, FocusMode)>,
     pub scroll_ref_calls: Vec<(String, ScrollDirection, u32, FocusMode)>,
@@ -44,6 +97,8 @@ pub struct MockState {
     pub stop_on_drag: bool,
     pub non_finite_snapshot_bounds: bool,
     pub snapshot_truncated: bool,
+    pub fail_snapshot: bool,
+    pub fail_capture: bool,
     pub window_capture_size: Option<(u32, u32)>,
     pub click_points: Vec<Point>,
 }
@@ -52,7 +107,8 @@ pub struct MockBackend {
     pub stop: Arc<AtomicBool>,
     pub control_active_flag: Arc<AtomicBool>,
     pub kill_switch: Arc<EscKillSwitch>,
-    pub state: Mutex<MockState>,
+    pub state: Arc<Mutex<MockState>>,
+    pub overlap_rendezvous: Mutex<Option<Arc<OverlapRendezvous>>>,
 }
 
 impl Default for MockBackend {
@@ -80,7 +136,7 @@ impl MockBackend {
             stop,
             control_active_flag,
             kill_switch,
-            state: Mutex::new(MockState {
+            state: Arc::new(Mutex::new(MockState {
                 screen_state: Some(ScreenState::Unlocked),
                 permissions: Some(PermissionsStatus {
                     accessibility: true,
@@ -90,7 +146,8 @@ impl MockBackend {
                 screenshot_bytes: b"mock-jpeg-v1".to_vec(),
                 focused: Some(sample_app()),
                 ..MockState::default()
-            }),
+            })),
+            overlap_rendezvous: Mutex::new(None),
         }
     }
 }
@@ -125,11 +182,150 @@ fn sample_window() -> WindowInfo {
     }
 }
 
+struct MockRawFrame {
+    state: Arc<Mutex<MockState>>,
+    target: ScreenshotTarget,
+    width: u32,
+    height: u32,
+    display_bounds: Rect,
+    bytes: Vec<u8>,
+    visual_sig: Option<[u8; 64]>,
+}
+
+impl RawFrame for MockRawFrame {
+    fn finalize(
+        self: Box<Self>,
+        format: ImageFormat,
+        annotate: &[AnnotateBox],
+    ) -> Result<RawScreenshot, RpcError> {
+        self.state
+            .lock()
+            .unwrap()
+            .capture_calls
+            .push((self.target, !annotate.is_empty()));
+        Ok(RawScreenshot {
+            width: self.width,
+            height: self.height,
+            display_bounds: self.display_bounds,
+            mime_type: format.mime_type().into(),
+            bytes: self.bytes,
+            visual_sig: self.visual_sig,
+        })
+    }
+}
+
 impl MockBackend {
     fn all_windows(&self) -> Vec<WindowInfo> {
         let mut wins = vec![sample_window()];
         wins.extend(self.state.lock().unwrap().extra_windows.iter().cloned());
         wins
+    }
+
+    fn grab_mock_raw_frame(
+        &self,
+        target: &ScreenshotTarget,
+        _focus_mode: FocusMode,
+        count_raw: bool,
+    ) -> Result<MockRawFrame, RpcError> {
+        let all_wins = self.all_windows();
+        let mut st = self.state.lock().unwrap();
+        if count_raw {
+            st.capture_raw_calls += 1;
+        }
+        if st.fail_capture {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "mock capture failure",
+            ));
+        }
+        let bytes = st.screenshot_bytes.clone();
+        let visual_sig = st.visual_sig;
+        let win_capture_size = st.window_capture_size;
+        drop(st);
+        let (width, height, display_bounds) = match target {
+            ScreenshotTarget::Window { window_id } => {
+                let win = all_wins
+                    .iter()
+                    .find(|w| w.id == *window_id)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("window w{window_id} not found"),
+                        )
+                    })?;
+                if let Some((w, h)) = win_capture_size {
+                    (w, h, win.bounds)
+                } else {
+                    (
+                        1440,
+                        900,
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1440.0,
+                            height: 900.0,
+                        },
+                    )
+                }
+            }
+            ScreenshotTarget::App { app } => {
+                let win = best_matching_window(&all_wins, app).ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("no visible window found for app {app:?}"),
+                    )
+                })?;
+                if let Some((w, h)) = win_capture_size {
+                    (w, h, win.bounds)
+                } else {
+                    (
+                        1440,
+                        900,
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1440.0,
+                            height: 900.0,
+                        },
+                    )
+                }
+            }
+            ScreenshotTarget::Region {
+                x,
+                y,
+                width: rw,
+                height: rh,
+                ..
+            } if win_capture_size.is_some() => (
+                rw.round().max(1.0) as u32,
+                rh.round().max(1.0) as u32,
+                Rect {
+                    x: *x,
+                    y: *y,
+                    width: *rw,
+                    height: *rh,
+                },
+            ),
+            _ => (
+                1440,
+                900,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+            ),
+        };
+        Ok(MockRawFrame {
+            state: Arc::clone(&self.state),
+            target: target.clone(),
+            width,
+            height,
+            display_bounds,
+            bytes,
+            visual_sig,
+        })
     }
 }
 
@@ -301,9 +497,19 @@ impl PlatformBackend for MockBackend {
         params: &SnapshotParams,
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError> {
+        let rendezvous = self.overlap_rendezvous.lock().unwrap().clone();
+        if let Some(rv) = rendezvous {
+            rv.arrive();
+        }
         let all_wins = self.all_windows();
         let mut st = self.state.lock().unwrap();
         st.snapshot_calls.push(params.clone());
+        if st.fail_snapshot {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "mock snapshot failure",
+            ));
+        }
         st.snapshot_seq += 1;
         let seq = st.snapshot_seq;
         let gone = st.ref_gone;
@@ -453,117 +659,60 @@ impl PlatformBackend for MockBackend {
         target: &ScreenshotTarget,
         format: ImageFormat,
         annotate: &[AnnotateBox],
-        _focus_mode: FocusMode,
+        focus_mode: FocusMode,
     ) -> Result<RawScreenshot, RpcError> {
-        let all_wins = self.all_windows();
-        let mut st = self.state.lock().unwrap();
-        st.capture_calls
-            .push((target.clone(), !annotate.is_empty()));
-        let bytes = st.screenshot_bytes.clone();
-        let visual_sig = st.visual_sig;
-        let win_capture_size = st.window_capture_size;
-        drop(st);
-        let (width, height, display_bounds) = match target {
-            ScreenshotTarget::Window { window_id } => {
-                let win = all_wins
-                    .iter()
-                    .find(|w| w.id == *window_id)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            ErrorCode::NotFound,
-                            format!("window w{window_id} not found"),
-                        )
-                    })?;
-                if let Some((w, h)) = win_capture_size {
-                    (w, h, win.bounds)
-                } else {
-                    (
-                        1440,
-                        900,
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1440.0,
-                            height: 900.0,
-                        },
-                    )
-                }
-            }
-            ScreenshotTarget::App { app } => {
-                let win = best_matching_window(&all_wins, app).ok_or_else(|| {
-                    RpcError::new(
-                        ErrorCode::NotFound,
-                        format!("no visible window found for app {app:?}"),
-                    )
-                })?;
-                if let Some((w, h)) = win_capture_size {
-                    (w, h, win.bounds)
-                } else {
-                    (
-                        1440,
-                        900,
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1440.0,
-                            height: 900.0,
-                        },
-                    )
-                }
-            }
-            ScreenshotTarget::Region {
-                x,
-                y,
-                width: rw,
-                height: rh,
-                ..
-            } if win_capture_size.is_some() => (
-                rw.round().max(1.0) as u32,
-                rh.round().max(1.0) as u32,
-                Rect {
-                    x: *x,
-                    y: *y,
-                    width: *rw,
-                    height: *rh,
-                },
-            ),
-            _ => (
-                1440,
-                900,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1440.0,
-                    height: 900.0,
-                },
-            ),
-        };
-        Ok(RawScreenshot {
-            width,
-            height,
-            display_bounds,
-            mime_type: format.mime_type().into(),
-            bytes,
-            visual_sig,
-        })
+        let raw = self.grab_mock_raw_frame(target, focus_mode, false)?;
+        Box::new(raw).finalize(format, annotate)
+    }
+
+    fn capture_raw_frame(
+        &self,
+        target: &ScreenshotTarget,
+        focus_mode: FocusMode,
+    ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
+        if focus_mode == FocusMode::Foreground {
+            return Ok(None);
+        }
+        let rendezvous = self.overlap_rendezvous.lock().unwrap().clone();
+        if let Some(rv) = rendezvous {
+            rv.arrive();
+        }
+        let raw = self.grab_mock_raw_frame(target, focus_mode, true)?;
+        Ok(Some(Box::new(raw)))
     }
 
     fn capture_visual_signature(
         &self,
+        target: &ScreenshotTarget,
+    ) -> Result<VisualSample, RpcError> {
+        self.capture_visual_signature_for_source(target, None)
+    }
+
+    fn capture_visual_signature_for_source(
+        &self,
         _target: &ScreenshotTarget,
+        preferred: Option<VisualSource>,
     ) -> Result<VisualSample, RpcError> {
         let mut st = self.state.lock().unwrap();
         st.visual_sig_calls += 1;
+        st.visual_sig_sources.push(preferred);
+        if let Some(sample) = st.scripted_visual_samples.pop_front() {
+            return Ok(sample);
+        }
         if let Some(sig) = st.visual_sig {
             return Ok(VisualSample {
                 sha: None,
                 visual_sig: Some(sig),
+                source: preferred.unwrap_or(VisualSource::OneShot),
+                bounds: None,
             });
         }
         let sha = String::from_utf8_lossy(&st.screenshot_bytes).into_owned();
         Ok(VisualSample {
             sha: Some(sha),
             visual_sig: None,
+            source: preferred.unwrap_or(VisualSource::OneShot),
+            bounds: None,
         })
     }
 
@@ -4168,5 +4317,249 @@ mod tests {
         assert_eq!(denied_events.len(), 1, "got: {denied_events:#?}");
         assert_eq!(denied_events[0]["event"], "session_denied");
         assert_eq!(denied_events[0]["error_code"], "policy_denied");
+    }
+
+    #[test]
+    fn cold_non_foreground_annotated_screenshot_overlaps_snapshot_and_raw_capture() {
+        let (engine, backend, _, _tmp) = make_engine();
+        let rv = Arc::new(OverlapRendezvous::new(StdDuration::from_millis(750)));
+        *backend.overlap_rendezvous.lock().unwrap() = Some(Arc::clone(&rv));
+
+        let res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    annotate: true,
+                    focus_mode: FocusMode::Background,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+
+        let RpcResult::Screenshot(shot) = res else {
+            panic!("expected Screenshot result");
+        };
+        assert!(
+            rv.overlapped(),
+            "cold non-foreground annotated screenshot must run snapshot and raw capture concurrently"
+        );
+        assert!(shot.snapshot_id.is_some());
+        assert!(!shot.annotated_refs.is_empty());
+        let st = backend.state.lock().unwrap();
+        assert_eq!(st.capture_raw_calls, 1);
+        assert_eq!(
+            st.capture_calls.last(),
+            Some(&(ScreenshotTarget::Window { window_id: 101 }, true))
+        );
+    }
+
+    #[test]
+    fn foreground_annotated_screenshot_stays_sequential_and_overlap_handles_errors_cleanly() {
+        let (engine, backend, _, _tmp) = make_engine();
+
+        // 1. Foreground annotated screenshot must NOT call capture_raw_frame (stays sequential).
+        let fg = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    annotate: true,
+                    focus_mode: FocusMode::Foreground,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        let RpcResult::Screenshot(fg_shot) = fg else {
+            panic!("expected Screenshot result");
+        };
+        assert!(fg_shot.snapshot_id.is_some());
+        assert_eq!(backend.state.lock().unwrap().capture_raw_calls, 0);
+
+        // 2. Snapshot failure during overlapped capture falls back cleanly to unannotated frame.
+        backend.state.lock().unwrap().fail_snapshot = true;
+        let fallback = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    annotate: true,
+                    focus_mode: FocusMode::Auto,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        let RpcResult::Screenshot(fb_shot) = fallback else {
+            panic!("expected Screenshot result");
+        };
+        assert!(fb_shot.snapshot_id.is_none());
+        assert!(fb_shot.annotated_refs.is_empty());
+        assert_eq!(backend.state.lock().unwrap().capture_raw_calls, 1);
+
+        // 3. Raw capture failure propagates cleanly without leaking the scoped snapshot thread.
+        backend.state.lock().unwrap().fail_snapshot = false;
+        backend.state.lock().unwrap().fail_capture = true;
+        let err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    annotate: true,
+                    focus_mode: FocusMode::Background,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("mock capture failure"));
+    }
+
+    #[test]
+    fn wait_visual_change_pins_capture_source_and_rebaselines_on_engine_fallback() {
+        let (engine, backend, _, _tmp) = make_engine();
+        let win_bounds = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        {
+            let mut st = backend.state.lock().unwrap();
+            // Baseline comes from Stream with sig=40; next poll falls back to OneShot with sig=100
+            // and identical bounds (simulated cross-engine renderer difference, NOT a real UI
+            // change), followed by another static OneShot sample at sig=101. Must NOT false-positive.
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([40u8; 64]),
+                source: VisualSource::Stream,
+                bounds: Some(win_bounds),
+            });
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([100u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: Some(win_bounds),
+            });
+            st.visual_sig = Some([101u8; 64]);
+        }
+
+        let res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Window { window_id: 101 },
+                    },
+                    timeout_ms: 40,
+                }),
+            )
+            .unwrap();
+        match res {
+            RpcResult::Wait { matched, .. } => assert!(
+                !matched,
+                "cross-engine Stream -> OneShot fallback with identical bounds must re-baseline instead of false-positiving"
+            ),
+            other => panic!("expected Wait result, got {other:?}"),
+        }
+
+        let sources = backend.state.lock().unwrap().visual_sig_sources.clone();
+        assert_eq!(sources[0], None);
+        assert_eq!(sources[1], Some(VisualSource::Stream));
+        assert!(sources.len() >= 3 && sources[2] == Some(VisualSource::OneShot));
+
+        // Window resize/move causing Stream -> OneShot fallback with changed bounds MUST match.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.scripted_visual_samples.clear();
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([40u8; 64]),
+                source: VisualSource::Stream,
+                bounds: Some(win_bounds),
+            });
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([40u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: Some(Rect {
+                    x: 100.0,
+                    y: 80.0,
+                    width: 960.0,
+                    height: 600.0,
+                }),
+            });
+        }
+        let resized = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Window { window_id: 101 },
+                    },
+                    timeout_ms: 200,
+                }),
+            )
+            .unwrap();
+        match resized {
+            RpcResult::Wait {
+                matched, detail, ..
+            } => {
+                assert!(
+                    matched,
+                    "window resize during Stream -> OneShot fallback must match"
+                );
+                assert!(detail.contains("bounds"), "got detail: {detail}");
+            }
+            other => panic!("expected Wait result, got {other:?}"),
+        }
+
+        // Same-engine genuine change (OneShot 100 -> OneShot 140) still matches immediately.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.scripted_visual_samples.clear();
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([100u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: Some(win_bounds),
+            });
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([140u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: Some(win_bounds),
+            });
+        }
+        let changed = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Window { window_id: 101 },
+                    },
+                    timeout_ms: 200,
+                }),
+            )
+            .unwrap();
+        match changed {
+            RpcResult::Wait { matched, .. } => {
+                assert!(matched, "real same-engine visual change must match");
+            }
+            other => panic!("expected Wait result, got {other:?}"),
+        }
     }
 }

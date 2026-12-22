@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use desktop_core::{AnnotateBox, RawScreenshot, StepExecInfo};
+use desktop_core::{AnnotateBox, RawFrame, RawScreenshot, StepExecInfo};
 use desktop_proto::{
     ErrorCode, ImageFormat, KeyCode, KeyCombo, Modifiers, MouseButton, Point, Rect, RpcError,
     ScreenshotTarget, ScrollDirection, TextMethod,
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zbus::{Connection, OwnedObjectPath, Variant};
 
 use crate::atspi::{block_on_dbus, uncached_proxy};
-use crate::image_encode::{decode_to_rgba, encode_rgba_screenshot};
+use crate::image_encode::{LinuxRawFrame, decode_to_rgba};
 use crate::session::command_exists;
 
 /// Diagnostics summary of available Wayland helper capabilities on this host.
@@ -60,12 +60,8 @@ pub fn is_screenshot_portal_available() -> bool {
     .unwrap_or(false)
 }
 
-/// Capture a screenshot on a pure Wayland session via `grim` (wlroots) or XDG Screenshot portal.
-pub fn capture_wayland(
-    target: &ScreenshotTarget,
-    format: ImageFormat,
-    annotate: &[AnnotateBox],
-) -> Result<RawScreenshot, RpcError> {
+/// Capture an unannotated RGBA8 frame on Wayland via `grim` or XDG Screenshot portal.
+pub fn capture_wayland_raw(target: &ScreenshotTarget) -> Result<LinuxRawFrame, RpcError> {
     // Fast path 1: `grim` on wlroots compositors (Sway, Hyprland, River, Wayfire).
     if command_exists("grim") {
         let mut cmd = Command::new("grim");
@@ -111,7 +107,12 @@ pub fn capture_wayland(
                 width: f64::from(w),
                 height: f64::from(h),
             });
-            return encode_rgba_screenshot(rgba, w, h, bounds, format, annotate);
+            return Ok(LinuxRawFrame {
+                rgba,
+                width: w,
+                height: h,
+                display_bounds: bounds,
+            });
         }
     }
 
@@ -124,7 +125,22 @@ pub fn capture_wayland(
         width: f64::from(w),
         height: f64::from(h),
     };
-    encode_rgba_screenshot(rgba, w, h, bounds, format, annotate)
+    Ok(LinuxRawFrame {
+        rgba,
+        width: w,
+        height: h,
+        display_bounds: bounds,
+    })
+}
+
+/// Capture a screenshot on a pure Wayland session via `grim` (wlroots) or XDG Screenshot portal.
+pub fn capture_wayland(
+    target: &ScreenshotTarget,
+    format: ImageFormat,
+    annotate: &[AnnotateBox],
+) -> Result<RawScreenshot, RpcError> {
+    let raw = capture_wayland_raw(target)?;
+    Box::new(raw).finalize(format, annotate)
 }
 
 /// Compute the deterministic XDG Desktop Portal request object path per the portal spec.

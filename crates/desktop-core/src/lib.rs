@@ -16,7 +16,8 @@ pub mod tree;
 pub use annotate::{draw_annotations_bgra, draw_annotations_rgba};
 pub use audit::AuditLog;
 pub use backend::{
-    AnnotateBox, PlatformBackend, RawScreenshot, ResolvedRef, StepExecInfo, Timestamp, VisualSample,
+    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef, StepExecInfo, Timestamp,
+    VisualSample, VisualSource,
 };
 pub use clock::{Clock, SystemClock};
 pub use engine::{DesktopEngine, EXPLICIT_STOP_COOLDOWN_SECS};

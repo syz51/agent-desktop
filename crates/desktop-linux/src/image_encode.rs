@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use desktop_core::{AnnotateBox, RawScreenshot, draw_annotations_rgba};
+use desktop_core::{AnnotateBox, RawFrame, RawScreenshot, draw_annotations_rgba};
 use desktop_proto::{ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -68,6 +68,31 @@ pub fn zpixmap_to_rgba(raw: &[u8], fmt: ZPixmapFormat) -> Result<Vec<u8>, RpcErr
         out.extend_from_slice(&[r, g, b, 255]);
     }
     Ok(out)
+}
+
+/// Unannotated Linux RGBA8 frame awaiting Set-of-Marks drawing and JPEG/PNG encoding.
+pub struct LinuxRawFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub display_bounds: Rect,
+}
+
+impl RawFrame for LinuxRawFrame {
+    fn finalize(
+        self: Box<Self>,
+        format: ImageFormat,
+        annotate: &[AnnotateBox],
+    ) -> Result<RawScreenshot, RpcError> {
+        encode_rgba_screenshot(
+            self.rgba,
+            self.width,
+            self.height,
+            self.display_bounds,
+            format,
+            annotate,
+        )
+    }
 }
 
 /// Resize (if above the 1280px cap), draw Set-of-Marks annotations, and encode JPEG/PNG in memory.

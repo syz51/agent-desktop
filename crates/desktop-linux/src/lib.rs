@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use desktop_core::{AnnotateBox, PlatformBackend, RawScreenshot, ResolvedRef, StepExecInfo};
+use desktop_core::{
+    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef, StepExecInfo,
+};
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ErrorCode, FocusMode, ImageFormat, KeyCode, KeyCombo,
     Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect, RpcError,
@@ -502,6 +504,22 @@ impl PlatformBackend for LinuxBackend {
             return wayland::capture_wayland(target, format, annotate);
         }
         self.with_x11_read(|conn, _| conn.capture(target, format, annotate, focus_mode))
+    }
+
+    fn capture_raw_frame(
+        &self,
+        target: &ScreenshotTarget,
+        focus_mode: FocusMode,
+    ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
+        if focus_mode == FocusMode::Foreground {
+            return Ok(None);
+        }
+        if self.session.is_wayland() {
+            return wayland::capture_wayland_raw(target)
+                .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>));
+        }
+        self.with_x11_read(|conn, _| conn.capture_raw(target, focus_mode))
+            .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>))
     }
 
     fn click_ref(

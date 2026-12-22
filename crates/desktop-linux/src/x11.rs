@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use desktop_core::{AnnotateBox, RawScreenshot, StepExecInfo};
+use desktop_core::{AnnotateBox, RawFrame, RawScreenshot, StepExecInfo};
 use desktop_proto::{
     AppMatchRank, DisplayInfo, ErrorCode, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
     Point, Rect, RpcError, ScreenState, ScreenshotTarget, ScrollDirection, WindowInfo,
@@ -25,7 +25,7 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest;
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 
-use crate::image_encode::{ZPixmapFormat, encode_rgba_screenshot, zpixmap_to_rgba};
+use crate::image_encode::{LinuxRawFrame, ZPixmapFormat, zpixmap_to_rgba};
 use crate::session::app_info_from_pid;
 
 const XK_SHIFT_L: u32 = 0xffe1;
@@ -485,6 +485,17 @@ impl X11Session {
         annotate: &[AnnotateBox],
         focus_mode: FocusMode,
     ) -> Result<RawScreenshot, RpcError> {
+        let raw = self.capture_raw(target, focus_mode)?;
+        Box::new(raw).finalize(format, annotate)
+    }
+
+    /// Grab an unannotated X11 RGBA8 frame so `DesktopEngine` can overlap X11 capture with AT-SPI2
+    /// snapshots before Set-of-Marks drawing and image encoding.
+    pub fn capture_raw(
+        &self,
+        target: &ScreenshotTarget,
+        focus_mode: FocusMode,
+    ) -> Result<LinuxRawFrame, RpcError> {
         let root = self.root();
         let displays = self.displays()?;
 
@@ -508,14 +519,12 @@ impl X11Session {
                 let w = disp.pixel_width.clamp(1, u32::from(u16::MAX)) as u16;
                 let h = disp.pixel_height.clamp(1, u32::from(u16::MAX)) as u16;
                 let rgba = self.grab_drawable_rgba(root, x, y, w, h)?;
-                encode_rgba_screenshot(
+                Ok(LinuxRawFrame {
                     rgba,
-                    u32::from(w),
-                    u32::from(h),
-                    disp.bounds,
-                    format,
-                    annotate,
-                )
+                    width: u32::from(w),
+                    height: u32::from(h),
+                    display_bounds: disp.bounds,
+                })
             }
             ScreenshotTarget::Region {
                 x,
@@ -541,17 +550,15 @@ impl X11Session {
                             )
                         })?;
                 let rgba = self.grab_drawable_rgba(root, rx, ry, rw, rh)?;
-                encode_rgba_screenshot(
+                Ok(LinuxRawFrame {
                     rgba,
-                    u32::from(rw),
-                    u32::from(rh),
-                    clipped,
-                    format,
-                    annotate,
-                )
+                    width: u32::from(rw),
+                    height: u32::from(rh),
+                    display_bounds: clipped,
+                })
             }
             ScreenshotTarget::Window { window_id } => {
-                self.capture_window(*window_id, format, annotate, focus_mode)
+                self.capture_window_raw(*window_id, focus_mode)
             }
             ScreenshotTarget::App { app } => {
                 let wins = self.windows(Some(app))?;
@@ -562,18 +569,16 @@ impl X11Session {
                         "Open the app or call list_windows to inspect available windows.",
                     )
                 })?;
-                self.capture_window(first.id, format, annotate, focus_mode)
+                self.capture_window_raw(first.id, focus_mode)
             }
         }
     }
 
-    fn capture_window(
+    fn capture_window_raw(
         &self,
         window_id: u32,
-        format: ImageFormat,
-        annotate: &[AnnotateBox],
         focus_mode: FocusMode,
-    ) -> Result<RawScreenshot, RpcError> {
+    ) -> Result<LinuxRawFrame, RpcError> {
         if focus_mode == FocusMode::Foreground {
             let _ = self.focus_window(window_id);
             std::thread::sleep(Duration::from_millis(40));
@@ -616,7 +621,12 @@ impl X11Session {
             }
         };
 
-        encode_rgba_screenshot(rgba, final_w, final_h, final_bounds, format, annotate)
+        Ok(LinuxRawFrame {
+            rgba,
+            width: final_w,
+            height: final_h,
+            display_bounds: final_bounds,
+        })
     }
 
     fn grab_drawable_rgba(

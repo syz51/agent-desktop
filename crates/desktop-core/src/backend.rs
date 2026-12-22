@@ -15,6 +15,17 @@ use desktop_proto::{
     WindowInfo,
 };
 
+/// Capture engine that produced a [`VisualSample`], kept consistent across a single
+/// `wait(visual_change)` call so renderer differences between a live stream and one-shot
+/// captures (such as macOS `SCStream` vs `SCScreenshotManager` window titlebars) never trigger
+/// false-positive visual diffs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VisualSource {
+    #[default]
+    OneShot,
+    Stream,
+}
+
 /// Lightweight visual sample used by `wait(visual_change)` to avoid full JPEG encoding and hashing
 /// when a backend can produce an 8x8 luma signature directly from raw pixels or a warm stream.
 #[derive(Debug, Clone)]
@@ -23,6 +34,11 @@ pub struct VisualSample {
     pub sha: Option<String>,
     /// 8x8 area-averaged luma thumbnail computed directly from screen pixels.
     pub visual_sig: Option<[u8; 64]>,
+    /// Capture source used to produce this sample so callers do not compare across engines.
+    pub source: VisualSource,
+    /// Optional live target geometry (display/window/region bounds) so window moves or resizes
+    /// are detected immediately even when a warm stream falls back to one-shot capture.
+    pub bounds: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +56,18 @@ pub struct RawScreenshot {
     pub bytes: Vec<u8>,
     /// Optional 8x8 area-averaged luma thumbnail computed from raw pixels before encoding.
     pub visual_sig: Option<[u8; 64]>,
+}
+
+/// Backend-specific captured raw frame awaiting optional Set-of-Marks annotation and image
+/// encoding. Returned by [`PlatformBackend::capture_raw_frame`] so [`crate::DesktopEngine`] can
+/// overlap raw frame capture concurrently with Accessibility tree snapshots on cold non-foreground
+/// annotated screenshots via `std::thread::scope`.
+pub trait RawFrame: Send {
+    fn finalize(
+        self: Box<Self>,
+        format: ImageFormat,
+        annotate: &[AnnotateBox],
+    ) -> Result<RawScreenshot, RpcError>;
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +146,20 @@ pub trait PlatformBackend: Send + Sync {
         focus_mode: FocusMode,
     ) -> Result<RawScreenshot, RpcError>;
 
+    /// Grab an unannotated, unencoded raw frame for `target` without drawing Set-of-Marks boxes
+    /// yet. Backends returning `Ok(Some(frame))` allow [`crate::DesktopEngine`] to overlap pixel
+    /// capture concurrently with Accessibility tree traversal on non-foreground annotated
+    /// screenshots.
+    ///
+    /// Defaults to `Ok(None)`, falling back to sequential `snapshot` -> `capture`.
+    fn capture_raw_frame(
+        &self,
+        _target: &ScreenshotTarget,
+        _focus_mode: FocusMode,
+    ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
+        Ok(None)
+    }
+
     /// Capture only the lightweight 8x8 visual signature (avoiding JPEG encoding when possible)
     /// for `wait(visual_change)` polling.
     fn capture_visual_signature(
@@ -139,7 +181,20 @@ pub trait PlatformBackend: Send + Sync {
         Ok(VisualSample {
             sha,
             visual_sig: raw.visual_sig,
+            source: VisualSource::OneShot,
+            bounds: raw.display_bounds.is_finite().then_some(raw.display_bounds),
         })
+    }
+
+    /// Capture a lightweight visual signature while preferring `preferred` source (when specified)
+    /// so `wait(visual_change)` polls stay on the same capture engine as the baseline sample.
+    fn capture_visual_signature_for_source(
+        &self,
+        target: &ScreenshotTarget,
+        preferred: Option<VisualSource>,
+    ) -> Result<VisualSample, RpcError> {
+        let _ = preferred;
+        self.capture_visual_signature(target)
     }
 
     /// Block up to `timeout` waiting for an OS UI/accessibility event on `pid` (if known),
