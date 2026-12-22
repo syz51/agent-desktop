@@ -15,6 +15,7 @@ use crate::backend::{
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::EscKillSwitch;
+use crate::stream_hub::{LiveFrameSink, LiveStreamHandle, RawScreenshotPushedFrame};
 
 /// Two-party timed rendezvous used by concurrency tests to prove two operations overlap in time
 /// (fails fast on timeout instead of deadlocking if execution ever regresses to sequential).
@@ -106,6 +107,10 @@ pub struct MockState {
     pub fail_capture: bool,
     pub window_capture_size: Option<(u32, u32)>,
     pub click_points: Vec<Point>,
+    pub use_push_stream: bool,
+    pub live_stream_starts: usize,
+    pub live_stream_stops: usize,
+    pub active_live_streams: usize,
 }
 
 pub struct MockBackend {
@@ -114,6 +119,8 @@ pub struct MockBackend {
     pub kill_switch: Arc<EscKillSwitch>,
     pub state: Arc<Mutex<MockState>>,
     pub overlap_rendezvous: Mutex<Option<Arc<OverlapRendezvous>>>,
+    live_sinks: Arc<Mutex<Vec<(u64, LiveFrameSink)>>>,
+    next_sink_id: std::sync::atomic::AtomicU64,
 }
 
 impl Default for MockBackend {
@@ -153,9 +160,80 @@ impl MockBackend {
                 ..MockState::default()
             })),
             overlap_rendezvous: Mutex::new(None),
+            live_sinks: Arc::new(Mutex::new(Vec::new())),
+            next_sink_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Push a live frame to all active mock push-stream subscribers (when `use_push_stream = true`).
+    pub fn push_live_frame(&self, raw: RawScreenshot) {
+        let format = if raw.mime_type.contains("png") {
+            ImageFormat::Png
+        } else {
+            ImageFormat::Jpeg
+        };
+        let frame = Arc::new(RawScreenshotPushedFrame::new(raw, format));
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.push(Arc::clone(&frame) as Arc<dyn crate::stream_hub::PushedFrame>);
+        }
+    }
+
+    /// Push a live stream error to all active mock push-stream subscribers.
+    pub fn push_live_error(&self, err: RpcError) {
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.notify_error(err.clone());
+        }
+    }
+
+    /// Simulate an external OS stream stop (e.g. macOS `SCStream` `didStopWithError`) on all
+    /// currently attached mock push sinks.
+    pub fn close_live_streams(&self, err: RpcError) {
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.mark_closed(err.clone());
         }
     }
 }
+
+struct MockLiveStreamHandle {
+    sink_id: u64,
+    state: Arc<Mutex<MockState>>,
+    live_sinks: Arc<Mutex<Vec<(u64, LiveFrameSink)>>>,
+}
+
+impl Drop for MockLiveStreamHandle {
+    fn drop(&mut self) {
+        self.live_sinks
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != self.sink_id);
+        let mut st = self.state.lock().unwrap();
+        st.active_live_streams = st.active_live_streams.saturating_sub(1);
+        st.live_stream_stops += 1;
+    }
+}
+
+impl LiveStreamHandle for MockLiveStreamHandle {}
 
 fn sample_app() -> AppInfo {
     AppInfo {
@@ -758,6 +836,30 @@ impl PlatformBackend for MockBackend {
 
     fn wait_for_visual_frame(&self, _target: &ScreenshotTarget, timeout: std::time::Duration) {
         std::thread::sleep(timeout.min(std::time::Duration::from_millis(5)));
+    }
+
+    fn start_live_stream(
+        &self,
+        _target: &ScreenshotTarget,
+        _max_fps: u8,
+        sink: LiveFrameSink,
+    ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+        let mut st = self.state.lock().unwrap();
+        if !st.use_push_stream {
+            return Ok(None);
+        }
+        st.live_stream_starts += 1;
+        st.active_live_streams += 1;
+        drop(st);
+        let sink_id = self
+            .next_sink_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.live_sinks.lock().unwrap().push((sink_id, sink));
+        Ok(Some(Box::new(MockLiveStreamHandle {
+            sink_id,
+            state: Arc::clone(&self.state),
+            live_sinks: Arc::clone(&self.live_sinks),
+        })))
     }
 
     fn click_ref(

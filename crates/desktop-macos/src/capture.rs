@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use desktop_core::{
-    AnnotateBox, RawFrame, RawScreenshot, VisualSample, VisualSource, visual_signature_from_pixels,
+    AnnotateBox, LiveFrameSink, LiveStreamHandle, RawFrame, RawScreenshot, VisualSample,
+    VisualSource, visual_signature_from_pixels,
 };
 use desktop_proto::{
     ErrorCode, FocusMode, ImageFormat, Rect, RpcError, ScreenshotTarget, fit_screenshot,
@@ -249,6 +250,130 @@ fn short_fnv_digest(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Start a continuous ScreenCaptureKit live push stream for `target`, pushing every complete
+/// frame directly to `sink` without settle stalls. Returns `Ok(None)` for `Region` targets so
+/// `StreamHub` falls back to cropped polling cleanly.
+pub fn start_live_stream(
+    stream: &WarmCaptureStream,
+    target: &ScreenshotTarget,
+    _max_fps: u8,
+    sink: LiveFrameSink,
+) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+    if !crate::power::permissions().screen_recording {
+        return Err(RpcError::with_next(
+            ErrorCode::PermissionDenied,
+            "Screen Recording permission is not granted",
+            "Grant Screen Recording to AgentDesktop.app in System Settings > Privacy & Security.",
+        ));
+    }
+    if matches!(target, ScreenshotTarget::Region { .. }) {
+        return Ok(None);
+    }
+
+    let displays = windows::displays()?;
+    let owned_overlay_ids = crate::overlay::daemon_owned_window_ids();
+    let content = fetch_shareable_content_for_exclusions(false, &owned_overlay_ids)?;
+    match target {
+        ScreenshotTarget::Display { index } => {
+            let disp_info = match index {
+                Some(i) => displays.get(*i as usize).ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("display {i} not found ({} displays active)", displays.len()),
+                    )
+                })?,
+                None => displays
+                    .iter()
+                    .find(|d| d.main)
+                    .or_else(|| displays.first())
+                    .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no active displays"))?,
+            };
+            // SAFETY: `content` is a valid retained SCShareableContent snapshot.
+            let sc_displays = unsafe { content.displays() };
+            let sc_display = sc_displays
+                .iter()
+                // SAFETY: `displayID` is a read-only property on valid SCDisplay.
+                .find(|d| unsafe { d.displayID() } == disp_info.id)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("ScreenCaptureKit display {} not found", disp_info.id),
+                    )
+                })?;
+            let (excluded_windows, excluded_ids) = excluded_sc_windows(&content);
+            let handle = stream.attach_live_display(
+                disp_info,
+                &sc_display,
+                &excluded_windows,
+                excluded_ids,
+                sink,
+            )?;
+            Ok(Some(Box::new(handle)))
+        }
+        ScreenshotTarget::Window { window_id } => {
+            let plan =
+                capture_window_filter(&content, &displays, *window_id, FocusMode::Background)?;
+            let handle = stream.attach_live_window(
+                *window_id,
+                plan.display_bounds,
+                plan.width,
+                plan.height,
+                &plan.sc_win,
+                sink,
+            )?;
+            Ok(Some(Box::new(handle)))
+        }
+        ScreenshotTarget::App { app } => {
+            let (wid, _) = resolve_app_window(app, &displays)?;
+            let plan = capture_window_filter(&content, &displays, wid, FocusMode::Background)?;
+            let handle = stream.attach_live_window(
+                wid,
+                plan.display_bounds,
+                plan.width,
+                plan.height,
+                &plan.sc_win,
+                sink,
+            )?;
+            Ok(Some(Box::new(handle)))
+        }
+        ScreenshotTarget::Region { .. } => Ok(None),
+    }
+}
+
+/// Invalidate any stale warm display stream and update any running live display `SCStream`'s
+/// `SCContentFilter` in place so newly-shown Stop pills or Guide Mode overlays are excluded
+/// without disconnecting live subscribers.
+pub fn refresh_display_stream_exclusions(stream: &WarmCaptureStream) {
+    let owned = crate::overlay::daemon_owned_window_ids();
+    let stale_live_displays = stream.invalidate_warm_and_list_stale_live_displays(&owned);
+    if stale_live_displays.is_empty() || !crate::power::permissions().screen_recording {
+        return;
+    }
+    let Ok(content) = fetch_shareable_content(true) else {
+        return;
+    };
+    let (excluded_windows, excluded_ids) = excluded_sc_windows(&content);
+    // SAFETY: `content` is a valid retained SCShareableContent snapshot.
+    let sc_displays = unsafe { content.displays() };
+    for display_id in stale_live_displays {
+        if let Some(sc_display) = sc_displays
+            .iter()
+            // SAFETY: `displayID` is a read-only property on valid `SCDisplay`.
+            .find(|d| unsafe { d.displayID() } == display_id)
+        {
+            // SAFETY: `sc_display` and `excluded_windows` are valid retained ObjC objects.
+            let filter = unsafe {
+                SCContentFilter::initWithDisplay_excludingWindows(
+                    SCContentFilter::alloc(),
+                    &sc_display,
+                    &excluded_windows,
+                )
+            };
+            stream.update_live_display_filter(display_id, &filter, excluded_ids.clone());
+        }
+    }
 }
 
 /// Wait up to `timeout` for the warm `SCStream` backing `target` to push a fresh frame.
@@ -503,7 +628,7 @@ fn build_capture_plan(
     })
 }
 
-fn encode_bgra_frame(
+pub(crate) fn encode_bgra_frame(
     bgra: &[u8],
     width: u32,
     height: u32,

@@ -7,8 +7,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use desktop_proto::{
     DEFAULT_CONNECT_TIMEOUT_MS, ErrorCode, FleetConfig, HostEntryStatus, PeerHostConfig, RpcError,
-    RpcMethod, RpcRequest, RpcResponse, RpcResult, ScreenshotParams, ScreenshotResult,
-    resolve_token,
+    RpcMethod, RpcRequest, RpcResponse, RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent,
+    StreamParams, resolve_token,
 };
 use futures_util::future::join_all;
 use rand::RngExt as _;
@@ -18,6 +18,116 @@ use tokio::sync::Mutex;
 
 const CLIENT_ID_HEADER: &str = "x-desktop-client-id";
 const META_HEADER: &str = "x-desktop-meta";
+const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Live NDJSON event stream opened over local UDS or authenticated remote HTTP `/v1/stream`.
+pub struct EventStream {
+    inner: EventStreamInner,
+}
+
+enum EventStreamInner {
+    Uds {
+        reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        _writer: tokio::net::unix::OwnedWriteHalf,
+    },
+    Http {
+        response: reqwest::Response,
+        buf: Vec<u8>,
+    },
+}
+
+impl EventStream {
+    /// Read the next [`StreamEvent`], returning `Ok(None)` when the daemon closes the stream.
+    pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, RpcError> {
+        match &mut self.inner {
+            EventStreamInner::Uds { reader, .. } => {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).await.map_err(|err| {
+                        RpcError::new(
+                            ErrorCode::BackendError,
+                            format!("UDS stream read error: {err}"),
+                        )
+                    })?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    if n > MAX_STREAM_LINE_BYTES {
+                        return Err(RpcError::new(
+                            ErrorCode::BackendError,
+                            "stream event exceeds 32 MiB limit",
+                        ));
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let ev = serde_json::from_str::<StreamEvent>(trimmed).map_err(|err| {
+                        RpcError::new(
+                            ErrorCode::Internal,
+                            format!("decode UDS stream event: {err}"),
+                        )
+                    })?;
+                    return Ok(Some(ev));
+                }
+            }
+            EventStreamInner::Http { response, buf } => loop {
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let raw: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&raw);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let ev = serde_json::from_str::<StreamEvent>(trimmed).map_err(|err| {
+                        RpcError::new(
+                            ErrorCode::Internal,
+                            format!("decode HTTP stream event: {err}"),
+                        )
+                    })?;
+                    return Ok(Some(ev));
+                }
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if buf.len().saturating_add(chunk.len()) > MAX_STREAM_LINE_BYTES {
+                            return Err(RpcError::new(
+                                ErrorCode::BackendError,
+                                "HTTP stream event exceeds 32 MiB limit",
+                            ));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => {
+                        if !buf.is_empty() {
+                            let raw = std::mem::take(buf);
+                            let line = String::from_utf8_lossy(&raw);
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                let ev = serde_json::from_str::<StreamEvent>(trimmed).map_err(
+                                    |err| {
+                                        RpcError::new(
+                                            ErrorCode::Internal,
+                                            format!("decode trailing HTTP stream event: {err}"),
+                                        )
+                                    },
+                                )?;
+                                return Ok(Some(ev));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        return Err(RpcError::new(
+                            ErrorCode::BackendError,
+                            format!("HTTP stream read error: {err}"),
+                        ));
+                    }
+                }
+            },
+        }
+    }
+}
 
 /// Resolve the local `desktopd` socket path without pulling daemon dependencies into `desktop`.
 #[must_use]
@@ -236,6 +346,132 @@ impl DesktopClient {
         } else {
             self.call_remote(alias, method, None).await
         }
+    }
+
+    /// Open a live NDJSON screen + UI-event push stream on `"local"` (UDS) or a remote Tailscale
+    /// peer (`POST /v1/stream`). Dropping the returned [`EventStream`] disconnects immediately.
+    pub async fn subscribe_stream(
+        &self,
+        host: Option<&str>,
+        params: StreamParams,
+    ) -> Result<EventStream, RpcError> {
+        params.validate()?;
+        let alias = host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local");
+        if alias == "local" {
+            self.subscribe_local_stream(params).await
+        } else {
+            self.subscribe_remote_stream(alias, params).await
+        }
+    }
+
+    async fn subscribe_local_stream(&self, params: StreamParams) -> Result<EventStream, RpcError> {
+        let mut conn = self.connect_uds().await?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = RpcRequest {
+            id,
+            session_id: None,
+            caller: Some(self.caller.clone()),
+            method: RpcMethod::Stream(params),
+        };
+        let resp = send_on(&mut conn, &req).await?;
+        match resp.into_result()? {
+            RpcResult::StreamStarted { .. } => Ok(EventStream {
+                inner: EventStreamInner::Uds {
+                    reader: conn.reader,
+                    _writer: conn.writer,
+                },
+            }),
+            other => Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("unexpected response to stream subscribe: {other:?}"),
+            )),
+        }
+    }
+
+    async fn subscribe_remote_stream(
+        &self,
+        alias: &str,
+        params: StreamParams,
+    ) -> Result<EventStream, RpcError> {
+        let fleet = self.load_fleet_cached().await?;
+        let peer = fleet.hosts.get(alias).ok_or_else(|| {
+            let known: Vec<&str> = fleet.hosts.keys().map(String::as_str).collect();
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("unknown host {alias:?} (configured peers: {known:?})"),
+                format!(
+                    "Add [hosts.{alias}] to {} or run `desktop hosts` to see configured peers.",
+                    self.fleet_path.display()
+                ),
+            )
+        })?;
+        let token = self.resolve_token_cached(peer).await?;
+        let connect_ms = peer
+            .connect_timeout_ms
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let client = self.pooled_http(connect_ms).await;
+        let url = format!("{}/v1/stream", peer.base_url());
+        let resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
+            .json(&params)
+            .send()
+            .await
+            .map_err(|err| {
+                RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!(
+                        "could not reach host {alias:?} at {}: {err}",
+                        peer.base_url()
+                    ),
+                    "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
+                )
+            })?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(RpcError::with_next(
+                ErrorCode::PermissionDenied,
+                format!("host {alias:?} rejected bearer token (401 Unauthorized)"),
+                "Ensure both machines share the same token in ~/.config/agent-desktop/token.",
+            ));
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RpcError::with_next(
+                ErrorCode::PermissionDenied,
+                format!("host {alias:?} refused Tailscale peer (403 Forbidden): {body}"),
+                "Verify both machines belong to the same Tailscale tailnet.",
+            ));
+        }
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            let body = resp.text().await.unwrap_or_default();
+            if let Ok(rpc_err) = serde_json::from_str::<RpcError>(&body) {
+                return Err(rpc_err);
+            }
+            return Err(RpcError::new(
+                ErrorCode::InvalidInput,
+                format!("host {alias:?} rejected stream request (422): {body}"),
+            ));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("host {alias:?} returned HTTP {status}: {body}"),
+            ));
+        }
+
+        Ok(EventStream {
+            inner: EventStreamInner::Http {
+                response: resp,
+                buf: Vec::new(),
+            },
+        })
     }
 
     /// Query `"local"` and all peers configured in `fleet.toml` concurrently.

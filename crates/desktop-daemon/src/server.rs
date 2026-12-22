@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
 use desktop_core::DesktopEngine;
-use desktop_proto::{ErrorCode, RpcError, RpcRequest, RpcResponse};
+use desktop_proto::{ErrorCode, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
@@ -41,8 +41,9 @@ pub async fn serve_uds(
                     Ok((stream, _addr)) => {
                         let client_id = next_client.fetch_add(1, Ordering::Relaxed);
                         let eng = Arc::clone(&engine);
+                        let conn_shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            handle_connection(client_id, stream, eng).await;
+                            handle_connection(client_id, stream, eng, conn_shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -53,6 +54,7 @@ pub async fn serve_uds(
         }
     }
 
+    engine.shutdown_streams();
     let _ = fs::remove_file(&socket_path);
     Ok(())
 }
@@ -77,7 +79,12 @@ fn prepare_socket_path(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn handle_connection(client_id: u64, stream: UnixStream, engine: Arc<DesktopEngine>) {
+async fn handle_connection(
+    client_id: u64,
+    stream: UnixStream,
+    engine: Arc<DesktopEngine>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -107,7 +114,80 @@ async fn handle_connection(client_id: u64, stream: UnixStream, engine: Arc<Deskt
             continue;
         }
 
-        let response = match serde_json::from_str::<RpcRequest>(trimmed) {
+        match serde_json::from_str::<RpcRequest>(trimmed) {
+            Ok(RpcRequest {
+                id,
+                method: RpcMethod::Stream(params),
+                ..
+            }) => {
+                let eng = Arc::clone(&engine);
+                let sub_res =
+                    tokio::task::spawn_blocking(move || eng.subscribe_stream(params)).await;
+                let mut sub = match sub_res {
+                    Ok(Ok(sub)) => sub,
+                    Ok(Err(err)) => {
+                        let resp = RpcResponse::err(id, err);
+                        if write_response(&mut write_half, &resp).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(join_err) => {
+                        let resp = RpcResponse::err(
+                            id,
+                            RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}")),
+                        );
+                        if write_response(&mut write_half, &resp).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                let started = RpcResponse::ok(
+                    id,
+                    RpcResult::StreamStarted {
+                        subscriber_id: sub.subscriber_id(),
+                        target: sub.params().target.clone(),
+                        max_fps: sub.params().max_fps,
+                        format: sub.params().format,
+                        metadata_only: sub.params().metadata_only,
+                    },
+                );
+                if write_response(&mut write_half, &started).await.is_err() {
+                    break;
+                }
+
+                // Stream NDJSON `StreamEvent` lines until client disconnects or daemon shuts down.
+                let mut peer_buf = String::new();
+                loop {
+                    peer_buf.clear();
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        read = reader.read_line(&mut peer_buf) => {
+                            match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        ev = sub.recv() => {
+                            let Some(event) = ev else {
+                                break;
+                            };
+                            if write_ndjson_line(&mut write_half, &event).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(sub);
+                break;
+            }
             Ok(req) => {
                 let id = req.id;
                 let eng = Arc::clone(&engine);
@@ -120,33 +200,47 @@ async fn handle_connection(client_id: u64, stream: UnixStream, engine: Arc<Deskt
                     )
                 })
                 .await;
-                match res {
+                let response = match res {
                     Ok(Ok(val)) => RpcResponse::ok(id, val),
                     Ok(Err(err)) => RpcResponse::err(id, err),
                     Err(join_err) => RpcResponse::err(
                         id,
                         RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}")),
                     ),
+                };
+                if write_response(&mut write_half, &response).await.is_err() {
+                    break;
                 }
             }
-            Err(err) => RpcResponse::err(
-                0,
-                RpcError::with_next(
-                    ErrorCode::InvalidInput,
-                    format!("invalid RPC JSON: {err}"),
-                    "Send a valid RpcRequest JSON object followed by a newline.",
-                ),
-            ),
-        };
-
-        if write_response(&mut write_half, &response).await.is_err() {
-            break;
+            Err(err) => {
+                let response = RpcResponse::err(
+                    0,
+                    RpcError::with_next(
+                        ErrorCode::InvalidInput,
+                        format!("invalid RPC JSON: {err}"),
+                        "Send a valid RpcRequest JSON object followed by a newline.",
+                    ),
+                );
+                if write_response(&mut write_half, &response).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
     // Drop any lease held by this client immediately on disconnect.
     let eng = Arc::clone(&engine);
     let _ = tokio::task::spawn_blocking(move || eng.on_client_disconnect(client_id)).await;
+}
+
+async fn write_ndjson_line<T: serde::Serialize>(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut buf = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    buf.push(b'\n');
+    writer.write_all(&buf).await?;
+    writer.flush().await
 }
 
 async fn write_response(
