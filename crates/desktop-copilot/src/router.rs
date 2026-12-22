@@ -12,6 +12,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,34 +120,51 @@ pub fn copilot_response_json_schema() -> Value {
                 "kind": { "type": "string", "enum": ["desktop_rpc"] },
                 "host": { "type": "string" },
                 "method": {
-                    "type": "object",
-                    "required": ["method"],
-                    "properties": {
-                        "method": {
-                            "type": "string",
-                            "enum": [
-                                "status",
-                                "request_permissions",
-                                "list_windows",
-                                "session_start",
-                                "session_end",
-                                "snapshot",
-                                "find",
-                                "screenshot",
-                                "act",
-                                "read_text",
-                                "menu",
-                                "wait",
-                                "overlay",
-                                "stop",
-                                "resume",
-                                "policy_get",
-                                "policy_set",
-                                "stream"
-                            ]
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["method"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "method": {
+                                    "type": "string",
+                                    "enum": [
+                                        "status",
+                                        "request_permissions",
+                                        "session_end",
+                                        "stop",
+                                        "resume",
+                                        "policy_get"
+                                    ]
+                                }
+                            }
                         },
-                        "params": { "type": "object" }
-                    }
+                        {
+                            "type": "object",
+                            "required": ["method", "params"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "method": {
+                                    "type": "string",
+                                    "enum": [
+                                        "list_windows",
+                                        "session_start",
+                                        "snapshot",
+                                        "find",
+                                        "screenshot",
+                                        "act",
+                                        "read_text",
+                                        "menu",
+                                        "wait",
+                                        "overlay",
+                                        "policy_set",
+                                        "stream"
+                                    ]
+                                },
+                                "params": { "type": "object" }
+                            }
+                        }
+                    ]
                 }
             }
         }),
@@ -505,11 +524,18 @@ impl Drop for TempFileGuard {
 /// Truncate arbitrary bytes into a valid UTF-8 string of at most `max_bytes`
 /// bytes, retaining both the head and tail when truncation occurs.
 ///
-/// Returns `(text, truncated)` where `truncated` is `true` iff `bytes.len() > max_bytes`.
+/// Returns `(text, truncated)` where `truncated` is `true` iff the output had
+/// to be truncated to fit within `max_bytes`.
 #[must_use]
 pub fn truncate_head_tail(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    if bytes.is_empty() {
+        return (String::new(), false);
+    }
     if bytes.len() <= max_bytes {
-        return (String::from_utf8_lossy(bytes).into_owned(), false);
+        let lossy = String::from_utf8_lossy(bytes);
+        if lossy.len() <= max_bytes {
+            return (lossy.into_owned(), false);
+        }
     }
     if max_bytes == 0 {
         return (String::new(), true);
@@ -529,7 +555,13 @@ fn format_truncated_head_tail(
     }
     let upper_marker = format!("\n... [truncated {total_bytes} bytes] ...\n");
     if max_bytes <= upper_marker.len() + 2 {
-        let lossy = String::from_utf8_lossy(&head_raw[..head_raw.len().min(max_bytes)]);
+        let raw_prefix = &head_raw[..head_raw.len().min(max_bytes)];
+        let clean_prefix = if head_raw.len() > max_bytes || total_bytes > head_raw.len() {
+            strip_incomplete_trailing_utf8(raw_prefix)
+        } else {
+            raw_prefix
+        };
+        let lossy = String::from_utf8_lossy(clean_prefix);
         let end = floor_utf8_boundary(&lossy, max_bytes);
         return lossy[..end].to_string();
     }
@@ -538,14 +570,26 @@ fn format_truncated_head_tail(
     let head_budget = payload_budget / 2;
     let tail_budget = payload_budget - head_budget;
 
-    let head_slice = &head_raw[..head_raw.len().min(head_budget)];
-    let head_lossy = String::from_utf8_lossy(head_slice);
+    let head_cut = head_raw.len() > head_budget || total_bytes > head_raw.len();
+    let head_raw_slice = &head_raw[..head_raw.len().min(head_budget)];
+    let head_clean = if head_cut {
+        strip_incomplete_trailing_utf8(head_raw_slice)
+    } else {
+        head_raw_slice
+    };
+    let head_lossy = String::from_utf8_lossy(head_clean);
     let head_end = floor_utf8_boundary(&head_lossy, head_budget);
     let head_str = &head_lossy[..head_end];
 
+    let tail_cut = tail_raw.len() > tail_budget || total_bytes > tail_raw.len();
     let tail_start_raw = tail_raw.len().saturating_sub(tail_budget);
-    let tail_slice = &tail_raw[tail_start_raw..];
-    let tail_lossy = String::from_utf8_lossy(tail_slice);
+    let tail_raw_slice = &tail_raw[tail_start_raw..];
+    let tail_clean = if tail_cut {
+        strip_leading_utf8_continuations(tail_raw_slice)
+    } else {
+        tail_raw_slice
+    };
+    let tail_lossy = String::from_utf8_lossy(tail_clean);
     let tail_start = ceil_utf8_boundary(&tail_lossy, tail_lossy.len().saturating_sub(tail_budget));
     let tail_str = &tail_lossy[tail_start..];
 
@@ -558,6 +602,46 @@ fn format_truncated_head_tail(
     out.push_str(tail_str);
     debug_assert!(out.len() <= max_bytes);
     out
+}
+
+fn strip_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let mut cont = 0usize;
+    while cont < 3 && cont < len && (bytes[len - 1 - cont] & 0xC0) == 0x80 {
+        cont += 1;
+    }
+    if cont == len {
+        return bytes;
+    }
+    let lead_idx = len - 1 - cont;
+    let lead = bytes[lead_idx];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return bytes;
+    };
+    if cont + 1 < expected_len {
+        &bytes[..lead_idx]
+    } else {
+        bytes
+    }
+}
+
+fn strip_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    while start < bytes.len() && start < 3 && (bytes[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    &bytes[start..]
 }
 
 fn floor_utf8_boundary(s: &str, max_index: usize) -> usize {
@@ -697,6 +781,12 @@ fn run_process(
         } else {
             Stdio::null()
         });
+    #[cfg(unix)]
+    {
+        // Isolate the child in its own process group so cancellation/timeout can
+        // terminate the entire subtree (e.g. `sh` -> child or `agy-run` -> `agy`).
+        cmd.process_group(0);
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -737,8 +827,7 @@ fn run_process(
     let deadline = started + timeout;
     let status = loop {
         if stop.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_tree(&mut child);
             return Err(ProcessError::Cancelled);
         }
         match child.try_wait() {
@@ -746,16 +835,14 @@ fn run_process(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_tree(&mut child);
                     return Err(ProcessError::TimedOut(timeout));
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 thread::sleep(POLL_INTERVAL.min(remaining));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_tree(&mut child);
                 return Err(ProcessError::Wait(format!(
                     "failed waiting on {}: {err}",
                     program.display()
@@ -778,6 +865,40 @@ fn run_process(
         stderr,
         duration_ms,
     })
+}
+
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        if pgid > 0 {
+            let target = format!("-{pgid}");
+            let _ = Command::new("kill")
+                .args(["-s", "TERM", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let grace_deadline = Instant::now() + Duration::from_millis(120);
+            loop {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                if Instant::now() >= grace_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn split_combined_budget(
@@ -1140,7 +1261,7 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
             continue;
         }
         match b {
-            b'"' => in_string = true,
+            b'"' if depth > 0 => in_string = true,
             b'{' => {
                 if depth == 0 {
                     start_idx = Some(idx);
@@ -1208,8 +1329,46 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
         if in_double {
             if ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
+                cur.push(ch);
+                continue;
+            }
+            if ch == '"' {
                 in_double = false;
+                cur.push(ch);
+                continue;
+            }
+            // Extract command substitutions executed inside double quotes (`"$(...)"`, `` "`...`" ``).
+            if ch == '$' && chars.peek() == Some(&'(') {
+                chars.next();
+                let mut inner = String::new();
+                let mut paren_depth = 1usize;
+                for c in chars.by_ref() {
+                    if c == '(' {
+                        paren_depth += 1;
+                        inner.push(c);
+                    } else if c == ')' {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            break;
+                        }
+                        inner.push(c);
+                    } else {
+                        inner.push(c);
+                    }
+                }
+                segments.extend(split_shell_segments(&inner));
+                continue;
+            }
+            if ch == '`' {
+                let mut inner = String::new();
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        break;
+                    }
+                    inner.push(c);
+                }
+                segments.extend(split_shell_segments(&inner));
+                continue;
             }
             cur.push(ch);
             continue;
@@ -1228,7 +1387,15 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
                 in_double = true;
                 cur.push(ch);
             }
-            ';' | '\n' => {
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            ';' | '\n' | '(' | ')' | '{' | '}' | '`' => {
                 if !cur.trim().is_empty() {
                     segments.push(std::mem::take(&mut cur));
                 } else {
@@ -1344,7 +1511,12 @@ fn strip_command_wrappers(tokens: &[String]) -> &[String] {
     let mut idx = 0;
     while idx < tokens.len() {
         let tok = tokens[idx].as_str();
-        if is_env_assignment(tok) {
+        if is_env_assignment(tok)
+            || matches!(
+                tok,
+                "if" | "then" | "elif" | "else" | "do" | "fi" | "done" | "!"
+            )
+        {
             idx += 1;
             continue;
         }
@@ -1371,6 +1543,23 @@ fn strip_command_wrappers(tokens: &[String]) -> &[String] {
                     let flag = tokens[idx].as_str();
                     idx += 1;
                     if matches!(flag, "-u" | "-C" | "-S") && idx < tokens.len() {
+                        idx += 1;
+                    }
+                }
+            }
+            "xargs" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let flag = tokens[idx].as_str();
+                    idx += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                    if matches!(
+                        flag,
+                        "-n" | "-L" | "-I" | "-J" | "-P" | "-s" | "-E" | "-d" | "-a" | "-R"
+                    ) && idx < tokens.len()
+                    {
                         idx += 1;
                     }
                 }
@@ -1404,15 +1593,23 @@ fn is_destructive_tokens(raw_tokens: &[String]) -> bool {
     };
     let bin = command_basename(first).to_ascii_lowercase();
 
-    // Recurse into nested shell invocations (`sh -c "..."`, `bash -lc "..."`).
+    // Recurse into nested shell invocations (`sh -c "..."`, `sh -c -- "..."`, `bash -lc "..."`).
     if matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash") {
         for (i, arg) in rest.iter().enumerate() {
-            if (arg == "-c"
-                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c')))
-                && let Some(inner) = rest.get(i + 1)
-                && is_destructive_cli_command(inner)
+            if arg == "--" {
+                break;
+            }
+            if arg == "-c" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c'))
             {
-                return true;
+                let mut cmd_idx = i + 1;
+                if rest.get(cmd_idx).map(String::as_str) == Some("--") {
+                    cmd_idx += 1;
+                }
+                if let Some(inner) = rest.get(cmd_idx)
+                    && is_destructive_cli_command(inner)
+                {
+                    return true;
+                }
             }
         }
         return false;
@@ -1459,9 +1656,13 @@ fn is_destructive_tokens(raw_tokens: &[String]) -> bool {
         let sub_args = &rest[i + 1..];
         match subcmd.as_str() {
             "push" => {
-                return sub_args
-                    .iter()
-                    .any(|a| a == "--force" || a == "-f" || a == "--mirror");
+                return sub_args.iter().any(|a| {
+                    a == "--force"
+                        || a == "--mirror"
+                        || (a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a.chars().skip(1).any(|c| c == 'f'))
+                });
             }
             "reset" => {
                 return sub_args.iter().any(|a| a == "--hard");
@@ -1707,13 +1908,14 @@ impl LocalT3Runner {
                 "t3 runner timeout must be greater than 0".into(),
             ));
         }
+        let capture_cap = self.max_output_bytes.max(DEFAULT_LLM_MAX_OUTPUT_BYTES);
         let raw = run_process(
             &self.t3_bin,
             args,
             self.default_cwd.as_deref(),
             stdin_data,
             self.timeout,
-            self.max_output_bytes.max(64 * 1024),
+            capture_cap,
             stop,
         )
         .map_err(|err| match err {
@@ -1726,7 +1928,7 @@ impl LocalT3Runner {
             ProcessError::Spawn(msg) | ProcessError::Wait(msg) => CopilotError::T3(msg),
         })?;
 
-        let (stdout, _) = raw.stdout.into_full_lossy_if_fits();
+        let (stdout, stdout_truncated) = raw.stdout.into_full_lossy_if_fits();
         let (stderr, _) = raw.stderr.into_truncated(4096);
 
         if raw.exit_code != 0 {
@@ -1738,6 +1940,11 @@ impl LocalT3Runner {
             return Err(CopilotError::T3(format!(
                 "t3 exited with code {}: {}",
                 raw.exit_code, detail
+            )));
+        }
+        if stdout_truncated {
+            return Err(CopilotError::T3(format!(
+                "t3 output exceeded {capture_cap} byte safety cap"
             )));
         }
         Ok(stdout)
@@ -1944,7 +2151,9 @@ pub fn parse_t3_thread_list(raw: &str) -> Result<Vec<T3ThreadSummary>, CopilotEr
         return Ok(Vec::new());
     }
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let val = serde_json::from_str::<Value>(trimmed)
+            .map_err(|err| CopilotError::T3(format!("invalid JSON from t3 thread list: {err}")))?;
         let items = match &val {
             Value::Array(arr) => Some(arr.as_slice()),
             Value::Object(map) => map
@@ -1980,11 +2189,8 @@ pub fn parse_t3_thread_list(raw: &str) -> Result<Vec<T3ThreadSummary>, CopilotEr
             continue;
         };
         let status = parts.next().unwrap_or("unknown");
-        let title_start = line
-            .find(status)
-            .map(|idx| idx + status.len())
-            .unwrap_or(line.len());
-        let title = line[title_start..].trim();
+        let after_id = line[thread_id.len()..].trim_start();
+        let title = after_id.strip_prefix(status).unwrap_or("").trim();
         out.push(T3ThreadSummary {
             thread_id: thread_id.to_string(),
             status: status.to_string(),
@@ -2013,7 +2219,9 @@ pub fn parse_t3_thread_start(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_project);
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let val = serde_json::from_str::<Value>(trimmed)
+            .map_err(|err| CopilotError::T3(format!("invalid JSON from t3 thread start: {err}")))?;
         if let Some(summary) =
             parse_thread_envelope(&val, None, Some("running"), Some(default_title), trimmed)
         {
@@ -2088,7 +2296,9 @@ pub fn parse_t3_thread_show(
         ));
     }
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let val = serde_json::from_str::<Value>(trimmed)
+            .map_err(|err| CopilotError::T3(format!("invalid JSON from t3 thread show: {err}")))?;
         if let Some(err_str) = val.get("error").and_then(Value::as_str)
             && !err_str.trim().is_empty()
         {
@@ -2325,6 +2535,40 @@ mod tests {
                 "schema missing CopilotAction variant {expected}"
             );
         }
+
+        // Verify desktop_rpc method schema splits unit vs parameterized RpcMethod variants.
+        let desktop_rpc = variants
+            .iter()
+            .find(|v| v["properties"]["kind"]["enum"][0] == "desktop_rpc")
+            .expect("desktop_rpc variant");
+        let method_branches = desktop_rpc["properties"]["method"]["oneOf"]
+            .as_array()
+            .expect("desktop_rpc.method oneOf");
+        assert_eq!(method_branches.len(), 2);
+        assert_eq!(method_branches[0]["required"], json!(["method"]));
+        assert_eq!(method_branches[1]["required"], json!(["method", "params"]));
+
+        // Verify matching unit and parameterized RpcMethod serde shapes.
+        let unit_ok: LlmTurnResponse = serde_json::from_value(json!({
+            "rung": "background_ax",
+            "action": { "kind": "desktop_rpc", "method": { "method": "status" } }
+        }))
+        .expect("unit RpcMethod without params deserializes");
+        assert_eq!(effective_rung(&unit_ok), ExecutionRung::BackgroundAx);
+        assert!(
+            serde_json::from_value::<LlmTurnResponse>(json!({
+                "rung": "background_ax",
+                "action": { "kind": "desktop_rpc", "method": { "method": "status", "params": {} } }
+            }))
+            .is_err(),
+            "unit RpcMethod with params must fail serde"
+        );
+        let param_ok: LlmTurnResponse = serde_json::from_value(json!({
+            "rung": "background_ax",
+            "action": { "kind": "desktop_rpc", "method": { "method": "snapshot", "params": {} } }
+        }))
+        .expect("parameterized RpcMethod with params deserializes");
+        assert_eq!(effective_rung(&param_ok), ExecutionRung::BackgroundAx);
     }
 
     #[test]
@@ -2436,7 +2680,17 @@ mod tests {
         let parsed = parse_agy_run_response(direct).expect("parse direct json");
         assert_eq!(parsed.rung, ExecutionRung::DirectReply);
 
-        // 5. is_error envelope surfaces CopilotError::Llm
+        // 5. prose with an unpaired double quote before the JSON object still parses cleanly.
+        let unpaired_quote = "Detected 27\" display:\n{\"rung\":\"direct_reply\",\"action\":{\"kind\":\"respond\",\"message\":\"ok\"}}";
+        let parsed =
+            parse_agy_run_response(unpaired_quote).expect("parse prose with unpaired quote");
+        assert_eq!(parsed.rung, ExecutionRung::DirectReply);
+        assert!(matches!(
+            parsed.action,
+            CopilotAction::Respond { ref message, .. } if message == "ok"
+        ));
+
+        // 6. is_error envelope surfaces CopilotError::Llm
         let err_payload = r#"{"is_error":true,"error":"quota exceeded"}"#;
         let err = parse_agy_run_response(err_payload).expect_err("is_error should fail");
         assert!(matches!(err, CopilotError::Llm(msg) if msg.contains("quota exceeded")));
@@ -2672,9 +2926,9 @@ exec sleep 30
         assert!(out.ends_with("_TAIL_SENTINEL"));
         assert!(out.contains("truncated"));
 
-        // Multi-byte UTF-8 never panics or exceeds max_bytes across tiny & medium budgets.
+        // Multi-byte UTF-8 never panics, exceeds max_bytes, or injects spurious U+FFFD.
         let utf8 = "你好世界🚀".repeat(200);
-        for limit in [0, 1, 2, 3, 5, 16, 40, 80, 150] {
+        for limit in [0, 1, 2, 3, 5, 16, 40, 63, 80, 150] {
             let (out, trunc) = truncate_head_tail(utf8.as_bytes(), limit);
             assert!(trunc);
             assert!(
@@ -2682,7 +2936,21 @@ exec sleep 30
                 "utf8 output len {} exceeded limit {limit}",
                 out.len()
             );
+            assert!(
+                !out.contains('\u{FFFD}'),
+                "valid utf8 truncated at limit {limit} injected spurious U+FFFD: {out:?}"
+            );
         }
+
+        // Invalid UTF-8 whose lossy expansion exceeds max_bytes still obeys max_bytes strictly.
+        let invalid = b"\xff\xfe\xfd";
+        let (out, trunc) = truncate_head_tail(invalid, 4);
+        assert!(trunc);
+        assert!(
+            out.len() <= 4,
+            "invalid utf8 expansion {} exceeded max_bytes 4",
+            out.len()
+        );
     }
 
     #[test]
@@ -2707,6 +2975,15 @@ exec sleep 30
             "sudo reboot",
             "launchctl remove com.example.agent",
             "sh -c 'rm -rf /tmp/nested'",
+            "sh -c -- 'rm -rf /tmp/data'",
+            "if [ -d dist ]; then rm -rf dist; fi",
+            "(rm -rf /tmp/data)",
+            "{ rm -rf /tmp/data; }",
+            "echo $(rm -rf /tmp/data)",
+            "echo \"$(rm -rf /tmp/data)\"",
+            "find . -name '*.tmp' | xargs rm -rf",
+            "find . -name '*.tmp' | xargs -0 -n 1 rm -rf",
+            "git push -fu origin main",
         ] {
             assert!(
                 is_destructive_cli_command(risky),
@@ -2812,24 +3089,39 @@ exec sleep 30
         assert!(matches!(err, CopilotError::Cli(msg) if msg.contains("timed out")));
         assert!(started.elapsed() < Duration::from_secs(3));
 
-        // Stop flag cancels cleanly.
+        // Stop flag cancels cleanly and kills non-exec grandchild process trees too.
+        let child_pid_file = dir.path().join("grandchild.pid");
         let stop_arc = Arc::new(AtomicBool::new(false));
         let stop_trigger = Arc::clone(&stop_arc);
         let handle = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(80));
             stop_trigger.store(true, Ordering::Relaxed);
         });
+        let cmd = format!(
+            "sleep 30 & echo $! > \"{}\"; wait",
+            child_pid_file.display()
+        );
         let err = runner
-            .run(
-                "exec sleep 30",
-                None,
-                Duration::from_secs(10),
-                1024,
-                &stop_arc,
-            )
+            .run(&cmd, None, Duration::from_secs(10), 1024, &stop_arc)
             .expect_err("should cancel");
         handle.join().expect("join");
         assert!(matches!(err, CopilotError::Cancelled(_)));
+        if let Ok(pid_str) = fs::read_to_string(&child_pid_file) {
+            let pid_trimmed = pid_str.trim();
+            if !pid_trimmed.is_empty() {
+                let alive = Command::new("kill")
+                    .args(["-0", pid_trimmed])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(
+                    !alive,
+                    "grandchild pid {pid_trimmed} should have been terminated on cancellation"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2884,13 +3176,26 @@ exec sleep 30
         assert_eq!(threads[0].title, "Feature gap analysis");
         assert_eq!(threads[1].thread_id, "t-002");
 
-        // Parse tabular text list fallback
-        let list_text = "t-003  running      Implement router\nt-004  completed    Polish HUD\n";
+        // Parse tabular text list fallback (including thread_id containing the status substring)
+        let list_text = "t-003  running      Implement router\nidle-01  idle  Fix HUD\n";
         let threads = parse_t3_thread_list(list_text).expect("parse list text");
         assert_eq!(threads.len(), 2);
         assert_eq!(threads[0].thread_id, "t-003");
         assert_eq!(threads[0].status, "running");
         assert_eq!(threads[0].title, "Implement router");
+        assert_eq!(threads[1].thread_id, "idle-01");
+        assert_eq!(threads[1].status, "idle");
+        assert_eq!(threads[1].title, "Fix HUD");
+
+        // Malformed/truncated JSON does not silently fall through to text parsing.
+        assert!(matches!(
+            parse_t3_thread_list("[{\"threadId\":\"t-1\"... [truncated"),
+            Err(CopilotError::T3(_))
+        ));
+        assert!(matches!(
+            parse_t3_thread_show("{\"thread\":{\"threadId\":\"t-1\"", "t-1"),
+            Err(CopilotError::T3(_))
+        ));
 
         // Parse JSON start
         let start_json = r#"{"threadId":"t-009","status":"running","title":"Wave 1 Track 3"}"#;
