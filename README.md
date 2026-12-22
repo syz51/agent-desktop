@@ -149,8 +149,9 @@ Runs strictly on demand (**0 idle LLM tokens**) via a warm persistent official `
 session (`agy --input-format stream-json --output-format stream-json`), automatically
 inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP servers (`desktop`,
 `board`, `gemini-notebook`). Launches with scoped `--mode auto --settings` so the OS terminal
-sandbox remains intact (default model `gemini-4-hydrogen` for fast turns, with live switching
-to `gemini-4-carbon` or `gemini-4-neon`), injects zero-vision focused-window metadata,
+sandbox remains intact (default model `gemini-4-hydrogen` for fast turns; `--model` accepts
+`gemini-4-hydrogen`, `gemini-4-carbon`, or `gemini-4-neon`, and the macOS HUD switcher toggles
+live between `Hydrogen` and `Neon`), injects zero-vision focused-window metadata,
 maintains lean 4-tier memory under `~/.config/agent-desktop/copilot/` (`profile.md`, lazy
 `playbooks/*.md`, `desk_state.json`, and on-demand SQLite FTS5 `history.db`), and runs a
 zero-token background `ThreadWatcher` that parks at 0% idle CPU when no tracked T3 threads are

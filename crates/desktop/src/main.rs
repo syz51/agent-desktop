@@ -730,6 +730,7 @@ fn main() -> Result<()> {
                 agy_bin,
                 unsafe_skip_permissions,
             })?;
+        let cwd = desktop::copilot::validate_explicit_cwd(cwd)?;
         return desktop::copilot::run_hud(socket, fleet, cfg, target_host, hotkey, cwd);
     }
 
@@ -1461,6 +1462,7 @@ async fn run_cli_command(
                         unsafe_skip_permissions,
                     },
                 )?;
+                let cwd = desktop::copilot::validate_explicit_cwd(cwd)?;
                 let opts = StreamTurnOptions {
                     host: explicit_host.map(ToString::to_string),
                     cwd,

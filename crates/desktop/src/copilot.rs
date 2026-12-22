@@ -54,6 +54,21 @@ pub fn build_copilot_config(overrides: CopilotConfigOverrides) -> Result<Copilot
     Ok(cfg)
 }
 
+/// Validate an explicit `--cwd` CLI override at the boundary so typos fail fast
+/// instead of silently falling back to `$HOME`.
+pub fn validate_explicit_cwd(cwd: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(dir) = cwd {
+        if !dir.is_dir() {
+            anyhow::bail!(
+                "--cwd {} does not exist or is not a directory",
+                dir.display()
+            );
+        }
+        return Ok(Some(dir));
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Default, Clone)]
 struct FocusedContext {
     app: Option<String>,
@@ -196,8 +211,13 @@ impl HudActivityTracker {
     }
 
     fn on_cancelled(&mut self) {
-        self.strip_transient_spinners();
+        self.mark_inflight_aborted();
         self.entries.push((None, "✗ Stopped by user".to_string()));
+    }
+
+    fn finish_error_lines(&mut self) -> Vec<String> {
+        self.mark_inflight_aborted();
+        self.lines()
     }
 
     fn finish_lines(&mut self) -> Vec<String> {
@@ -212,6 +232,15 @@ impl HudActivityTracker {
     fn strip_transient_spinners(&mut self) {
         self.entries
             .retain(|(step, line)| !(step.is_none() && line.starts_with("⠋ ")));
+    }
+
+    fn mark_inflight_aborted(&mut self) {
+        self.strip_transient_spinners();
+        for (_, line) in &mut self.entries {
+            if let Some(rest) = line.strip_prefix("⠋ ") {
+                *line = format!("✗ {rest}");
+            }
+        }
     }
 }
 
@@ -796,6 +825,7 @@ async fn run_hud_coordinator(
         },
     )
     .with_desktop_transport(client.clone());
+    let watcher_notifier = watcher.notifier();
     let (watcher_handle, mut watcher_events) = watcher.spawn(watcher_stop.clone());
 
     let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
@@ -858,7 +888,10 @@ async fn run_hud_coordinator(
                 };
                 match cmd {
                     MacHudCommand::Submit(prompt) => {
-                        if let Some(prev_stop) = active_turn_stop.take() {
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(prev_stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             prev_stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
@@ -904,6 +937,7 @@ async fn run_hud_coordinator(
                         let cwd_ref = cwd_override.clone();
                         let ctx_ref = Arc::clone(&last_ctx_tokens);
                         let cached_ref = Arc::clone(&last_cached_tokens);
+                        let notifier_ref = watcher_notifier.clone();
 
                         active_turn_task = Some(tokio::spawn(async move {
                             let focused = fetch_focused_context(&client_ref, &host_ref).await;
@@ -1030,6 +1064,8 @@ async fn run_hud_coordinator(
                             };
 
                             let res = session_ref.send_turn(&prompt, opts, &turn_stop).await;
+                            // Wake ThreadWatcher in case the turn added or updated tracked T3 threads.
+                            notifier_ref.notify_threads_changed();
                             let tracked = memory_ref
                                 .load_desk_state()
                                 .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -1058,6 +1094,9 @@ async fn run_hud_coordinator(
                                     });
                                 }
                                 Err(CopilotError::Cancelled(_)) => {
+                                    let usage = session_ref.usage();
+                                    ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
+                                    cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
                                     let lines = tracker
                                         .lock()
                                         .map(|mut t| {
@@ -1073,8 +1112,8 @@ async fn run_hud_coordinator(
                                     hud_ref.push_live_update(HudLiveUpdate {
                                         working: false,
                                         phase_label: Some("Stopped".into()),
-                                        context_tokens: Some(ctx_ref.load(Ordering::Relaxed)),
-                                        cached_tokens: Some(cached_ref.load(Ordering::Relaxed)),
+                                        context_tokens: Some(usage.context_tokens),
+                                        cached_tokens: Some(usage.cache_read_tokens),
                                         tracked_threads: Some(tracked),
                                         activity_lines: Some(lines),
                                         reply_text,
@@ -1082,15 +1121,18 @@ async fn run_hud_coordinator(
                                     });
                                 }
                                 Err(err) => {
+                                    let usage = session_ref.usage();
+                                    ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
+                                    cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
                                     let lines = tracker
                                         .lock()
-                                        .map(|mut t| t.finish_lines())
+                                        .map(|mut t| t.finish_error_lines())
                                         .unwrap_or_default();
                                     hud_ref.push_live_update(HudLiveUpdate {
                                         working: false,
                                         phase_label: Some("Error".into()),
-                                        context_tokens: Some(ctx_ref.load(Ordering::Relaxed)),
-                                        cached_tokens: Some(cached_ref.load(Ordering::Relaxed)),
+                                        context_tokens: Some(usage.context_tokens),
+                                        cached_tokens: Some(usage.cache_read_tokens),
                                         tracked_threads: Some(tracked),
                                         activity_lines: Some(lines),
                                         reply_text: Some(format!("Error: {err}")),
@@ -1101,7 +1143,15 @@ async fn run_hud_coordinator(
                         }));
                     }
                     MacHudCommand::SelectModel(slug) => {
-                        if let Some(prev_stop) = active_turn_stop.take() {
+                        let requested = slug.trim();
+                        if requested.eq_ignore_ascii_case(&session.model()) {
+                            continue;
+                        }
+
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(prev_stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             prev_stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
@@ -1113,16 +1163,16 @@ async fn run_hud_coordinator(
                             .load_desk_state()
                             .map(|s| count_active_tracked_threads(&s.active_threads))
                             .unwrap_or(0);
-                        match session.set_model(&slug) {
+                        match session.set_model(requested) {
                             Ok(()) => {
                                 last_ctx_tokens.store(0, Ordering::Relaxed);
                                 last_cached_tokens.store(0, Ordering::Relaxed);
-                                let pretty = display_model_name(&slug);
+                                let pretty = display_model_name(requested);
                                 hud.push_live_update(HudLiveUpdate {
                                     working: false,
                                     phase_label: Some("Idle".into()),
-                                    model_slug: Some(slug.clone()),
-                                    model_label: Some(hud_chip_model_label(&slug)),
+                                    model_slug: Some(requested.to_string()),
+                                    model_label: Some(hud_chip_model_label(requested)),
                                     context_tokens: Some(0),
                                     cached_tokens: Some(0),
                                     tracked_threads: Some(tracked),
@@ -1133,13 +1183,17 @@ async fn run_hud_coordinator(
                             }
                             Err(err) => {
                                 let current = session.model();
+                                let usage = session.usage();
+                                last_ctx_tokens.store(usage.context_tokens, Ordering::Relaxed);
+                                last_cached_tokens
+                                    .store(usage.cache_read_tokens, Ordering::Relaxed);
                                 hud.push_live_update(HudLiveUpdate {
                                     working: false,
                                     phase_label: Some("Error".into()),
                                     model_slug: Some(current.clone()),
                                     model_label: Some(hud_chip_model_label(&current)),
-                                    context_tokens: Some(last_ctx_tokens.load(Ordering::Relaxed)),
-                                    cached_tokens: Some(last_cached_tokens.load(Ordering::Relaxed)),
+                                    context_tokens: Some(usage.context_tokens),
+                                    cached_tokens: Some(usage.cache_read_tokens),
                                     tracked_threads: Some(tracked),
                                     reply_text: Some(format!("Model switch failed: {err}")),
                                     ..HudLiveUpdate::default()
@@ -1154,7 +1208,10 @@ async fn run_hud_coordinator(
                         spawn_oob_stop(&control_client, &host);
                     }
                     MacHudCommand::ResetContext => {
-                        if let Some(stop) = active_turn_stop.take() {
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
@@ -1194,7 +1251,10 @@ async fn run_hud_coordinator(
                         });
                     }
                     MacHudCommand::Quit => {
-                        if let Some(stop) = active_turn_stop.take() {
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
@@ -1241,7 +1301,9 @@ async fn run_hud_coordinator(
     if let Some(task) = active_turn_task {
         let _ = task.await;
     }
-    let _ = session.reset();
+    // Dropping `session` terminates any warm `agy` child process cleanly via Drop
+    // without wiping persisted `desk_state.json` transient pointers.
+    drop(session);
     client.disconnect_all_remotes().await;
     control_client.disconnect_all_remotes().await;
     hud.shutdown();
@@ -1315,15 +1377,30 @@ mod tests {
             ]
         );
 
+        t.on_tool_start(4, "run_command", Some("cargo test"));
         t.on_cancelled();
         assert_eq!(
             t.lines(),
             vec![
                 "✓ Session ready (Hydrogen (Fast), 24 tools)",
                 "✓ run_command: git status -sb (0.2s)",
+                "✗ run_command: cargo test",
                 "✗ Stopped by user"
             ]
         );
+    }
+
+    #[test]
+    fn validate_explicit_cwd_accepts_existing_dir_and_rejects_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            validate_explicit_cwd(Some(tmp.path().to_path_buf())).unwrap(),
+            Some(tmp.path().to_path_buf())
+        );
+        assert_eq!(validate_explicit_cwd(None).unwrap(), None);
+
+        let missing = tmp.path().join("definitely-does-not-exist");
+        assert!(validate_explicit_cwd(Some(missing)).is_err());
     }
 
     #[test]
