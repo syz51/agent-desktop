@@ -119,7 +119,7 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
                     style: OverlayStyle::Callout,
                     label: Some("Save here".into()),
                     color: Some("blue".into()),
-                    ttl_ms: Some(15_000),
+                    ttl_ms: Some(120_000),
                     dismissible: true,
                 }],
             }),
@@ -237,21 +237,22 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
     };
 
     // Live stream must observe LeaseChanged(acquired).
-    let mut saw_acquired = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !saw_acquired && tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(Some(StreamEvent::LeaseChanged {
-            active_lease: Some(l),
-            reason,
-            ..
-        }))) = tokio::time::timeout(Duration::from_millis(400), stream.next_event()).await
-            && reason == "acquired"
-            && l.session_id == session_id
-        {
-            saw_acquired = true;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match stream.next_event().await {
+                Ok(Some(StreamEvent::LeaseChanged {
+                    active_lease: Some(l),
+                    reason,
+                    ..
+                })) if reason == "acquired" && l.session_id == session_id => break,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("UDS stream closed before LeaseChanged(acquired)"),
+                Err(err) => panic!("UDS stream error while waiting for LeaseChanged: {err}"),
+            }
         }
-    }
-    assert!(saw_acquired, "stream must observe LeaseChanged(acquired)");
+    })
+    .await
+    .expect("stream must observe LeaseChanged(acquired)");
 
     // Simulate physical mouse movement past deadband immediately after step 0 completes.
     backend.state.lock().unwrap().pause_after_click_ref = true;
@@ -408,7 +409,13 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
     assert_eq!(allow_res.completed, 1);
     assert_eq!(allow_res.steps[0].confirmed, Some(true));
     {
-        let st = backend.state.lock().unwrap();
+        let mut st = backend.state.lock().unwrap();
+        assert_eq!(
+            st.actions_log,
+            vec!["click_ref:@e3"],
+            "Allow must execute the confirmed step exactly once"
+        );
+        st.actions_log.clear();
         assert_eq!(st.confirm_step_calls.len(), 1);
         assert!(
             st.confirm_step_calls[0]
@@ -431,7 +438,7 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
         );
     }
 
-    // 5b. Cancel: aborts with PolicyDenied, clears highlight, preserves active lease.
+    // 5b. Cancel: aborts with PolicyDenied without executing step, clears highlight, preserves active lease.
     let cancel_res = match actor
         .call(None, RpcMethod::Act(confirm_step()))
         .await
@@ -446,18 +453,31 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
         cancel_res.error.as_ref().map(|e| e.code),
         Some(ErrorCode::PolicyDenied)
     );
-    assert!(
-        !backend
-            .state
-            .lock()
-            .unwrap()
-            .active_overlay_annotations
-            .iter()
-            .any(|o| o.id.starts_with("confirm-step"))
-    );
+    {
+        let st = backend.state.lock().unwrap();
+        assert!(
+            st.actions_log.is_empty(),
+            "Cancel must not execute the step"
+        );
+        assert!(
+            !st.active_overlay_annotations
+                .iter()
+                .any(|o| o.id.starts_with("confirm-step"))
+        );
+    }
+    match actor.call(None, RpcMethod::Status).await.unwrap() {
+        RpcResult::Status(st) => {
+            assert_eq!(
+                st.active_lease.as_ref().map(|l| l.session_id.as_str()),
+                Some(session_id.as_str()),
+                "Cancel must preserve the active control lease"
+            );
+        }
+        other => panic!("expected Status after Cancel, got {other:?}"),
+    }
 
-    // 5c. Stop: aborts with StoppedByUser, clears highlight, releases lease, and emits
-    // StreamEvent::StoppedByUser on the live UDS stream.
+    // 5c. Stop: aborts with StoppedByUser without executing step, clears highlight, releases lease,
+    // and emits StreamEvent::StoppedByUser on the live UDS stream.
     let stop_res = match actor
         .call(None, RpcMethod::Act(confirm_step()))
         .await
@@ -472,32 +492,44 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
         stop_res.error.as_ref().map(|e| e.code),
         Some(ErrorCode::StoppedByUser)
     );
-    assert!(
-        !backend
-            .state
-            .lock()
-            .unwrap()
-            .active_overlay_annotations
-            .iter()
-            .any(|o| o.id.starts_with("confirm-step"))
-    );
-
-    let mut saw_stopped = false;
-    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !saw_stopped && tokio::time::Instant::now() < stop_deadline {
-        if let Ok(Ok(Some(StreamEvent::StoppedByUser {
-            session_id: Some(sid),
-            ..
-        }))) = tokio::time::timeout(Duration::from_millis(400), stream.next_event()).await
-            && sid == session_id
-        {
-            saw_stopped = true;
-        }
+    {
+        let st = backend.state.lock().unwrap();
+        assert!(st.actions_log.is_empty(), "Stop must not execute the step");
+        assert!(
+            !st.active_overlay_annotations
+                .iter()
+                .any(|o| o.id.starts_with("confirm-step"))
+        );
+        assert!(
+            !st.control_active_history.last().copied().unwrap_or(true),
+            "Stop must disarm control_active"
+        );
     }
-    assert!(
-        saw_stopped,
-        "live stream must observe StoppedByUser after Stop during confirm pill"
-    );
+    match actor.call(None, RpcMethod::Status).await.unwrap() {
+        RpcResult::Status(st) => {
+            assert!(
+                st.active_lease.is_none(),
+                "Stop during confirm pill must release the active control lease"
+            );
+        }
+        other => panic!("expected Status after Stop, got {other:?}"),
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match stream.next_event().await {
+                Ok(Some(StreamEvent::StoppedByUser {
+                    session_id: Some(sid),
+                    ..
+                })) if sid == session_id => break,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("UDS stream closed before StoppedByUser"),
+                Err(err) => panic!("UDS stream error while waiting for StoppedByUser: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("live stream must observe StoppedByUser after Stop during confirm pill");
 
     // 6. Dropping the UDS stream immediately cleans up subscriber and live capture stream.
     drop(stream);

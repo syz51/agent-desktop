@@ -21,12 +21,13 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   `SCContentFilter(desktopIndependentWindow:)` and semantic actions without stealing focus
   when supported, and 100% isolated headless `Xvfb` sessions on Linux servers.
 - **Owner-first interactive safety**: runs unrestricted (`PolicyMode::Open`) by default with
-  zero modal nagging, while providing human-priority physical mouse/keyboard yield-pause
-  (`Paused (you have control) · Resume | Stop` pill + `resume` MCP/CLI), non-mutating
+  zero modal nagging, while enabling human-priority physical mouse/keyboard yield-pause by
+  default (`yield_on_mouse_move = true`, `mouse_deadband_px = 16.0` in `policy.toml`, macOS
+  `Paused (you have control) · Resume | Stop` pill + `resume` MCP/CLI), non-mutating
   `act --dry-run` live on-screen previews, non-blocking per-step `confirm: true` target
   highlights (`Allow | Cancel | Stop` pill), physical double-`Esc` / `Stop` kill-switch,
-  JSONL audit trail, and opt-in `deny_apps`, `confirm_apps`, `redact_passwords`,
-  `yield_on_mouse_move`, and `mouse_deadband_px` in `policy.toml`.
+  JSONL audit trail, and opt-in `deny_apps`, `confirm_apps`, and `redact_passwords` in
+  `policy.toml`.
 - **Private Tailscale fleet**: routes CLI, MCP, and `/v1/stream` calls seamlessly across your
   own Macs and Linux hosts (`desktop --host <alias> ...`) over `100.64.0.0/10` with
   constant-time 256-bit bearer auth, Tailscale WhoIs verification, and automatic lease release
