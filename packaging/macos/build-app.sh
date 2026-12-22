@@ -117,15 +117,44 @@ reload_launch_agent "$UID_NUM" "$BUNDLE_ID" "$PLIST_PATH"
 
 echo "AgentDesktop.app installed and desktopd LaunchAgent started."
 
+xml_escape() {
+    local s="$1"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    printf '%s' "$s"
+}
+
+sed_escape_repl() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//&/\\&}"
+    s="${s//|/\\|}"
+    printf '%s' "$s"
+}
+
 if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
-    COPILOT_PATH="$BIN_DIR:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    sed \
-        -e "s|__COPILOT_LABEL__|$COPILOT_LABEL|g" \
-        -e "s|__DESKTOP_BIN__|$BIN_DIR/desktop|g" \
-        -e "s|__LOG_DIR__|$HOME/.local/state/agent-desktop|g" \
-        -e "s|__PATH__|$COPILOT_PATH|g" \
+    COPILOT_PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if [[ "$BIN_DIR" != "$HOME/.local/bin" ]]; then
+        COPILOT_PATH="$BIN_DIR:$COPILOT_PATH"
+    fi
+    ESC_COPILOT_LABEL="$(sed_escape_repl "$(xml_escape "$COPILOT_LABEL")")"
+    ESC_DESKTOP_BIN="$(sed_escape_repl "$(xml_escape "$BIN_DIR/desktop")")"
+    ESC_LOG_DIR="$(sed_escape_repl "$(xml_escape "$HOME/.local/state/agent-desktop")")"
+    ESC_COPILOT_PATH="$(sed_escape_repl "$(xml_escape "$COPILOT_PATH")")"
+    TMP_COPILOT_PLIST="$(mktemp "$LAUNCH_AGENT_DIR/$COPILOT_LABEL.plist.XXXXXX")"
+    if ! sed \
+        -e "s|__COPILOT_LABEL__|$ESC_COPILOT_LABEL|g" \
+        -e "s|__DESKTOP_BIN__|$ESC_DESKTOP_BIN|g" \
+        -e "s|__LOG_DIR__|$ESC_LOG_DIR|g" \
+        -e "s|__PATH__|$ESC_COPILOT_PATH|g" \
         "$REPO_ROOT/packaging/macos/com.syz.agent-desktop-copilot.plist.tmpl" \
-        > "$COPILOT_PLIST_PATH"
+        > "$TMP_COPILOT_PLIST"; then
+        rm -f "$TMP_COPILOT_PLIST"
+        exit 1
+    fi
+    chmod 644 "$TMP_COPILOT_PLIST"
+    mv -f "$TMP_COPILOT_PLIST" "$COPILOT_PLIST_PATH"
     reload_launch_agent "$UID_NUM" "$COPILOT_LABEL" "$COPILOT_PLIST_PATH"
     echo "Copilot HUD LaunchAgent installed and started ($COPILOT_PLIST_PATH)."
     echo "Press Option+Space or click ◈ in the Menu Bar to toggle the Copilot HUD."

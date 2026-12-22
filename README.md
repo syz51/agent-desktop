@@ -160,7 +160,7 @@ desktop copilot ask "Check git status and summarize any modified crates"
 desktop copilot hud
 desktop copilot hud --hotkey cmd+shift+space
 
-# Inspect DeskState (tracked threads, recent actions, pointers) or reset ephemeral visual context
+# Inspect DeskState (tracked threads, recent actions, pointers) or clear transient pointers
 desktop copilot state
 desktop copilot reset
 

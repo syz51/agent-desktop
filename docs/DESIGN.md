@@ -333,7 +333,7 @@ Layered cleanly above `desktopd` without coupling LLM or memory logic into the d
 ### 10.1 Crate Boundaries & Isolation
 
 - **`desktop-copilot` (`#![forbid(unsafe_code)]`):** Owns the pure-Rust collaborator domain types (`types.rs`), 4-tier persistent memory (`memory.rs`), sliding visual working window & KV-cache prompt builder (`context.rs`), 4-rung router + headless Gemini 4 Neon `AgyRunBackend` + bounded `LocalCliRunner` / `LocalT3Runner` (`router.rs`), multi-step `CopilotEngine` (`engine.rs`), and zero-token background `ThreadWatcher` (`watcher.rs`). Decoupled from `desktopd` transport via the mockable `DesktopTransport` trait and uses the injectable `Clock` trait for deterministic testing.
-- **`desktop-macos/src/hud.rs`:** Self-contained native AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle`. Publishes its `CGWindowID` into `daemon_owned_window_ids()` so ScreenCaptureKit screenshots and live streams never capture the HUD.
+- **`desktop-macos/src/hud.rs`:** Self-contained native AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle`. Publishes its `CGWindowID` into `daemon_owned_window_ids()` for in-process `desktop-macos` ScreenCaptureKit self-exclusion when co-hosted with capture.
 - **`desktop/src/copilot.rs`:** Implements `DesktopTransport` for `DesktopClient`, CLI subcommands (`desktop copilot ask|hud|state|reset|memory`), and the macOS HUD + Tokio coordinator with a dedicated out-of-band control client so `Stop` and overlay clear never block behind an in-flight RPC.
 
 ### 10.2 4-Rung Execution Ladder & Effort Escalation
@@ -353,7 +353,7 @@ Every step routes through `~/.local/bin/agy-run` (`gemini-4-neon`, structured JS
 ### 10.3 Zero-Idle-Token Hold, Sliding Visual Window & KV-Cache Prefix
 
 - **Zero idle token burn:** `LlmBackend::complete` is invoked strictly inside `CopilotEngine::run_turn` when a user submits a prompt; while idle, the HUD holds `Idle · 0 tokens` with zero background LLM calls.
-- **Sliding `<= 2` frame visual working window (`SlidingVisualWindow`):** Keeps at most `max_visual_frames = 2` active `VisualFrameRef` images in RAM. When a 3rd frame arrives, the oldest frame is evicted into a bounded 1-line summary ring (`<= 16` entries) and its private `0600` temp file (under a per-session `0700` `$TMPDIR` dir) is deleted immediately. After `idle_reset_secs = 600` (10 min) of inactivity, explicit `desktop copilot reset`, or `Drop`, all ephemeral frames, summaries, and scratch entries are cleared while persistent memory stays intact.
+- **Sliding `<= 2` frame visual working window (`SlidingVisualWindow`):** Keeps at most `max_visual_frames = 2` active `VisualFrameRef` images in RAM. When a 3rd frame arrives, the oldest frame is evicted into a bounded 1-line summary ring (`<= 16` entries) and its private `0600` temp file (under a per-session `0700` `$TMPDIR` dir) is deleted immediately. After `idle_reset_secs = 600` (10 min) of inactivity, an explicit HUD **Reset** (`CopilotEngine::reset()`), or `Drop`, all ephemeral frames, summaries, and scratch entries are cleared while persistent memory stays intact (the one-shot `desktop copilot reset` CLI clears persisted transient pointers in `desk_state.json`).
 - **KV-cache static prefix (`PromptBuilder`):** Splits every prompt into a deterministic, byte-identical `static_prefix` (`DEFAULT_SYSTEM_PROMPT` + `profile.md` + lexicographically sorted matched playbooks) passed via `--system-file` for provider prefix/KV-cache hits, and a compact `dynamic_suffix` (`DeskState`, evicted 1-line summaries, active frames, in-flight turn scratchpad, focused context, and user request) sent over `stdin`. Turns stay flat (~2–4k tokens) across long sessions; `--no-visual` skips window inspection and blocks screenshot capture for pure 0-vision-token turns.
 
 ### 10.4 Lean 4-Tier Memory (`~/.config/agent-desktop/copilot/`)
@@ -380,7 +380,8 @@ desktop copilot ask "Check open PR checks and summarize any failures"
 desktop copilot hud
 desktop copilot hud --hotkey cmd+shift+space
 
-# Inspect persistent DeskState or reset ephemeral visual context & transient pointers
+# Inspect persistent DeskState or clear transient DeskState pointers
+# (use the HUD Reset button to clear a running HUD's in-RAM visual window & overlays)
 desktop copilot state
 desktop copilot reset
 
@@ -427,7 +428,7 @@ desktop copilot memory search "overlay clamp" --app Xcode --limit 5
   - Non-mutating `act(..., dry_run: true)` / `desktop act --dry-run` numbered live on-screen previews and per-step `confirm: true` non-blocking target highlight + `Allow | Cancel | Stop` pill.
 - **Tier 2 (Shipped) — Always-On OS Collaborator & Router (`desktop-copilot`, `desktop-macos/src/hud.rs`, `desktop copilot`)**
   - Pure-Rust `desktop-copilot` crate (`#![forbid(unsafe_code)]`) with 4-rung execution ladder (`cli` → `background_ax` → `visual_guide` → `async_agent`), Gemini 4 Neon via `agy-run` with automatic `EffortPolicy`, zero-idle-token hold, sliding `<= 2` frame visual window + KV-cache `static_prefix`, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`, on-demand SQLite FTS5 `history.db`), and zero-token/zero-idle-CPU `ThreadWatcher`.
-  - Native macOS Menu-Bar (`◈`) + `Option+Space` floating Spotlight-style Copilot HUD (`desktop copilot hud`, self-excluded from ScreenCaptureKit), `desktop copilot {ask,hud,state,reset,memory}` CLI, and opt-in macOS LaunchAgent packaging (`./packaging/macos/build-app.sh --copilot`).
+  - Native macOS Menu-Bar (`◈`) + `Option+Space` floating Spotlight-style Copilot HUD (`desktop copilot hud`), `desktop copilot {ask,hud,state,reset,memory}` CLI, and opt-in macOS LaunchAgent packaging (`./packaging/macos/build-app.sh --copilot`).
 
 ---
 
