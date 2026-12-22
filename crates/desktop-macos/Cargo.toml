@@ -30,7 +30,6 @@ objc2-app-kit = { version = "0.3", features = [
     "NSFont",
     "NSFontDescriptor",
     "NSGraphics",
-    "NSImage",
     "NSMenu",
     "NSMenuItem",
     "NSPanel",
@@ -93,3 +92,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+
+[[test]]
+name = "hud_live_smoke"
+harness = false

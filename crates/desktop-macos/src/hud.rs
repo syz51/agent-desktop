@@ -20,7 +20,7 @@ use block2::RcBlock;
 use desktop_proto::{Point, Rect, sanitize_text};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSApplication,
@@ -28,17 +28,16 @@ use objc2_app_kit::{
     NSBezierPath, NSBorderType, NSButton, NSColor, NSControl, NSControlSize,
     NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName, NSImage,
-    NSImageResizingMode, NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSRunningApplication, NSScreen, NSScrollView, NSStatusBar,
-    NSStatusItem, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace,
+    NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
+    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSRunningApplication, NSScreen, NSScrollView, NSStatusBar, NSStatusItem, NSTextAlignment,
+    NSTextField, NSTextFieldDelegate, NSTextView, NSVariableStatusItemLength, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets,
+    MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary,
     NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
@@ -1765,30 +1764,6 @@ impl HudPillButton {
     }
 }
 
-/// Create a tiny stretchable rounded-rect `NSImage` mask for `NSVisualEffectView::setMaskImage:`.
-///
-/// AppKit recommends the smallest possible mask image with `capInsets` equal to the corner radius
-/// so the window shadow automatically tracks the rounded frosted glass silhouette at any height.
-fn create_rounded_mask_image(radius: f64) -> Retained<NSImage> {
-    let dim = radius * 2.0 + 2.0;
-    let draw_block = RcBlock::new(move |rect: NSRect| -> Bool {
-        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
-        NSColor::blackColor().setFill();
-        path.fill();
-        Bool::YES
-    });
-    let mask =
-        NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(dim, dim), false, &draw_block);
-    mask.setCapInsets(NSEdgeInsets {
-        top: radius,
-        left: radius,
-        bottom: radius,
-        right: radius,
-    });
-    mask.setResizingMode(NSImageResizingMode::Stretch);
-    mask
-}
-
 fn make_attributed_string(
     text: &str,
     font: &NSFont,
@@ -2204,9 +2179,19 @@ pub fn install_hud_on_main(
     effect_view.setMaterial(NSVisualEffectMaterial::HUDWindow);
     effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     effect_view.setState(NSVisualEffectState::Active);
-    let mask_image = create_rounded_mask_image(PANEL_CORNER_RADIUS);
-    effect_view.setMaskImage(Some(&mask_image));
+    effect_view.setWantsLayer(true);
     panel.setContentView(Some(&effect_view));
+    // SAFETY: `setWantsLayer(true)` guarantees `effect_view` has a backing `CALayer` on the
+    // main thread; `layer`, `setCornerRadius:`, and `setMasksToBounds:` are standard
+    // `NSView` / `CALayer` Objective-C selectors matching `(CALayer *)layer`,
+    // `(void)setCornerRadius:(CGFloat)`, and `(void)setMasksToBounds:(BOOL)`.
+    unsafe {
+        let layer: Option<Retained<AnyObject>> = msg_send![&effect_view, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&layer, setCornerRadius: PANEL_CORNER_RADIUS];
+            let _: () = msg_send![&layer, setMasksToBounds: true];
+        }
+    }
 
     let chrome = HudChromeView::new(mtm, content_rect);
     effect_view.addSubview(&chrome);
@@ -2987,6 +2972,7 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
         let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
         set_panel_frame_programmatic(&st.panel, new_frame, true);
         layout_hud_subviews(st, new_frame.width, new_frame.height);
+        st.panel.invalidateShadow();
     } else {
         let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, false);
@@ -3059,6 +3045,7 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
         panel.makeKeyAndOrderFront(None);
+        panel.invalidateShadow();
         panel.makeFirstResponder(Some(&input_field));
         publish_hud_panel_window_id(&panel);
     }
@@ -3372,6 +3359,7 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
         // never steal keyboard focus or risk re-entrant `RefCell` borrows.
         let _guard = ProgrammaticMoveGuard::enter();
         panel.orderFrontRegardless();
+        panel.invalidateShadow();
         publish_hud_panel_window_id(&panel);
         schedule_toast_auto_hide(next_gen, TOAST_AUTO_HIDE_DURATION);
     }
