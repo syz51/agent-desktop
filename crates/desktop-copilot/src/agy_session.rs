@@ -2283,6 +2283,8 @@ done
         assert_eq!(COPILOT_MODEL_CHOICES.len(), 4);
         assert_eq!(display_model_name("gemini-4-hydrogen"), "Hydrogen (Fast)");
         assert_eq!(display_model_name("gemini-helium"), "Helium (Fast)");
+        assert_eq!(display_model_name("gemini-helium-low"), "Helium Low");
+        assert_eq!(display_model_name("gemini-helium-high"), "Helium High");
         assert_eq!(display_model_name("gemini-4-carbon"), "Carbon");
         assert_eq!(display_model_name("gemini-4-neon"), "Neon (Smart)");
         assert_eq!(display_model_name("gemini-4-helium-pro"), "Helium Pro");

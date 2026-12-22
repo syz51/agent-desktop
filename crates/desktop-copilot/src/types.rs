@@ -60,6 +60,11 @@ pub fn display_model_name(model: &str) -> String {
     {
         return title_case_slug(rest);
     }
+    if let Some(rest) = lower.strip_prefix("gemini-helium-")
+        && !rest.is_empty()
+    {
+        return format!("Helium {}", title_case_slug(rest));
+    }
     if trimmed.is_empty() {
         "Unknown".to_string()
     } else {

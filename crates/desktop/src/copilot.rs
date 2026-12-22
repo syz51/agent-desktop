@@ -333,9 +333,22 @@ async fn fetch_runtime_identity(
     identity
 }
 
-/// Derive a compact chip label for the HUD header/footer (e.g. `"Hydrogen"`, `"Carbon"`, `"Neon"`).
+/// Derive a compact chip label for the HUD header/footer (e.g. `"Hydrogen"`, `"Helium"`, `"Carbon"`, `"Neon"`).
 #[cfg(any(target_os = "macos", test))]
 fn hud_chip_model_label(slug: &str) -> String {
+    let lower = slug.trim().to_ascii_lowercase();
+    if lower.contains("hydrogen") {
+        return "Hydrogen".to_string();
+    }
+    if lower.contains("helium") {
+        return "Helium".to_string();
+    }
+    if lower.contains("carbon") {
+        return "Carbon".to_string();
+    }
+    if lower.contains("neon") {
+        return "Neon".to_string();
+    }
     let display = display_model_name(slug);
     display
         .split(" (")
@@ -1725,6 +1738,7 @@ mod tests {
     fn hud_chip_model_label_strips_parenthetical_suffix() {
         assert_eq!(hud_chip_model_label("gemini-4-hydrogen"), "Hydrogen");
         assert_eq!(hud_chip_model_label("gemini-helium"), "Helium");
+        assert_eq!(hud_chip_model_label("gemini-helium-low"), "Helium");
         assert_eq!(hud_chip_model_label("gemini-4-carbon"), "Carbon");
         assert_eq!(hud_chip_model_label("gemini-4-neon"), "Neon");
     }

@@ -293,7 +293,7 @@ enum CopilotSubcommand {
     Ask {
         /// Natural-language instruction or question for the Copilot.
         prompt: String,
-        /// Gemini 4 model slug (e.g. `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`).
+        /// Gemini model slug (e.g. `gemini-4-hydrogen`, `gemini-helium`, `gemini-4-carbon`, `gemini-4-neon`).
         #[arg(long)]
         model: Option<String>,
         /// Reasoning effort tier (`low`, `medium`, `high`).
@@ -321,7 +321,7 @@ enum CopilotSubcommand {
         /// Global toggle hotkey combo (default on macOS: Option+Space, e.g. `option+space`, `cmd+shift+space`).
         #[arg(long)]
         hotkey: Option<String>,
-        /// Initial Gemini 4 model slug (e.g. `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`).
+        /// Initial Gemini model slug (e.g. `gemini-4-hydrogen`, `gemini-helium`, `gemini-4-carbon`, `gemini-4-neon`).
         #[arg(long)]
         model: Option<String>,
         /// Default reasoning effort tier (`low`, `medium`, `high`).
