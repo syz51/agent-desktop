@@ -6,6 +6,7 @@
 //! mockable trait boundaries consumed by the memory, sliding context, 4-rung
 //! router, watcher/engine, and platform HUD modules.
 
+pub mod agy_session;
 pub mod context;
 pub mod engine;
 pub mod memory;
@@ -13,6 +14,11 @@ pub mod router;
 pub mod types;
 pub mod watcher;
 
+pub use agy_session::{
+    AgyStreamSession, DEFAULT_STREAM_TURN_TIMEOUT_MS, SessionUsage, StreamEventCallback,
+    StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome, build_agy_stream_args,
+    format_tool_activity_line,
+};
 pub use context::{
     DEFAULT_SYSTEM_PROMPT, PromptBuilder, SlidingVisualWindow, TurnScratchEntry,
     estimate_text_tokens,
@@ -30,13 +36,15 @@ pub use router::{
     is_destructive_cli_command, truncate_head_tail,
 };
 pub use types::{
-    ActionLogEntry, CliCommandOutput, CliRunner, CopilotAction, CopilotConfig, CopilotError,
-    CopilotTurnOutcome, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_HOST,
+    ActionLogEntry, COPILOT_MODEL_CHOICES, CliCommandOutput, CliRunner, CopilotAction,
+    CopilotConfig, CopilotError, CopilotTurnOutcome, DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
+    DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST,
     DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_MAX_STEPS_PER_TURN,
-    DEFAULT_MAX_VISUAL_FRAMES, DeskState, EpisodicRecord, ExecutionRung, HudBridge, HudCommand,
-    HudStatus, LlmBackend, LlmEffort, LlmTurnRequest, LlmTurnResponse, LoadedPlaybook,
-    MemoryBundle, MemorySearchHit, SlidingPrompt, T3Runner, T3ThreadSummary, TokenBudgetEstimate,
-    TrackedThread, VisualFrameRef, resolve_executable,
+    DEFAULT_MAX_VISUAL_FRAMES, DEFAULT_SMART_COPILOT_MODEL, DeskState, EpisodicRecord,
+    ExecutionRung, HudBridge, HudCommand, HudStatus, LlmBackend, LlmEffort, LlmTurnRequest,
+    LlmTurnResponse, LoadedPlaybook, MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit,
+    SlidingPrompt, T3Runner, T3ThreadSummary, TokenBudgetEstimate, TrackedThread, VisualFrameRef,
+    display_model_name, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -82,9 +90,16 @@ mod tests {
         assert!(cfg.playbooks_dir.ends_with("copilot/playbooks"));
         assert!(cfg.desk_state_path.ends_with("copilot/desk_state.json"));
         assert!(cfg.history_db_path.ends_with("copilot/history.db"));
+        assert_eq!(cfg.agy_bin.file_name(), Some(std::ffi::OsStr::new("agy")));
         assert_eq!(
             cfg.agy_run_path.file_name(),
             Some(std::ffi::OsStr::new("agy-run"))
+        );
+        assert_eq!(cfg.model, DEFAULT_COPILOT_MODEL);
+        assert_eq!(cfg.smart_model, DEFAULT_SMART_COPILOT_MODEL);
+        assert_eq!(
+            cfg.auto_reset_context_tokens,
+            DEFAULT_AUTO_RESET_CONTEXT_TOKENS
         );
         assert_eq!(cfg.t3_bin.file_name(), Some(std::ffi::OsStr::new("t3")));
         assert_eq!(
@@ -125,6 +140,16 @@ mod tests {
         assert_eq!(partial.default_host, "workstation");
         assert_eq!(partial.hotkey, None);
         assert_eq!(partial.idle_reset_secs, DEFAULT_IDLE_RESET_SECS);
+        assert_eq!(partial.model, DEFAULT_COPILOT_MODEL);
+        assert_eq!(partial.smart_model, DEFAULT_SMART_COPILOT_MODEL);
+        assert_eq!(
+            partial.auto_reset_context_tokens,
+            DEFAULT_AUTO_RESET_CONTEXT_TOKENS
+        );
+        assert_eq!(
+            partial.agy_bin.file_name(),
+            Some(std::ffi::OsStr::new("agy"))
+        );
         let partial_roundtrip: CopilotConfig = serde_json::from_str(
             &serde_json::to_string(&partial).expect("serialize partial config"),
         )
@@ -198,6 +223,26 @@ mod tests {
 
         let mut bad = cfg.clone();
         bad.history_db_path = PathBuf::new();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.agy_bin = PathBuf::from("   ");
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.model = "   ".into();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.model = "claude-sonnet".into();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.smart_model = "gpt-4o".into();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.auto_reset_context_tokens = 7_999;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
         let mut bad = cfg.clone();
