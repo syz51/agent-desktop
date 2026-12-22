@@ -20,7 +20,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,18 +129,16 @@ impl MemoryStore {
     }
 
     /// Ensure `profile.md` exists on disk, writing [`DEFAULT_PROFILE_TEMPLATE`]
-    /// atomically (`0600` on Unix) if absent.
+    /// atomically without clobbering an existing file (`0600` on Unix).
     pub fn ensure_profile(&self) -> Result<PathBuf, CopilotError> {
         let _guard = self
             .profile_lock
             .lock()
             .map_err(|_| CopilotError::Memory("profile lock poisoned".into()))?;
-        if !self.config.profile_path.exists() {
-            atomic_write_private(
-                &self.config.profile_path,
-                DEFAULT_PROFILE_TEMPLATE.as_bytes(),
-            )?;
-        }
+        atomic_create_if_missing_private(
+            &self.config.profile_path,
+            DEFAULT_PROFILE_TEMPLATE.as_bytes(),
+        )?;
         Ok(self.config.profile_path.clone())
     }
 
@@ -322,9 +320,16 @@ impl MemoryStore {
         let mut total_bytes: usize = 0;
 
         for (_priority, slug, trigger, path) in matched {
-            let content = fs::read_to_string(&path).map_err(|err| {
-                CopilotError::Memory(format!("read playbook {}: {err}", path.display()))
-            })?;
+            let content = match fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CopilotError::Memory(format!(
+                        "read playbook {}: {err}",
+                        path.display()
+                    )));
+                }
+            };
 
             if total_bytes.saturating_add(content.len()) <= MAX_LOADED_PLAYBOOKS_BYTES {
                 total_bytes += content.len();
@@ -379,12 +384,17 @@ impl MemoryStore {
     }
 
     /// Insert or update a tracked async coding thread by `thread_id`.
-    pub fn upsert_tracked_thread(&self, thread: TrackedThread) -> Result<DeskState, CopilotError> {
-        if thread.thread_id.trim().is_empty() {
+    pub fn upsert_tracked_thread(
+        &self,
+        mut thread: TrackedThread,
+    ) -> Result<DeskState, CopilotError> {
+        let trimmed_id = thread.thread_id.trim();
+        if trimmed_id.is_empty() {
             return Err(CopilotError::InvalidInput(
                 "tracked thread_id must not be empty".into(),
             ));
         }
+        thread.thread_id = trimmed_id.to_string();
 
         let _guard = self
             .desk_state_lock
@@ -899,9 +909,10 @@ fn validate_playbook_slug(slug: &str) -> Result<(), CopilotError> {
     if !slug
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || !slug.chars().any(|c| c.is_ascii_alphanumeric())
     {
         return Err(CopilotError::InvalidInput(format!(
-            "invalid playbook slug {slug:?}: only [a-zA-Z0-9._-] characters are allowed"
+            "invalid playbook slug {slug:?}: must contain only [a-zA-Z0-9._-] with at least one alphanumeric character"
         )));
     }
     Ok(())
@@ -993,11 +1004,13 @@ fn match_front_matter_triggers(
         {
             return Ok(Some(trigger));
         }
-        if let Some(app_name) = focused_app
-            && (trigger.eq_ignore_ascii_case(app_name)
-                || normalize_name(&trigger) == normalize_name(app_name))
-        {
-            return Ok(Some(trigger));
+        if let Some(app_name) = focused_app {
+            let norm_app = normalize_name(app_name);
+            if trigger.eq_ignore_ascii_case(app_name)
+                || (!norm_app.is_empty() && normalize_name(&trigger) == norm_app)
+            {
+                return Ok(Some(trigger));
+            }
         }
         let trigger_lower = trigger.to_lowercase();
         if !prompt_lower.trim().is_empty() && contains_with_boundaries(prompt_lower, &trigger_lower)
@@ -1008,34 +1021,50 @@ fn match_front_matter_triggers(
     Ok(None)
 }
 
-/// Read only the YAML front-matter header (up to [`MAX_FRONT_MATTER_SCAN_BYTES`])
-/// and extract any `triggers:` entries without loading the playbook body.
+/// Read only the YAML front-matter header (strictly bounded to
+/// [`MAX_FRONT_MATTER_SCAN_BYTES`]) and extract any `triggers:` entries
+/// without loading the playbook body.
 fn read_front_matter_triggers(path: &Path) -> Result<Vec<String>, CopilotError> {
-    let file = fs::File::open(path)
-        .map_err(|err| CopilotError::Memory(format!("open playbook {}: {err}", path.display())))?;
-    let mut reader = BufReader::new(file);
-    let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line).map_err(|err| {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CopilotError::Memory(format!(
+                "open playbook {}: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    // Fast path: check first 4 bytes before reading up to MAX_FRONT_MATTER_SCAN_BYTES.
+    let mut probe = [0u8; 4];
+    let probe_len = file.read(&mut probe).map_err(|err| {
         CopilotError::Memory(format!("read playbook header {}: {err}", path.display()))
     })?;
-    if n == 0 || first_line.trim() != "---" {
+    if probe_len < 3 || &probe[..3] != b"---" {
         return Ok(Vec::new());
     }
 
-    let mut bytes_read = n;
+    let mut raw = Vec::with_capacity(probe_len + 256);
+    raw.extend_from_slice(&probe[..probe_len]);
+    let remaining = MAX_FRONT_MATTER_SCAN_BYTES.saturating_sub(probe_len) as u64;
+    file.take(remaining).read_to_end(&mut raw).map_err(|err| {
+        CopilotError::Memory(format!("read playbook header {}: {err}", path.display()))
+    })?;
+
+    let header_text = String::from_utf8_lossy(&raw);
+    let mut lines = header_text.lines();
+    let Some(first_line) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    if first_line.trim() != "---" {
+        return Ok(Vec::new());
+    }
+
     let mut triggers = Vec::new();
     let mut in_triggers_list = false;
 
-    while bytes_read < MAX_FRONT_MATTER_SCAN_BYTES {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(|err| {
-            CopilotError::Memory(format!("read playbook header {}: {err}", path.display()))
-        })?;
-        if read == 0 {
-            break;
-        }
-        bytes_read += read;
-
+    for line in lines {
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." {
             break;
@@ -1045,7 +1074,7 @@ fn read_front_matter_triggers(path: &Path) -> Result<Vec<String>, CopilotError> 
         }
 
         if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "triggers:") {
-            let value = rest.trim();
+            let value = strip_yaml_inline_comment(rest).trim();
             if value.is_empty() {
                 in_triggers_list = true;
             } else {
@@ -1057,6 +1086,7 @@ fn read_front_matter_triggers(path: &Path) -> Result<Vec<String>, CopilotError> 
 
         if in_triggers_list {
             if let Some(item) = trimmed.strip_prefix('-') {
+                let item = strip_yaml_inline_comment(item);
                 if let Some(cleaned) = clean_trigger_value(item) {
                     triggers.push(cleaned);
                 }
@@ -1067,6 +1097,31 @@ fn read_front_matter_triggers(path: &Path) -> Result<Vec<String>, CopilotError> 
     }
 
     Ok(triggers)
+}
+
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '#' if !in_single && !in_double && prev_ws => {
+                return &raw[..idx];
+            }
+            _ => {
+                prev_ws = ch.is_whitespace();
+            }
+        }
+    }
+    raw
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1083,10 +1138,26 @@ fn parse_inline_triggers(raw: &str, out: &mut Vec<String>) {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw);
-    for part in inner.split(',') {
-        if let Some(cleaned) = clean_trigger_value(part) {
-            out.push(cleaned);
+
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = 0;
+
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ',' if !in_single && !in_double => {
+                if let Some(cleaned) = clean_trigger_value(&inner[start..idx]) {
+                    out.push(cleaned);
+                }
+                start = idx + 1;
+            }
+            _ => {}
         }
+    }
+    if let Some(cleaned) = clean_trigger_value(&inner[start..]) {
+        out.push(cleaned);
     }
 }
 
@@ -1208,16 +1279,18 @@ fn format_utc_sortable(dt: DateTime<Utc>) -> String {
 
 /// Convert arbitrary user text into a safe FTS5 `MATCH` expression.
 ///
-/// Extracts alphanumeric tokens (matching SQLite's `unicode61` tokenizer),
-/// double-quotes each token so reserved words (`AND`, `OR`, `NOT`, `NEAR`) and
-/// punctuation (`foo-bar`, `PR #37`, `C++`, quotes) never trigger FTS5 syntax
-/// errors, and returns `None` when no searchable tokens remain.
+/// Extracts alphanumeric tokens (keeping Unicode combining marks attached to
+/// preceding characters so NFD-decomposed words like macOS `"re\u{0301}sume\u{0301}"`
+/// stay a single token for SQLite's `unicode61` tokenizer), double-quotes each
+/// token so reserved words (`AND`, `OR`, `NOT`, `NEAR`) and punctuation
+/// (`foo-bar`, `PR #37`, `C++`, quotes) never trigger FTS5 syntax errors, and
+/// returns `None` when no searchable tokens remain.
 pub(crate) fn sanitize_fts5_query(query: &str) -> Option<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
 
     for ch in query.chars() {
-        if ch.is_alphanumeric() {
+        if ch.is_alphanumeric() || (!current.is_empty() && is_unicode_combining_mark(ch)) {
             current.push(ch);
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));
@@ -1239,6 +1312,17 @@ pub(crate) fn sanitize_fts5_query(query: &str) -> Option<String> {
         .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
         .collect();
     Some(quoted.join(" "))
+}
+
+fn is_unicode_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 fn open_and_init_history_db(path: &Path) -> Result<Connection, CopilotError> {
@@ -1390,13 +1474,84 @@ fn precreate_private_file_if_missing(path: &Path) -> Result<(), CopilotError> {
     }
 }
 
+/// Atomically create `path` with `0600` permissions ONLY if it does not already
+/// exist, avoiding overwriting a file created concurrently by another process.
+fn atomic_create_if_missing_private(path: &Path, bytes: &[u8]) -> Result<(), CopilotError> {
+    if path.exists() {
+        return Ok(());
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        create_dir_all_private(dir)?;
+    }
+
+    let tmp_path = write_private_temp_file(path, bytes)?;
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Fallback for filesystems that disallow hard links: still atomic no-clobber.
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(path) {
+                Ok(mut file) => {
+                    set_file_mode_0600(&file)?;
+                    file.write_all(bytes).map_err(|io_err| {
+                        CopilotError::Memory(format!("write {}: {io_err}", path.display()))
+                    })?;
+                    file.sync_all().map_err(|io_err| {
+                        CopilotError::Memory(format!("sync {}: {io_err}", path.display()))
+                    })?;
+                    Ok(())
+                }
+                Err(open_err) if open_err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(open_err) => Err(CopilotError::Memory(format!(
+                    "create {}: {open_err}",
+                    path.display()
+                ))),
+            }
+        }
+        Err(err) => Err(CopilotError::Memory(format!(
+            "link {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), CopilotError> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
         create_dir_all_private(dir)?;
     }
 
-    let file_name = path
+    let tmp_path = write_private_temp_file(path, bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CopilotError::Memory(format!(
+            "rename {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_private_temp_file(target_path: &Path, bytes: &[u8]) -> Result<PathBuf, CopilotError> {
+    let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = target_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("copilot");
@@ -1435,17 +1590,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), CopilotError> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CopilotError::Memory(format!(
-            "rename {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        )));
-    }
-    Ok(())
+    Ok(tmp_path)
 }
 
 #[cfg(unix)]
@@ -1461,6 +1606,9 @@ fn set_file_mode_0600(_file: &fs::File) -> Result<(), CopilotError> {
 }
 
 fn tighten_sqlite_permissions(db_path: &Path) {
+    if db_path == Path::new(":memory:") {
+        return;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1622,6 +1770,10 @@ mod tests {
             "",
             ".",
             "..",
+            "-",
+            "_",
+            "---",
+            "-_-",
             "../escape",
             "sub/dir",
             "sub\\dir",
@@ -2162,5 +2314,144 @@ mod tests {
         assert_eq!(loaded.recent_actions.len(), 10);
         assert_eq!(loaded.recent_actions[0].summary, "act-5");
         assert_eq!(loaded.recent_actions[9].summary, "act-14");
+    }
+
+    #[test]
+    fn review_regression_tests_nfd_yaml_comments_in_memory_and_no_clobber() {
+        let (_dir, clock, store) = make_store();
+
+        // 1. ensure_profile never clobbers an existing profile.md.
+        store
+            .append_profile_rule("Keep existing rules")
+            .expect("create profile with rule");
+        store.ensure_profile().expect("ensure existing profile");
+        assert!(
+            store
+                .load_profile()
+                .expect("reload")
+                .contains("Keep existing rules")
+        );
+
+        // 2. upsert_tracked_thread trims thread_id and updates existing entries in place.
+        let t1 = TrackedThread {
+            thread_id: "  t3-trim  ".into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: "v1".into(),
+            status: "running".into(),
+            updated_at: clock.now(),
+        };
+        let s1 = store.upsert_tracked_thread(t1).expect("upsert trimmed");
+        assert_eq!(s1.active_threads.len(), 1);
+        assert_eq!(s1.active_threads[0].thread_id, "t3-trim");
+
+        let t1_v2 = TrackedThread {
+            thread_id: "t3-trim".into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: "v2".into(),
+            status: "idle".into(),
+            updated_at: clock.now(),
+        };
+        let s2 = store.upsert_tracked_thread(t1_v2).expect("overwrite v2");
+        assert_eq!(s2.active_threads.len(), 1);
+        assert_eq!(s2.active_threads[0].topic, "v2");
+
+        let st = store
+            .update_thread_status(" t3-trim ", "done")
+            .expect("update trimmed status")
+            .expect("must match trimmed thread_id");
+        assert_eq!(st.status, "done");
+
+        // 3. set_last_pointers clears a single pointer when given Some("").
+        store
+            .set_last_pointers(Some("local"), Some("Xcode"), Some("pr-1"), Some("a.rs"))
+            .expect("set all pointers");
+        let after_clear_one = store
+            .set_last_pointers(None, Some(""), None, None)
+            .expect("clear only window");
+        assert_eq!(after_clear_one.last_host.as_deref(), Some("local"));
+        assert_eq!(after_clear_one.last_window, None);
+        assert_eq!(after_clear_one.last_pr.as_deref(), Some("pr-1"));
+        assert_eq!(after_clear_one.last_file.as_deref(), Some("a.rs"));
+
+        // 4. Front-matter YAML inline comments, quoted commas, app/bundle triggers, and empty-norm guard.
+        store
+            .save_playbook(
+                "yaml-comments",
+                "---\ntriggers: # comment after key\n  - deploy # inline comment\n  - com.example.CustomApp\n---\n# Deploy\n",
+            )
+            .expect("save yaml-comments");
+        store
+            .save_playbook(
+                "quoted-comma",
+                "---\ntriggers: [\"build, test\", \"Custom App\"] # trailing comment\n---\n# Quoted\n",
+            )
+            .expect("save quoted-comma");
+        store
+            .save_playbook(
+                "symbol-trigger",
+                "---\ntriggers: [\"+++\"]\n---\n# Symbol\n",
+            )
+            .expect("save symbol-trigger");
+
+        let hit_comment_list = store
+            .load_matching_playbooks(None, None, "please deploy now")
+            .expect("comment list trigger");
+        assert_eq!(hit_comment_list.len(), 1);
+        assert_eq!(hit_comment_list[0].slug, "yaml-comments");
+
+        let hit_bundle_fm = store
+            .load_matching_playbooks(None, Some("com.example.CustomApp"), "unrelated")
+            .expect("front-matter bundle trigger");
+        assert_eq!(hit_bundle_fm.len(), 1);
+        assert_eq!(hit_bundle_fm[0].slug, "yaml-comments");
+
+        let hit_quoted_comma = store
+            .load_matching_playbooks(None, None, "run build, test pipeline")
+            .expect("quoted comma trigger");
+        assert_eq!(hit_quoted_comma.len(), 1);
+        assert_eq!(hit_quoted_comma[0].slug, "quoted-comma");
+
+        let hit_app_fm = store
+            .load_matching_playbooks(Some("Custom App"), None, "unrelated")
+            .expect("front-matter app trigger");
+        assert_eq!(hit_app_fm.len(), 1);
+        assert_eq!(hit_app_fm[0].slug, "quoted-comma");
+
+        // Symbol-only focused_app must NOT false-match symbol-only trigger via empty normalize_name.
+        let no_symbol_false_hit = store
+            .load_matching_playbooks(Some("🎉"), None, "unrelated")
+            .expect("symbol-only app");
+        assert!(no_symbol_false_hit.is_empty());
+
+        // 5. FTS5 search handles NFC and macOS NFD combining marks + :memory: SQLite mode.
+        let mut mem_cfg = CopilotConfig::with_memory_dir(_dir.path().join("in-mem-copilot"));
+        mem_cfg.history_db_path = PathBuf::from(":memory:");
+        let mem_store = MemoryStore::new(mem_cfg, clock.clone());
+        mem_store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Pages".into()),
+                host: "local".into(),
+                summary: "Edited café résumé layout".into(),
+                thread_id: None,
+                pr_url: None,
+                board_id: None,
+            })
+            .expect("record in-memory episode");
+
+        // Query using NFD decomposed "re\u{0301}sume\u{0301}" (macOS standard).
+        let nfd_hits = mem_store
+            .search_episodes("re\u{0301}sume\u{0301}", None, None, 5)
+            .expect("search NFD");
+        assert_eq!(nfd_hits.len(), 1);
+        assert!(nfd_hits[0].record.summary.contains("résumé"));
+
+        let ascii_hits = mem_store
+            .search_episodes("resume", None, None, 5)
+            .expect("search ASCII");
+        assert_eq!(ascii_hits.len(), 1);
     }
 }
