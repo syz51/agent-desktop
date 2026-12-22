@@ -35,8 +35,9 @@ pub use types::{
     DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS,
     DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState, DesktopCallFuture,
     DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit, RuntimeIdentity, T3Runner,
-    T3ThreadSummary, TrackedThread, display_model_name, resolve_executable,
+    MAX_HTTP_MCP_SETTLE_MS, MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit,
+    RuntimeIdentity, T3Runner, T3ThreadSummary, TrackedThread, display_model_name,
+    resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -222,6 +223,10 @@ mod tests {
 
         let mut bad = cfg.clone();
         bad.auto_reset_context_tokens = 7_999;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.http_mcp_settle_ms = MAX_HTTP_MCP_SETTLE_MS + 1;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
         let mut bad = cfg.clone();

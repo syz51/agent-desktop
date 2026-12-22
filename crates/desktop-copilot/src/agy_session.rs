@@ -2508,12 +2508,9 @@ impl AgyStreamSession {
             ));
         }
 
-        let _turn_guard = self.turn_lock.lock().await;
-        if stop.load(Ordering::Relaxed) {
-            return Err(CopilotError::Cancelled(
-                "prewarm cancelled before start".into(),
-            ));
-        }
+        let deadline = Instant::now() + PREWARM_TIMEOUT;
+        let _turn_guard =
+            acquire_turn_lock_with_cancel(&self.turn_lock, stop, deadline, PREWARM_TIMEOUT).await?;
 
         let spawn_cwd = resolve_session_cwd(cwd.as_deref());
         let (stale_warm, model, effort, prewarm_generation) = {
@@ -2562,7 +2559,6 @@ impl AgyStreamSession {
             }
         };
 
-        let deadline = Instant::now() + PREWARM_TIMEOUT;
         let mut spawned = spawn_and_handshake_acp(
             &agy_bin,
             &validated_model,
@@ -2804,12 +2800,16 @@ impl AgyStreamSession {
             ));
         }
 
-        let _turn_guard = self.turn_lock.lock().await;
-        if stop.load(Ordering::Relaxed) {
-            return Err(CopilotError::Cancelled(
-                "turn cancelled before start".into(),
-            ));
-        }
+        let timeout = Duration::from_millis(
+            opts.timeout_ms
+                .unwrap_or(DEFAULT_STREAM_TURN_TIMEOUT_MS)
+                .max(100),
+        );
+        let turn_started = Instant::now();
+        let deadline = turn_started + timeout;
+
+        let _turn_guard =
+            acquire_turn_lock_with_cancel(&self.turn_lock, stop, deadline, timeout).await?;
 
         let effective_perm_handler = permission_handler
             .or_else(|| self.permission_handler.lock().ok().and_then(|g| g.clone()));
@@ -2828,15 +2828,9 @@ impl AgyStreamSession {
             .unwrap_or(&self.config.default_host)
             .to_string();
 
-        let timeout = Duration::from_millis(
-            opts.timeout_ms
-                .unwrap_or(DEFAULT_STREAM_TURN_TIMEOUT_MS)
-                .max(100),
-        );
-        let turn_started = Instant::now();
-        let deadline = turn_started + timeout;
+        let spawn_cwd = resolve_session_cwd(opts.cwd.as_deref());
 
-        // Evaluate idle/context/liveness resets and check out any warm process.
+        // Evaluate idle/context/liveness/cwd resets and check out any warm process.
         // Note: model/effort mismatches are synced in-place via `session/set_config_option`
         // rather than killing the warm process.
         let (
@@ -2854,7 +2848,12 @@ impl AgyStreamSession {
                 .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
             let now = self.clock.now();
 
-            let idle_expired = guard.usage.turn_count > 0
+            // Fresh 0-turn pre-warmed sessions have no conversation context (`last_turn_at == None`,
+            // `preamble_sent == false`) and must not churn while idle; sessions that already sent a
+            // prompt (including an in-band cancelled Turn 1) still honor `idle_reset_secs`.
+            let has_turn_context =
+                guard.usage.turn_count > 0 || guard.warm.as_ref().is_some_and(|w| w.preamble_sent);
+            let idle_expired = has_turn_context
                 && guard.last_turn_at.is_some_and(|last| {
                     let threshold = i64::try_from(self.config.idle_reset_secs)
                         .ok()
@@ -2865,8 +2864,12 @@ impl AgyStreamSession {
             let context_exceeded =
                 guard.usage.context_tokens >= self.config.auto_reset_context_tokens as u64;
             let child_dead = guard.warm.as_mut().is_some_and(|w| !w.is_alive());
+            let prewarm_cwd_mismatch = opts.cwd.is_some()
+                && guard.warm.as_ref().is_some_and(|w| {
+                    w.turns_completed == 0 && !w.preamble_sent && w.cwd != spawn_cwd
+                });
 
-            let stale = if idle_expired || context_exceeded || child_dead {
+            let stale = if idle_expired || context_exceeded || child_dead || prewarm_cwd_mismatch {
                 guard.conversation_id = None;
                 guard.usage = SessionUsage::default();
                 guard.last_turn_at = None;
@@ -2893,7 +2896,6 @@ impl AgyStreamSession {
 
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
-        let spawn_cwd = resolve_session_cwd(opts.cwd.as_deref());
         let effective_identity =
             resolve_effective_identity(opts.runtime_identity.as_ref(), &target_host, &spawn_cwd);
         let memory_dir_for_agy = match self.memory.ensure_layout() {
@@ -3073,7 +3075,6 @@ impl AgyStreamSession {
 
         let is_first_turn = !guard_warm.as_mut().preamble_sent;
         let first_turn_eligible = is_first_turn && guard_warm.as_mut().turns_completed == 0;
-        let warm_spawned_at = guard_warm.as_mut().spawned_at;
         if !session_restarted && is_first_turn {
             emit(StreamTurnEvent::Init {
                 conversation_id: guard_warm.as_mut().session_id.clone(),
@@ -3082,54 +3083,22 @@ impl AgyStreamSession {
             });
         }
 
-        if let Err(settle_err) = wait_for_http_mcp_settle(
-            warm_spawned_at,
-            first_turn_eligible,
-            self.http_mcp_settle_ms,
-            &self.mcp_config_path,
-            stop,
-            deadline,
-            timeout,
-            &emit,
-        )
-        .await
-        {
-            return match settle_err {
-                SettleWaitError::Cancelled => {
-                    // Turn 1 never wrote `session/prompt`, so preserve the healthy
-                    // warm ACP child (still at 0 turns) for the next turn.
-                    let _ = self.park_prewarmed_after_cancel(guard_warm, turn_generation);
-                    self.record_turn_memory(
-                        &target_host,
-                        opts.focused_app.as_deref(),
-                        opts.focused_window.as_deref(),
-                        &validated_model,
-                        trimmed_prompt,
-                        &[],
-                        TurnOutcomeStatus::Cancelled,
-                        "cancelled while connecting MCP servers",
-                    );
-                    Err(CopilotError::Cancelled(
-                        "turn cancelled while waiting for MCP servers".into(),
-                    ))
-                }
-                SettleWaitError::TimedOut(msg) => {
-                    drop(guard_warm);
-                    emit(StreamTurnEvent::Error(msg.clone()));
-                    self.record_turn_memory(
-                        &target_host,
-                        opts.focused_app.as_deref(),
-                        opts.focused_window.as_deref(),
-                        &validated_model,
-                        trimmed_prompt,
-                        &[],
-                        TurnOutcomeStatus::Failed,
-                        &msg,
-                    );
-                    Err(CopilotError::Llm(msg))
-                }
-            };
-        }
+        guard_warm = self
+            .settle_http_mcp_for_turn(
+                guard_warm,
+                first_turn_eligible,
+                turn_generation,
+                &target_host,
+                opts.focused_app.as_deref(),
+                opts.focused_window.as_deref(),
+                &validated_model,
+                trimmed_prompt,
+                stop,
+                deadline,
+                timeout,
+                &emit,
+            )
+            .await?;
 
         let memory_bundle = if is_first_turn {
             Some(load_bundle())
@@ -3243,55 +3212,22 @@ impl AgyStreamSession {
                             tool_count: spawned.tool_count,
                         });
                         guard_warm = ActiveWarmGuard::new(self, turn_generation, spawned);
-
-                        let retry_spawned_at = guard_warm.as_mut().spawned_at;
-                        if let Err(settle_err) = wait_for_http_mcp_settle(
-                            retry_spawned_at,
-                            true,
-                            self.http_mcp_settle_ms,
-                            &self.mcp_config_path,
-                            stop,
-                            deadline,
-                            timeout,
-                            &emit,
-                        )
-                        .await
-                        {
-                            return match settle_err {
-                                SettleWaitError::Cancelled => {
-                                    let _ = self
-                                        .park_prewarmed_after_cancel(guard_warm, turn_generation);
-                                    self.record_turn_memory(
-                                        &target_host,
-                                        opts.focused_app.as_deref(),
-                                        opts.focused_window.as_deref(),
-                                        &validated_model,
-                                        trimmed_prompt,
-                                        &[],
-                                        TurnOutcomeStatus::Cancelled,
-                                        "cancelled while connecting MCP servers",
-                                    );
-                                    Err(CopilotError::Cancelled(
-                                        "turn cancelled while waiting for MCP servers".into(),
-                                    ))
-                                }
-                                SettleWaitError::TimedOut(msg) => {
-                                    drop(guard_warm);
-                                    emit(StreamTurnEvent::Error(msg.clone()));
-                                    self.record_turn_memory(
-                                        &target_host,
-                                        opts.focused_app.as_deref(),
-                                        opts.focused_window.as_deref(),
-                                        &validated_model,
-                                        trimmed_prompt,
-                                        &[],
-                                        TurnOutcomeStatus::Failed,
-                                        &msg,
-                                    );
-                                    Err(CopilotError::Llm(msg))
-                                }
-                            };
-                        }
+                        guard_warm = self
+                            .settle_http_mcp_for_turn(
+                                guard_warm,
+                                true,
+                                turn_generation,
+                                &target_host,
+                                opts.focused_app.as_deref(),
+                                opts.focused_window.as_deref(),
+                                &validated_model,
+                                trimmed_prompt,
+                                stop,
+                                deadline,
+                                timeout,
+                                &emit,
+                            )
+                            .await?;
 
                         let fresh_bundle = load_bundle();
                         payload = compose_turn_payload(
@@ -4056,6 +3992,72 @@ impl AgyStreamSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_http_mcp_for_turn<'a>(
+        &'a self,
+        mut guard_warm: ActiveWarmGuard<'a>,
+        first_turn_eligible: bool,
+        turn_generation: u64,
+        target_host: &str,
+        focused_app: Option<&str>,
+        focused_window: Option<&str>,
+        validated_model: &str,
+        trimmed_prompt: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+        timeout: Duration,
+        emit: &impl Fn(StreamTurnEvent),
+    ) -> Result<ActiveWarmGuard<'a>, CopilotError> {
+        let spawned_at = guard_warm.as_mut().spawned_at;
+        match wait_for_http_mcp_settle(
+            spawned_at,
+            first_turn_eligible,
+            self.http_mcp_settle_ms,
+            &self.mcp_config_path,
+            stop,
+            deadline,
+            timeout,
+            emit,
+        )
+        .await
+        {
+            Ok(()) => Ok(guard_warm),
+            Err(SettleWaitError::Cancelled) => {
+                // Turn 1 never wrote `session/prompt`, so preserve the healthy
+                // warm ACP child (still at 0 turns) for the next turn.
+                let _ = self.park_prewarmed_after_cancel(guard_warm, turn_generation);
+                self.record_turn_memory(
+                    target_host,
+                    focused_app,
+                    focused_window,
+                    validated_model,
+                    trimmed_prompt,
+                    &[],
+                    TurnOutcomeStatus::Cancelled,
+                    "cancelled while connecting MCP servers",
+                );
+                Err(CopilotError::Cancelled(
+                    "turn cancelled while waiting for MCP servers".into(),
+                ))
+            }
+            Err(SettleWaitError::TimedOut(msg)) => {
+                drop(guard_warm);
+                emit(StreamTurnEvent::Error(msg.clone()));
+                self.record_turn_memory(
+                    target_host,
+                    focused_app,
+                    focused_window,
+                    validated_model,
+                    trimmed_prompt,
+                    &[],
+                    TurnOutcomeStatus::Failed,
+                    &msg,
+                );
+                Err(CopilotError::Llm(msg))
+            }
+        }
+    }
+
     fn park_prewarmed_after_cancel(
         &self,
         guard_warm: ActiveWarmGuard<'_>,
@@ -4306,6 +4308,41 @@ enum SettleWaitError {
     TimedOut(String),
 }
 
+async fn acquire_turn_lock_with_cancel<'a>(
+    lock: &'a tokio::sync::Mutex<()>,
+    stop: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, CopilotError> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(CopilotError::Cancelled(
+                "turn cancelled while waiting for session lock".into(),
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CopilotError::Llm(format!(
+                "agy acp timed out after {}ms while waiting for session lock",
+                timeout.as_millis()
+            )));
+        }
+        let wait_for = STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            guard = lock.lock() => {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(CopilotError::Cancelled(
+                        "turn cancelled before start".into(),
+                    ));
+                }
+                return Ok(guard);
+            }
+            () = tokio::time::sleep(wait_for) => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_http_mcp_settle(
     spawned_at: Instant,
@@ -4331,14 +4368,14 @@ async fn wait_for_http_mcp_settle(
 
     emit(StreamTurnEvent::Phase("Connecting MCP servers…".into()));
 
-    let settle_target = spawned_at + target;
-    let settle_until = settle_target.min(deadline);
+    let settle_target = spawned_at.checked_add(target);
+    let settle_until = settle_target.map_or(deadline, |t| t.min(deadline));
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(SettleWaitError::Cancelled);
         }
         let now = Instant::now();
-        if now >= deadline && now < settle_target {
+        if now >= deadline && settle_target.is_none_or(|t| now < t) {
             return Err(SettleWaitError::TimedOut(format!(
                 "agy acp turn timed out after {}ms while waiting for MCP servers",
                 timeout.as_millis()
@@ -6745,5 +6782,233 @@ done
             "cancelling before session/prompt should preserve healthy 0-turn warm child"
         );
         assert!(session3.needs_turn1_preamble());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_and_settle_review_regressions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir_a = tmp.path().join("dir-a");
+        let dir_b = tmp.path().join("dir-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let fast_script = write_executable_script(
+            tmp.path(),
+            "fake-agy-reg.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let stop = AtomicBool::new(false);
+
+        // 1. Prewarm in dir_a, then send_turn with explicit cwd = dir_b -> respawns for dir_b.
+        let mut cfg1 = CopilotConfig::with_memory_dir(tmp.path().join("mem1"));
+        cfg1.agy_bin = fast_script.clone();
+        cfg1.idle_reset_secs = 60;
+        let mem1 = Arc::new(MemoryStore::new(cfg1.clone(), clock.clone()));
+        let session1 = AgyStreamSession::new(cfg1, clock.clone(), mem1).with_http_mcp_settle_ms(0);
+        session1
+            .prewarm(Some(dir_a.clone()), &stop)
+            .await
+            .expect("prewarm in dir_a");
+        let pid_a = session1.child_pid().expect("pid in dir_a");
+        let out_b = session1
+            .send_turn(
+                "Run in dir_b",
+                StreamTurnOptions {
+                    cwd: Some(dir_b.clone()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 1 in dir_b succeeds");
+        assert!(
+            out_b.session_restarted,
+            "mismatched explicit opts.cwd must respawn 0-turn prewarmed process"
+        );
+        let pid_b = session1.child_pid().expect("pid in dir_b");
+        assert_ne!(pid_a, pid_b);
+
+        // 2. In-band cancelled Turn 1 (turn_count == 0, preamble_sent == true) MUST still idle-reset
+        //    once idle_reset_secs elapses.
+        let mut cfg2 = CopilotConfig::with_memory_dir(tmp.path().join("mem2"));
+        cfg2.agy_bin = fast_script.clone();
+        cfg2.idle_reset_secs = 60;
+        let mem2 = Arc::new(MemoryStore::new(cfg2.clone(), clock.clone()));
+        let session2 =
+            Arc::new(AgyStreamSession::new(cfg2, clock.clone(), mem2).with_http_mcp_settle_ms(0));
+        let cancel_t1 = Arc::new(AtomicBool::new(false));
+        let trigger_t1 = Arc::clone(&cancel_t1);
+        let cancel_res = session2
+            .send_turn(
+                "WAIT_CANCEL first turn",
+                StreamTurnOptions {
+                    cwd: Some(dir_a.clone()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        if matches!(ev, StreamTurnEvent::TextDelta(_)) {
+                            trigger_t1.store(true, Ordering::Release);
+                        }
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &cancel_t1,
+            )
+            .await;
+        assert!(matches!(cancel_res, Err(CopilotError::Cancelled(_))));
+        assert_eq!(session2.usage().turn_count, 0);
+        assert!(!session2.needs_turn1_preamble());
+        let pid_cancelled_t1 = session2.child_pid().expect("preserved warm pid");
+
+        // Clear desk_state.json so the fresh Turn 1 preamble's Recent Actions
+        // snippet does not contain the fake script's `WAIT_CANCEL` sentinel.
+        let _ = fs::remove_file(&session2.config().desk_state_path);
+
+        clock.advance(chrono::Duration::seconds(61));
+        let after_idle = session2
+            .send_turn(
+                "Fresh turn after cancelled Turn 1 idle expiry",
+                StreamTurnOptions {
+                    cwd: Some(dir_a.clone()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn after idle expiry succeeds");
+        assert!(
+            after_idle.session_restarted,
+            "cancelled Turn 1 with sent preamble must still honor idle_reset_secs"
+        );
+        assert_ne!(session2.child_pid(), Some(pid_cancelled_t1));
+
+        // 3. Overflow-safe settle wait with u64::MAX does not panic and respects opts.timeout_ms.
+        let http_mcp_cfg = tmp.path().join("http_mcp_overflow.json");
+        fs::write(
+            &http_mcp_cfg,
+            r#"{"mcpServers":{"t3-code":{"url":"https://relay.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        let mut cfg3 = CopilotConfig::with_memory_dir(tmp.path().join("mem3"));
+        cfg3.agy_bin = fast_script;
+        let mem3 = Arc::new(MemoryStore::new(cfg3.clone(), clock.clone()));
+        let session3 = AgyStreamSession::new(cfg3, clock.clone(), mem3)
+            .with_http_mcp_settle_ms(u64::MAX)
+            .with_mcp_config_path(&http_mcp_cfg);
+        let overflow_res = session3
+            .send_turn(
+                "Overflow test",
+                StreamTurnOptions {
+                    cwd: Some(dir_a.clone()),
+                    timeout_ms: Some(250),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await;
+        assert!(matches!(overflow_res, Err(CopilotError::Llm(msg)) if msg.contains("timed out")));
+
+        // 4. send_turn waiting on turn_lock held by a stalled prewarm aborts promptly on stop or timeout.
+        let slow_pid_log = tmp.path().join("slow-lock-pid.log");
+        let slow_script = write_executable_script(
+            tmp.path(),
+            "fake-agy-slow-lock.sh",
+            &format!(
+                r###"#!/bin/sh
+set -u
+printf '%s\n' "$$" >> "{pid_log}"
+extract_id() {{ printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
+extract_str() {{ printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"; }}
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      sleep 30
+      ;;
+  esac
+done
+"###,
+                pid_log = slow_pid_log.display()
+            ),
+        );
+        let mut cfg4 = CopilotConfig::with_memory_dir(tmp.path().join("mem4"));
+        cfg4.agy_bin = slow_script;
+        let mem4 = Arc::new(MemoryStore::new(cfg4.clone(), clock.clone()));
+        let session4 =
+            Arc::new(AgyStreamSession::new(cfg4, clock, mem4).with_http_mcp_settle_ms(0));
+
+        let prewarm_stop = Arc::new(AtomicBool::new(false));
+        let s4_prewarm = Arc::clone(&session4);
+        let ps_clone = Arc::clone(&prewarm_stop);
+        let dir_prewarm = dir_a.clone();
+        let prewarm_handle = tokio::spawn(async move {
+            let _ = s4_prewarm.prewarm(Some(dir_prewarm), &ps_clone).await;
+        });
+
+        // Wait until stalled prewarm holds turn_lock and spawned its child.
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_dl {
+            if fs::read_to_string(&slow_pid_log)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 4a. send_turn respects short timeout_ms while waiting on turn_lock.
+        let t_timeout_start = Instant::now();
+        let res_timeout = session4
+            .send_turn(
+                "Timeout behind prewarm",
+                StreamTurnOptions {
+                    cwd: Some(dir_a.clone()),
+                    timeout_ms: Some(150),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await;
+        assert!(matches!(res_timeout, Err(CopilotError::Llm(msg)) if msg.contains("session lock")));
+        assert!(t_timeout_start.elapsed() < Duration::from_secs(1));
+
+        // 4b. send_turn respects stop flag while waiting on turn_lock.
+        let turn_stop = Arc::new(AtomicBool::new(false));
+        let turn_stop_bg = Arc::clone(&turn_stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            turn_stop_bg.store(true, Ordering::Release);
+        });
+        let t_cancel_start = Instant::now();
+        let res_cancel = session4
+            .send_turn(
+                "Cancel behind prewarm",
+                StreamTurnOptions {
+                    cwd: Some(dir_a),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &turn_stop,
+            )
+            .await;
+        assert!(matches!(res_cancel, Err(CopilotError::Cancelled(_))));
+        assert!(t_cancel_start.elapsed() < Duration::from_secs(1));
+
+        prewarm_stop.store(true, Ordering::Release);
+        let _ = prewarm_handle.await;
     }
 }
