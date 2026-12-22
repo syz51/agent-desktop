@@ -25,7 +25,7 @@ Prefer `snapshot`/`find` (@eN refs) over `screenshot`. Chain `act` steps to cut 
 `open_app`+`wait` (`after:\"snapshot\"`), or `click`+`read_text`+`menu` (`release_after:true` or \
 trailing `session_end`). `focus_mode`: \"auto\" (default: bg AX + bg `open_app`, brief \
 focus-restore for HID), \"background\" (zero-focus), \"foreground\" (activates window). \
-Guide Mode: `overlay` takes `items:[{target:{ref|rect|point},style?,label?,color?,ttl_ms?}]` \
+Guide Mode: `overlay` takes `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?}]` \
 or `clear:true`.";
 
 #[must_use]
@@ -133,7 +133,7 @@ impl DesktopMcp {
 fn tool_usage_hint(name: &str) -> Option<&'static str> {
     match name {
         "overlay" => Some(
-            "Expected e.g. {\"items\":[{\"target\":{\"ref\":\"@e1\"}|{\"rect\":{\"x\":10,\"y\":20,\"width\":200,\"height\":80}}|{\"point\":{\"x\":100,\"y\":100}},\"style\":\"box\",\"label\":\"Look here\",\"color\":\"blue\",\"ttl_ms\":4000}]} or {\"clear\":true}",
+            "Expected e.g. {\"items\":[{\"target\":{\"x\":10,\"y\":20,\"width\":200,\"height\":80},\"style\":\"box\",\"label\":\"Look here\",\"color\":\"blue\",\"ttl_ms\":4000}]} or {\"items\":[{\"target\":{\"ref\":\"@e1\"},\"label\":\"Click\"}]} or {\"items\":[{\"target\":{\"x\":100,\"y\":100},\"style\":\"pointer\"}]} or {\"clear\":true}",
         ),
         "act" => Some(
             "Expected e.g. {\"steps\":[{\"op\":\"click\",\"ref\":\"@e1\"}],\"after\":\"snapshot\",\"dry_run\":false}",
@@ -148,7 +148,9 @@ fn tool_usage_hint(name: &str) -> Option<&'static str> {
             "Expected e.g. {\"target\":{\"kind\":\"window\",\"window_id\":123},\"format\":\"jpeg\"}",
         ),
         "find" => Some("Expected e.g. {\"query\":\"Submit\",\"app\":\"Safari\"}"),
-        "read_text" => Some("Expected e.g. {\"ref\":\"@e1\"} or {\"app\":\"Safari\"}"),
+        "read_text" => {
+            Some("Expected e.g. {\"ref\":\"@e1\"} or {\"window_id\":123,\"mode\":\"selection\"}")
+        }
         "menu" => Some("Expected e.g. {\"app\":\"Safari\",\"path\":[\"File\",\"New Tab\"]}"),
         _ => None,
     }
@@ -1340,8 +1342,25 @@ mod tests {
         let bad_overlay = parse_args::<OverlayParams>("overlay", json!({"items":[{"bounds":{}}]}))
             .expect_err("missing target must fail");
         assert!(bad_overlay.contains("Expected e.g."));
-        assert!(bad_overlay.contains("\"target\""));
+        assert!(bad_overlay.contains("\"target\":{\"x\":10"));
         assert!(bad_overlay.contains("\"clear\":true"));
+
+        // Verify every documented overlay & read_text example parses and validates cleanly.
+        for sample in [
+            json!({"items":[{"target":{"x":10,"y":20,"width":200,"height":80},"style":"box","label":"Look here","color":"blue","ttl_ms":4000}]}),
+            json!({"items":[{"target":{"ref":"@e1"},"label":"Click"}]}),
+            json!({"items":[{"target":{"x":100,"y":100},"style":"pointer"}]}),
+            json!({"clear":true}),
+        ] {
+            let parsed: OverlayParams = parse_args("overlay", sample).expect("valid overlay hint");
+            parsed.validate().expect("overlay hint validates");
+        }
+        for sample in [
+            json!({"ref":"@e1"}),
+            json!({"window_id":123,"mode":"selection"}),
+        ] {
+            let _: ReadTextParams = parse_args("read_text", sample).expect("valid read_text hint");
+        }
 
         let steps_desc = act.input_schema["properties"]["steps"]["items"]["description"]
             .as_str()

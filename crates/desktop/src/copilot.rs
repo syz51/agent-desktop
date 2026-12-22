@@ -80,6 +80,7 @@ struct FocusedContext {
 
 /// Platform-neutral snapshot of the application that was frontmost immediately
 /// before the Copilot HUD took focus.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreviousAppHint {
     name: String,
@@ -87,16 +88,29 @@ struct PreviousAppHint {
     pid: i32,
 }
 
-fn is_agent_desktop_window(w: &WindowInfo) -> bool {
-    w.app
-        .bundle_id
-        .as_deref()
-        .is_some_and(|b| b.eq_ignore_ascii_case("com.syz.agent-desktop"))
+fn is_agent_desktop_window(
+    w: &WindowInfo,
+    own_pid: Option<u32>,
+    own_window_id: Option<u32>,
+) -> bool {
+    own_window_id.is_some_and(|wid| w.id == wid)
+        || own_pid.is_some_and(|pid| w.app.pid == Some(pid))
+        || w.app
+            .bundle_id
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("com.syz.agent-desktop"))
         || w.app.name.eq_ignore_ascii_case("AgentDesktop")
 }
 
-fn is_normal_visible_window(w: &WindowInfo) -> bool {
-    !is_agent_desktop_window(w) && w.on_screen && !w.minimized && w.layer == 0
+fn is_normal_visible_window(
+    w: &WindowInfo,
+    own_pid: Option<u32>,
+    own_window_id: Option<u32>,
+) -> bool {
+    !is_agent_desktop_window(w, own_pid, own_window_id)
+        && w.on_screen
+        && !w.minimized
+        && w.layer == 0
 }
 
 fn focused_context_from_window(w: &WindowInfo) -> FocusedContext {
@@ -117,14 +131,17 @@ fn focused_context_from_window(w: &WindowInfo) -> FocusedContext {
 /// Select the true user-facing focused window from `ListWindows`, compensating
 /// for the Copilot HUD (`AgentDesktop`) temporarily taking macOS key focus when
 /// the user summons `Option+Space` and submits a prompt.
+#[cfg(any(target_os = "macos", test))]
 fn select_focused_window(
     windows: &[WindowInfo],
     previous_app: Option<&PreviousAppHint>,
+    own_pid: Option<u32>,
+    own_window_id: Option<u32>,
 ) -> FocusedContext {
     if let Some(prev) = previous_app {
         let candidates: Vec<&WindowInfo> = windows
             .iter()
-            .filter(|w| is_normal_visible_window(w))
+            .filter(|w| is_normal_visible_window(w, own_pid, own_window_id))
             .collect();
 
         let matched = u32::try_from(prev.pid)
@@ -178,14 +195,25 @@ fn select_focused_window(
         }
     }
 
+    select_focused_window_without_previous_app(windows, own_pid, own_window_id)
+}
+
+fn select_focused_window_without_previous_app(
+    windows: &[WindowInfo],
+    own_pid: Option<u32>,
+    own_window_id: Option<u32>,
+) -> FocusedContext {
     if let Some(w) = windows
         .iter()
-        .find(|w| w.focused && !is_agent_desktop_window(w))
+        .find(|w| w.focused && !is_agent_desktop_window(w, own_pid, own_window_id))
     {
         return focused_context_from_window(w);
     }
 
-    if let Some(w) = windows.iter().find(|w| is_normal_visible_window(w)) {
+    if let Some(w) = windows
+        .iter()
+        .find(|w| is_normal_visible_window(w, own_pid, own_window_id))
+    {
         return focused_context_from_window(w);
     }
 
@@ -194,10 +222,41 @@ fn select_focused_window(
 
 /// Fetch zero-vision focused-window metadata from `desktopd` with a short 2s timeout.
 /// Non-fatal if `desktopd` is unreachable or no window is focused.
-async fn fetch_focused_context(
+async fn fetch_focused_context_cli(client: &DesktopClient, host: &str) -> FocusedContext {
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.call(
+            Some(host),
+            RpcMethod::ListWindows(ListWindowsParams {
+                app: None,
+                include_displays: false,
+            }),
+        ),
+    )
+    .await;
+    match res {
+        Ok(Ok(RpcResult::Windows { windows, .. })) => {
+            select_focused_window_without_previous_app(&windows, None, None)
+        }
+        Ok(Ok(_)) => FocusedContext::default(),
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, host, "focused-window context lookup skipped");
+            FocusedContext::default()
+        }
+        Err(_) => {
+            tracing::debug!(host, "focused-window context lookup timed out");
+            FocusedContext::default()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn fetch_focused_context_hud(
     client: &DesktopClient,
     host: &str,
     previous_app: Option<&PreviousAppHint>,
+    own_pid: Option<u32>,
+    own_window_id: Option<u32>,
 ) -> FocusedContext {
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -211,21 +270,27 @@ async fn fetch_focused_context(
     )
     .await;
     match res {
-        Ok(Ok(RpcResult::Windows { windows, .. })) => select_focused_window(&windows, previous_app),
-        Ok(Ok(_)) => select_focused_window(&[], previous_app),
+        Ok(Ok(RpcResult::Windows { windows, .. })) => {
+            select_focused_window(&windows, previous_app, own_pid, own_window_id)
+        }
+        Ok(Ok(_)) => select_focused_window(&[], previous_app, own_pid, own_window_id),
         Ok(Err(err)) => {
             tracing::debug!(error = %err, host, "focused-window context lookup skipped");
-            select_focused_window(&[], previous_app)
+            select_focused_window(&[], previous_app, own_pid, own_window_id)
         }
         Err(_) => {
             tracing::debug!(host, "focused-window context lookup timed out");
-            select_focused_window(&[], previous_app)
+            select_focused_window(&[], previous_app, own_pid, own_window_id)
         }
     }
 }
 
-/// Query `desktopd` (status + fleet hosts) concurrently with short bounded
-/// timeouts to build a grounded [`RuntimeIdentity`] for Turn 1 of a fresh session.
+/// Query `desktopd` (status + fleet hosts) concurrently with bounded timeouts
+/// to build a grounded [`RuntimeIdentity`] for Turn 1 of a fresh session.
+///
+/// The `list_hosts()` timeout (`3s`) exceeds `DesktopClient::list_hosts`'s
+/// per-peer connect timeout (`1.5s`) so an offline/asleep peer never drops
+/// online peers from the fleet summary.
 async fn fetch_runtime_identity(
     client: &DesktopClient,
     target_host: &str,
@@ -236,7 +301,7 @@ async fn fetch_runtime_identity(
             std::time::Duration::from_millis(1500),
             client.call(Some("local"), RpcMethod::Status),
         ),
-        tokio::time::timeout(std::time::Duration::from_millis(1500), client.list_hosts()),
+        tokio::time::timeout(std::time::Duration::from_millis(3000), client.list_hosts()),
     );
 
     let mut identity = RuntimeIdentity {
@@ -421,7 +486,7 @@ pub async fn run_ask(
         Some(fetch_runtime_identity(&client, &target_host, opts.cwd.as_deref()).await);
 
     if !no_visual {
-        let focused = fetch_focused_context(&client, &target_host, None).await;
+        let focused = fetch_focused_context_cli(&client, &target_host).await;
         opts.focused_app = focused.app;
         opts.focused_bundle_id = focused.bundle_id;
         opts.focused_window = focused.window_title;
@@ -859,7 +924,7 @@ pub fn run_hud(
 async fn run_hud_coordinator(
     socket: PathBuf,
     fleet: PathBuf,
-    mut cfg: CopilotConfig,
+    cfg: CopilotConfig,
     host: String,
     cwd_override: Option<PathBuf>,
     has_explicit_model: bool,
@@ -990,12 +1055,14 @@ async fn run_hud_coordinator(
     if let Err(err) = memory.ensure_layout() {
         tracing::warn!(error = %err, "failed materializing copilot memory layout at HUD startup");
     }
-    if !has_explicit_model
-        && let Ok(ds) = memory.load_desk_state()
-        && let Some(saved_model) = ds.preferred_model
-    {
-        cfg.model = saved_model;
-    }
+    let persisted_model = if !has_explicit_model {
+        memory
+            .load_desk_state()
+            .ok()
+            .and_then(|ds| ds.preferred_model)
+    } else {
+        None
+    };
     let t3 = Arc::new(LocalT3Runner::from_config(&cfg));
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -1014,6 +1081,15 @@ async fn run_hud_coordinator(
     let (watcher_handle, mut watcher_events) = watcher.spawn(watcher_stop.clone());
 
     let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
+    if let Some(saved_model) = persisted_model
+        && let Err(err) = session.set_model(&saved_model)
+    {
+        tracing::warn!(
+            model = %saved_model,
+            error = %err,
+            "ignoring invalid persisted preferred_model in desk_state.json"
+        );
+    }
     let last_ctx_tokens = Arc::new(AtomicU64::new(0));
     let last_cached_tokens = Arc::new(AtomicU64::new(0));
 
@@ -1114,11 +1190,22 @@ async fn run_hud_coordinator(
                             append_reply_delta: None,
                         });
 
-                        let previous_app_hint = hud.previous_app().map(|p| PreviousAppHint {
-                            name: p.name,
-                            bundle_id: p.bundle_id,
-                            pid: p.pid,
-                        });
+                        let is_local_host = host.eq_ignore_ascii_case("local");
+                        let previous_app_hint = if is_local_host {
+                            hud.previous_app().map(|p| PreviousAppHint {
+                                name: p.name,
+                                bundle_id: p.bundle_id,
+                                pid: p.pid,
+                            })
+                        } else {
+                            None
+                        };
+                        let own_pid = is_local_host.then_some(std::process::id());
+                        let own_window_id = if is_local_host {
+                            desktop_macos::hud::hud_panel_window_id()
+                        } else {
+                            None
+                        };
 
                         let session_ref = Arc::clone(&session);
                         let memory_ref = Arc::clone(&memory);
@@ -1131,13 +1218,29 @@ async fn run_hud_coordinator(
                         let notifier_ref = watcher_notifier.clone();
 
                         active_turn_task = Some(tokio::spawn(async move {
+                            let needs_identity = !session_ref.is_warm();
                             let (focused, runtime_identity) = tokio::join!(
-                                fetch_focused_context(
+                                fetch_focused_context_hud(
                                     &client_ref,
                                     &host_ref,
                                     previous_app_hint.as_ref(),
+                                    own_pid,
+                                    own_window_id,
                                 ),
-                                fetch_runtime_identity(&client_ref, &host_ref, cwd_ref.as_deref()),
+                                async {
+                                    if needs_identity {
+                                        Some(
+                                            fetch_runtime_identity(
+                                                &client_ref,
+                                                &host_ref,
+                                                cwd_ref.as_deref(),
+                                            )
+                                            .await,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                }
                             );
 
                             let cb_hud = hud_ref.clone();
@@ -1153,7 +1256,7 @@ async fn run_hud_coordinator(
                                 focused_bundle_id: focused.bundle_id,
                                 focused_window: focused.window_title,
                                 focused_window_id: focused.window_id,
-                                runtime_identity: Some(runtime_identity),
+                                runtime_identity,
                                 cwd: cwd_ref,
                                 timeout_ms: None,
                                 on_event: Some(Arc::new(move |ev| match ev {
@@ -1686,7 +1789,7 @@ mod tests {
             bundle_id: Some("com.t3.code".into()),
             pid: 502,
         };
-        let selected = select_focused_window(&windows, Some(&prev));
+        let selected = select_focused_window(&windows, Some(&prev), Some(999), Some(10));
         assert_eq!(selected.app.as_deref(), Some("T3 Code"));
         assert_eq!(selected.bundle_id.as_deref(), Some("com.t3.code"));
         assert_eq!(
@@ -1701,13 +1804,18 @@ mod tests {
             bundle_id: Some("com.apple.finder".into()),
             pid: 777,
         };
-        let fallback_prev = select_focused_window(&windows, Some(&prev_no_win));
+        let fallback_prev =
+            select_focused_window(&windows, Some(&prev_no_win), Some(999), Some(10));
         assert_eq!(fallback_prev.app.as_deref(), Some("Finder"));
         assert_eq!(fallback_prev.bundle_id.as_deref(), Some("com.apple.finder"));
         assert_eq!(fallback_prev.window_id, None);
 
-        // Priority 2: when previous_app is None, skip AgentDesktop and take frontmost normal window.
-        let no_prev = select_focused_window(&windows, None);
+        // Priority 2: when previous_app is None, skip HUD (including non-bundle binary matched by PID/wid).
+        let unbundled_hud = vec![
+            sample_window(77, 8888, "desktop", None, "Copilot", true),
+            sample_window(20, 401, "Safari", Some("com.apple.Safari"), "Docs", false),
+        ];
+        let no_prev = select_focused_window(&unbundled_hud, None, Some(8888), Some(77));
         assert_eq!(no_prev.app.as_deref(), Some("Safari"));
         assert_eq!(no_prev.window_id, Some(20));
     }

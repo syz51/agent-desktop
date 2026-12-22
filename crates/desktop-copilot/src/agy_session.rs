@@ -53,8 +53,8 @@ use crate::types::{
 /// [`CopilotConfig::unsafe_skip_permissions`] is `false` (the default).
 ///
 /// Keeps `--mode auto` and the OS terminal sandbox intact while allowing the
-/// `desktop`, `board`, and `gemini-notebook` MCP tools plus `desktop` and `t3` CLI calls.
-pub const DEFAULT_AGY_PERMISSIONS_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(desktop/*)","mcp(board/*)","mcp(gemini-notebook/*)","command(desktop)","command(t3)"]}}"#;
+/// `desktop`, `board`, and `gemini-notebook` MCP tools plus `t3` CLI calls.
+pub const DEFAULT_AGY_PERMISSIONS_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(desktop/*)","mcp(board/*)","mcp(gemini-notebook/*)","command(t3)"]}}"#;
 
 /// Default timeout for a single streaming turn (5 minutes).
 pub const DEFAULT_STREAM_TURN_TIMEOUT_MS: u64 = 300_000;
@@ -408,7 +408,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas before calling unfamiliar MCP tools.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
-- To inspect or update your own Copilot memory, read/edit `profile_path` directly (writable in sandbox) or run `desktop copilot memory add-rule \"<rule>\"` / `desktop copilot memory search \"<query>\"`.\n\
+- To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), or read `desk_state_path` / query `history_db_path`.\n\
 - For T3 threads, use `t3 thread list --json`, `t3 thread show <id>`, `t3 thread start`, or `t3 thread send`.\n\
 - Follow standing user profile rules and any matched playbooks below.",
     );
@@ -2437,8 +2437,8 @@ done
         assert!(default_args.contains(&"/tmp/copilot-mem".to_string()));
         assert!(default_args.contains(&"--settings".to_string()));
         assert!(default_args.contains(&DEFAULT_AGY_PERMISSIONS_SETTINGS.to_string()));
-        assert!(DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(desktop)"));
         assert!(DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(t3)"));
+        assert!(!DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(desktop)"));
         assert!(!default_args.contains(&"--dangerously-skip-permissions".to_string()));
 
         let unsafe_args: Vec<String> =
@@ -2499,7 +2499,7 @@ done
                 .contains("fleet: local (Workstation-Pro, online), laptop (Laptop-Air, online)")
         );
         assert!(preamble.contains("profile_path: /tmp/example-copilot/profile.md"));
-        assert!(preamble.contains("desktop copilot memory add-rule"));
+        assert!(preamble.contains("writable inside the sandbox via `--add-dir`"));
         assert!(preamble.contains("t3 thread list --json"));
         assert!(preamble.contains("Standing Profile"));
         assert!(preamble.contains("Prefer concise answers."));

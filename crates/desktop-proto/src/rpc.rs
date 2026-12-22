@@ -513,7 +513,7 @@ fn validate_overlay_items(items: &[OverlayItem], clear: bool) -> Result<(), RpcE
         return Err(RpcError::with_next(
             ErrorCode::InvalidInput,
             "overlay requires at least one item or clear: true",
-            "Pass {\"items\":[{\"target\":{\"ref\":\"@e1\"}|{\"rect\":{\"x\":0,\"y\":0,\"width\":200,\"height\":80}}|{\"point\":{\"x\":100,\"y\":100}},\"style\":\"box\",\"label\":\"...\"}]} or {\"clear\":true}.",
+            "Pass {\"items\":[{\"target\":{\"ref\":\"@e1\"}|{\"x\":0,\"y\":0,\"width\":200,\"height\":80}|{\"x\":100,\"y\":100},\"style\":\"box\",\"label\":\"...\"}]} or {\"clear\":true}.",
         ));
     }
     if items.len() > MAX_OVERLAY_ITEMS {

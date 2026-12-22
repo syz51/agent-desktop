@@ -35,6 +35,7 @@ use objc2_app_kit::{
     NSTextField, NSTextFieldDelegate, NSTextView, NSVariableStatusItemLength, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary,
@@ -2001,6 +2002,12 @@ define_class!(
 
     impl HudActionTarget {
         #[allow(non_snake_case)]
+        #[unsafe(method(onWorkspaceDidActivateApp:))]
+        fn on_workspace_did_activate_app(&self, _notification: &NSNotification) {
+            record_frontmost_non_hud_app_on_main();
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onToggleHud:))]
         fn on_toggle_hud(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -2190,6 +2197,17 @@ thread_local! {
     static HUD_STATE: RefCell<Option<HudState>> = const { RefCell::new(None) };
 }
 
+fn record_frontmost_non_hud_app_on_main() {
+    let own_pid = i32::try_from(std::process::id()).unwrap_or(-1);
+    if let Some(frontmost) = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .filter(|running| running.processIdentifier() != own_pid)
+        && let Some(meta) = capture_previous_app_metadata(&frontmost)
+    {
+        set_last_previous_app(Some(meta));
+    }
+}
+
 /// Install the Menu-Bar item, global/local hotkey monitors, and floating Spotlight/Raycast HUD
 /// onto the active macOS AppKit main thread.
 ///
@@ -2254,6 +2272,23 @@ pub fn install_hud_on_main(
     let target_obj: &AnyObject = &target;
     let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(&*target);
     panel.setDelegate(Some(window_delegate));
+
+    // Continuously track non-HUD app activations so pinned HUDs and promoted toasts always
+    // know the user's true active application.
+    record_frontmost_non_hud_app_on_main();
+    // SAFETY: `target_obj` implements `onWorkspaceDidActivateApp:`, is retained in `HudState`
+    // for the HUD's lifetime, and is explicitly removed from `notificationCenter` in
+    // `teardown_hud_on_main`.
+    unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                target_obj,
+                sel!(onWorkspaceDidActivateApp:),
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+    }
 
     let initial_vm = HudViewModel::default();
 
@@ -3450,6 +3485,14 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
     // synchronous delegate notification (`windowDidResignKey:` / `windowDidMove:`) sees `None`.
     let taken = HUD_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(st) = taken {
+        // SAFETY: `st._target` was registered on `NSWorkspace::notificationCenter()` in
+        // `install_hud_on_main`; removing it before dropping guarantees no dangling observer.
+        unsafe {
+            let target_obj: &AnyObject = &st._target;
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver(target_obj);
+        }
         // SAFETY: Stopping animation with `None` sender is valid per AppKit documentation.
         unsafe { st.spinner.stopAnimation(None) };
         if let Some(ref mon) = st.global_monitor {
