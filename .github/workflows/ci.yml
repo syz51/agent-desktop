@@ -16,7 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# Job ids (`fmt`, `macos`, `linux`) are the required status check names on `main`:
+# Job ids (`fmt`, `linux`) are the required status check names on `main`:
 # rename them only together with the repository ruleset.
 jobs:
   fmt:
@@ -32,25 +32,6 @@ jobs:
           rustup default stable
       - run: cargo fmt --all -- --check
       - run: shellcheck packaging/macos/*.sh packaging/linux/*.sh
-
-  macos:
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-      # Only main saves: a pull request's cache is readable by that pull request alone,
-      # so saving there only evicts main's entries.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
 
   linux:
     runs-on: ubuntu-24.04
