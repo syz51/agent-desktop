@@ -28,6 +28,81 @@ pub const DEFAULT_HOTKEY: &str = "cmd+shift+space";
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
 /// Default maximum combined byte capture for CLI command output.
 pub const DEFAULT_CLI_MAX_OUTPUT_BYTES: usize = 16_384;
+/// Default fast/light Gemini 4 model for warm persistent copilot sessions.
+pub const DEFAULT_COPILOT_MODEL: &str = "gemini-4-hydrogen";
+/// Default smart Gemini 4 model for complex copilot tasks.
+pub const DEFAULT_SMART_COPILOT_MODEL: &str = "gemini-4-neon";
+/// Default live context window token count that triggers automatic session reset.
+pub const DEFAULT_AUTO_RESET_CONTEXT_TOKENS: usize = 120_000;
+/// Minimum allowed value for [`CopilotConfig::auto_reset_context_tokens`].
+pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
+
+/// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
+pub const COPILOT_MODEL_CHOICES: &[(&str, &str)] = &[
+    ("gemini-4-hydrogen", "Hydrogen (Fast)"),
+    ("gemini-4-carbon", "Carbon"),
+    ("gemini-4-neon", "Neon (Smart)"),
+];
+
+/// Return a human-readable display name for a Gemini model slug.
+#[must_use]
+pub fn display_model_name(model: &str) -> String {
+    let trimmed = model.trim();
+    if let Some((_, label)) = COPILOT_MODEL_CHOICES
+        .iter()
+        .find(|(slug, _)| slug.eq_ignore_ascii_case(trimmed))
+    {
+        return (*label).to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("gemini-4-")
+        && !rest.is_empty()
+    {
+        return title_case_slug(rest);
+    }
+    if trimmed.is_empty() {
+        "Unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn title_case_slug(slug: &str) -> String {
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Validate that a model slug is non-empty, well-formed, and targets a Gemini model.
+pub(crate) fn validate_gemini_model(field: &str, model: &str) -> Result<String, CopilotError> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(CopilotError::Config(format!("{field} must not be empty")));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(CopilotError::Config(format!(
+            "{field} {trimmed:?} must not contain whitespace or control characters"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("gemini-") || lower.len() <= "gemini-".len() {
+        return Err(CopilotError::Config(format!(
+            "unsupported {field} {trimmed:?}: desktop-copilot only supports Gemini 4 Antigravity models (e.g. {DEFAULT_COPILOT_MODEL:?}, {DEFAULT_SMART_COPILOT_MODEL:?})"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Configuration for the Tier 2 desktop copilot runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +132,16 @@ pub struct CopilotConfig {
     pub default_host: String,
     /// Optional global hotkey binding for summoning the copilot HUD.
     pub hotkey: Option<String>,
+    /// Path to the `agy` CLI binary used for warm `stream-json` sessions.
+    pub agy_bin: PathBuf,
     /// Path to the `agy-run` headless LLM CLI binary.
     pub agy_run_path: PathBuf,
+    /// Primary Gemini 4 model slug for copilot sessions (default `"gemini-4-hydrogen"`).
+    pub model: String,
+    /// Smart Gemini 4 model slug for heavier reasoning (default `"gemini-4-neon"`).
+    pub smart_model: String,
+    /// Live context token threshold at which a warm session automatically resets.
+    pub auto_reset_context_tokens: usize,
     /// Path to the `t3` CLI binary for managing async coding threads.
     pub t3_bin: PathBuf,
     /// Path to the `board` CLI binary for work-board operations.
@@ -73,6 +156,7 @@ impl Default for CopilotConfig {
     fn default() -> Self {
         let home = default_home_dir();
         let memory_dir = home.join(".config").join("agent-desktop").join("copilot");
+        let agy_default = home.join(".local").join("bin").join("agy");
         let agy_run_default = home.join(".local").join("bin").join("agy-run");
         let t3_default = home.join(".local").join("bin").join("t3");
         let board_default = home.join(".cargo").join("bin").join("board");
@@ -89,11 +173,15 @@ impl Default for CopilotConfig {
             default_effort: LlmEffort::Low,
             default_host: DEFAULT_HOST.to_string(),
             hotkey: Some(DEFAULT_HOTKEY.to_string()),
+            agy_bin: resolve_executable(&agy_default, "agy", &default_agy_candidates(&home)),
             agy_run_path: resolve_executable(
                 &agy_run_default,
                 "agy-run",
                 &default_agy_run_candidates(&home),
             ),
+            model: DEFAULT_COPILOT_MODEL.to_string(),
+            smart_model: DEFAULT_SMART_COPILOT_MODEL.to_string(),
+            auto_reset_context_tokens: DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
             t3_bin: resolve_executable(&t3_default, "t3", &default_t3_candidates(&home)),
             board_bin: resolve_executable(
                 &board_default,
@@ -140,9 +228,18 @@ impl CopilotConfig {
         validate_non_empty_path("playbooks_dir", &self.playbooks_dir)?;
         validate_non_empty_path("desk_state_path", &self.desk_state_path)?;
         validate_non_empty_path("history_db_path", &self.history_db_path)?;
+        validate_non_empty_path("agy_bin", &self.agy_bin)?;
         validate_non_empty_path("agy_run_path", &self.agy_run_path)?;
         validate_non_empty_path("t3_bin", &self.t3_bin)?;
         validate_non_empty_path("board_bin", &self.board_bin)?;
+        validate_gemini_model("model", &self.model)?;
+        validate_gemini_model("smart_model", &self.smart_model)?;
+
+        if self.auto_reset_context_tokens < MIN_AUTO_RESET_CONTEXT_TOKENS {
+            return Err(CopilotError::Config(format!(
+                "auto_reset_context_tokens must be at least {MIN_AUTO_RESET_CONTEXT_TOKENS}"
+            )));
+        }
 
         if self.idle_reset_secs == 0 {
             return Err(CopilotError::Config(
@@ -218,7 +315,15 @@ struct CopilotConfigDef {
     #[serde(default, deserialize_with = "deserialize_present_option")]
     hotkey: Option<Option<String>>,
     #[serde(default)]
+    agy_bin: Option<PathBuf>,
+    #[serde(default)]
     agy_run_path: Option<PathBuf>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    smart_model: Option<String>,
+    #[serde(default)]
+    auto_reset_context_tokens: Option<usize>,
     #[serde(default)]
     t3_bin: Option<PathBuf>,
     #[serde(default)]
@@ -276,8 +381,20 @@ impl From<CopilotConfigDef> for CopilotConfig {
         if let Some(hotkey) = raw.hotkey {
             cfg.hotkey = hotkey;
         }
+        if let Some(agy_bin) = raw.agy_bin {
+            cfg.agy_bin = agy_bin;
+        }
         if let Some(agy_run_path) = raw.agy_run_path {
             cfg.agy_run_path = agy_run_path;
+        }
+        if let Some(model) = raw.model {
+            cfg.model = model;
+        }
+        if let Some(smart_model) = raw.smart_model {
+            cfg.smart_model = smart_model;
+        }
+        if let Some(auto_reset_context_tokens) = raw.auto_reset_context_tokens {
+            cfg.auto_reset_context_tokens = auto_reset_context_tokens;
         }
         if let Some(t3_bin) = raw.t3_bin {
             cfg.t3_bin = t3_bin;
@@ -377,6 +494,14 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+pub(crate) fn default_agy_candidates(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".local").join("bin").join("agy"),
+        PathBuf::from("/opt/homebrew/bin/agy"),
+        PathBuf::from("/usr/local/bin/agy"),
+    ]
+}
+
 pub(crate) fn default_agy_run_candidates(home: &Path) -> [PathBuf; 3] {
     [
         home.join(".local").join("bin").join("agy-run"),
@@ -401,6 +526,11 @@ pub(crate) fn default_board_candidates(home: &Path) -> [PathBuf; 4] {
         PathBuf::from("/opt/homebrew/bin/board"),
         PathBuf::from("/usr/local/bin/board"),
     ]
+}
+
+pub(crate) fn resolve_default_agy(configured: &Path) -> PathBuf {
+    let home = default_home_dir();
+    resolve_executable(configured, "agy", &default_agy_candidates(&home))
 }
 
 pub(crate) fn resolve_default_agy_run(configured: &Path) -> PathBuf {
