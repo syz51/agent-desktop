@@ -7,9 +7,11 @@
 //! router, watcher/engine, and platform HUD modules.
 
 pub mod context;
+pub mod engine;
 pub mod memory;
 pub mod router;
 pub mod types;
+pub mod watcher;
 
 pub use context::{
     DEFAULT_SYSTEM_PROMPT, PromptBuilder, SlidingVisualWindow, TurnScratchEntry,
@@ -18,6 +20,10 @@ pub use context::{
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
+pub use engine::{
+    ConfirmCallback, CopilotEngine, DEFAULT_LLM_TIMEOUT_MS, DesktopCallFuture, DesktopTransport,
+    StepCallback, StepProgress, TurnOptions,
+};
 pub use memory::{MemoryStore, ProfileUpdate};
 pub use router::{
     AgyRunBackend, EffortPolicy, LocalCliRunner, LocalT3Runner, copilot_response_json_schema,
@@ -31,6 +37,12 @@ pub use types::{
     HudStatus, LlmBackend, LlmEffort, LlmTurnRequest, LlmTurnResponse, LoadedPlaybook,
     MemoryBundle, MemorySearchHit, SlidingPrompt, T3Runner, T3ThreadSummary, TokenBudgetEstimate,
     TrackedThread, VisualFrameRef,
+};
+pub use watcher::{
+    DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
+    ThreadWatcherHandle, WatcherConfig, WatcherEvent, WatcherNotifier,
+    count_active_tracked_threads, format_watcher_notification, is_active_pollable_thread,
+    is_attention_status,
 };
 
 #[cfg(test)]

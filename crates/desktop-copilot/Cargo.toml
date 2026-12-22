@@ -12,6 +12,7 @@ testing = ["desktop-core/testing"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 desktop-core.workspace = true
 desktop-proto.workspace = true

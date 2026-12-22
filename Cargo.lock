@@ -401,9 +401,12 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
+ "chrono",
  "clap",
+ "desktop-copilot",
  "desktop-core",
  "desktop-daemon",
+ "desktop-macos",
  "desktop-proto",
  "dirs",
  "futures-util",
@@ -424,6 +427,7 @@ name = "desktop-copilot"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chrono",
  "desktop-core",
  "desktop-proto",
