@@ -10,9 +10,9 @@ pub type Timestamp = DateTime<Utc>;
 
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FocusMode, ImageFormat, KeyCombo,
-    Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect, RpcError,
-    ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod,
-    WindowInfo,
+    Modifiers, MouseButton, OverlayColor, OverlayStyle, PermissionsStatus, Point, ReadTextMode,
+    ReadTextResult, Rect, RpcError, ScreenState, ScreenshotTarget, ScrollDirection, Snapshot,
+    SnapshotParams, TextMethod, WindowInfo,
 };
 
 use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
@@ -47,6 +47,49 @@ pub struct VisualSample {
 pub struct AnnotateBox {
     pub ref_id: String,
     pub bounds: Rect,
+}
+
+/// Concrete screen-space geometry for a resolved Guide Mode overlay item (global display points).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedOverlayGeometry {
+    Rect(Rect),
+    Point(Point),
+}
+
+impl ResolvedOverlayGeometry {
+    #[must_use]
+    pub fn anchor_point(&self) -> Point {
+        match *self {
+            Self::Rect(r) => r.center(),
+            Self::Point(p) => p,
+        }
+    }
+
+    #[must_use]
+    pub fn bounds(&self) -> Rect {
+        match *self {
+            Self::Rect(r) => r,
+            Self::Point(p) => Rect {
+                x: p.x,
+                y: p.y,
+                width: 0.0,
+                height: 0.0,
+            },
+        }
+    }
+}
+
+/// Validated, ref-resolved Guide Mode screen annotation ready for platform rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedOverlayItem {
+    pub id: String,
+    pub geometry: ResolvedOverlayGeometry,
+    pub style: OverlayStyle,
+    pub label: Option<String>,
+    pub color: OverlayColor,
+    /// Remaining lifetime in milliseconds from when this snapshot was dispatched to the backend.
+    pub ttl_ms: Option<u64>,
+    pub dismissible: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +151,21 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Show, update, or hide the floating status + Stop pill.
     fn set_overlay(&self, text: Option<&str>);
+    /// Render live Guide Mode click-through screen annotations (box, circle, arrow, pointer, callout).
+    /// Defaults to a no-op so backends without native overlay panels compile cleanly.
+    fn set_overlay_annotations(&self, _items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
+        Ok(())
+    }
+    /// Clear all live Guide Mode click-through screen annotations.
+    /// Defaults to a no-op so backends without native overlay panels compile cleanly.
+    fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
+        Ok(())
+    }
+    /// Drain overlay IDs dismissed directly by the user (e.g. clicking a callout close button)
+    /// so engine state stays synchronized and does not resurrect dismissed items.
+    fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Notify the backend whether an active mutating/control lease is currently held.
     ///
     /// Backends with global physical kill-switches (e.g. macOS double-Esc monitor) must only

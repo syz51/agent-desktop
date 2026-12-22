@@ -8,17 +8,20 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use desktop_proto::{
     ActParams, ActResult, ActionStep, AppInfo, ErrorCode, FocusMode, HostStatus, LeaseInfo,
-    ListWindowsParams, MAX_READ_TEXT_CHARS, Point, PolicyConfig, PolicyMode, PostAction,
-    ReadTextMode, Rect, RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams,
-    ScreenshotResult, ScreenshotTarget, SessionStartParams, Snapshot, SnapshotParams, StepOutcome,
-    StreamParams, Target, WaitCondition, parse_key_combo, parse_modifiers, screenshot_to_global,
-    truncate_read_text,
+    ListWindowsParams, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS,
+    OverlayParams, OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
+    RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams, ScreenshotResult,
+    ScreenshotTarget, SessionStartParams, Snapshot, SnapshotParams, StepOutcome, StreamParams,
+    Target, WaitCondition, parse_key_combo, parse_modifiers, parse_overlay_color, sanitize_text,
+    screenshot_to_global, truncate_read_text,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::audit::{AuditEvent, AuditLog};
-use crate::backend::{PlatformBackend, RawScreenshot};
+use crate::backend::{
+    PlatformBackend, RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem,
+};
 use crate::clock::{Clock, default_lease_ttl};
 use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
 use crate::policy::{PolicyStore, check_app_policy};
@@ -149,6 +152,12 @@ struct CachedShot {
     display_bounds: Rect,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveOverlay {
+    item: ResolvedOverlayItem,
+    expires_at: Option<DateTime<chrono::Utc>>,
+}
+
 #[derive(Default)]
 struct EngineState {
     phase: SessionPhase,
@@ -157,6 +166,8 @@ struct EngineState {
     last_shot: Option<CachedShot>,
     last_shot_hash: Option<String>,
     frame_ring: FrameRing,
+    active_overlays: Vec<ActiveOverlay>,
+    next_overlay_seq: u64,
 }
 
 /// Core stateful engine shared by `desktopd` and unit/integration tests.
@@ -167,6 +178,9 @@ pub struct DesktopEngine {
     audit: AuditLog,
     stream_hub: Arc<StreamHub>,
     state: Mutex<EngineState>,
+    /// Serializes overlay state updates with backend rendering/clearing so concurrent
+    /// `overlay`, `reap_expired_lease`, and `trigger_stop` calls never reorder or leak overlays.
+    overlay_op_lock: Mutex<()>,
 }
 
 impl DesktopEngine {
@@ -185,6 +199,7 @@ impl DesktopEngine {
             audit,
             stream_hub,
             state: Mutex::new(EngineState::default()),
+            overlay_op_lock: Mutex::new(()),
         }
     }
 
@@ -275,23 +290,73 @@ impl DesktopEngine {
     /// backend steps can abort and the stopped session is guaranteed to receive `StoppedByUser`.
     /// Returns `true` if an expired lease was torn down.
     pub fn reap_expired_lease(&self) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let had_lease = st.phase.is_active();
-        self.expire_lease_if_needed(&mut st);
-        had_lease && !st.phase.is_active()
+        let reaped_lease = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let had_lease = st.phase.is_active();
+            self.expire_lease_if_needed(&mut st);
+            had_lease && !st.phase.is_active()
+        };
+
+        let _ov_guard = self
+            .overlay_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dismissed = self.backend.take_dismissed_overlay_ids();
+        let now = self.clock.now();
+        let candidate = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = st.active_overlays.clone();
+            next.retain(|o| {
+                !dismissed.iter().any(|d| d == &o.item.id)
+                    && o.expires_at.is_none_or(|exp| now < exp)
+            });
+            if next.len() != st.active_overlays.len() {
+                let to_render = snapshot_active_overlays(&next, now);
+                Some((next, to_render))
+            } else {
+                None
+            }
+        };
+        if let Some((next_overlays, to_render)) = candidate {
+            let res = if to_render.is_empty() {
+                self.backend.clear_overlay_annotations()
+            } else {
+                self.backend.set_overlay_annotations(&to_render)
+            };
+            if res.is_ok() {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_overlays = next_overlays;
+            }
+        }
+        reaped_lease
     }
 
     /// Trigger an immediate external stop (e.g. `desktop stop` CLI or SIGINT).
     pub fn trigger_stop(&self, caller: Option<&str>) -> bool {
         let now = self.clock.now();
         self.backend.stop_flag().store(true, Ordering::Release);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lease) = st.phase.take_active() {
-            let _ = self.backend.take_stop_triggered_at();
-            st.phase.enter_cooldown(now, lease.info.session_id.clone());
-            self.teardown_lease(&lease, "stopped_by_user", None);
-            self.backend.stop_flag().store(false, Ordering::Release);
-            drop(st);
+        let _ov_guard = self
+            .overlay_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = self.backend.take_dismissed_overlay_ids();
+        let stopped_lease = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_overlays.clear();
+            if let Some(lease) = st.phase.take_active() {
+                let _ = self.backend.take_stop_triggered_at();
+                st.phase.enter_cooldown(now, lease.info.session_id.clone());
+                self.teardown_lease(&lease, "stopped_by_user", None);
+                self.backend.stop_flag().store(false, Ordering::Release);
+                Some(lease)
+            } else {
+                self.backend.set_control_active(false);
+                self.backend.stop_flag().store(false, Ordering::Release);
+                None
+            }
+        };
+        let _ = self.backend.clear_overlay_annotations();
+        if let Some(lease) = stopped_lease {
             self.audit.record(AuditEvent {
                 caller,
                 session_id: Some(&lease.info.session_id),
@@ -300,8 +365,6 @@ impl DesktopEngine {
             });
             true
         } else {
-            self.backend.set_control_active(false);
-            self.backend.stop_flag().store(false, Ordering::Release);
             false
         }
     }
@@ -619,7 +682,156 @@ impl DesktopEngine {
                     detail,
                 })
             }
+            RpcMethod::Overlay(params) => self.handle_overlay(params, caller, rpc_start),
         }
+    }
+
+    fn handle_overlay(
+        &self,
+        params: OverlayParams,
+        caller: Option<&str>,
+        rpc_start: Instant,
+    ) -> Result<RpcResult, RpcError> {
+        params.validate()?;
+
+        // Resolve all incoming targets (including live @eN refs) BEFORE mutating active state
+        // so a stale ref error leaves existing overlays untouched.
+        let mut resolved_incoming = Vec::with_capacity(params.items.len());
+        for item in &params.items {
+            let geometry = match &item.target {
+                OverlayTarget::Ref { ref_id } => {
+                    let resolved = self.backend.resolve_ref(ref_id)?;
+                    let bounds = resolved.bounds.filter(|b| !b.is_empty()).ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::StaleRef,
+                            format!("{ref_id} has no visible bounding box"),
+                            "Take a fresh snapshot or specify explicit rect/point coordinates.",
+                        )
+                    })?;
+                    ResolvedOverlayGeometry::Rect(bounds)
+                }
+                OverlayTarget::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => ResolvedOverlayGeometry::Rect(Rect {
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                }),
+                OverlayTarget::Point { x, y } => {
+                    ResolvedOverlayGeometry::Point(Point { x: *x, y: *y })
+                }
+            };
+            let color = match item.color.as_deref() {
+                Some(raw) => parse_overlay_color(raw)?,
+                None => item.style.default_color(),
+            };
+            let label = item
+                .label
+                .as_deref()
+                .map(|s| sanitize_text(s, MAX_OVERLAY_LABEL_CHARS))
+                .filter(|s| !s.is_empty());
+            let explicit_id = item.id.as_deref().map(|s| s.trim().to_string());
+            resolved_incoming.push((
+                explicit_id,
+                geometry,
+                item.style,
+                label,
+                color,
+                item.ttl_ms,
+                item.dismissible,
+            ));
+        }
+
+        let _ov_guard = self
+            .overlay_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dismissed = self.backend.take_dismissed_overlay_ids();
+        let now = self.clock.now();
+        let (next_overlays, next_seq, to_render, ids) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next_overlays = st.active_overlays.clone();
+            let mut next_seq = st.next_overlay_seq;
+            next_overlays.retain(|o| {
+                !dismissed.iter().any(|d| d == &o.item.id)
+                    && o.expires_at.is_none_or(|exp| now < exp)
+            });
+            if params.clear {
+                next_overlays.clear();
+            }
+            for (explicit_id, geometry, style, label, color, ttl_ms, dismissible) in
+                resolved_incoming
+            {
+                let id = match explicit_id {
+                    Some(id) => id,
+                    None => {
+                        next_seq += 1;
+                        format!("ov-{next_seq}")
+                    }
+                };
+                let expires_at = ttl_ms.map(|ms| now + chrono::Duration::milliseconds(ms as i64));
+                let entry = ActiveOverlay {
+                    item: ResolvedOverlayItem {
+                        id: id.clone(),
+                        geometry,
+                        style,
+                        label,
+                        color,
+                        ttl_ms,
+                        dismissible,
+                    },
+                    expires_at,
+                };
+                if let Some(existing) = next_overlays.iter_mut().find(|o| o.item.id == id) {
+                    *existing = entry;
+                } else {
+                    next_overlays.push(entry);
+                }
+            }
+            if next_overlays.len() > MAX_OVERLAY_ITEMS {
+                let overflow = next_overlays.len() - MAX_OVERLAY_ITEMS;
+                next_overlays.drain(0..overflow);
+            }
+            let to_render = snapshot_active_overlays(&next_overlays, now);
+            let ids: Vec<String> = to_render.iter().map(|i| i.id.clone()).collect();
+            (next_overlays, next_seq, to_render, ids)
+        };
+
+        // Apply on the backend before committing to EngineState so a backend error or timeout
+        // never leaves active_overlays diverged from what is on screen.
+        if to_render.is_empty() {
+            self.backend.clear_overlay_annotations()?;
+        } else {
+            self.backend.set_overlay_annotations(&to_render)?;
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_overlays = next_overlays;
+            st.next_overlay_seq = next_seq;
+        }
+
+        let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+        if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+            let detail = format!("{} active (clear={})", ids.len(), params.clear);
+            self.audit.record(AuditEvent {
+                caller,
+                rpc: Some("overlay"),
+                detail: Some(&detail),
+                duration_ms: Some(elapsed_ms),
+                ..AuditEvent::new(self.clock.now(), "overlay")
+            });
+        }
+
+        Ok(RpcResult::Overlay {
+            active: ids.len(),
+            ids,
+            cleared: params.clear,
+        })
     }
 
     fn handle_status(&self) -> Result<RpcResult, RpcError> {
@@ -2493,8 +2705,25 @@ fn rpc_method_name(method: &RpcMethod) -> &'static str {
         RpcMethod::ReadText(_) => "read_text",
         RpcMethod::Menu(_) => "menu",
         RpcMethod::Wait(_) => "wait",
+        RpcMethod::Overlay(_) => "overlay",
         RpcMethod::Stream(_) => "stream",
     }
+}
+
+fn snapshot_active_overlays(
+    overlays: &[ActiveOverlay],
+    now: DateTime<chrono::Utc>,
+) -> Vec<ResolvedOverlayItem> {
+    overlays
+        .iter()
+        .map(|entry| {
+            let mut item = entry.item.clone();
+            item.ttl_ms = entry
+                .expires_at
+                .map(|exp| (exp - now).num_milliseconds().max(1) as u64);
+            item
+        })
+        .collect()
 }
 
 fn error_code_label(code: ErrorCode) -> &'static str {

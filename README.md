@@ -28,10 +28,10 @@ Status: early development. Architecture and protocol design live in
 | Crate / Binary | Role |
 |---|---|
 | `desktopd` (`crates/desktop-daemon`) | Persistent per-machine daemon (`0600` local UDS + optional Tailscale HTTP RPC) |
-| `desktop` (`crates/desktop`) | Thin CLI + 12-tool stdio MCP server (`desktop mcp` via `rmcp`) |
+| `desktop` (`crates/desktop`) | Thin CLI + 13-tool stdio MCP server (`desktop mcp` via `rmcp`) |
 | `desktop-proto` (`crates/desktop-proto`) | Wire types, validation, coordinate mapping, macOS/X11 key tables, fleet config |
 | `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, batch action runner, tree search, Set-of-Marks annotator, audit log |
-| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit`, `CGEvent`, `IOKit`, `AppKit` Stop pill) |
+| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit`, `CGEvent`, `IOKit`, `AppKit` Stop pill + Guide Mode click-through overlays) |
 | `desktop-linux` (`crates/desktop-linux`) | Pure-Rust (`#![forbid(unsafe_code)]`) Linux backend (`x11rb` X11/RandR/XTest, authenticated `Xvfb`, AT-SPI2 via `zbus`, Wayland portal/`grim`) |
 
 ## Install

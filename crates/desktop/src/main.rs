@@ -10,9 +10,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
 use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
-    FindParams, FocusMode, ImageFormat, ListWindowsParams, MenuParams, PolicyMode, PostAction,
-    ReadTextMode, ReadTextParams, RpcMethod, RpcResult, ScreenshotParams, ScreenshotTarget,
-    SnapshotParams, SnapshotRenderOptions, StreamEvent, StreamParams, WaitCondition, WaitParams,
+    FindParams, FocusMode, ImageFormat, ListWindowsParams, MenuParams, OverlayItem, OverlayParams,
+    OverlayStyle, OverlayTarget, PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod,
+    RpcResult, ScreenshotParams, ScreenshotTarget, SnapshotParams, SnapshotRenderOptions,
+    StreamEvent, StreamParams, WaitCondition, WaitParams,
 };
 use rand::RngExt as _;
 use tracing_subscriber::EnvFilter;
@@ -42,7 +43,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the thin stdio MCP server (12 lean tools).
+    /// Run the thin stdio MCP server (13 lean tools).
     Mcp,
     /// List local and configured Tailscale fleet hosts with live status and latency.
     Hosts,
@@ -176,6 +177,52 @@ enum Command {
         timeout_ms: u64,
         #[command(subcommand)]
         condition: WaitAction,
+    },
+    /// Show or clear live Guide Mode click-through screen overlays.
+    Overlay {
+        /// Clear existing overlays (use alone to clear all, or with items to replace).
+        #[arg(long)]
+        clear: bool,
+        /// JSON array of OverlayItem objects (for multiple overlays in one call).
+        #[arg(long, conflicts_with_all = ["ref_id", "rect", "point"])]
+        items_json: Option<String>,
+        /// Optional stable ID for a single overlay item.
+        #[arg(long)]
+        id: Option<String>,
+        /// Target an Accessibility @eN ref (resolved to live screen bounds).
+        #[arg(long = "ref", conflicts_with_all = ["rect", "point"])]
+        ref_id: Option<String>,
+        /// Target a rectangle in global display points: `x,y,width,height`.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = parse_region_arg,
+            conflicts_with_all = ["ref_id", "point"]
+        )]
+        rect: Option<(f64, f64, f64, f64)>,
+        /// Target a point in global display points: `x,y`.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = parse_point_arg,
+            conflicts_with_all = ["ref_id", "rect"]
+        )]
+        point: Option<(f64, f64)>,
+        /// Visual style for the single overlay item.
+        #[arg(long, value_enum, default_value = "box")]
+        style: CliOverlayStyle,
+        /// Optional text label or callout caption.
+        #[arg(long)]
+        label: Option<String>,
+        /// Named color (red, blue, green, amber, ...) or hex (#RRGGBB).
+        #[arg(long)]
+        color: Option<String>,
+        /// Auto-expire after this many milliseconds (1..=300000).
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        /// Show a small non-activating close button so the user can dismiss the overlay.
+        #[arg(long)]
+        dismissible: bool,
     },
     /// Release an active desktop control session lease without triggering a stop cooldown.
     #[command(alias = "session-end")]
@@ -355,6 +402,23 @@ fn parse_region_arg(raw: &str) -> std::result::Result<(f64, f64, f64, f64), Stri
     Ok((x, y, width, height))
 }
 
+fn parse_point_arg(raw: &str) -> std::result::Result<(f64, f64), String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err("point must be two comma-separated numbers: x,y".into());
+    }
+    let x: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid point x {:?}", parts[0]))?;
+    let y: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid point y {:?}", parts[1]))?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("point requires finite x,y coordinates".into());
+    }
+    Ok((x, y))
+}
+
 impl From<WaitAction> for WaitCondition {
     fn from(action: WaitAction) -> Self {
         match action {
@@ -481,6 +545,27 @@ impl From<CliReadTextMode> for ReadTextMode {
 enum CliPolicyMode {
     Open,
     Confirm,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliOverlayStyle {
+    Box,
+    Circle,
+    Arrow,
+    Pointer,
+    Callout,
+}
+
+impl From<CliOverlayStyle> for OverlayStyle {
+    fn from(v: CliOverlayStyle) -> Self {
+        match v {
+            CliOverlayStyle::Box => Self::Box,
+            CliOverlayStyle::Circle => Self::Circle,
+            CliOverlayStyle::Arrow => Self::Arrow,
+            CliOverlayStyle::Pointer => Self::Pointer,
+            CliOverlayStyle::Callout => Self::Callout,
+        }
+    }
 }
 
 #[tokio::main]
@@ -912,6 +997,66 @@ async fn run_cli_command(
             } = res
             {
                 anyhow::bail!("wait timed out after {elapsed_ms} ms ({detail})");
+            }
+        }
+        Command::Overlay {
+            clear,
+            items_json,
+            id,
+            ref_id,
+            rect,
+            point,
+            style,
+            label,
+            color,
+            ttl_ms,
+            dismissible,
+        } => {
+            let items = if let Some(raw_json) = items_json {
+                serde_json::from_str::<Vec<OverlayItem>>(&raw_json)
+                    .context("parse --items-json array")?
+            } else if let Some(target) = if let Some(ref_id) = ref_id {
+                Some(OverlayTarget::Ref { ref_id })
+            } else if let Some((x, y, width, height)) = rect {
+                Some(OverlayTarget::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+            } else {
+                point.map(|(x, y)| OverlayTarget::Point { x, y })
+            } {
+                vec![OverlayItem {
+                    id,
+                    target,
+                    style: style.into(),
+                    label,
+                    color,
+                    ttl_ms,
+                    dismissible,
+                }]
+            } else {
+                Vec::new()
+            };
+            let res = client
+                .call(host, RpcMethod::Overlay(OverlayParams { items, clear }))
+                .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let RpcResult::Overlay {
+                active,
+                ids,
+                cleared,
+            } = res
+            {
+                if active == 0 {
+                    println!("overlay: cleared");
+                } else if cleared {
+                    println!("overlay: replaced ({active} active: {})", ids.join(", "));
+                } else {
+                    println!("overlay: {active} active ({})", ids.join(", "));
+                }
             }
         }
         Command::Release { session } => {

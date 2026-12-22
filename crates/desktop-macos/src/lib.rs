@@ -9,6 +9,8 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
 mod power;
 #[cfg(target_os = "macos")]
 mod stream;
@@ -25,7 +27,8 @@ mod macos_backend {
 
     use desktop_core::{
         AnnotateBox, EscKillSwitch, LiveFrameSink, LiveStreamHandle, PlatformBackend, RawFrame,
-        RawScreenshot, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
+        RawScreenshot, ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample,
+        VisualSource,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
@@ -33,7 +36,7 @@ mod macos_backend {
         ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
     };
 
-    use crate::{ax, capture, input, power, stream, ui, windows};
+    use crate::{ax, capture, input, overlay, power, stream, ui, windows};
 
     pub use crate::ui::{UiHandle, run_main_loop};
 
@@ -125,7 +128,27 @@ mod macos_backend {
         fn set_overlay(&self, text: Option<&str>) {
             if let Some(ui) = &self.ui {
                 ui.set_overlay(text);
+                capture::refresh_display_stream_exclusions(&self.stream);
             }
+        }
+
+        fn set_overlay_annotations(&self, items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
+            if self.ui.is_some() {
+                overlay::set_overlay_annotations(items)?;
+                capture::refresh_display_stream_exclusions(&self.stream);
+            }
+            Ok(())
+        }
+
+        fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
+            if self.ui.is_some() {
+                overlay::clear_overlay_annotations()?;
+            }
+            Ok(())
+        }
+
+        fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+            overlay::take_dismissed_overlay_ids()
         }
 
         fn set_control_active(&self, active: bool) {
