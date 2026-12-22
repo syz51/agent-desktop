@@ -239,10 +239,17 @@ pub fn render_result_with_options(
         RpcResult::Screenshot(shot) => render_screenshot(&shot),
         RpcResult::Act(act) => {
             let mut blocks = Vec::new();
-            let mut summary = format!(
-                "act: {}/{} steps succeeded in {} ms",
-                act.completed, act.total, act.duration_ms
-            );
+            let mut summary = if act.dry_run {
+                format!(
+                    "act (dry_run): {}/{} steps planned in {} ms",
+                    act.completed, act.total, act.duration_ms
+                )
+            } else {
+                format!(
+                    "act: {}/{} steps succeeded in {} ms",
+                    act.completed, act.total, act.duration_ms
+                )
+            };
             if act.stopped_early {
                 summary.push_str(" (stopped early)");
             } else if act.paused_early {
@@ -266,11 +273,17 @@ pub fn render_result_with_options(
                 } else {
                     step.detail.as_str()
                 };
+                let confirm_tag = match step.confirmed {
+                    Some(true) => "confirmed, ",
+                    Some(false) => "denied, ",
+                    None => "",
+                };
                 let _ = write!(
                     summary,
-                    "\n  [{}] {} ({}{}ms): {}",
+                    "\n  [{}] {} ({}{}{}ms): {}",
                     step.index,
                     step.op,
+                    confirm_tag,
                     if step.used_background { "bg, " } else { "" },
                     step.duration_ms,
                     detail
@@ -536,19 +549,19 @@ pub fn tools() -> Vec<Tool> {
         "required": ["op"],
         "description": concat!(
             "T=ref|(x,y,display?)(last-shot|display px); ",
-            "click{T,button?,count?,modifiers?,mode?:auto|semantic|pointer}|",
+            "click{T,button?,count?,modifiers?,mode?}|",
             "hover{T}|",
             "drag{from:T,to:T,modifiers?}|",
             "scroll{T,direction,amount?}|",
-            "set_text{text,ref?,replace?:false,submit?,method?}|",
+            "set_text{text,ref?,replace?,submit?,method?}|",
             "key{combo,repeat?}|",
             "open_app{app}|",
             "focus_window{window_id}|",
             "menu{app,path}|",
-            "read_text{mode?:value|selection|clipboard,ref?,window_id?}|",
+            "read_text{mode?,ref?,window_id?}|",
             "wait{until,timeout_ms?}|",
             "sleep{ms<=5000}|",
-            "session_end{}(final)"
+            "session_end{}(final); confirm?:bool"
         ),
         "properties": {
             "op": {
@@ -598,7 +611,8 @@ pub fn tools() -> Vec<Tool> {
                 "description": "exists|gone|focused_app|window_title_contains|visual_change (see wait.condition)"
             },
             "timeout_ms": { "type": "integer" },
-            "ms": { "type": "integer" }
+            "ms": { "type": "integer" },
+            "confirm": { "type": "boolean" }
         },
         "additionalProperties": false
     });
@@ -704,7 +718,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 atomic UI steps with optional after/release_after.",
+            "Run 1..25 UI steps (dry_run previews; step confirm prompts).",
             json!({
                 "type": "object",
                 "required": ["steps"],
@@ -714,10 +728,11 @@ pub fn tools() -> Vec<Tool> {
                         "type": "array",
                         "items": action_step_schema
                     },
-                    "after": { "type": "string", "enum": ["none", "snapshot", "screenshot", "annotated"], "default": "none" },
+                    "after": { "type": "string", "enum": ["none", "snapshot", "screenshot", "annotated"] },
                     "expect_snapshot": { "type": "string" },
                     "focus_mode": focus_prop,
-                    "release_after": { "type": "boolean", "default": false }
+                    "release_after": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
@@ -917,6 +932,40 @@ mod tests {
             .unwrap();
         assert_eq!(shot_blocks.len(), 2);
 
+        // Batched act with dry_run previews planned steps without mutating or releasing.
+        let dry_blocks = mcp
+            .dispatch(
+                "act",
+                json!({
+                    "dry_run": true,
+                    "steps": [
+                        { "op": "click", "ref": "@e3", "confirm": true },
+                        { "op": "key", "combo": "Return" }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        let dry_txt = dry_blocks[0].as_text().unwrap().text.as_str();
+        assert!(dry_txt.contains("act (dry_run): 2/2 steps planned"));
+        assert!(dry_txt.contains("[confirm]"));
+
+        // Batched act with per-step confirm: true executes when allowed and reports confirmed.
+        let confirm_blocks = mcp
+            .dispatch(
+                "act",
+                json!({
+                    "steps": [
+                        { "op": "click", "ref": "@e3", "confirm": true }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        let confirm_txt = confirm_blocks[0].as_text().unwrap().text.as_str();
+        assert!(confirm_txt.contains("1/1 steps succeeded"));
+        assert!(confirm_txt.contains("confirmed"));
+
         // Batched act with post-action snapshot, inline read_text, and release_after.
         let act_blocks = mcp
             .dispatch(
@@ -985,6 +1034,7 @@ mod tests {
             stopped_early: false,
             paused_early: true,
             paused_step: Some(1),
+            dry_run: false,
             error: Some(desktop_proto::RpcError::with_next(
                 desktop_proto::ErrorCode::PausedByUser,
                 "paused by the user (physical mouse movement); session lease is preserved",
@@ -1045,6 +1095,7 @@ mod tests {
         let act = all_tools.iter().find(|t| t.name == "act").unwrap();
         let act_schema = Value::Object((*act.input_schema).clone());
         assert_eq!(act_schema["properties"]["release_after"]["type"], "boolean");
+        assert_eq!(act_schema["properties"]["dry_run"]["type"], "boolean");
 
         let step_items = &act_schema["properties"]["steps"]["items"];
         let ops: Vec<&str> = step_items["properties"]["op"]["enum"]
@@ -1108,6 +1159,7 @@ mod tests {
             "until",
             "timeout_ms",
             "ms",
+            "confirm",
         ] {
             assert!(
                 step_props.contains_key(expected_field),

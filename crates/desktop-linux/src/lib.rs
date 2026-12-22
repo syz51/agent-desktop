@@ -1638,16 +1638,19 @@ mod linux_live_tests {
                                 y: 100.0,
                                 display: None,
                             },
+                            confirm: false,
                         },
                         ActionStep::Key {
                             combo: "Shift+a".into(),
                             repeat: 1,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();

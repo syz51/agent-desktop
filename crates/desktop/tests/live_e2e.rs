@@ -231,6 +231,7 @@ async fn run_live_e2e_checks(
                     steps: vec![
                         ActionStep::OpenApp {
                             app: "com.apple.calculator".into(),
+                            confirm: false,
                         },
                         ActionStep::Wait {
                             until: WaitCondition::WindowTitleContains {
@@ -238,12 +239,14 @@ async fn run_live_e2e_checks(
                                 app: Some("com.apple.calculator".into()),
                             },
                             timeout_ms: 4_000,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .await

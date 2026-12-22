@@ -192,6 +192,25 @@ pub trait PlatformBackend: Send + Sync {
     fn set_overlay_paused(&self, _paused: bool) {}
     /// Show a native Allow/Deny confirmation dialog (only used if user opts into Confirm policy).
     fn confirm_dialog(&self, title: &str, message: &str) -> Result<bool, RpcError>;
+    /// Request non-blocking user confirmation for a single risky action step without stealing
+    /// application focus (macOS floating Allow/Cancel pill; defaults cleanly to `confirm_dialog`
+    /// on Linux and other backends).
+    ///
+    /// Returns `Ok(true)` when allowed, `Ok(false)` when cancelled/denied, or
+    /// `Err(RpcError { code: ErrorCode::StoppedByUser, .. })` when aborted via Double-Esc or Stop.
+    fn confirm_step_nonblocking(
+        &self,
+        title: &str,
+        message: &str,
+        target_label: &str,
+    ) -> Result<bool, RpcError> {
+        let full_message = if target_label.is_empty() {
+            message.to_string()
+        } else {
+            format!("{message}\n\nTarget: {target_label}")
+        };
+        self.confirm_dialog(title, &full_message)
+    }
     /// Shared in-process kill switch set immediately by physical double-Esc, Stop button, or `desktop stop`.
     fn stop_flag(&self) -> Arc<AtomicBool>;
     /// Optional timestamp recorded when the physical kill-switch latched `stop_flag`.

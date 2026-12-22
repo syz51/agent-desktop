@@ -114,6 +114,14 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
         act_tool["inputSchema"]["properties"]["release_after"]["type"],
         "boolean"
     );
+    assert_eq!(
+        act_tool["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]["confirm"]["type"],
+        "boolean"
+    );
 
     let wait_tool = tools.iter().find(|t| t["name"] == "wait").unwrap();
     let wait_kinds: Vec<&str> =
@@ -265,6 +273,30 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     )
     .await;
     assert_eq!(ov_clear["result"]["content"][0]["text"], "overlay: cleared");
+
+    let dry_act = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "act",
+                "arguments": {
+                    "dry_run": true,
+                    "steps": [
+                        { "op": "click", "ref": "@e3", "confirm": true }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dry_act["result"]["isError"], Value::Bool(false));
+    let dry_text = dry_act["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(dry_text.contains("act (dry_run): 1/1 steps planned"));
+    assert!(dry_text.contains("[confirm]"));
 
     // Close stdin -> MCP exits cleanly.
     drop(stdin);

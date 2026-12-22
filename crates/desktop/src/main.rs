@@ -156,6 +156,9 @@ enum Command {
         /// Release the control lease after the batch completes.
         #[arg(long)]
         release_after: bool,
+        /// Preview planned steps with numbered live on-screen overlays without mutating desktop state.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Read text from an element ref, selection, or clipboard.
     ReadText {
@@ -930,6 +933,7 @@ async fn run_cli_command(
             after,
             focus,
             release_after,
+            dry_run,
         } => {
             let steps: Vec<ActionStep> =
                 serde_json::from_str(&steps_json).context("parse steps JSON array")?;
@@ -942,6 +946,7 @@ async fn run_cli_command(
                         expect_snapshot: None,
                         focus_mode: focus.into(),
                         release_after,
+                        dry_run,
                     }),
                 )
                 .await?;
@@ -1799,5 +1804,31 @@ mod tests {
             Cli::try_parse_from(["desktop", "stream", "--target", "display", "--app", "Notes"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_act_dry_run_cli_flag() {
+        let parsed = Cli::try_parse_from([
+            "desktop",
+            "act",
+            "--dry-run",
+            r#"[{"op":"click","ref":"@e3","confirm":true}]"#,
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Act {
+                steps_json,
+                dry_run,
+                release_after,
+                ..
+            } => {
+                assert!(dry_run);
+                assert!(!release_after);
+                let steps: Vec<ActionStep> = serde_json::from_str(&steps_json).unwrap();
+                assert_eq!(steps.len(), 1);
+                assert!(steps[0].confirm());
+            }
+            other => panic!("expected Act, got {other:?}"),
+        }
     }
 }

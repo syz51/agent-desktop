@@ -21,6 +21,7 @@ pub const MAX_OVERLAY_ITEMS: usize = 32;
 pub const MAX_OVERLAY_LABEL_CHARS: usize = 200;
 pub const MAX_OVERLAY_ID_CHARS: usize = 64;
 pub const MAX_OVERLAY_TTL_MS: u64 = 300_000;
+pub const DEFAULT_DRY_RUN_OVERLAY_TTL_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -286,7 +287,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActParams {
     pub steps: Vec<ActionStep>,
     #[serde(default)]
@@ -297,6 +298,8 @@ pub struct ActParams {
     pub focus_mode: FocusMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub release_after: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
 }
 
 impl ActParams {
@@ -353,7 +356,7 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::Key { combo, repeat } => {
+        ActionStep::Key { combo, repeat, .. } => {
             if *repeat == 0 || *repeat > 50 {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -362,7 +365,7 @@ fn validate_step(
             }
             crate::keys::parse_key_combo(combo, is_macos)?;
         }
-        ActionStep::OpenApp { app } => {
+        ActionStep::OpenApp { app, .. } => {
             if app.trim().is_empty() {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -370,7 +373,7 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::Menu { app, path } => {
+        ActionStep::Menu { app, path, .. } => {
             if app.trim().is_empty() || path.is_empty() {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -386,7 +389,7 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::Sleep { ms } => {
+        ActionStep::Sleep { ms, .. } => {
             if *ms > MAX_SLEEP_MS {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -394,7 +397,7 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::SessionEnd => {
+        ActionStep::SessionEnd { .. } => {
             if idx + 1 != total {
                 return Err(RpcError::with_next(
                     ErrorCode::InvalidInput,
@@ -637,6 +640,7 @@ mod tests {
             expect_snapshot: None,
             focus_mode: FocusMode::Auto,
             release_after: false,
+            dry_run: false,
         };
         assert!(empty.validate(true).is_err());
 
@@ -649,22 +653,26 @@ mod tests {
                 count: 1,
                 modifiers: vec!["mod".into()],
                 mode: ClickMode::Auto,
+                confirm: false,
             }],
             after: PostAction::Snapshot,
             expect_snapshot: None,
             focus_mode: FocusMode::Background,
             release_after: false,
+            dry_run: false,
         };
         assert!(ok.validate(true).is_ok());
 
         let too_long_sleep = ActParams {
             steps: vec![ActionStep::Sleep {
                 ms: MAX_SLEEP_MS + 1,
+                confirm: false,
             }],
             after: PostAction::None,
             expect_snapshot: None,
             focus_mode: FocusMode::Auto,
             release_after: false,
+            dry_run: false,
         };
         assert!(too_long_sleep.validate(true).is_err());
     }
@@ -675,11 +683,43 @@ mod tests {
         let legacy_act: ActParams =
             serde_json::from_str(r#"{"steps":[{"op":"open_app","app":"Notes"}]}"#).unwrap();
         assert!(!legacy_act.release_after);
+        assert!(!legacy_act.dry_run);
+        assert!(!legacy_act.steps[0].confirm());
         assert_eq!(legacy_act.focus_mode, FocusMode::Auto);
         assert!(legacy_act.validate(true).is_ok());
-        // Default release_after=false is omitted on the wire for older daemons.
+        // Default release_after=false and dry_run=false are omitted on the wire for older daemons.
         let encoded_legacy = serde_json::to_value(&legacy_act).unwrap();
         assert!(encoded_legacy.get("release_after").is_none());
+        assert!(encoded_legacy.get("dry_run").is_none());
+        assert!(encoded_legacy["steps"][0].get("confirm").is_none());
+
+        // dry_run + per-step confirm roundtrip cleanly across variants.
+        let dry_confirm: ActParams = serde_json::from_str(
+            r#"{
+                "dry_run": true,
+                "steps": [
+                    {"op": "click", "ref": "@e3", "confirm": true},
+                    {"op": "key", "combo": "mod+Backspace", "confirm": true},
+                    {"op": "session_end", "confirm": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(dry_confirm.dry_run);
+        assert!(dry_confirm.steps.iter().all(ActionStep::confirm));
+        assert!(dry_confirm.validate(true).is_ok());
+        let dry_val = serde_json::to_value(&dry_confirm).unwrap();
+        assert_eq!(dry_val["dry_run"], serde_json::Value::Bool(true));
+        assert_eq!(
+            dry_val["steps"][0]["confirm"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            dry_val["steps"][2]["confirm"],
+            serde_json::Value::Bool(true)
+        );
+        let dry_rt: ActParams = serde_json::from_value(dry_val).unwrap();
+        assert_eq!(dry_rt, dry_confirm);
 
         // Compound batch: read_text (default + explicit) + session_end at the end.
         let compound: ActParams = serde_json::from_str(
@@ -702,17 +742,24 @@ mod tests {
 
         // session_end must be the final step in a batch.
         let mid_end = ActParams {
-            steps: vec![ActionStep::SessionEnd, ActionStep::Sleep { ms: 10 }],
+            steps: vec![
+                ActionStep::SessionEnd { confirm: false },
+                ActionStep::Sleep {
+                    ms: 10,
+                    confirm: false,
+                },
+            ],
             after: PostAction::None,
             expect_snapshot: None,
             focus_mode: FocusMode::Auto,
             release_after: false,
+            dry_run: false,
         };
         let err = mid_end.validate(true).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.next.is_some());
 
-        // Legacy /v1 ActResult & StepOutcome without text/released still deserialize cleanly.
+        // Legacy /v1 ActResult & StepOutcome without text/released/dry_run/preview/confirmed still deserialize cleanly.
         let legacy_result: ActResult = serde_json::from_str(
             r#"{
                 "completed": 1,
@@ -731,10 +778,18 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy_result.released);
+        assert!(!legacy_result.dry_run);
         assert!(legacy_result.steps[0].text.is_none());
+        assert!(legacy_result.steps[0].preview_bounds.is_none());
+        assert!(legacy_result.steps[0].preview_point.is_none());
+        assert!(legacy_result.steps[0].confirmed.is_none());
         let encoded_res = serde_json::to_value(&legacy_result).unwrap();
         assert!(encoded_res.get("released").is_none());
+        assert!(encoded_res.get("dry_run").is_none());
         assert!(encoded_res["steps"][0].get("text").is_none());
+        assert!(encoded_res["steps"][0].get("preview_bounds").is_none());
+        assert!(encoded_res["steps"][0].get("preview_point").is_none());
+        assert!(encoded_res["steps"][0].get("confirmed").is_none());
 
         // Legacy /v1 SnapshotParams without include_bounds still deserializes cleanly,
         // and default false is omitted on the wire for older daemons.
@@ -810,6 +865,7 @@ mod tests {
             stopped_early: false,
             paused_early: true,
             paused_step: Some(1),
+            dry_run: false,
             error: Some(RpcError::with_next(
                 ErrorCode::PausedByUser,
                 "paused by user",

@@ -150,6 +150,71 @@ async fn cli_overlay_subcommand_renders_ref_rect_point_items_json_and_clears() {
             .is_empty()
     );
 
+    // 5. `desktop act --dry-run` resolves targets, renders numbered preview overlays, and does not mutate.
+    let out_dry = Command::new(bin)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "act",
+            "--dry-run",
+            r#"[{"op":"click","ref":"@e3"},{"op":"set_text","ref":"@e2","text":"preview","confirm":true}]"#,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_dry.status.success(),
+        "desktop act --dry-run failed: stderr={}",
+        String::from_utf8_lossy(&out_dry.stderr)
+    );
+    let dry_val: Value = serde_json::from_slice(&out_dry.stdout).unwrap();
+    assert_eq!(dry_val["kind"], "act");
+    assert_eq!(dry_val["dry_run"], true);
+    assert_eq!(dry_val["completed"], 2);
+    assert!(dry_val["steps"][0]["preview_bounds"].is_object());
+    {
+        let st = backend.state.lock().unwrap();
+        assert!(st.actions_log.is_empty(), "dry-run must not execute steps");
+        assert_eq!(st.active_overlay_annotations.len(), 2);
+        assert_eq!(st.active_overlay_annotations[0].id, "dry-run-1");
+        assert_eq!(st.active_overlay_annotations[1].id, "dry-run-2");
+    }
+
+    // 6. `desktop act` with per-step confirm: true executes on Allow and aborts cleanly on Cancel.
+    let out_confirm_ok = Command::new(bin)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "act",
+            r#"[{"op":"click","ref":"@e3","confirm":true}]"#,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_confirm_ok.status.success());
+    let ok_val: Value = serde_json::from_slice(&out_confirm_ok.stdout).unwrap();
+    assert_eq!(ok_val["completed"], 1);
+    assert_eq!(ok_val["steps"][0]["confirmed"], true);
+
+    backend.state.lock().unwrap().actions_log.clear();
+    backend.state.lock().unwrap().confirm_result = false;
+    let out_confirm_cancel = Command::new(bin)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "act",
+            r#"[{"op":"click","ref":"@e3","confirm":true}]"#,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_confirm_cancel.status.success());
+    let cancel_val: Value = serde_json::from_slice(&out_confirm_cancel.stdout).unwrap();
+    assert_eq!(cancel_val["completed"], 0);
+    assert_eq!(cancel_val["steps"][0]["confirmed"], false);
+    assert_eq!(cancel_val["error"]["code"], "policy_denied");
+    assert!(backend.state.lock().unwrap().actions_log.is_empty());
+
     let _ = tx.send(true);
     let _ = server.await;
 }

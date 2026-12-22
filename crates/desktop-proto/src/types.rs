@@ -953,16 +953,22 @@ pub enum ActionStep {
         modifiers: Vec<String>,
         #[serde(default)]
         mode: ClickMode,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Hover {
         #[serde(flatten)]
         target: Target,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Drag {
         from: Target,
         to: Target,
         #[serde(default)]
         modifiers: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Scroll {
         #[serde(flatten)]
@@ -970,6 +976,8 @@ pub enum ActionStep {
         direction: ScrollDirection,
         #[serde(default = "default_three_u32")]
         amount: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     SetText {
         #[serde(default, rename = "ref")]
@@ -981,21 +989,31 @@ pub enum ActionStep {
         submit: bool,
         #[serde(default)]
         method: TextMethod,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Key {
         combo: String,
         #[serde(default = "default_one_u8")]
         repeat: u8,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     OpenApp {
         app: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     FocusWindow {
         window_id: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Menu {
         app: String,
         path: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     ReadText {
         #[serde(default)]
@@ -1004,16 +1022,68 @@ pub enum ActionStep {
         ref_id: Option<String>,
         #[serde(default)]
         window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Wait {
         until: WaitCondition,
         #[serde(default = "default_wait_ms")]
         timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
     Sleep {
         ms: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
     },
-    SessionEnd,
+    SessionEnd {
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
+}
+
+impl ActionStep {
+    /// Returns `true` if this step explicitly requests non-blocking user confirmation before running.
+    #[must_use]
+    pub fn confirm(&self) -> bool {
+        match *self {
+            Self::Click { confirm, .. }
+            | Self::Hover { confirm, .. }
+            | Self::Drag { confirm, .. }
+            | Self::Scroll { confirm, .. }
+            | Self::SetText { confirm, .. }
+            | Self::Key { confirm, .. }
+            | Self::OpenApp { confirm, .. }
+            | Self::FocusWindow { confirm, .. }
+            | Self::Menu { confirm, .. }
+            | Self::ReadText { confirm, .. }
+            | Self::Wait { confirm, .. }
+            | Self::Sleep { confirm, .. }
+            | Self::SessionEnd { confirm } => confirm,
+        }
+    }
+
+    /// Set the explicit per-step confirmation flag.
+    #[must_use]
+    pub fn with_confirm(mut self, value: bool) -> Self {
+        match &mut self {
+            Self::Click { confirm, .. }
+            | Self::Hover { confirm, .. }
+            | Self::Drag { confirm, .. }
+            | Self::Scroll { confirm, .. }
+            | Self::SetText { confirm, .. }
+            | Self::Key { confirm, .. }
+            | Self::OpenApp { confirm, .. }
+            | Self::FocusWindow { confirm, .. }
+            | Self::Menu { confirm, .. }
+            | Self::ReadText { confirm, .. }
+            | Self::Wait { confirm, .. }
+            | Self::Sleep { confirm, .. }
+            | Self::SessionEnd { confirm } => *confirm = value,
+        }
+        self
+    }
 }
 
 fn default_one_u8() -> u8 {
@@ -1068,7 +1138,7 @@ pub enum PostAction {
     Annotated,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepOutcome {
     pub index: usize,
     pub op: String,
@@ -1078,6 +1148,15 @@ pub struct StepOutcome {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Resolved target bounding rect in global display points (populated for spatial `dry_run` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_bounds: Option<Rect>,
+    /// Resolved target screen coordinate in global display points (populated for spatial `dry_run` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_point: Option<Point>,
+    /// Outcome of non-blocking per-step confirmation (`Some(true)` = allowed, `Some(false)` = cancelled/stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1093,6 +1172,8 @@ pub struct ActResult {
     pub paused_early: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_step: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
     pub duration_ms: u64,
