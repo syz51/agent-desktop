@@ -202,8 +202,9 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         String::from_utf8_lossy(&remote_title.stderr)
     );
 
-    // 4. Local `desktop release --session <id>` releases an active lease without triggering
-    //    a stop cooldown (so a subsequent call succeeds immediately).
+    // 4. Local `desktop release` (without `--session`) releases an active lease held by another
+    //    client cleanly without triggering a stop cooldown; explicit mismatched `--session` does
+    //    not release an unrelated lease.
     let local_holder =
         DesktopClient::new_with_fleet(local_sock.clone(), fleet_path.clone(), "holder");
     let local_sid = match local_holder
@@ -218,6 +219,24 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         other => panic!("expected Session, got {other:?}"),
     };
 
+    // Wrong explicit `--session` leaves the active lease intact.
+    let rel_wrong = Command::new(bin)
+        .args([
+            "--socket",
+            local_sock.to_str().unwrap(),
+            "--fleet",
+            fleet_path.to_str().unwrap(),
+            "release",
+            "--session",
+            "wrong-session-id",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(rel_wrong.status.success());
+    assert!(String::from_utf8_lossy(&rel_wrong.stdout).contains("No matching active session"));
+
+    // Plain `desktop release` (no `--session`) discovers and releases the active local lease.
     let rel_local = Command::new(bin)
         .args([
             "--socket",
@@ -226,8 +245,6 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
             fleet_path.to_str().unwrap(),
             "--json",
             "release",
-            "--session",
-            &local_sid,
         ])
         .output()
         .await
@@ -245,6 +262,7 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
             .unwrap()
             .contains("Session released")
     );
+    assert!(!local_sid.is_empty());
 
     // Verify lease is now free immediately (no stop cooldown).
     let status_after_local = local_holder
@@ -256,7 +274,8 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
     };
     assert!(st.active_lease.is_none());
 
-    // 5. Remote `desktop --host peer release --session <id>` releases a remote lease cleanly.
+    // 5. Remote `desktop --host peer release` (both with `--session <id>` and without `--session`)
+    //    releases a remote lease cleanly.
     let remote_holder =
         DesktopClient::new_with_fleet(local_sock.clone(), fleet_path.clone(), "remote-holder");
     let remote_sid = match remote_holder
@@ -305,6 +324,38 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         panic!("expected Status");
     };
     assert!(rst.active_lease.is_none());
+
+    // Also verify plain remote `desktop --host peer release` (omitting `--session`).
+    let _ = remote_holder
+        .call(
+            Some("peer"),
+            RpcMethod::SessionStart(SessionStartParams::default()),
+        )
+        .await
+        .unwrap();
+    let rel_remote_auto = Command::new(bin)
+        .args([
+            "--socket",
+            local_sock.to_str().unwrap(),
+            "--fleet",
+            fleet_path.to_str().unwrap(),
+            "--host",
+            "peer",
+            "release",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(rel_remote_auto.status.success());
+    assert!(String::from_utf8_lossy(&rel_remote_auto.stdout).contains("Session released"));
+    let RpcResult::Status(rst2) = remote_holder
+        .call(Some("peer"), RpcMethod::Status)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert!(rst2.active_lease.is_none());
 
     // 6. `desktop wait gone --query` succeeds once the element disappears.
     local_backend.state.lock().unwrap().ref_gone = true;

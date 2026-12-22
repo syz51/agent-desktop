@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use desktop_core::tree::{
@@ -30,10 +31,13 @@ static CACHED_ATSPI_ADDR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Clone)]
 struct CachedAtSpiConn<C> {
+    generation: u64,
     env_addr: Option<String>,
     runtime_id: tokio::runtime::Id,
     conn: C,
 }
+
+static NEXT_CONN_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Persistent AT-SPI2 `zbus::Connection` cache keyed by `(AT_SPI_BUS_ADDRESS, runtime_id)` so hot
 /// snapshots and semantic actions reuse a single multiplexed D-Bus connection instead of opening
@@ -183,8 +187,19 @@ async fn is_atspi_conn_alive(conn: &Connection) -> bool {
 }
 
 fn evict_closed_atspi_conn(conn: &Connection) {
-    if conn.is_closed() {
-        *CACHED_ATSPI_CONN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if !conn.is_closed() {
+        return;
+    }
+    let evicted = {
+        let mut guard = CACHED_ATSPI_CONN.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|c| c.conn.is_closed()) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    };
+    if evicted {
         *CACHED_ATSPI_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
@@ -211,31 +226,40 @@ where
         guard
             .as_ref()
             .filter(|c| c.env_addr == env_addr && c.runtime_id == runtime_id)
-            .map(|c| c.conn.clone())
+            .map(|c| (c.generation, c.conn.clone()))
     } else {
         None
     };
 
-    if let Some(conn) = candidate {
+    if let Some((candidate_gen, conn)) = candidate {
         if is_alive(conn.clone()).await {
             return Ok(conn);
         }
-        {
+        // Only evict and invalidate the cached bus address if this exact connection generation
+        // is still in the slot (a concurrent caller may already have replaced it with a live one).
+        let evicted = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if guard
                 .as_ref()
-                .is_some_and(|c| c.env_addr == env_addr && c.runtime_id == runtime_id)
+                .is_some_and(|c| c.generation == candidate_gen)
             {
                 *guard = None;
+                true
+            } else {
+                false
             }
+        };
+        if evicted {
+            on_dead_evict();
         }
-        on_dead_evict();
     }
 
     let fresh = connect().await?;
     if cacheable {
+        let generation = NEXT_CONN_GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(CachedAtSpiConn {
+            generation,
             env_addr,
             runtime_id,
             conn: fresh.clone(),
@@ -1415,5 +1439,60 @@ mod tests {
         .unwrap();
         assert_eq!(uncached.id, 5);
         assert_eq!(cache.lock().unwrap().as_ref().unwrap().conn.id, 4);
+
+        // 7. A slow liveness failure on a stale generation must NOT evict a concurrently replaced
+        //    healthy connection or run `on_dead_evict`.
+        let stale_evictions = Arc::new(AtomicUsize::new(0));
+        let cache_arc = Arc::new(Mutex::new(Some(CachedAtSpiConn {
+            generation: 100,
+            env_addr: None,
+            runtime_id: rt_id,
+            conn: FakeConn {
+                id: 10,
+                alive: Arc::new(AtomicBool::new(false)),
+            },
+        })));
+        let cache_for_alive = Arc::clone(&cache_arc);
+        let stale_ev_clone = Arc::clone(&stale_evictions);
+        let replaced_during_probe = get_or_connect_cached(
+            &cache_arc,
+            None,
+            rt_id,
+            true,
+            move |_stale: FakeConn| async move {
+                // Simulate concurrent caller B already replacing generation 100 with live 101.
+                *cache_for_alive.lock().unwrap() = Some(CachedAtSpiConn {
+                    generation: 101,
+                    env_addr: None,
+                    runtime_id: rt_id,
+                    conn: FakeConn {
+                        id: 11,
+                        alive: Arc::new(AtomicBool::new(true)),
+                    },
+                });
+                false
+            },
+            || async {
+                Err::<FakeConn, _>(RpcError::new(
+                    ErrorCode::BackendError,
+                    "simulated dial fail",
+                ))
+            },
+            move || {
+                stale_ev_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(replaced_during_probe.is_err());
+        assert_eq!(
+            stale_evictions.load(Ordering::SeqCst),
+            0,
+            "stale liveness failure must not run on_dead_evict after concurrent replacement"
+        );
+        assert_eq!(
+            cache_arc.lock().unwrap().as_ref().unwrap().conn.id,
+            11,
+            "concurrently installed healthy connection must stay cached"
+        );
     }
 }

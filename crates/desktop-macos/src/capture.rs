@@ -193,24 +193,28 @@ pub fn capture_visual_signature(
     }
 
     let displays = windows::displays()?;
-    let resolved_target = resolve_stream_target(target, &displays)?;
-    let resolved_window_id = match resolved_target {
-        Some((StreamKey::Window(wid), _)) => Some(wid),
-        _ => None,
+    let resolved_window_id = if preferred != Some(VisualSource::OneShot) {
+        let resolved_target = resolve_stream_target(target, &displays)?;
+        if let Some((key, expected_bounds)) = resolved_target
+            && let Some(sig) = stream.latest_visual_sig(key, expected_bounds)
+        {
+            return Ok(VisualSample {
+                sha: None,
+                visual_sig: Some(sig),
+                source: VisualSource::Stream,
+                bounds: expected_bounds,
+            });
+        }
+        match resolved_target {
+            Some((StreamKey::Window(wid), _)) => Some(wid),
+            _ => None,
+        }
+    } else {
+        None
     };
-    if preferred != Some(VisualSource::OneShot)
-        && let Some((key, expected_bounds)) = resolved_target
-        && let Some(sig) = stream.latest_visual_sig(key, expected_bounds)
-    {
-        return Ok(VisualSample {
-            sha: None,
-            visual_sig: Some(sig),
-            source: VisualSource::Stream,
-        });
-    }
 
     let content = fetch_shareable_content(false)?;
-    let (filter, config, _, _, _) = build_capture_plan(
+    let (filter, config, _, _, display_bounds) = build_capture_plan(
         stream,
         &content,
         &displays,
@@ -232,6 +236,7 @@ pub fn capture_visual_signature(
         sha,
         visual_sig,
         source: VisualSource::OneShot,
+        bounds: display_bounds.is_finite().then_some(display_bounds),
     })
 }
 

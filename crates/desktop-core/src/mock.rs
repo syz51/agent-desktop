@@ -704,6 +704,7 @@ impl PlatformBackend for MockBackend {
                 sha: None,
                 visual_sig: Some(sig),
                 source: preferred.unwrap_or(VisualSource::OneShot),
+                bounds: None,
             });
         }
         let sha = String::from_utf8_lossy(&st.screenshot_bytes).into_owned();
@@ -711,6 +712,7 @@ impl PlatformBackend for MockBackend {
             sha: Some(sha),
             visual_sig: None,
             source: preferred.unwrap_or(VisualSource::OneShot),
+            bounds: None,
         })
     }
 
@@ -4423,20 +4425,28 @@ mod tests {
     #[test]
     fn wait_visual_change_pins_capture_source_and_rebaselines_on_engine_fallback() {
         let (engine, backend, _, _tmp) = make_engine();
+        let win_bounds = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 800.0,
+            height: 600.0,
+        };
         {
             let mut st = backend.state.lock().unwrap();
             // Baseline comes from Stream with sig=40; next poll falls back to OneShot with sig=100
-            // (simulated cross-engine renderer difference, NOT a real UI change), followed by
-            // another static OneShot sample at sig=101. Must NOT false-positive.
+            // and identical bounds (simulated cross-engine renderer difference, NOT a real UI
+            // change), followed by another static OneShot sample at sig=101. Must NOT false-positive.
             st.scripted_visual_samples.push_back(VisualSample {
                 sha: None,
                 visual_sig: Some([40u8; 64]),
                 source: VisualSource::Stream,
+                bounds: Some(win_bounds),
             });
             st.scripted_visual_samples.push_back(VisualSample {
                 sha: None,
                 visual_sig: Some([100u8; 64]),
                 source: VisualSource::OneShot,
+                bounds: Some(win_bounds),
             });
             st.visual_sig = Some([101u8; 64]);
         }
@@ -4457,7 +4467,7 @@ mod tests {
         match res {
             RpcResult::Wait { matched, .. } => assert!(
                 !matched,
-                "cross-engine Stream -> OneShot fallback must re-baseline instead of false-positiving"
+                "cross-engine Stream -> OneShot fallback with identical bounds must re-baseline instead of false-positiving"
             ),
             other => panic!("expected Wait result, got {other:?}"),
         }
@@ -4467,6 +4477,54 @@ mod tests {
         assert_eq!(sources[1], Some(VisualSource::Stream));
         assert!(sources.len() >= 3 && sources[2] == Some(VisualSource::OneShot));
 
+        // Window resize/move causing Stream -> OneShot fallback with changed bounds MUST match.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.scripted_visual_samples.clear();
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([40u8; 64]),
+                source: VisualSource::Stream,
+                bounds: Some(win_bounds),
+            });
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([40u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: Some(Rect {
+                    x: 100.0,
+                    y: 80.0,
+                    width: 960.0,
+                    height: 600.0,
+                }),
+            });
+        }
+        let resized = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Window { window_id: 101 },
+                    },
+                    timeout_ms: 200,
+                }),
+            )
+            .unwrap();
+        match resized {
+            RpcResult::Wait {
+                matched, detail, ..
+            } => {
+                assert!(
+                    matched,
+                    "window resize during Stream -> OneShot fallback must match"
+                );
+                assert!(detail.contains("bounds"), "got detail: {detail}");
+            }
+            other => panic!("expected Wait result, got {other:?}"),
+        }
+
         // Same-engine genuine change (OneShot 100 -> OneShot 140) still matches immediately.
         {
             let mut st = backend.state.lock().unwrap();
@@ -4475,11 +4533,13 @@ mod tests {
                 sha: None,
                 visual_sig: Some([100u8; 64]),
                 source: VisualSource::OneShot,
+                bounds: Some(win_bounds),
             });
             st.scripted_visual_samples.push_back(VisualSample {
                 sha: None,
                 visual_sig: Some([140u8; 64]),
                 source: VisualSource::OneShot,
+                bounds: Some(win_bounds),
             });
         }
         let changed = engine

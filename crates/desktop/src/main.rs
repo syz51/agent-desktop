@@ -190,11 +190,15 @@ enum WaitAction {
     },
     /// Wait until a referenced element or query match disappears.
     Gone {
-        #[arg(long = "ref", required_unless_present = "query")]
+        #[arg(
+            long = "ref",
+            required_unless_present = "query",
+            conflicts_with_all = ["query", "app"]
+        )]
         ref_id: Option<String>,
-        #[arg(long, required_unless_present = "ref_id")]
+        #[arg(long, required_unless_present = "ref_id", conflicts_with = "ref_id")]
         query: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ref_id")]
         app: Option<String>,
     },
     /// Wait until the specified app becomes frontmost/focused.
@@ -215,7 +219,12 @@ enum WaitAction {
         #[arg(long, conflicts_with_all = ["display", "window", "region"])]
         app: Option<String>,
         /// Capture region as `x,y,width,height` in display points.
-        #[arg(long, value_parser = parse_region_arg, conflicts_with_all = ["window", "app"])]
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = parse_region_arg,
+            conflicts_with_all = ["window", "app"]
+        )]
         region: Option<(f64, f64, f64, f64)>,
     },
 }
@@ -726,6 +735,12 @@ async fn run_cli_command(
                     anyhow::bail!("--session cannot be empty");
                 }
                 client.set_session_id(host, trimmed.to_string()).await;
+            } else if let RpcResult::Status(st) = client.call(host, RpcMethod::Status).await?
+                && let Some(lease) = st.active_lease
+            {
+                // A fresh CLI process has a new client_id, so look up the currently active lease
+                // ID before calling SessionEnd when `--session` is omitted.
+                client.set_session_id(host, lease.session_id).await;
             }
             let res = client.call(host, RpcMethod::SessionEnd).await?;
             if json_out {
@@ -1251,16 +1266,25 @@ mod tests {
             other => panic!("expected Wait, got {other:?}"),
         }
 
-        // `desktop wait gone` without --ref or --query must fail parsing.
+        // `desktop wait gone` without --ref or --query must fail parsing, and --ref conflicts
+        // with --query / --app so ignored flags are never accepted silently.
         assert!(Cli::try_parse_from(["desktop", "wait", "gone"]).is_err());
+        assert!(
+            Cli::try_parse_from(["desktop", "wait", "gone", "--ref", "@e3", "--query", "Save"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["desktop", "wait", "gone", "--ref", "@e3", "--app", "Notes"])
+                .is_err()
+        );
 
-        // `visual-change` region + display parses cleanly.
+        // `visual-change` region (including negative multi-monitor coordinates) + display parses cleanly.
         let cli_vis = Cli::try_parse_from([
             "desktop",
             "wait",
             "visual-change",
             "--region",
-            "10,20,300,200",
+            "-500,-20,300,200",
             "--display",
             "1",
         ])
@@ -1271,8 +1295,8 @@ mod tests {
                     WaitCondition::from(condition),
                     WaitCondition::VisualChange {
                         target: ScreenshotTarget::Region {
-                            x: 10.0,
-                            y: 20.0,
+                            x: -500.0,
+                            y: -20.0,
                             width: 300.0,
                             height: 200.0,
                             display: Some(1),

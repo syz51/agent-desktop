@@ -1244,18 +1244,22 @@ impl DesktopEngine {
             if params.annotate && params.focus_mode != FocusMode::Foreground {
                 let snap_params = snapshot_params_for_target(&params.target, params.focus_mode);
                 // Overlap AX tree traversal and raw frame grab (e.g. cold ScreenCaptureKit / X11)
-                // safely on non-foreground annotated screenshots. Foreground mode stays sequential
-                // so focus activation completes before both AX and frame capture.
+                // safely on non-foreground annotated screenshots. Keep `capture_snapshot` on the
+                // calling thread so Tokio `spawn_blocking` callers (such as Linux AT-SPI2 D-Bus
+                // connection caching) retain their ambient runtime handle, and run the raw frame
+                // grab on the scoped worker thread. Foreground mode stays sequential so focus
+                // activation completes before both AX and frame capture.
                 let (snap_res, raw_res) = std::thread::scope(|s| {
-                    let snap_handle = s.spawn(|| self.capture_snapshot(&snap_params, policy));
-                    let frame_res = self
-                        .backend
-                        .capture_raw_frame(&params.target, params.focus_mode);
-                    let snap_res = match snap_handle.join() {
+                    let frame_handle = s.spawn(|| {
+                        self.backend
+                            .capture_raw_frame(&params.target, params.focus_mode)
+                    });
+                    let snap_res = self.capture_snapshot(&snap_params, policy);
+                    let frame_res = match frame_handle.join() {
                         Ok(res) => res,
                         Err(_) => Err(RpcError::new(
                             ErrorCode::Internal,
-                            "snapshot worker thread panicked",
+                            "screenshot capture worker thread panicked",
                         )),
                     };
                     (snap_res, frame_res)
@@ -2168,10 +2172,22 @@ impl DesktopEngine {
                         .backend
                         .capture_visual_signature_for_source(target, preferred)?;
                     if let Some(base) = &initial_visual {
+                        let bounds_changed = matches!(
+                            (base.bounds, sample.bounds),
+                            (Some(a), Some(b)) if !rects_approx_eq(a, b)
+                        );
+                        if bounds_changed {
+                            return Ok((
+                                true,
+                                start.elapsed().as_millis() as u64,
+                                "visual change detected (bounds)".into(),
+                            ));
+                        }
                         if base.source != sample.source {
                             // Never compare signatures across distinct capture engines (e.g. if a
-                            // warm stream stopped externally and fell back to one-shot); re-seed
-                            // the baseline on the new engine instead of firing a false positive.
+                            // warm stream stopped externally and fell back to one-shot with
+                            // identical target bounds); re-seed the baseline on the new engine
+                            // instead of firing a false positive.
                             initial_visual = Some(sample);
                         } else {
                             let changed = match (&base.visual_sig, &sample.visual_sig) {
@@ -2222,6 +2238,13 @@ impl DesktopEngine {
             }
         }
     }
+}
+
+fn rects_approx_eq(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() <= 0.5
+        && (a.y - b.y).abs() <= 0.5
+        && (a.width - b.width).abs() <= 0.5
+        && (a.height - b.height).abs() <= 0.5
 }
 
 fn snapshot_params_for_target(target: &ScreenshotTarget, focus_mode: FocusMode) -> SnapshotParams {

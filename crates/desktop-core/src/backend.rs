@@ -36,6 +36,9 @@ pub struct VisualSample {
     pub visual_sig: Option<[u8; 64]>,
     /// Capture source used to produce this sample so callers do not compare across engines.
     pub source: VisualSource,
+    /// Optional live target geometry (display/window/region bounds) so window moves or resizes
+    /// are detected immediately even when a warm stream falls back to one-shot capture.
+    pub bounds: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +182,7 @@ pub trait PlatformBackend: Send + Sync {
             sha,
             visual_sig: raw.visual_sig,
             source: VisualSource::OneShot,
+            bounds: raw.display_bounds.is_finite().then_some(raw.display_bounds),
         })
     }
 
