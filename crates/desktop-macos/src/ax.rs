@@ -813,7 +813,9 @@ pub fn take_snapshot(
     }
 
     // Resolve target app + window.
-    let (app, window_id, window_title, target_win_bounds) = if let Some(wid) = params.window_id {
+    let (app, pid, app_el, window_id, window_title, target_win_bounds) = if let Some(wid) =
+        params.window_id
+    {
         let all = windows::windows(None)?;
         let w = all.into_iter().find(|w| w.id == wid).ok_or_else(|| {
             RpcError::with_next(
@@ -822,56 +824,59 @@ pub fn take_snapshot(
                 "Call list_windows to see active window IDs.",
             )
         })?;
-        if params.focus_mode == FocusMode::Foreground
-            && let Some(pid) = w.app.pid
-        {
-            windows::activate_pid(pid as i32);
-        }
-        (w.app, Some(w.id), Some(w.title), Some(w.bounds))
-    } else if let Some(app_query) = &params.app {
-        let found = windows::find_app(app_query).ok_or_else(|| {
-            RpcError::with_next(
+        let pid = w.app.pid.ok_or_else(|| {
+            RpcError::new(
                 ErrorCode::NotFound,
-                format!("app {app_query:?} not found"),
-                "Pass a running app name or bundle ID, or open it first.",
+                format!("{} has no active PID", w.app.name),
             )
-        })?;
-        let pid = found.pid.ok_or_else(|| {
-            RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("{} is not running", found.name),
-                "Open the app first with open_app.",
-            )
-        })?;
+        })? as i32;
         if params.focus_mode == FocusMode::Foreground {
-            windows::activate_pid(pid as i32);
+            windows::activate_pid(pid);
         }
-        let win = resolve_window_for_app(&found);
+        let app_el = AxElement::application(pid);
         (
-            found,
-            win.as_ref().map(|w| w.id),
-            win.as_ref().map(|w| w.title.clone()),
-            win.as_ref().map(|w| w.bounds),
+            w.app,
+            pid,
+            app_el,
+            Some(w.id),
+            Some(w.title),
+            Some(w.bounds),
         )
     } else {
-        let app = focused_app()?
-            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no focused application found"))?;
-        let win = resolve_window_for_app(&app);
+        let app = if let Some(app_query) = &params.app {
+            windows::find_app(app_query).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("app {app_query:?} not found"),
+                    "Pass a running app name or bundle ID, or open it first.",
+                )
+            })?
+        } else {
+            focused_app()?
+                .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no focused application found"))?
+        };
+        let pid = app.pid.ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("{} is not running", app.name),
+                "Open the app first with open_app.",
+            )
+        })? as i32;
+        if params.app.is_some() && params.focus_mode == FocusMode::Foreground {
+            windows::activate_pid(pid);
+        }
+        let app_el = AxElement::application(pid);
+        let preferred_hints = preferred_ax_window_hints(&app_el);
+        let win = resolve_window_for_app(&app, &preferred_hints);
         (
             app,
+            pid,
+            app_el,
             win.as_ref().map(|w| w.id),
             win.as_ref().map(|w| w.title.clone()),
             win.as_ref().map(|w| w.bounds),
         )
     };
-
-    let pid = app.pid.ok_or_else(|| {
-        RpcError::new(
-            ErrorCode::NotFound,
-            format!("{} has no active PID", app.name),
-        )
-    })? as i32;
-    let app_el = AxElement::application(pid);
 
     // Enable manual accessibility for Chromium/Electron apps (safe no-op for native AppKit apps).
     // Check per-PID readiness state first so native AppKit apps and already-ready web engines do
@@ -880,8 +885,12 @@ pub fn take_snapshot(
     let enhanced_ok = app_el.set_bool_true("AXEnhancedUserInterface").is_ok();
     if store.should_wait_for_web_ax(pid) {
         if manual_ok || (enhanced_ok && is_web_engine_app(&app)) {
-            let ready =
-                wait_for_web_ax_ready(&app_el, window_title.as_deref(), WEB_AX_READY_MAX_WAIT);
+            let ready = wait_for_web_ax_ready(
+                &app_el,
+                window_title.as_deref(),
+                target_win_bounds,
+                WEB_AX_READY_MAX_WAIT,
+            );
             store.record_web_ax_wait_outcome(pid, ready);
         } else {
             // Native non-web AppKit process: mark settled once so future snapshots skip disk checks.
@@ -889,8 +898,9 @@ pub fn take_snapshot(
         }
     }
 
-    // Pick the best AX window: match by title if specified, else focused/main/first window.
-    let root_el = pick_ax_window(&app_el, window_title.as_deref()).unwrap_or(app_el);
+    // Pick the best AX window: match by bounds/title if known, else prefer real focused/main window.
+    let root_el =
+        pick_ax_window(&app_el, window_title.as_deref(), target_win_bounds).unwrap_or(app_el);
     let actual_title = root_el
         .string_attr("AXTitle")
         .filter(|s| !s.is_empty())
@@ -915,31 +925,157 @@ pub fn take_snapshot(
     })
 }
 
-fn resolve_window_for_app(app: &AppInfo) -> Option<WindowInfo> {
+/// Minimum geometry for a window to count as a real primary/document window rather than a
+/// degenerate tiny auxiliary placeholder (such as a `66x20` `"Window"` overlay left behind by
+/// sheets or screen sharing) when a larger real window exists for the same app PID.
+const MIN_PRIMARY_WINDOW_WIDTH: f64 = 120.0;
+const MIN_PRIMARY_WINDOW_HEIGHT: f64 = 60.0;
+const MIN_PRIMARY_WINDOW_AREA: f64 = 15_000.0;
+
+#[derive(Debug, Clone)]
+pub(crate) struct AxWindowHint {
+    pub title: Option<String>,
+    pub bounds: Option<Rect>,
+}
+
+fn is_tiny_auxiliary_window(bounds: Rect) -> bool {
+    !bounds.is_finite()
+        || bounds.width < MIN_PRIMARY_WINDOW_WIDTH
+        || bounds.height < MIN_PRIMARY_WINDOW_HEIGHT
+        || (bounds.width * bounds.height) < MIN_PRIMARY_WINDOW_AREA
+}
+
+pub(crate) fn preferred_ax_window_hints(app_el: &AxElement) -> Vec<AxWindowHint> {
+    let mut hints = Vec::with_capacity(2);
+    let focused = app_el.element_attr("AXFocusedWindow");
+    let main = app_el.element_attr("AXMainWindow");
+    if let Some(ref f) = focused {
+        f.set_timeout(0.5);
+        hints.push(AxWindowHint {
+            title: f.string_attr("AXTitle").filter(|s| !s.is_empty()),
+            bounds: f.bounds(),
+        });
+    }
+    if let Some(ref m) = main
+        && !focused.as_ref().is_some_and(|f| ax_elements_equal(f, m))
+    {
+        m.set_timeout(0.5);
+        hints.push(AxWindowHint {
+            title: m.string_attr("AXTitle").filter(|s| !s.is_empty()),
+            bounds: m.bounds(),
+        });
+    }
+    hints
+}
+
+fn resolve_window_for_app(app: &AppInfo, preferred_hints: &[AxWindowHint]) -> Option<WindowInfo> {
     let filter = app
         .bundle_id
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&app.name);
     let wins = windows::windows(Some(filter)).ok()?;
-    pick_primary_window(&wins, app.pid).cloned()
+    pick_primary_window(&wins, app.pid, preferred_hints).cloned()
 }
 
-fn pick_primary_window(wins: &[WindowInfo], pid: Option<u32>) -> Option<&WindowInfo> {
-    if let Some(pid) = pid {
-        if let Some(w) = wins.iter().find(|w| w.app.pid == Some(pid) && w.layer == 0) {
-            return Some(w);
+pub(crate) fn pick_primary_window<'a>(
+    wins: &'a [WindowInfo],
+    pid: Option<u32>,
+    preferred_ax: &[AxWindowHint],
+) -> Option<&'a WindowInfo> {
+    if wins.is_empty() {
+        return None;
+    }
+
+    let pid_pool: Vec<&WindowInfo> = match pid {
+        Some(target_pid) => {
+            let matching: Vec<&WindowInfo> = wins
+                .iter()
+                .filter(|w| w.app.pid == Some(target_pid))
+                .collect();
+            if matching.is_empty() {
+                wins.iter().collect()
+            } else {
+                matching
+            }
         }
-        if let Some(w) = wins.iter().find(|w| w.app.pid == Some(pid)) {
-            return Some(w);
+        None => wins.iter().collect(),
+    };
+
+    let real_layer0: Vec<&WindowInfo> = pid_pool
+        .iter()
+        .copied()
+        .filter(|w| w.layer == 0 && !is_tiny_auxiliary_window(w.bounds))
+        .collect();
+    let real_any_layer: Vec<&WindowInfo> = if real_layer0.is_empty() {
+        pid_pool
+            .iter()
+            .copied()
+            .filter(|w| w.layer >= 0 && !is_tiny_auxiliary_window(w.bounds))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_real_windows = !real_layer0.is_empty() || !real_any_layer.is_empty();
+    let pool = if !real_layer0.is_empty() {
+        real_layer0
+    } else if !real_any_layer.is_empty() {
+        real_any_layer
+    } else {
+        let layer0: Vec<&WindowInfo> = pid_pool.iter().copied().filter(|w| w.layer == 0).collect();
+        if layer0.is_empty() { pid_pool } else { layer0 }
+    };
+
+    for hint in preferred_ax {
+        // If real document windows exist, do not let a tiny auxiliary AXFocusedWindow/AXMainWindow
+        // hint pull selection away from a real window.
+        if has_real_windows && hint.bounds.is_some_and(is_tiny_auxiliary_window) {
+            continue;
+        }
+        if let Some(hint_bounds) = hint.bounds.filter(|r| r.is_finite())
+            && let Some(matched) = pool
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &w)| {
+                    if !w.bounds.is_finite() {
+                        return None;
+                    }
+                    let dist = bounds_distance(w.bounds, hint_bounds);
+                    if dist > WINDOW_BOUNDS_MATCH_TOLERANCE {
+                        return None;
+                    }
+                    let title_mismatch = match hint.title.as_deref().filter(|t| !t.is_empty()) {
+                        Some(t) if w.title == t => 0u8,
+                        _ => 1u8,
+                    };
+                    Some((w, title_mismatch, dist, idx))
+                })
+                .min_by(|a, b| {
+                    a.1.cmp(&b.1)
+                        .then_with(|| a.2.total_cmp(&b.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                })
+                .map(|(w, _, _, _)| w)
+        {
+            return Some(matched);
+        }
+        if let Some(hint_title) = hint.title.as_deref().filter(|t| !t.is_empty())
+            && let Some(&matched) = pool.iter().find(|w| w.title == hint_title)
+        {
+            return Some(matched);
         }
     }
-    wins.iter().find(|w| w.layer == 0).or_else(|| wins.first())
+
+    pool.iter()
+        .copied()
+        .find(|w| w.focused)
+        .or_else(|| pool.first().copied())
 }
 
-/// Detect Chromium/Electron/CEF app bundles so `AXEnhancedUserInterface` readiness polling only
-/// runs for web-engine apps (never adding latency to native AppKit apps like Finder/Notes/Terminal).
-fn is_web_engine_app(app: &AppInfo) -> bool {
+/// Detect Chromium/Electron/CEF app bundles so `AXEnhancedUserInterface` readiness polling and
+/// omnibox submit fallbacks only run for web-engine apps (never adding latency to native AppKit
+/// apps like Finder/Notes/Terminal).
+pub(crate) fn is_web_engine_app(app: &AppInfo) -> bool {
     if let Some(path) = app.path.as_deref().filter(|s| !s.is_empty())
         && has_web_engine_frameworks(Path::new(path))
     {
@@ -991,10 +1127,15 @@ fn is_known_chromium_bundle_id(bundle_id: &str) -> bool {
         || lower.starts_with("com.electron.")
 }
 
-fn wait_for_web_ax_ready(app_el: &AxElement, title: Option<&str>, max_wait: Duration) -> bool {
+fn wait_for_web_ax_ready(
+    app_el: &AxElement,
+    title: Option<&str>,
+    target_bounds: Option<Rect>,
+    max_wait: Duration,
+) -> bool {
     let deadline = Instant::now() + max_wait;
     loop {
-        if let Some(win) = pick_ax_window(app_el, title)
+        if let Some(win) = pick_ax_window(app_el, title, target_bounds)
             && window_has_populated_web_area(&win, deadline)
         {
             return true;
@@ -1069,20 +1210,100 @@ where
     false
 }
 
-fn pick_ax_window(app_el: &AxElement, title: Option<&str>) -> Option<AxElement> {
-    if let Some(t) = title
-        && !t.is_empty()
-    {
-        for w in app_el.element_array_attr("AXWindows") {
-            if w.string_attr("AXTitle").as_deref() == Some(t) {
-                return Some(w);
-            }
+fn pick_ax_window(
+    app_el: &AxElement,
+    title: Option<&str>,
+    target_bounds: Option<Rect>,
+) -> Option<AxElement> {
+    let mut ordered = Vec::new();
+    let push_unique = |list: &mut Vec<AxElement>, el: AxElement| {
+        if !list.iter().any(|existing| ax_elements_equal(existing, &el)) {
+            el.set_timeout(0.5);
+            list.push(el);
         }
+    };
+    if let Some(f) = app_el.element_attr("AXFocusedWindow") {
+        push_unique(&mut ordered, f);
     }
-    app_el
-        .element_attr("AXFocusedWindow")
-        .or_else(|| app_el.element_attr("AXMainWindow"))
-        .or_else(|| app_el.element_array_attr("AXWindows").into_iter().next())
+    if let Some(m) = app_el.element_attr("AXMainWindow") {
+        push_unique(&mut ordered, m);
+    }
+    for w in app_el.element_array_attr("AXWindows") {
+        push_unique(&mut ordered, w);
+    }
+    pick_ax_window_with(
+        ordered,
+        title,
+        target_bounds,
+        |w| w.string_attr("AXTitle"),
+        AxElement::bounds,
+    )
+}
+
+fn pick_ax_window_with<W>(
+    candidates: Vec<W>,
+    title: Option<&str>,
+    target_bounds: Option<Rect>,
+    mut title_of: impl FnMut(&W) -> Option<String>,
+    mut bounds_of: impl FnMut(&W) -> Option<Rect>,
+) -> Option<W> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let wanted_title = title.filter(|t| !t.is_empty());
+    let finite_target = target_bounds.filter(|r| r.is_finite());
+    let entries: Vec<(W, Option<String>, Option<Rect>)> = candidates
+        .into_iter()
+        .map(|w| {
+            let t = title_of(&w).filter(|s| !s.is_empty());
+            let b = bounds_of(&w).filter(|r| r.is_finite());
+            (w, t, b)
+        })
+        .collect();
+
+    if let Some(tb) = finite_target
+        && let Some((best_idx, _, _, _)) = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, t, b))| {
+                let rect = (*b)?;
+                let dist = bounds_distance(rect, tb);
+                if dist > WINDOW_BOUNDS_MATCH_TOLERANCE {
+                    return None;
+                }
+                let title_mismatch = match wanted_title {
+                    Some(wt) if t.as_deref() == Some(wt) => 0u8,
+                    _ => 1u8,
+                };
+                Some((idx, title_mismatch, dist, idx))
+            })
+            .min_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            })
+    {
+        return Some(entries.into_iter().nth(best_idx).unwrap().0);
+    }
+
+    let target_is_real = finite_target.is_some_and(|tb| !is_tiny_auxiliary_window(tb));
+    if let Some(wt) = wanted_title
+        && let Some(idx) = entries.iter().position(|(_, t, b)| {
+            t.as_deref() == Some(wt) && !(target_is_real && b.is_some_and(is_tiny_auxiliary_window))
+        })
+    {
+        return Some(entries.into_iter().nth(idx).unwrap().0);
+    }
+
+    if let Some(idx) = entries
+        .iter()
+        .position(|(_, _, b)| b.is_some_and(|r| !is_tiny_auxiliary_window(r)))
+    {
+        return Some(entries.into_iter().nth(idx).unwrap().0);
+    }
+
+    entries.into_iter().next().map(|(w, _, _)| w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2365,5 +2586,193 @@ mod tests {
             |w| w.bounds,
         );
         assert!(non_finite.is_none());
+    }
+
+    fn make_window(id: u32, pid: u32, title: &str, bounds: Rect, focused: bool) -> WindowInfo {
+        WindowInfo {
+            id,
+            title: title.into(),
+            app: AppInfo {
+                name: "Helium".into(),
+                bundle_id: Some("net.imput.helium".into()),
+                pid: Some(pid),
+                path: None,
+                running: true,
+            },
+            bounds,
+            layer: 0,
+            alpha: 1.0,
+            focused,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        }
+    }
+
+    #[test]
+    fn pick_primary_window_skips_tiny_auxiliary_window_and_prefers_ax_focused_or_main() {
+        let tiny_rect = Rect {
+            x: 7.0,
+            y: 40.0,
+            width: 66.0,
+            height: 20.0,
+        };
+        let main_rect = Rect {
+            x: 0.0,
+            y: 30.0,
+            width: 1470.0,
+            height: 833.0,
+        };
+        let second_rect = Rect {
+            x: 120.0,
+            y: 80.0,
+            width: 960.0,
+            height: 640.0,
+        };
+
+        let tiny = make_window(6177, 42, "Window", tiny_rect, true);
+        let browser = make_window(6155, 42, "Docs - Helium", main_rect, false);
+        let secondary = make_window(6200, 42, "Settings - Helium", second_rect, false);
+
+        let two_wins = [tiny.clone(), browser.clone()];
+        let three_wins = [tiny.clone(), browser, secondary];
+
+        // 1. Without AX hints, skip degenerate 66x20 "Window" and pick the real 1470x833 browser window.
+        let picked = pick_primary_window(&two_wins, Some(42), &[]);
+        assert_eq!(picked.map(|w| w.id), Some(6155));
+
+        // 2. Even if AXFocusedWindow points at the tiny 66x20 placeholder while AXMainWindow is
+        //    the real browser window, skip the tiny hint and pick the real browser window.
+        let hints_tiny_focused = vec![
+            AxWindowHint {
+                title: Some("Window".into()),
+                bounds: Some(tiny_rect),
+            },
+            AxWindowHint {
+                title: Some("Docs - Helium".into()),
+                bounds: Some(main_rect),
+            },
+        ];
+        let picked_main = pick_primary_window(&two_wins, Some(42), &hints_tiny_focused);
+        assert_eq!(picked_main.map(|w| w.id), Some(6155));
+
+        // 3. When two real windows exist, prefer the AXFocusedWindow even if it is not first in CGWindow order.
+        let hints_second_focused = vec![
+            AxWindowHint {
+                title: Some("Settings - Helium".into()),
+                bounds: Some(second_rect),
+            },
+            AxWindowHint {
+                title: Some("Docs - Helium".into()),
+                bounds: Some(main_rect),
+            },
+        ];
+        let picked_focused = pick_primary_window(&three_wins, Some(42), &hints_second_focused);
+        assert_eq!(picked_focused.map(|w| w.id), Some(6200));
+
+        // 4. If an app ONLY has tiny windows, still return it rather than returning None.
+        let picked_only_tiny = pick_primary_window(std::slice::from_ref(&tiny), Some(42), &[]);
+        assert_eq!(picked_only_tiny.map(|w| w.id), Some(6177));
+
+        // 5. Accessory/floating-panel app with a tiny layer-0 host placeholder and a real layer-3
+        //    panel prefers the real floating panel over the tiny layer-0 placeholder.
+        let mut floating_panel = make_window(6300, 42, "Panel", second_rect, false);
+        floating_panel.layer = 3;
+        let panel_wins = [tiny, floating_panel];
+        let picked_panel = pick_primary_window(&panel_wins, Some(42), &[]);
+        assert_eq!(picked_panel.map(|w| w.id), Some(6300));
+    }
+
+    #[test]
+    fn pick_ax_window_matches_bounds_and_skips_tiny_auxiliary_windows() {
+        #[derive(Clone, Debug)]
+        struct FakeAxWin {
+            id: &'static str,
+            title: Option<&'static str>,
+            bounds: Option<Rect>,
+        }
+
+        let tiny_rect = Rect {
+            x: 7.0,
+            y: 40.0,
+            width: 66.0,
+            height: 20.0,
+        };
+        let main_rect = Rect {
+            x: 0.0,
+            y: 30.0,
+            width: 1470.0,
+            height: 833.0,
+        };
+
+        let candidates = vec![
+            FakeAxWin {
+                id: "tiny",
+                title: Some("Window"),
+                bounds: Some(tiny_rect),
+            },
+            FakeAxWin {
+                id: "browser",
+                title: Some("Docs - Helium"),
+                bounds: Some(main_rect),
+            },
+        ];
+
+        // 1. Bounds match selects the real browser window even when title is empty or generic.
+        let by_bounds = pick_ax_window_with(
+            candidates.clone(),
+            Some("Window"),
+            Some(main_rect),
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(by_bounds.unwrap().id, "browser");
+
+        // 2. Fallback with no title/bounds skips tiny focused window in favor of real main window.
+        let fallback = pick_ax_window_with(
+            candidates.clone(),
+            None,
+            None,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(fallback.unwrap().id, "browser");
+
+        // 3. Explicit tiny target bounds (e.g. caller requested specific window_id) still matches it.
+        let explicit_tiny = pick_ax_window_with(
+            candidates,
+            Some("Window"),
+            Some(tiny_rect),
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(explicit_tiny.unwrap().id, "tiny");
+
+        // 4. Stacked windows within bounds tolerance prefer exact title match over 1-2pt frame drift.
+        let stacked = vec![
+            FakeAxWin {
+                id: "private",
+                title: Some("Private"),
+                bounds: Some(main_rect),
+            },
+            FakeAxWin {
+                id: "docs",
+                title: Some("Docs"),
+                bounds: Some(Rect {
+                    x: main_rect.x + 1.0,
+                    y: main_rect.y + 1.0,
+                    width: main_rect.width,
+                    height: main_rect.height,
+                }),
+            },
+        ];
+        let picked_stacked = pick_ax_window_with(
+            stacked,
+            Some("Docs"),
+            Some(main_rect),
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(picked_stacked.unwrap().id, "docs");
     }
 }

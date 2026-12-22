@@ -245,17 +245,22 @@ fn resolve_app_window(
     displays: &[desktop_proto::DisplayInfo],
 ) -> Result<(u32, Rect), RpcError> {
     let wins = windows::windows_with_displays(Some(app), displays)?;
-    let first = wins
-        .iter()
-        .find(|w| w.layer == 0)
-        .or_else(|| wins.first())
-        .ok_or_else(|| {
-            RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("no visible window found for app {app:?}"),
-                "Open the app or call list_windows to inspect available windows.",
-            )
-        })?;
+    let pid = windows::find_app(app).and_then(|a| a.pid);
+    let preferred_hints = if let Some(p) = pid
+        && crate::power::permissions().accessibility
+    {
+        let app_el = crate::ax::AxElement::application(p as i32);
+        crate::ax::preferred_ax_window_hints(&app_el)
+    } else {
+        Vec::new()
+    };
+    let first = crate::ax::pick_primary_window(&wins, pid, &preferred_hints).ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("no visible window found for app {app:?}"),
+            "Open the app or call list_windows to inspect available windows.",
+        )
+    })?;
     Ok((first.id, first.bounds))
 }
 
