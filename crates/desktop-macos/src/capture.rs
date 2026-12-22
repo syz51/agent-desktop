@@ -122,10 +122,11 @@ pub fn capture_raw_frame(
     // Fast path: serve live warm SCStream BGRA frame directly in memory (~3-10 ms!) for Display
     // and non-foreground Window/App targets when live bounds still match (no RGBA swizzle).
     // Skip target enumeration for Foreground mode so we never do an unused desktop window scan.
+    let owned_overlay_ids = crate::overlay::daemon_owned_window_ids();
     let resolved_window_id = if focus_mode != FocusMode::Foreground {
         let resolved_target = resolve_stream_target(target, &displays)?;
         if let Some((key, expected_bounds)) = resolved_target
-            && let Some(frame) = stream.latest_frame(key, expected_bounds)
+            && let Some(frame) = stream.latest_frame(key, expected_bounds, &owned_overlay_ids)
         {
             return Ok(MacRawFrame::WarmBgra(frame));
         }
@@ -193,10 +194,11 @@ pub fn capture_visual_signature(
     }
 
     let displays = windows::displays()?;
+    let owned_overlay_ids = crate::overlay::daemon_owned_window_ids();
     let resolved_window_id = if preferred != Some(VisualSource::OneShot) {
         let resolved_target = resolve_stream_target(target, &displays)?;
         if let Some((key, expected_bounds)) = resolved_target
-            && let Some(sig) = stream.latest_visual_sig(key, expected_bounds)
+            && let Some(sig) = stream.latest_visual_sig(key, expected_bounds, &owned_overlay_ids)
         {
             return Ok(VisualSample {
                 sha: None,
@@ -374,15 +376,15 @@ fn build_capture_plan(
                     )
                 })?;
             // Warm up the persistent low-FPS SCStream in the background for subsequent grabs.
-            stream.ensure_started_display(disp_info, &sc_display);
+            let (excluded_windows, excluded_ids) = excluded_sc_windows(content);
+            stream.ensure_started_display(disp_info, &sc_display, &excluded_windows, excluded_ids);
             let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
-            let empty_windows = NSArray::new();
-            // SAFETY: `sc_display` and `empty_windows` are valid ObjC objects.
+            // SAFETY: `sc_display` and `excluded_windows` are valid ObjC objects.
             let filter = unsafe {
                 SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
                     &sc_display,
-                    &empty_windows,
+                    &excluded_windows,
                 )
             };
             // SAFETY: Allocates and configures a new SCStreamConfiguration.
@@ -457,12 +459,13 @@ fn build_capture_plan(
                 .ok_or_else(|| {
                     RpcError::new(ErrorCode::NotFound, "ScreenCaptureKit display not found")
                 })?;
-            let empty_windows = NSArray::new();
+            let (excluded_windows, _) = excluded_sc_windows(content);
+            // SAFETY: `sc_display` and `excluded_windows` are valid ObjC objects.
             let filter = unsafe {
                 SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
                     &sc_display,
-                    &empty_windows,
+                    &excluded_windows,
                 )
             };
             let scale = disp_info.scale.max(1.0);
@@ -694,6 +697,45 @@ fn capture_window_filter(
         height: h,
         display_bounds: bounds,
     })
+}
+
+/// Build the ScreenCaptureKit `excludingWindows` array containing every daemon-owned macOS
+/// window (Stop pill + Guide Mode overlay panels + any window belonging to this daemon PID).
+pub(crate) fn excluded_sc_windows(
+    content: &SCShareableContent,
+) -> (Retained<NSArray<SCWindow>>, Vec<u32>) {
+    let owned_ids = crate::overlay::daemon_owned_window_ids();
+    let my_pid = std::process::id() as i32;
+    // SAFETY: `content` is a valid retained SCShareableContent snapshot.
+    let sc_windows = unsafe { content.windows() };
+    let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
+    let mut excluded_ids = owned_ids.clone();
+    for win in sc_windows.iter() {
+        // SAFETY: `windowID` and `owningApplication` are read-only properties on valid `SCWindow`.
+        let wid = unsafe { win.windowID() };
+        // SAFETY: `owningApplication` returns an optional retained `SCRunningApplication`.
+        let owner_pid = unsafe { win.owningApplication() }.map(|app| {
+            // SAFETY: `processID` is a read-only property on valid `SCRunningApplication`.
+            unsafe { app.processID() }
+        });
+        if should_exclude_window(wid, owner_pid, &owned_ids, my_pid) {
+            excluded.push(win);
+            excluded_ids.push(wid);
+        }
+    }
+    excluded_ids.sort_unstable();
+    excluded_ids.dedup();
+    (NSArray::from_retained_slice(&excluded), excluded_ids)
+}
+
+#[must_use]
+pub(crate) fn should_exclude_window(
+    window_id: u32,
+    owner_pid: Option<i32>,
+    owned_ids: &[u32],
+    daemon_pid: i32,
+) -> bool {
+    owned_ids.binary_search(&window_id).is_ok() || owner_pid == Some(daemon_pid)
 }
 
 fn fetch_shareable_content(force_fresh: bool) -> Result<Retained<SCShareableContent>, RpcError> {
@@ -1192,5 +1234,29 @@ mod tests {
             0,
             "CGImage and raw pixel visual signatures must match identically"
         );
+    }
+
+    #[test]
+    fn screen_capture_exclusion_matches_daemon_window_ids_and_pid() {
+        let owned_ids = [42u32, 99, 250];
+        let daemon_pid = 12345;
+        // Stop pill or Guide overlay registered by window ID -> excluded.
+        assert!(should_exclude_window(42, Some(999), &owned_ids, daemon_pid));
+        assert!(should_exclude_window(250, None, &owned_ids, daemon_pid));
+        // Any window belonging to desktopd's own PID -> excluded even before ID registration.
+        assert!(should_exclude_window(
+            777,
+            Some(daemon_pid),
+            &owned_ids,
+            daemon_pid
+        ));
+        // Normal user app windows -> NOT excluded.
+        assert!(!should_exclude_window(
+            101,
+            Some(5555),
+            &owned_ids,
+            daemon_pid
+        ));
+        assert!(!should_exclude_window(102, None, &owned_ids, daemon_pid));
     }
 }

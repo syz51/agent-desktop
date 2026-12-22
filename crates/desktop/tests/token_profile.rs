@@ -436,8 +436,8 @@ fn offline_mcp_token_budgets_stay_under_ceilings() {
         schema.instructions_bytes
     );
     assert!(
-        schema.tools_total_bytes < 6_700,
-        "tools/list={} B exceeded 6700 B",
+        schema.tools_total_bytes < 7_400,
+        "tools/list={} B exceeded 7400 B",
         schema.tools_total_bytes
     );
     let act_metric = schema

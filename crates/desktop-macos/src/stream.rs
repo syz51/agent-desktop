@@ -251,6 +251,7 @@ struct ActiveStream {
     key: StreamKey,
     width: u32,
     height: u32,
+    excluded_ids: Vec<u32>,
     stream: Arc<SendStream>,
     _output: Retained<StreamOutputHandler>,
     _queue: DispatchRetained<DispatchQueue>,
@@ -314,8 +315,14 @@ impl WarmCaptureStream {
     /// Return a fresh complete frame for `key` captured safely after the last mutation.
     ///
     /// When `expected_bounds` is provided (e.g. live window bounds), rejects frames whose
-    /// geometry no longer matches (after a window move or resize).
-    pub fn latest_frame(&self, key: StreamKey, expected_bounds: Option<Rect>) -> Option<WarmFrame> {
+    /// geometry no longer matches (after a window move or resize). For display streams, also
+    /// verifies that every ID in `required_excluded_ids` was excluded by the active filter.
+    pub fn latest_frame(
+        &self,
+        key: StreamKey,
+        expected_bounds: Option<Rect>,
+        required_excluded_ids: &[u32],
+    ) -> Option<WarmFrame> {
         let cur_gen = self.mutation_gen.load(Ordering::SeqCst);
         let last_mut = self
             .last_mutation_at
@@ -325,6 +332,11 @@ impl WarmCaptureStream {
         let guard = self.active.lock().ok()?;
         let active = guard.as_ref()?;
         if active.key != key || active.slot.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        if matches!(key, StreamKey::Display(_))
+            && !all_excluded(&active.excluded_ids, required_excluded_ids)
+        {
             return None;
         }
         if let Some(exp) = expected_bounds
@@ -349,6 +361,7 @@ impl WarmCaptureStream {
         &self,
         key: StreamKey,
         expected_bounds: Option<Rect>,
+        required_excluded_ids: &[u32],
     ) -> Option<[u8; 64]> {
         let cur_gen = self.mutation_gen.load(Ordering::SeqCst);
         let last_mut = self
@@ -359,6 +372,11 @@ impl WarmCaptureStream {
         let guard = self.active.lock().ok()?;
         let active = guard.as_ref()?;
         if active.key != key || active.slot.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        if matches!(key, StreamKey::Display(_))
+            && !all_excluded(&active.excluded_ids, required_excluded_ids)
+        {
             return None;
         }
         if let Some(exp) = expected_bounds
@@ -421,20 +439,35 @@ impl WarmCaptureStream {
         false
     }
 
-    /// Lazily start (or switch target for) the low-FPS warm `SCStream` on a display.
-    pub fn ensure_started_display(&self, disp_info: &DisplayInfo, sc_display: &SCDisplay) {
+    /// Lazily start (or switch target for) the low-FPS warm `SCStream` on a display, excluding
+    /// all daemon-owned overlay windows (Stop pill + Guide Mode annotation panels).
+    pub fn ensure_started_display(
+        &self,
+        disp_info: &DisplayInfo,
+        sc_display: &SCDisplay,
+        excluded_windows: &NSArray<SCWindow>,
+        excluded_ids: Vec<u32>,
+    ) {
         let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
         let key = StreamKey::Display(disp_info.id);
-        let empty_windows = NSArray::new();
-        // SAFETY: `sc_display` and `empty_windows` are valid ScreenCaptureKit/Foundation objects.
+        // SAFETY: `sc_display` and `excluded_windows` are valid ScreenCaptureKit/Foundation objects.
         let filter = unsafe {
             SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),
                 sc_display,
-                &empty_windows,
+                excluded_windows,
             )
         };
-        self.ensure_started_with_filter(key, disp_info.bounds, w, h, true, false, filter);
+        self.ensure_started_with_filter(
+            key,
+            disp_info.bounds,
+            w,
+            h,
+            true,
+            false,
+            excluded_ids,
+            filter,
+        );
     }
 
     /// Lazily start (or switch target for) a background `desktopIndependentWindow` warm `SCStream`.
@@ -451,7 +484,27 @@ impl WarmCaptureStream {
         let filter = unsafe {
             SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), sc_win)
         };
-        self.ensure_started_with_filter(key, bounds, w, h, false, true, filter);
+        self.ensure_started_with_filter(key, bounds, w, h, false, true, Vec::new(), filter);
+    }
+
+    /// Stop an active display `SCStream` if its excluded window ID list no longer covers
+    /// `required_excluded_ids` (for example right after a Stop pill or Guide overlay panel opens).
+    pub fn invalidate_display_if_missing_exclusions(&self, required_excluded_ids: &[u32]) {
+        if let Ok(mut guard) = self.active.lock()
+            && guard.as_ref().is_some_and(|a| {
+                matches!(a.key, StreamKey::Display(_))
+                    && !all_excluded(&a.excluded_ids, required_excluded_ids)
+            })
+            && let Some(prev) = guard.take()
+        {
+            prev.slot.stopped.store(true, Ordering::SeqCst);
+            prev.slot.frame_cv.notify_all();
+            stop_stream_async(&prev.stream.0);
+            tracing::debug!(
+                key = ?prev.key,
+                "invalidated warm display SCStream to pick up new overlay exclusions"
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -463,6 +516,7 @@ impl WarmCaptureStream {
         h: u32,
         shows_cursor: bool,
         scales_to_fit: bool,
+        excluded_ids: Vec<u32>,
         filter: Retained<SCContentFilter>,
     ) {
         let mut guard = match self.active.lock() {
@@ -473,6 +527,7 @@ impl WarmCaptureStream {
             && existing.key == key
             && existing.width == w
             && existing.height == h
+            && existing.excluded_ids == excluded_ids
             && rect_approx_eq(existing.slot.display_bounds, display_bounds)
             && !existing.slot.stopped.load(Ordering::SeqCst)
         {
@@ -570,12 +625,19 @@ impl WarmCaptureStream {
                 .startCaptureWithCompletionHandler(Some(&start_block));
         }
 
-        tracing::debug!(?key, w, h, "started on-demand warm SCStream (10 fps)");
+        tracing::debug!(
+            ?key,
+            w,
+            h,
+            excluded = excluded_ids.len(),
+            "started on-demand warm SCStream (10 fps)"
+        );
         *guard = Some(ActiveStream {
             stream_id,
             key,
             width: w,
             height: h,
+            excluded_ids,
             stream,
             _output: output,
             _queue: queue,
@@ -602,6 +664,12 @@ impl Drop for WarmCaptureStream {
     }
 }
 
+fn all_excluded(active_excluded: &[u32], required: &[u32]) -> bool {
+    required
+        .iter()
+        .all(|id| active_excluded.binary_search(id).is_ok())
+}
+
 fn stop_stream_async(stream: &SCStream) {
     let block = RcBlock::new(|err: *mut NSError| {
         if !err.is_null() {
@@ -613,5 +681,19 @@ fn stop_stream_async(stream: &SCStream) {
     // SAFETY: `stream` and `block` are valid retained objects.
     unsafe {
         stream.stopCaptureWithCompletionHandler(Some(&block));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_excluded_checks_sorted_window_id_superset() {
+        assert!(all_excluded(&[], &[]));
+        assert!(all_excluded(&[10, 20, 30], &[]));
+        assert!(all_excluded(&[10, 20, 30], &[10, 30]));
+        assert!(!all_excluded(&[10, 20], &[10, 20, 30]));
+        assert!(!all_excluded(&[], &[42]));
     }
 }
