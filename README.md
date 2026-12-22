@@ -38,7 +38,9 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   on disconnect.
 - **Tier 2 Always-On OS Collaborator (`desktop copilot`)**: layered cleanly above `desktopd`
   on top of the official unmodified `agy` CLI over JSON-RPC 2.0 ACP (`agy acp --stdio`) with
-  zero idle token burn (lazy spawn, parked between turns), true in-band `session/cancel`
+  zero idle token burn (0-token background pre-warm on macOS HUD launch/reset + bounded
+  remote HTTP MCP readiness settle so Turn 1 never races remote MCP servers like `t3-code`,
+  parked between turns), true in-band `session/cancel`
   preserving warm PID & KV cache, hot `Hydrogen` / `Helium` / `Neon` and effort switching
   without process restart, automatic `GEMINI.md` / `AGENTS.md` / skills / MCP (`desktop`,
   `t3-code`, `board`, `gemini-notebook`) inheritance, `AGENT_BOARD_HOOKS=off`, structured
@@ -157,7 +159,12 @@ desktop resume
 Runs strictly on demand (**0 idle LLM tokens**) via a warm persistent official `agy` CLI
 JSON-RPC 2.0 ACP session (`AGENT_BOARD_HOOKS=off agy acp --stdio --add-dir <memory_dir>`),
 automatically inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP
-servers (`desktop`, `t3-code`, `board`, `gemini-notebook`). Configures `model`, `thought_level`,
+servers (`desktop`, `t3-code`, `board`, `gemini-notebook`). On macOS HUD startup and after
+**Reset**, completes a 0-token background `prewarm` (`initialize` → `session/new` →
+`session/set_config_option`), and on cold spawns waits only the remaining portion of a
+bounded `2.5 s` HTTP MCP readiness settle window when `~/.gemini/config/mcp_config.json`
+enables remote HTTP MCP servers (0 ms delay once pre-warmed or when no HTTP MCP is enabled).
+Configures `model`, `thought_level`,
 and `mode = "auto"` over `session/set_config_option` so hot switching between `Hydrogen`
 (`gemini-4-hydrogen`), `Helium` (`gemini-helium`), and `Neon` (`gemini-4-neon`) and true
 in-band cancellation (`session/cancel`) keep the warm process and server-side KV cache alive

@@ -876,6 +876,56 @@ fn sync_session_usage_counters(
     (usage.context_tokens, usage.cache_read_tokens)
 }
 
+/// Spawn a best-effort zero-token background `agy acp` pre-warm task that never
+/// mutates HUD UI state or marks the HUD working.
+#[cfg(any(target_os = "macos", test))]
+fn spawn_background_prewarm(
+    session: &Arc<AgyStreamSession>,
+    cwd: Option<PathBuf>,
+    stop: &Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let session = Arc::clone(session);
+    let stop = Arc::clone(stop);
+    tokio::spawn(async move {
+        match session.prewarm(cwd, &stop).await {
+            Ok(()) => {
+                tracing::debug!(
+                    pid = ?session.child_pid(),
+                    "background agy acp pre-warm complete"
+                );
+            }
+            Err(desktop_copilot::CopilotError::Cancelled(_)) => {
+                tracing::debug!("background agy acp pre-warm cancelled");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "best-effort background agy acp pre-warm failed"
+                );
+            }
+        }
+    })
+}
+
+/// Signal `prewarm_stop` and await (or abort + briefly await) any in-flight
+/// background pre-warm task so no orphan `agy acp` child process survives
+/// Reset or Quit.
+#[cfg(any(target_os = "macos", test))]
+async fn stop_and_await_prewarm(
+    prewarm_stop: &AtomicBool,
+    prewarm_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    prewarm_stop.store(true, Ordering::Release);
+    if let Some(mut task) = prewarm_task.take()
+        && tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await;
+    }
+}
+
 /// Reset ephemeral copilot context and transient pointers while preserving
 /// standing profile rules, playbooks, tracked threads, and episodic history.
 pub fn run_reset(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
@@ -1312,6 +1362,16 @@ async fn run_hud_coordinator(
         append_reply_delta: None,
     });
 
+    // Zero-token background pre-warm: complete ACP `initialize` + `session/new`
+    // while the HUD sits idle so remote HTTP MCP servers (e.g. `t3-code`) finish
+    // connecting before Turn 1.
+    let mut prewarm_stop = Arc::new(AtomicBool::new(false));
+    let mut prewarm_task: Option<tokio::task::JoinHandle<()>> = Some(spawn_background_prewarm(
+        &session,
+        cwd_override.clone(),
+        &prewarm_stop,
+    ));
+
     // Bridge blocking std::sync::mpsc receiver onto an async Tokio channel (zero polling).
     // Immediately advance `interrupt_epoch` and trip the active turn's stop flag on
     // interrupting commands so a concurrent permission prompt cleared by AppKit on the
@@ -1449,7 +1509,7 @@ async fn run_hud_coordinator(
                         let gate_ref = Arc::clone(&prompt_gate);
 
                         active_turn_task = Some(tokio::spawn(async move {
-                            let needs_identity = !session_ref.is_warm();
+                            let needs_identity = session_ref.needs_turn1_preamble();
                             let (focused, runtime_identity) = tokio::join!(
                                 fetch_focused_context_hud(
                                     &client_ref,
@@ -1754,6 +1814,9 @@ async fn run_hud_coordinator(
                         }
                     }
                     MacHudCommand::StopActiveTurn => {
+                        if prewarm_task.as_ref().is_some_and(|t| !t.is_finished()) {
+                            prewarm_stop.store(true, Ordering::Release);
+                        }
                         if let Some(stop) = &active_turn_stop {
                             stop.store(true, Ordering::Release);
                         }
@@ -1761,6 +1824,7 @@ async fn run_hud_coordinator(
                         spawn_oob_stop(&control_client, &host);
                     }
                     MacHudCommand::ResetContext => {
+                        stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
                         let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                         if let Some(stop) = active_turn_stop.take()
                             && was_running
@@ -1808,8 +1872,16 @@ async fn run_hud_coordinator(
                             reply_text: Some(String::new()),
                             append_reply_delta: None,
                         });
+                        // Pre-warm a fresh 0-token ACP session for the next Turn 1.
+                        prewarm_stop = Arc::new(AtomicBool::new(false));
+                        prewarm_task = Some(spawn_background_prewarm(
+                            &session,
+                            cwd_override.clone(),
+                            &prewarm_stop,
+                        ));
                     }
                     MacHudCommand::Quit => {
+                        prewarm_stop.store(true, Ordering::Release);
                         let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                         if let Some(stop) = active_turn_stop.take()
                             && was_running
@@ -1864,6 +1936,7 @@ async fn run_hud_coordinator(
     }
     watcher_stop.store(true, Ordering::Relaxed);
     watcher_handle.shutdown().await;
+    stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
     if let Some(mut task) = active_turn_task
         && tokio::time::timeout(std::time::Duration::from_secs(4), &mut task)
             .await
@@ -2227,7 +2300,7 @@ mod tests {
         let cfg = CopilotConfig::with_memory_dir(tmp.path().join("copilot"));
         let clock = Arc::new(SystemClock);
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock, memory);
+        let session = AgyStreamSession::new(cfg, clock, memory).with_http_mcp_settle_ms(0);
         let ctx = AtomicU64::new(999);
         let cached = AtomicU64::new(555);
 
@@ -2283,7 +2356,7 @@ done
         cfg.agy_bin = script_path;
         let clock = Arc::new(SystemClock);
         let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-        let session = AgyStreamSession::new(cfg, clock, memory);
+        let session = AgyStreamSession::new(cfg, clock, memory).with_http_mcp_settle_ms(0);
 
         let stop = AtomicBool::new(false);
         let outcome = session
@@ -2316,6 +2389,77 @@ done
         assert_eq!(cached_after, 3200);
         assert_eq!(last_ctx.load(Ordering::Relaxed), 4321);
         assert_eq!(last_cached.load(Ordering::Relaxed), 3200);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_prewarm_lifecycle_warms_and_stops_cleanly() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script_path = tmp.path().join("fake-agy-hud-prewarm.sh");
+        let script = r###"#!/bin/sh
+set -u
+SESSION_ID="acp-hud-prewarm-$$"
+extract_id() { printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+extract_str() { printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"; }
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$ID"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$ID" "$SESSION_ID"
+      ;;
+    session/set_config_option)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$ID"
+      ;;
+  esac
+done
+"###;
+        std::fs::write(&script_path, script).expect("write fake acp script");
+        let mut perms = std::fs::metadata(&script_path)
+            .expect("script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).expect("chmod +x fake acp script");
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("copilot"));
+        cfg.agy_bin = script_path;
+        let clock = Arc::new(SystemClock);
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session =
+            Arc::new(AgyStreamSession::new(cfg, clock, memory).with_http_mcp_settle_ms(0));
+
+        let prewarm_stop = Arc::new(AtomicBool::new(false));
+        let mut prewarm_task = Some(spawn_background_prewarm(
+            &session,
+            Some(tmp.path().to_path_buf()),
+            &prewarm_stop,
+        ));
+        if let Some(task) = prewarm_task.take() {
+            task.await.expect("prewarm task joins cleanly");
+        }
+        assert!(session.is_warm());
+        assert!(session.needs_turn1_preamble());
+        assert_eq!(session.usage().turn_count, 0);
+
+        // Reset + re-prewarm + stop_and_await_prewarm cleanup path.
+        session.reset().expect("reset clears warm process");
+        assert!(!session.is_warm());
+
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let mut task2 = Some(spawn_background_prewarm(
+            &session,
+            Some(tmp.path().to_path_buf()),
+            &stop2,
+        ));
+        stop_and_await_prewarm(&stop2, &mut task2).await;
+        assert!(task2.is_none());
+        assert!(stop2.load(Ordering::Acquire));
     }
 
     #[cfg(target_os = "macos")]

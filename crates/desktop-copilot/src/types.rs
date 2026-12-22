@@ -35,6 +35,11 @@ pub const DEFAULT_SMART_COPILOT_MODEL: &str = "gemini-4-neon";
 pub const DEFAULT_AUTO_RESET_CONTEXT_TOKENS: usize = 120_000;
 /// Minimum allowed value for [`CopilotConfig::auto_reset_context_tokens`].
 pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
+/// Default bounded readiness settle window (ms) after `session/new` before Turn 1's
+/// `session/prompt` when remote HTTP MCP servers are enabled.
+pub const DEFAULT_HTTP_MCP_SETTLE_MS: u64 = 2_500;
+/// Maximum allowed value for [`CopilotConfig::http_mcp_settle_ms`] (30 seconds).
+pub const MAX_HTTP_MCP_SETTLE_MS: u64 = 30_000;
 
 /// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
 pub const COPILOT_MODEL_CHOICES: &[(&str, &str)] = &[
@@ -144,6 +149,9 @@ pub struct CopilotConfig {
     pub smart_model: String,
     /// Live context token threshold at which a warm session automatically resets.
     pub auto_reset_context_tokens: usize,
+    /// Bounded readiness settle window (ms) after `session/new` before Turn 1
+    /// when enabled remote HTTP MCP servers are configured (`0` disables).
+    pub http_mcp_settle_ms: u64,
     /// Path to the `t3` CLI binary for monitoring/managing async coding threads.
     pub t3_bin: PathBuf,
     /// Path to the `board` CLI binary for work-board operations.
@@ -177,6 +185,7 @@ impl Default for CopilotConfig {
             model: DEFAULT_COPILOT_MODEL.to_string(),
             smart_model: DEFAULT_SMART_COPILOT_MODEL.to_string(),
             auto_reset_context_tokens: DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
+            http_mcp_settle_ms: DEFAULT_HTTP_MCP_SETTLE_MS,
             t3_bin: resolve_executable(&t3_default, "t3", &default_t3_candidates(&home)),
             board_bin: resolve_executable(
                 &board_default,
@@ -232,6 +241,11 @@ impl CopilotConfig {
         if self.auto_reset_context_tokens < MIN_AUTO_RESET_CONTEXT_TOKENS {
             return Err(CopilotError::Config(format!(
                 "auto_reset_context_tokens must be at least {MIN_AUTO_RESET_CONTEXT_TOKENS}"
+            )));
+        }
+        if self.http_mcp_settle_ms > MAX_HTTP_MCP_SETTLE_MS {
+            return Err(CopilotError::Config(format!(
+                "http_mcp_settle_ms must be at most {MAX_HTTP_MCP_SETTLE_MS}"
             )));
         }
 
@@ -305,6 +319,8 @@ struct CopilotConfigDef {
     #[serde(default)]
     auto_reset_context_tokens: Option<usize>,
     #[serde(default)]
+    http_mcp_settle_ms: Option<u64>,
+    #[serde(default)]
     t3_bin: Option<PathBuf>,
     #[serde(default)]
     board_bin: Option<PathBuf>,
@@ -369,6 +385,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(auto_reset_context_tokens) = raw.auto_reset_context_tokens {
             cfg.auto_reset_context_tokens = auto_reset_context_tokens;
+        }
+        if let Some(http_mcp_settle_ms) = raw.http_mcp_settle_ms {
+            cfg.http_mcp_settle_ms = http_mcp_settle_ms;
         }
         if let Some(t3_bin) = raw.t3_bin {
             cfg.t3_bin = t3_bin;

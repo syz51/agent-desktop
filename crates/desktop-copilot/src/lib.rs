@@ -14,10 +14,11 @@ pub mod types;
 pub mod watcher;
 
 pub use agy_session::{
-    AgyStreamSession, DEFAULT_AGY_PERMISSIONS_SETTINGS, DEFAULT_STREAM_TURN_TIMEOUT_MS,
-    PermissionDecision, PermissionPromptHandler, PermissionRequest, SessionUsage,
-    StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome, build_agy_acp_args,
-    build_agy_stream_args, format_tool_activity_line, is_auto_allowed_permission,
+    AgyStreamSession, DEFAULT_AGY_PERMISSIONS_SETTINGS, DEFAULT_HTTP_MCP_SETTLE_MS,
+    DEFAULT_STREAM_TURN_TIMEOUT_MS, PermissionDecision, PermissionPromptHandler, PermissionRequest,
+    SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome,
+    build_agy_acp_args, build_agy_stream_args, format_tool_activity_line,
+    has_enabled_http_mcp_servers, is_auto_allowed_permission,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
@@ -34,8 +35,9 @@ pub use types::{
     DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS,
     DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState, DesktopCallFuture,
     DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit, RuntimeIdentity, T3Runner,
-    T3ThreadSummary, TrackedThread, display_model_name, resolve_executable,
+    MAX_HTTP_MCP_SETTLE_MS, MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit,
+    RuntimeIdentity, T3Runner, T3ThreadSummary, TrackedThread, display_model_name,
+    resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -83,6 +85,7 @@ mod tests {
             cfg.auto_reset_context_tokens,
             DEFAULT_AUTO_RESET_CONTEXT_TOKENS
         );
+        assert_eq!(cfg.http_mcp_settle_ms, DEFAULT_HTTP_MCP_SETTLE_MS);
         assert_eq!(cfg.t3_bin.file_name(), Some(std::ffi::OsStr::new("t3")));
         assert_eq!(
             cfg.board_bin.file_name(),
@@ -129,6 +132,7 @@ mod tests {
             partial.auto_reset_context_tokens,
             DEFAULT_AUTO_RESET_CONTEXT_TOKENS
         );
+        assert_eq!(partial.http_mcp_settle_ms, DEFAULT_HTTP_MCP_SETTLE_MS);
         assert_eq!(
             partial.agy_bin.file_name(),
             Some(std::ffi::OsStr::new("agy"))
@@ -219,6 +223,10 @@ mod tests {
 
         let mut bad = cfg.clone();
         bad.auto_reset_context_tokens = 7_999;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.http_mcp_settle_ms = MAX_HTTP_MCP_SETTLE_MS + 1;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
         let mut bad = cfg.clone();
