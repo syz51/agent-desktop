@@ -282,6 +282,10 @@ mod macos_backend {
             windows::open_app(app, focus_mode)
         }
 
+        fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
+            windows::open_url(url, background)
+        }
+
         fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
             windows::focus_window(window_id)
         }

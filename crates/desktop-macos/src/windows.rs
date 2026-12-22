@@ -338,6 +338,46 @@ pub(crate) fn open_command_args(
     args
 }
 
+pub(crate) fn open_url_command_args(url: &str, background: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(3);
+    if background {
+        args.push("-g".into());
+    }
+    args.push("-u".into());
+    args.push(url.into());
+    args
+}
+
+pub fn open_url(url: &str, background: bool) -> Result<(), RpcError> {
+    let trimmed = desktop_proto::validate_open_url(url)?;
+    let args = open_url_command_args(trimmed, background);
+    let output = std::process::Command::new("/usr/bin/open")
+        .args(&args)
+        .output()
+        .map_err(|e| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("failed to invoke /usr/bin/open for URL: {e}"),
+                "Verify macOS LaunchServices is available on this host.",
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("/usr/bin/open exited with {}", output.status)
+        } else {
+            format!("/usr/bin/open exited with {}: {detail}", output.status)
+        };
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            msg,
+            "Ensure a default web browser is registered and the URL is well-formed.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn open_app(query: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
     let app = find_app(query).ok_or_else(|| {
         RpcError::with_next(
@@ -1245,5 +1285,22 @@ mod tests {
         assert_eq!(out[0].index, 0);
         assert_eq!(out[0].id, 20);
         assert_eq!(out[0].scale, 2.0);
+    }
+
+    #[test]
+    fn open_url_command_args_uses_u_flag_and_optional_background_g() {
+        assert_eq!(
+            open_url_command_args("https://www.youtube.com", false),
+            vec!["-u", "https://www.youtube.com"]
+        );
+        assert_eq!(
+            open_url_command_args("https://www.youtube.com", true),
+            vec!["-g", "-u", "https://www.youtube.com"]
+        );
+        // Invalid schemes fail validation at the backend boundary without invoking /usr/bin/open.
+        assert_eq!(
+            open_url("file:///etc/passwd", false).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 }

@@ -120,6 +120,7 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
                     label: Some("Save here".into()),
                     color: Some("blue".into()),
                     ttl_ms: Some(120_000),
+                    sticky: false,
                     dismissible: true,
                 }],
             }),

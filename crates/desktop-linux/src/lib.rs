@@ -457,6 +457,37 @@ impl PlatformBackend for LinuxBackend {
         })
     }
 
+    fn open_url(&self, url: &str, _background: bool) -> Result<(), RpcError> {
+        let trimmed = desktop_proto::validate_open_url(url)?;
+        if !command_exists("xdg-open") {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                "xdg-open not found on PATH",
+                "Install xdg-utils or launch a browser explicitly with open_app.",
+            ));
+        }
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(trimmed);
+        if let Some(dpy) = self.launch_env_display() {
+            cmd.env("DISPLAY", dpy);
+        }
+        if let Some(auth) = self.xauth_path() {
+            cmd.env("XAUTHORITY", auth);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!("failed to spawn xdg-open: {e}"),
+                    "Ensure xdg-open and a default browser are installed.",
+                )
+            })?;
+        Ok(())
+    }
+
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
         self.with_x11_action(|conn, _| conn.focus_window(window_id))
     }

@@ -7,14 +7,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use desktop_proto::{
-    ActParams, ActResult, ActionStep, AppInfo, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, ErrorCode,
-    ExcludeWindowsParams, FocusMode, HostStatus, LeaseInfo, ListWindowsParams, MAX_OVERLAY_ITEMS,
-    MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS, MouseButton, OverlayColor, OverlayParams,
-    OverlayStyle, OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
-    RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams, ScreenshotResult,
-    ScreenshotTarget, ScrollDirection, SessionStartParams, Snapshot, SnapshotParams, StepOutcome,
-    StreamParams, Target, WaitCondition, parse_key_combo, parse_modifiers, parse_overlay_color,
-    sanitize_text, screenshot_to_global, truncate_read_text,
+    ActParams, ActResult, ActionStep, AppInfo, DEFAULT_DRY_RUN_OVERLAY_TTL_MS,
+    DEFAULT_OVERLAY_TTL_MS, ErrorCode, ExcludeWindowsParams, FocusMode, HostStatus, LeaseInfo,
+    ListWindowsParams, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS,
+    MouseButton, OverlayColor, OverlayParams, OverlayStyle, OverlayTarget, Point, PolicyConfig,
+    PolicyMode, PostAction, ReadTextMode, Rect, RpcError, RpcMethod, RpcResult, ScreenState,
+    ScreenshotParams, ScreenshotResult, ScreenshotTarget, ScrollDirection, SessionStartParams,
+    Snapshot, SnapshotParams, StepOutcome, StreamParams, Target, WaitCondition, parse_key_combo,
+    parse_modifiers, parse_overlay_color, sanitize_text, screenshot_to_global, truncate_read_text,
+    validate_open_url,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -851,13 +852,18 @@ impl DesktopEngine {
                 .map(|s| sanitize_text(s, MAX_OVERLAY_LABEL_CHARS))
                 .filter(|s| !s.is_empty());
             let explicit_id = item.id.as_deref().map(|s| s.trim().to_string());
+            let effective_ttl_ms = match (item.ttl_ms, item.sticky) {
+                (Some(ms), _) => Some(ms),
+                (None, true) => None,
+                (None, false) => Some(DEFAULT_OVERLAY_TTL_MS),
+            };
             resolved_incoming.push(ResolvedOverlaySpec {
                 explicit_id,
                 geometry,
                 style: item.style,
                 label,
                 color,
-                ttl_ms: item.ttl_ms,
+                ttl_ms: effective_ttl_ms,
                 dismissible: item.dismissible,
             });
         }
@@ -3227,6 +3233,19 @@ impl DesktopEngine {
                     requires_policy_confirm: policy_confirm,
                 })
             }
+            ActionStep::OpenUrl { url, .. } => {
+                let trimmed = validate_open_url(url)?;
+                let safe_url = sanitize_text(trimmed, 120);
+                let target_label = format!("open_url {safe_url}");
+                Ok(StepPlan {
+                    summary: format!("dry_run: {target_label}"),
+                    target_label,
+                    preview_bounds: None,
+                    preview_point: None,
+                    overlay_geometries: Vec::new(),
+                    requires_policy_confirm: false,
+                })
+            }
             ActionStep::FocusWindow { window_id, .. } => {
                 let win = self
                     .backend
@@ -3702,6 +3721,22 @@ impl DesktopEngine {
                 };
                 Ok(StepRun::mutating(detail, used_background)
                     .with_target(ActPostTarget::App(target_app)))
+            }
+            ActionStep::OpenUrl { url, .. } => {
+                let trimmed = validate_open_url(&url)?;
+                let background = focus_mode == FocusMode::Background;
+                self.backend.open_url(trimmed, background)?;
+                let safe_url = sanitize_text(trimmed, 160);
+                let detail = if background {
+                    format!("opened url {safe_url} (background)")
+                } else {
+                    format!("opened url {safe_url}")
+                };
+                let mut run = StepRun::mutating(detail, background);
+                if !background {
+                    run.post_target = PostTargetUpdate::Clear;
+                }
+                Ok(run)
             }
             ActionStep::FocusWindow { window_id, .. } => {
                 let win = self.backend.focus_window(window_id)?;
@@ -4221,6 +4256,7 @@ fn step_op_name(step: &ActionStep) -> &'static str {
         ActionStep::SetText { .. } => "set_text",
         ActionStep::Key { .. } => "key",
         ActionStep::OpenApp { .. } => "open_app",
+        ActionStep::OpenUrl { .. } => "open_url",
         ActionStep::FocusWindow { .. } => "focus_window",
         ActionStep::Menu { .. } => "menu",
         ActionStep::ReadText { .. } => "read_text",
@@ -5058,6 +5094,7 @@ mod tests {
                         label: Some("Keep".into()),
                         color: None,
                         ttl_ms: None,
+                        sticky: true,
                         dismissible: false,
                     }],
                     clear: false,
@@ -5136,6 +5173,7 @@ mod tests {
                         label: Some("Guide".into()),
                         color: None,
                         ttl_ms: None,
+                        sticky: true,
                         dismissible: false,
                     }],
                     clear: false,
@@ -5712,6 +5750,7 @@ mod tests {
                             label: Some("Save here".into()),
                             color: Some("blue".into()),
                             ttl_ms: Some(4000),
+                            sticky: false,
                             dismissible: true,
                         }],
                         clear: false,
@@ -5769,6 +5808,7 @@ mod tests {
                                 label: Some("Save here".into()),
                                 color: Some("green".into()),
                                 ttl_ms: None,
+                                sticky: false,
                                 dismissible: false,
                             }],
                             clear: false,
