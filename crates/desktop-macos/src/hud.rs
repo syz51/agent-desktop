@@ -80,7 +80,8 @@ const BODY_TEXT_INSET_Y: f64 = 10.0;
 
 const STOP_BTN_WIDTH: f64 = 72.0;
 const STOP_BTN_HEIGHT: f64 = 26.0;
-const SHORTCUT_HINT_WIDTH: f64 = 52.0;
+const MIN_SHORTCUT_HINT_WIDTH: f64 = 46.0;
+const MAX_SHORTCUT_HINT_WIDTH: f64 = 128.0;
 const FOOTER_BTN_HEIGHT: f64 = 22.0;
 const FOOTER_BTN_GAP: f64 = 4.0;
 const FOOTER_RESET_WIDTH: f64 = 50.0;
@@ -655,6 +656,58 @@ pub(crate) fn compute_hud_frame_with_saved_origin(
     }
 }
 
+/// Resize an already-visible HUD panel downward from its current top edge while clamping both
+/// height and vertical bounds cleanly inside the owning display's `visibleFrame`.
+#[must_use]
+pub(crate) fn compute_visible_resize_frame(
+    screens: &[ScreenRectPair],
+    fallback_visible: Option<Rect>,
+    current_frame: Rect,
+    target_height: f64,
+) -> Rect {
+    let center = Point {
+        x: current_frame.x + current_frame.width * 0.5,
+        y: current_frame.y + current_frame.height * 0.5,
+    };
+    let visible = screens
+        .iter()
+        .find(|s| rect_contains_inclusive(s.frame, center))
+        .map(|s| s.visible_frame)
+        .or(fallback_visible)
+        .or_else(|| screens.first().map(|s| s.visible_frame))
+        .unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+
+    let max_h = (visible.height - SCREEN_MARGIN * 2.0).max(COLLAPSED_PANEL_HEIGHT);
+    let height = target_height
+        .clamp(COLLAPSED_PANEL_HEIGHT, MAX_EXPANDED_HEIGHT)
+        .min(max_h);
+
+    let top_edge = current_frame.y + current_frame.height;
+    let min_y = visible.y + SCREEN_MARGIN;
+    let max_y = (visible.y + visible.height - SCREEN_MARGIN - height).max(min_y);
+    let new_y = (top_edge - height).clamp(min_y, max_y);
+
+    Rect {
+        x: current_frame.x,
+        y: new_y,
+        width: current_frame.width,
+        height,
+    }
+}
+
+/// Compute a right-aligned width for the command bar shortcut hint label so longer custom
+/// multi-modifier shortcuts (e.g. `"⌃⌥⇧⌘Space"` or `"⌥Key(123)"`) never clip.
+#[must_use]
+pub(crate) fn shortcut_hint_width_for_label(label: &str) -> f64 {
+    (label.chars().count() as f64 * 7.8 + 8.0)
+        .clamp(MIN_SHORTCUT_HINT_WIDTH, MAX_SHORTCUT_HINT_WIDTH)
+}
+
 #[must_use]
 fn rect_contains_inclusive(r: Rect, p: Point) -> bool {
     p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
@@ -939,6 +992,25 @@ impl HudViewModel {
         (slug, label)
     }
 
+    /// Apply a non-blocking background toast without destroying an active streaming turn or
+    /// leaving stale activity traces above an idle notification.
+    pub(crate) fn apply_toast(&mut self, title: &str, body: &str) -> bool {
+        let formatted = format_toast_text(title, body);
+        if formatted.is_empty() {
+            return false;
+        }
+        if self.working {
+            let summary = formatted.replace('\n', ": ");
+            let mut next_lines = self.activity_lines.clone();
+            next_lines.push(format!("• {summary}"));
+            self.activity_lines = sanitize_activity_lines(&next_lines);
+        } else {
+            self.activity_lines.clear();
+            self.response_text = formatted;
+        }
+        true
+    }
+
     /// Return the best text to copy when the user clicks the footer `Copy` button.
     #[must_use]
     pub(crate) fn copyable_text(&self) -> Option<String> {
@@ -1127,17 +1199,18 @@ pub(crate) fn sanitize_activity_lines(lines: &[String]) -> Vec<String> {
     }
 }
 
-/// Sanitize a multi-line reply string while preserving intentional newlines (capped to prevent
-/// unbounded text growth in the floating HUD).
+/// Sanitize a multi-line reply string while preserving indentation, internal spacing, and
+/// intentional newlines consistently with streaming deltas (capped to prevent unbounded growth).
 #[must_use]
 fn sanitize_multiline_reply(text: &str) -> String {
     let joined = text
         .lines()
         .take(MAX_REPLY_LINES)
-        .map(|line| sanitize_text(line.trim_end(), 320))
+        .map(|line| sanitize_stream_chunk(line.trim_end()))
         .collect::<Vec<_>>()
         .join("\n");
-    truncate_to_max_chars(joined.trim(), MAX_REPLY_CHARS)
+    let trimmed = joined.trim_matches(|c| c == '\n' || c == '\r');
+    truncate_to_max_chars(trimmed, MAX_REPLY_CHARS)
 }
 
 /// Append a streaming token delta without stripping meaningful leading/trailing spaces or newlines.
@@ -2217,6 +2290,8 @@ pub fn install_hud_on_main(
         1.0, 1.0, 1.0, 0.34,
     )));
     shortcut_hint.setAlignment(NSTextAlignment::Right);
+    shortcut_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    shortcut_hint.setMaximumNumberOfLines(1);
 
     let stop_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.54, 0.56, 0.98);
     let stop_button = HudPillButton::new(
@@ -2712,10 +2787,12 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
         stop_x - 10.0
     } else {
         st.stop_button.setHidden(true);
-        let hint_x = width - BAR_RIGHT_INSET - SHORTCUT_HINT_WIDTH;
+        let shortcut_label = st.config.hotkey.display_shortcut();
+        let hint_w = shortcut_hint_width_for_label(&shortcut_label);
+        let hint_x = width - BAR_RIGHT_INSET - hint_w;
         st.shortcut_hint.setFrame(NSRect::new(
             NSPoint::new(hint_x, 22.0),
-            NSSize::new(SHORTCUT_HINT_WIDTH, 16.0),
+            NSSize::new(hint_w, 16.0),
         ));
         st.shortcut_hint.setHidden(false);
 
@@ -2752,13 +2829,17 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
             NSPoint::new(BODY_H_INSET, COMMAND_BAR_HEIGHT + 1.0),
             NSSize::new(scroll_w, scroll_h),
         ));
-        st.body_view.setMinSize(NSSize::new(0.0, scroll_h));
-        st.body_view.setMaxSize(NSSize::new(scroll_w, f64::MAX));
-        let doc_h = st.body_view.frame().size.height.max(scroll_h);
-        st.body_view.setFrameSize(NSSize::new(scroll_w, doc_h));
+        let content_size = st.body_scroll.contentSize();
+        let content_w = content_size.width.max(100.0);
+        let content_h = content_size.height.max(24.0);
+        st.body_view.setMinSize(NSSize::new(0.0, content_h));
+        st.body_view.setMaxSize(NSSize::new(content_w, f64::MAX));
+        let doc_h = st.body_view.frame().size.height.max(content_h);
+        st.body_view.setFrameSize(NSSize::new(content_w, doc_h));
         // SAFETY: `body_view` retains its default `NSTextContainer` for its entire lifetime.
         if let Some(container) = unsafe { st.body_view.textContainer() } {
-            container.setContainerSize(NSSize::new(scroll_w, f64::MAX));
+            let text_w = (content_w - BODY_TEXT_INSET_X * 2.0).max(80.0);
+            container.setContainerSize(NSSize::new(text_w, f64::MAX));
         }
         st.body_view.sizeToFit();
 
@@ -2878,14 +2959,15 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
 
     // Render live activity trace + streaming reply inside `body_view`'s `NSTextStorage`.
     let attr_body = build_body_attributed_string(&st.vm);
-    let body_len = attr_body.length();
     // SAFETY: `body_view` owns its `NSTextStorage` for its entire lifetime on the main thread.
-    if let Some(storage) = unsafe { st.body_view.textStorage() } {
+    let written_utf16_len = if let Some(storage) = unsafe { st.body_view.textStorage() } {
         storage.setAttributedString(&attr_body);
+        attr_body.length()
     } else {
-        st.body_view
-            .setString(&NSString::from_str(&st.vm.response_text));
-    }
+        let fallback_ns = NSString::from_str(&st.vm.response_text);
+        st.body_view.setString(&fallback_ns);
+        fallback_ns.length()
+    };
 
     let target_w = st
         .config
@@ -2900,17 +2982,9 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
 
     if st.visible {
         // Keep the top edge anchored in place while expanding/collapsing smoothly downward,
-        // clamped within the active display's vertical margins.
+        // clamped cleanly inside the active display's vertical margins and max height.
         let cur = ns_rect_to_rect(st.panel.frame());
-        let top_edge = cur.y + cur.height;
-        let min_y = visible_bottom_floor_for_panel_on_main(mtm, cur);
-        let new_y = (top_edge - target_h).max(min_y);
-        let new_frame = Rect {
-            x: cur.x,
-            y: new_y,
-            width: cur.width,
-            height: target_h,
-        };
+        let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
         set_panel_frame_programmatic(&st.panel, new_frame, true);
         layout_hud_subviews(st, new_frame.width, new_frame.height);
     } else {
@@ -2919,8 +2993,9 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
         layout_hud_subviews(st, frame.width, frame.height);
     }
 
-    if (scroll_to_bottom || st.vm.working) && st.vm.is_expanded() && body_len > 0 {
-        st.body_view.scrollRangeToVisible(NSRange::new(body_len, 0));
+    if (scroll_to_bottom || st.vm.working) && st.vm.is_expanded() && written_utf16_len > 0 {
+        st.body_view
+            .scrollRangeToVisible(NSRange::new(written_utf16_len, 0));
     }
 }
 
@@ -2978,7 +3053,9 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
 
     if let Some((panel, input_field)) = handles {
         // Activate our Accessory app cleanly (no Dock icon, no menu bar takeover) so the HUD
-        // input box receives keyboard input immediately from any frontmost app.
+        // input box receives keyboard input immediately from any frontmost app. Guard against
+        // AppKit Spaces/constrain moves during order-front being misrecorded as a user drag.
+        let _guard = ProgrammaticMoveGuard::enter();
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
         panel.makeKeyAndOrderFront(None);
@@ -3016,24 +3093,29 @@ fn hide_hud_on_main(mtm: MainThreadMarker, restore_previous_app: bool) {
     }
 }
 
-fn visible_bottom_floor_for_panel_on_main(mtm: MainThreadMarker, panel_rect: Rect) -> f64 {
-    let center = Point {
-        x: panel_rect.x + panel_rect.width * 0.5,
-        y: panel_rect.y + panel_rect.height * 0.5,
-    };
-    let visible = NSScreen::screens(mtm)
+fn visible_resize_frame_on_main(
+    mtm: MainThreadMarker,
+    current_frame: Rect,
+    target_height: f64,
+) -> Rect {
+    let screens: Vec<ScreenRectPair> = NSScreen::screens(mtm)
         .iter()
         .map(|s| ScreenRectPair {
             frame: ns_rect_to_rect(s.frame()),
             visible_frame: ns_rect_to_rect(s.visibleFrame()),
         })
-        .find(|s| rect_contains_inclusive(s.frame, center))
-        .map(|s| s.visible_frame)
-        .or_else(|| NSScreen::mainScreen(mtm).map(|s| ns_rect_to_rect(s.visibleFrame())));
-    visible.map_or(SCREEN_MARGIN, |v| v.y + SCREEN_MARGIN)
+        .collect();
+    let fallback_visible = NSScreen::mainScreen(mtm).map(|s| ns_rect_to_rect(s.visibleFrame()));
+    compute_visible_resize_frame(&screens, fallback_visible, current_frame, target_height)
 }
 
 fn record_user_drag_position_on_main() {
+    // Only persist `windowDidMove:` when the user is actively dragging with the primary mouse
+    // button held down, ignoring macOS Spaces transitions, display reconfigurations, or system
+    // frame constraints.
+    if (NSEvent::pressedMouseButtons() & 1) == 0 {
+        return;
+    }
     HUD_STATE.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else {
             return;
@@ -3041,6 +3123,9 @@ fn record_user_drag_position_on_main() {
         let Some(st) = guard.as_mut() else {
             return;
         };
+        if !st.visible {
+            return;
+        }
         let frame = ns_rect_to_rect(st.panel.frame());
         st.saved_top_left = Some(Point {
             x: frame.x,
@@ -3251,15 +3336,13 @@ fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
 }
 
 fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
-    let formatted = format_toast_text(title, body);
-    if formatted.is_empty() {
-        return;
-    }
     let next_gen = TOAST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let panel_to_order_front = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let st = guard.as_mut()?;
-        st.vm.response_text = formatted;
+        if !st.vm.apply_toast(title, body) {
+            return None;
+        }
         let was_interactive = st.visible && !st.toast_only_visible;
         if !was_interactive {
             let target_w = st
@@ -3277,16 +3360,17 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
             st.visible = true;
             st.toast_only_visible = true;
             st.active_toast_gen = next_gen;
-            refresh_hud_visuals_on_main(mtm, st, false);
+            refresh_hud_visuals_on_main(mtm, st, st.vm.working);
             Some(st.panel.clone())
         } else {
-            refresh_hud_visuals_on_main(mtm, st, false);
+            refresh_hud_visuals_on_main(mtm, st, st.vm.working);
             None
         }
     });
     if let Some(panel) = panel_to_order_front {
         // Non-activating order-front outside `HUD_STATE` borrow so async T3 completion toasts
         // never steal keyboard focus or risk re-entrant `RefCell` borrows.
+        let _guard = ProgrammaticMoveGuard::enter();
         panel.orderFrontRegardless();
         publish_hud_panel_window_id(&panel);
         schedule_toast_auto_hide(next_gen, TOAST_AUTO_HIDE_DURATION);
@@ -3865,5 +3949,72 @@ mod tests {
         assert_eq!(*wid_events.lock().unwrap(), vec![Some(98_765), None]);
 
         clear_hud_window_id_hook();
+    }
+
+    #[test]
+    fn visible_resize_clamps_to_short_display_and_preserves_multiline_formatting_and_toasts() {
+        // Short display (height 320pt, visible height 300pt) clamps expanded height & top edge.
+        let short_display = ScreenRectPair {
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 320.0,
+            },
+            visible_frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 300.0,
+            },
+        };
+        let current = Rect {
+            x: 320.0,
+            y: 224.0,
+            width: 640.0,
+            height: 60.0,
+        };
+        let resized = compute_visible_resize_frame(
+            &[short_display],
+            Some(short_display.visible_frame),
+            current,
+            MAX_EXPANDED_HEIGHT,
+        );
+        assert!(resized.height <= 300.0 - SCREEN_MARGIN * 2.0 + 1e-6);
+        assert!(resized.y >= SCREEN_MARGIN - 1e-6);
+        assert!(resized.y + resized.height <= 300.0 - SCREEN_MARGIN + 1e-6);
+
+        // Shortcut hint width expands cleanly for multi-modifier hotkeys.
+        let default_w = shortcut_hint_width_for_label("⌥Space");
+        let multi_w = shortcut_hint_width_for_label("⌃⌥⇧⌘Space");
+        assert!(multi_w > default_w);
+        assert!(multi_w <= MAX_SHORTCUT_HINT_WIDTH);
+
+        // Final reply sanitization preserves code indentation and internal spacing consistently
+        // with streaming deltas while stripping bidi/control characters.
+        let code_reply = "Here is the diff:\n    let x  =  1;\n\tprintln!(\"ok\");\u{202E}";
+        let sanitized = sanitize_multiline_reply(code_reply);
+        assert_eq!(
+            sanitized,
+            "Here is the diff:\n    let x  =  1;\n\tprintln!(\"ok\");"
+        );
+
+        // Toast during active streaming preserves the streaming reply and appends to activity.
+        let mut vm = HudViewModel {
+            working: true,
+            response_text: "Streaming answer...".to_string(),
+            activity_lines: vec!["✓ run_command: cargo test".to_string()],
+            ..HudViewModel::default()
+        };
+        assert!(vm.apply_toast("T3 Thread Finished", "PR #99 ready."));
+        assert_eq!(vm.response_text, "Streaming answer...");
+        assert_eq!(vm.activity_lines.len(), 2);
+        assert!(vm.activity_lines[1].contains("T3 Thread Finished"));
+
+        // Toast while idle clears stale activity lines and shows the notification cleanly.
+        vm.working = false;
+        assert!(vm.apply_toast("T3 Thread Finished", "Build green."));
+        assert!(vm.activity_lines.is_empty());
+        assert_eq!(vm.response_text, "T3 Thread Finished\nBuild green.");
     }
 }
