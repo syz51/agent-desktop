@@ -790,9 +790,12 @@ async fn acp_session_e2e_prewarm_reuses_pid_with_zero_settle_after_window() {
     assert_eq!(session.usage().turn_count, 0);
     assert!(session.needs_turn1_preamble());
 
-    // Wait past the bounded HTTP MCP settle window so Turn 1 runs immediately.
-    tokio::time::sleep(Duration::from_millis(190)).await;
+    // Wait past the bounded HTTP MCP settle window so Turn 1 runs with 0ms settle delay.
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
+    let events: Arc<Mutex<Vec<desktop_copilot::StreamTurnEvent>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
     let started = std::time::Instant::now();
     let outcome = session
         .send_turn(
@@ -800,18 +803,38 @@ async fn acp_session_e2e_prewarm_reuses_pid_with_zero_settle_after_window() {
             StreamTurnOptions {
                 cwd: Some(tmp.path().to_path_buf()),
                 timeout_ms: Some(10_000),
+                on_event: Some(Arc::new(move |ev| {
+                    events_cb.lock().unwrap().push(ev);
+                })),
                 ..StreamTurnOptions::default()
             },
             &stop,
         )
         .await
         .expect("turn 1 succeeds");
+    let elapsed = started.elapsed();
     assert!(!outcome.session_restarted);
     assert_eq!(outcome.spawn_ms, None);
     assert_eq!(session.child_pid(), Some(prewarm_pid));
+    {
+        let recorded = events.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|ev| matches!(
+                ev,
+                desktop_copilot::StreamTurnEvent::Phase(p) if p.contains("Connecting MCP")
+            )),
+            "Turn 1 after elapsed prewarm window must not enter MCP settle phase"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|ev| matches!(ev, desktop_copilot::StreamTurnEvent::Init { .. })),
+            "Turn 1 on prewarmed session should emit Init"
+        );
+    }
     assert!(
-        started.elapsed() < Duration::from_millis(150),
-        "Turn 1 after elapsed prewarm window should incur 0ms settle delay"
+        elapsed < Duration::from_secs(3),
+        "Turn 1 after elapsed prewarm window took unexpectedly long: {elapsed:?}"
     );
 
     // Exactly one child spawned across prewarm + Turn 1.

@@ -6476,13 +6476,14 @@ done
             )
             .await
             .expect("turn 1 succeeds on prewarmed process");
+        let turn1_elapsed = turn1_start.elapsed();
         assert!(!out1.session_restarted);
         assert_eq!(out1.spawn_ms, None);
         assert_eq!(session.child_pid(), Some(pid1));
         assert!(!session.needs_turn1_preamble());
         assert!(
-            turn1_start.elapsed() < Duration::from_millis(150),
-            "prewarmed Turn 1 must pay 0ms settle wait once elapsed"
+            turn1_elapsed < Duration::from_secs(3),
+            "prewarmed Turn 1 took unexpectedly long after settle window elapsed: {turn1_elapsed:?}"
         );
         {
             let recorded = events.lock().unwrap();
@@ -6699,7 +6700,11 @@ done
             )
             .await
             .expect("turn 2 succeeds");
-        assert!(t2_start.elapsed() < Duration::from_millis(150));
+        let t2_elapsed = t2_start.elapsed();
+        assert!(
+            t2_elapsed < Duration::from_secs(3),
+            "warm Turn 2 took unexpectedly long: {t2_elapsed:?}"
+        );
         assert!(
             !phases_t2
                 .lock()
@@ -6715,6 +6720,8 @@ done
         let session2 = AgyStreamSession::new(cfg2, clock.clone(), mem2)
             .with_http_mcp_settle_ms(3_000)
             .with_mcp_config_path(&stdio_mcp_cfg);
+        let phases_stdio: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let phases_stdio_cb = Arc::clone(&phases_stdio);
         let stdio_start = Instant::now();
         session2
             .send_turn(
@@ -6722,15 +6729,29 @@ done
                 StreamTurnOptions {
                     cwd: Some(tmp.path().to_path_buf()),
                     timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        if let StreamTurnEvent::Phase(p) = ev {
+                            phases_stdio_cb.lock().unwrap().push(p);
+                        }
+                    })),
                     ..StreamTurnOptions::default()
                 },
                 &stop,
             )
             .await
             .expect("stdio-only turn succeeds");
+        let stdio_elapsed = stdio_start.elapsed();
         assert!(
-            stdio_start.elapsed() < Duration::from_millis(500),
-            "stdio-only MCP config must not wait for HTTP MCP settle"
+            !phases_stdio
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("Connecting MCP")),
+            "stdio-only MCP config must not enter HTTP MCP settle phase"
+        );
+        assert!(
+            stdio_elapsed < Duration::from_millis(2_500),
+            "stdio-only MCP config must not wait for 3000ms HTTP MCP settle (elapsed={stdio_elapsed:?})"
         );
 
         // 3. Stop tripping during settle wait cancels promptly and keeps the 0-turn warm child alive.
