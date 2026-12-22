@@ -17,10 +17,11 @@ pub use keys::{
     KeyCode, KeyCombo, Modifiers, char_to_x11_keysym, parse_key_combo, parse_modifiers,
 };
 pub use rpc::{
-    ActParams, ErrorCode, FindParams, ListWindowsParams, MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS,
-    MAX_OVERLAY_LABEL_CHARS, MAX_OVERLAY_TTL_MS, MAX_READ_TEXT_CHARS, MenuParams, OverlayParams,
-    ReadTextParams, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, ScreenshotParams,
-    SessionStartParams, SnapshotParams, WaitParams,
+    ActParams, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, ErrorCode, FindParams, ListWindowsParams,
+    MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_OVERLAY_TTL_MS,
+    MAX_READ_TEXT_CHARS, MenuParams, OverlayParams, ReadTextParams, RpcError, RpcMethod,
+    RpcRequest, RpcResponse, RpcResult, ScreenshotParams, SessionStartParams, SnapshotParams,
+    WaitParams,
 };
 pub use stream::{
     DEFAULT_STREAM_FPS, DEFAULT_STREAM_HEARTBEAT_MS, DEFAULT_STREAM_MIN_DELTA, MAX_STREAM_FPS,

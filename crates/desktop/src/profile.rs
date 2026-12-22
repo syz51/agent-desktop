@@ -279,6 +279,7 @@ pub fn sample_act_result() -> ActResult {
         stopped_early: false,
         paused_early: false,
         paused_step: None,
+        dry_run: false,
         error: None,
         duration_ms: 116,
         steps: vec![
@@ -290,6 +291,9 @@ pub fn sample_act_result() -> ActResult {
                 used_background: true,
                 duration_ms: 40,
                 text: None,
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
             },
             StepOutcome {
                 index: 1,
@@ -299,6 +303,9 @@ pub fn sample_act_result() -> ActResult {
                 used_background: true,
                 duration_ms: 14,
                 text: None,
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
             },
             StepOutcome {
                 index: 2,
@@ -308,6 +315,9 @@ pub fn sample_act_result() -> ActResult {
                 used_background: true,
                 duration_ms: 8,
                 text: None,
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
             },
             StepOutcome {
                 index: 3,
@@ -317,6 +327,9 @@ pub fn sample_act_result() -> ActResult {
                 used_background: true,
                 duration_ms: 15,
                 text: None,
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
             },
             StepOutcome {
                 index: 4,
@@ -326,6 +339,9 @@ pub fn sample_act_result() -> ActResult {
                 used_background: true,
                 duration_ms: 1,
                 text: Some("12".into()),
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
             },
             StepOutcome {
                 index: 5,
@@ -335,6 +351,9 @@ pub fn sample_act_result() -> ActResult {
                 used_background: true,
                 duration_ms: 37,
                 text: None,
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
             },
         ],
         snapshot: None,

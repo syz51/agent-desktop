@@ -65,6 +65,21 @@ impl OverlapRendezvous {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RecordedConfirmStep {
+    pub title: String,
+    pub message: String,
+    pub target_label: String,
+    pub overlays_during_prompt: Vec<ResolvedOverlayItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockConfirmOutcome {
+    Allow,
+    Cancel,
+    Stop,
+}
+
 #[derive(Debug, Default)]
 pub struct MockState {
     pub screen_state: Option<ScreenState>,
@@ -82,6 +97,8 @@ pub struct MockState {
     pub display_awake: bool,
     pub woke_count: usize,
     pub confirm_result: bool,
+    pub confirm_step_calls: Vec<RecordedConfirmStep>,
+    pub scripted_confirm_outcomes: std::collections::VecDeque<MockConfirmOutcome>,
     pub actions_log: Vec<String>,
     pub open_app_calls: Vec<(String, FocusMode)>,
     pub snapshot_calls: Vec<SnapshotParams>,
@@ -542,6 +559,45 @@ impl PlatformBackend for MockBackend {
 
     fn confirm_dialog(&self, _title: &str, _message: &str) -> Result<bool, RpcError> {
         Ok(self.state.lock().unwrap().confirm_result)
+    }
+
+    fn confirm_step_nonblocking(
+        &self,
+        title: &str,
+        message: &str,
+        target_label: &str,
+    ) -> Result<bool, RpcError> {
+        let outcome = {
+            let mut st = self.state.lock().unwrap();
+            let overlays_during_prompt = st.active_overlay_annotations.clone();
+            st.confirm_step_calls.push(RecordedConfirmStep {
+                title: title.to_string(),
+                message: message.to_string(),
+                target_label: target_label.to_string(),
+                overlays_during_prompt,
+            });
+            st.scripted_confirm_outcomes
+                .pop_front()
+                .unwrap_or(if st.confirm_result {
+                    MockConfirmOutcome::Allow
+                } else {
+                    MockConfirmOutcome::Cancel
+                })
+        };
+        match outcome {
+            MockConfirmOutcome::Allow => Ok(true),
+            MockConfirmOutcome::Cancel => Ok(false),
+            MockConfirmOutcome::Stop => {
+                if !self.kill_switch.trigger_stop_button() {
+                    self.stop.store(true, Ordering::Release);
+                }
+                Err(RpcError::with_next(
+                    ErrorCode::StoppedByUser,
+                    "stopped by the user during step confirmation",
+                    "Pause and check with the user before calling session_start to resume.",
+                ))
+            }
+        }
     }
 
     fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -1267,6 +1323,7 @@ mod tests {
                             replace: true,
                             submit: false,
                             method: TextMethod::Auto,
+                            confirm: false,
                         },
                         ActionStep::Click {
                             target: Target::Ref {
@@ -1276,16 +1333,19 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                         ActionStep::Key {
                             combo: "mod+s".into(),
                             repeat: 1,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::Snapshot,
                     expect_snapshot: Some(snap.snapshot_id),
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -1309,11 +1369,13 @@ mod tests {
                     steps: vec![ActionStep::Key {
                         combo: "Return".into(),
                         repeat: 1,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap_err();
@@ -1339,11 +1401,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -1519,11 +1583,13 @@ mod tests {
             steps: vec![ActionStep::Key {
                 combo: combo.into(),
                 repeat: 1,
+                confirm: false,
             }],
             after: PostAction::None,
             expect_snapshot: None,
             focus_mode: FocusMode::Auto,
             release_after: false,
+            dry_run: false,
         })
     }
 
@@ -1829,6 +1895,7 @@ mod tests {
                         ActionStep::Key {
                             combo: "a".into(),
                             repeat: 1,
+                            confirm: false,
                         },
                         ActionStep::Drag {
                             from: Target::Point {
@@ -1842,12 +1909,14 @@ mod tests {
                                 display: None,
                             },
                             modifiers: vec![],
+                            confirm: false,
                         },
                     ],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -1954,11 +2023,13 @@ mod tests {
                     RpcMethod::Act(ActParams {
                         steps: vec![ActionStep::OpenApp {
                             app: "Notes".into(),
+                            confirm: false,
                         }],
                         after: PostAction::None,
                         expect_snapshot: None,
                         focus_mode: mode,
                         release_after: false,
+                        dry_run: false,
                     }),
                 )
                 .unwrap()
@@ -2000,26 +2071,31 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                         ActionStep::ReadText {
                             mode: ReadTextMode::Value,
                             ref_id: Some("@e2".into()),
                             window_id: Some(101),
+                            confirm: false,
                         },
                         ActionStep::ReadText {
                             mode: ReadTextMode::Clipboard,
                             ref_id: None,
                             window_id: None,
+                            confirm: false,
                         },
                         ActionStep::Menu {
                             app: "Notes".into(),
                             path: vec!["File".into(), "New Note".into()],
+                            confirm: false,
                         },
                     ],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2060,7 +2136,7 @@ mod tests {
     fn act_session_end_step_and_release_after_on_error() {
         let (engine, backend, _, _tmp) = make_engine();
 
-        // ActionStep::SessionEnd releases the lease inline and is idempotent with release_after.
+        // ActionStep::SessionEnd { confirm: false } releases the lease inline and is idempotent with release_after.
         let act = match engine
             .handle(
                 Some(1),
@@ -2072,13 +2148,15 @@ mod tests {
                             mode: ReadTextMode::Selection,
                             ref_id: Some("@e2".into()),
                             window_id: None,
+                            confirm: false,
                         },
-                        ActionStep::SessionEnd,
+                        ActionStep::SessionEnd { confirm: false },
                     ],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2109,11 +2187,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2165,11 +2245,13 @@ mod tests {
                         mode: ReadTextMode::Value,
                         ref_id: None,
                         window_id: None,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2212,11 +2294,12 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::SessionEnd],
+                    steps: vec![ActionStep::SessionEnd { confirm: false }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2269,11 +2352,13 @@ mod tests {
                             display: None,
                         },
                         modifiers: vec![],
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2359,13 +2444,18 @@ mod tests {
                     steps: vec![
                         ActionStep::OpenApp {
                             app: "Calculator".into(),
+                            confirm: false,
                         },
-                        ActionStep::Sleep { ms: 1 },
+                        ActionStep::Sleep {
+                            ms: 1,
+                            confirm: false,
+                        },
                     ],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2396,11 +2486,13 @@ mod tests {
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenApp {
                         app: "Calculator".into(),
+                        confirm: false,
                     }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2427,11 +2519,13 @@ mod tests {
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenApp {
                         app: "Calculator".into(),
+                        confirm: false,
                     }],
                     after: PostAction::Annotated,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2460,11 +2554,13 @@ mod tests {
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenApp {
                         app: "NoWindowApp".into(),
+                        confirm: false,
                     }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2488,16 +2584,19 @@ mod tests {
                     steps: vec![
                         ActionStep::OpenApp {
                             app: "Calculator".into(),
+                            confirm: false,
                         },
                         ActionStep::Menu {
                             app: "Calculator".into(),
                             path: vec!["Calculator".into(), "Quit Calculator".into()],
+                            confirm: false,
                         },
                     ],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2516,11 +2615,15 @@ mod tests {
                 None,
                 Some("agent"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::FocusWindow { window_id: 202 }],
+                    steps: vec![ActionStep::FocusWindow {
+                        window_id: 202,
+                        confirm: false,
+                    }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2551,11 +2654,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2574,11 +2679,15 @@ mod tests {
                 None,
                 Some("agent"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::FocusWindow { window_id: 999 }],
+                    steps: vec![ActionStep::FocusWindow {
+                        window_id: 999,
+                        confirm: false,
+                    }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2630,11 +2739,13 @@ mod tests {
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenApp {
                         app: "MenuBarOnly".into(),
+                        confirm: false,
                     }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2676,18 +2787,21 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                         ActionStep::Wait {
                             until: WaitCondition::FocusedApp {
                                 app: "Calculator".into(),
                             },
                             timeout_ms: 500,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2923,11 +3037,13 @@ mod tests {
                         target: Target::Ref {
                             ref_id: "@e3".into(),
                         },
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -2953,11 +3069,13 @@ mod tests {
                         },
                         direction: ScrollDirection::Down,
                         amount: 4,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Background,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -3096,11 +3214,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3525,11 +3645,15 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::FocusWindow { window_id: 101 }],
+                    steps: vec![ActionStep::FocusWindow {
+                        window_id: 101,
+                        confirm: false,
+                    }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3556,6 +3680,7 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                         ActionStep::Scroll {
                             target: Target::Point {
@@ -3565,10 +3690,12 @@ mod tests {
                             },
                             direction: ScrollDirection::Down,
                             amount: 5,
+                            confirm: false,
                         },
                         ActionStep::Key {
                             combo: "Return".into(),
                             repeat: 1,
+                            confirm: false,
                         },
                         ActionStep::SetText {
                             ref_id: None,
@@ -3576,12 +3703,14 @@ mod tests {
                             replace: false,
                             submit: false,
                             method: TextMethod::Auto,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3597,11 +3726,15 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 1 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
                     after: PostAction::Annotated,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3621,11 +3754,13 @@ mod tests {
                     steps: vec![ActionStep::Key {
                         combo: "Tab".into(),
                         repeat: 1,
+                        confirm: false,
                     }],
                     after: PostAction::Snapshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3658,11 +3793,15 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 1 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3699,11 +3838,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3719,11 +3860,15 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::FocusWindow { window_id: 101 }],
+                    steps: vec![ActionStep::FocusWindow {
+                        window_id: 101,
+                        confirm: false,
+                    }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3744,11 +3889,15 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 1 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3804,11 +3953,15 @@ mod tests {
                 None,
                 Some("agent-1"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 1 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3839,11 +3992,15 @@ mod tests {
                 None,
                 Some("agent-2"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 1 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3933,17 +4090,21 @@ mod tests {
                 Some(&sid3),
                 Some("mcp"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 1 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: true,
+                    dry_run: false,
                 }),
             )
             .unwrap();
         assert_eq!(count_events(&sid3, "session_end"), 1);
 
-        // 4. Act with trailing ActionStep::SessionEnd -> exactly 1 session_end.
+        // 4. Act with trailing ActionStep::SessionEnd { confirm: false } -> exactly 1 session_end.
         let sid4 = match engine
             .handle(
                 Some(4),
@@ -3962,11 +4123,12 @@ mod tests {
                 Some(&sid4),
                 Some("mcp"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::SessionEnd],
+                    steps: vec![ActionStep::SessionEnd { confirm: false }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -4059,6 +4221,7 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                         ActionStep::Click {
                             target: Target::Point {
@@ -4070,12 +4233,14 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -4115,6 +4280,7 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                         ActionStep::Click {
                             target: Target::Point {
@@ -4126,12 +4292,14 @@ mod tests {
                             count: 1,
                             modifiers: vec![],
                             mode: ClickMode::Auto,
+                            confirm: false,
                         },
                     ],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -4167,11 +4335,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::Screenshot,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -4192,11 +4362,13 @@ mod tests {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -4263,11 +4435,13 @@ mod tests {
                     steps: vec![ActionStep::Key {
                         combo: "Escape".into(),
                         repeat: 1,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -4299,11 +4473,13 @@ mod tests {
                         replace: true,
                         submit: false,
                         method: TextMethod::Auto,
+                        confirm: false,
                     }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Foreground,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap()
@@ -4329,11 +4505,15 @@ mod tests {
                 None,
                 Some("mcp"),
                 RpcMethod::Act(ActParams {
-                    steps: vec![ActionStep::Sleep { ms: 6000 }],
+                    steps: vec![ActionStep::Sleep {
+                        ms: 6000,
+                        confirm: false,
+                    }],
                     after: PostAction::None,
                     expect_snapshot: None,
                     focus_mode: FocusMode::Auto,
                     release_after: false,
+                    dry_run: false,
                 }),
             )
             .unwrap_err();

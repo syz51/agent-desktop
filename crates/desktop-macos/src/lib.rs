@@ -203,6 +203,24 @@ mod macos_backend {
             }
         }
 
+        fn confirm_step_nonblocking(
+            &self,
+            title: &str,
+            message: &str,
+            target_label: &str,
+        ) -> Result<bool, RpcError> {
+            if let Some(ui) = &self.ui {
+                ui.confirm_step_nonblocking(title, message, target_label)
+            } else {
+                let full_message = if target_label.is_empty() {
+                    message.to_string()
+                } else {
+                    format!("{message}\n\nTarget: {target_label}")
+                };
+                ui::confirm_dialog_fallback(title, &full_message)
+            }
+        }
+
         fn stop_flag(&self) -> Arc<AtomicBool> {
             Arc::clone(&self.stop_flag)
         }

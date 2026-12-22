@@ -131,6 +131,7 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
                         replace: true,
                         submit: false,
                         method: TextMethod::Auto,
+                        confirm: false,
                     },
                     ActionStep::Click {
                         target: Target::Ref {
@@ -140,12 +141,14 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
                         count: 1,
                         modifiers: vec![],
                         mode: ClickMode::Auto,
+                        confirm: false,
                     },
                 ],
                 after: PostAction::Snapshot,
                 expect_snapshot: Some(snap.snapshot_id),
                 focus_mode: FocusMode::Auto,
                 release_after: false,
+                dry_run: false,
             }),
         )
         .await
