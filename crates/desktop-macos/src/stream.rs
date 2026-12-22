@@ -664,7 +664,7 @@ impl Drop for WarmCaptureStream {
     }
 }
 
-fn all_excluded(active_excluded: &[u32], required: &[u32]) -> bool {
+pub(crate) fn all_excluded(active_excluded: &[u32], required: &[u32]) -> bool {
     required
         .iter()
         .all(|id| active_excluded.binary_search(id).is_ok())

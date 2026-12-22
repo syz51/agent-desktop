@@ -210,6 +210,13 @@ fn show_or_update_overlay(mtm: MainThreadMarker, text: &str, kill_switch: Arc<Es
             let ns_text = NSString::from_str(&overlay_label_text(text));
             existing.label.setStringValue(&ns_text);
             existing.panel.orderFrontRegardless();
+            let win_num = existing.panel.windowNumber();
+            if let Ok(wid) = u32::try_from(win_num)
+                && wid != 0
+                && STOP_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid
+            {
+                crate::capture::invalidate_shareable_content_cache();
+            }
             return;
         }
 
@@ -288,6 +295,7 @@ fn show_or_update_overlay(mtm: MainThreadMarker, text: &str, kill_switch: Arc<Es
             content.addSubview(&label);
             content.addSubview(&stop_button);
         }
+        panel.orderFrontRegardless();
         let win_num = panel.windowNumber();
         if let Ok(wid) = u32::try_from(win_num)
             && wid != 0
@@ -295,7 +303,6 @@ fn show_or_update_overlay(mtm: MainThreadMarker, text: &str, kill_switch: Arc<Es
             STOP_PANEL_WINDOW_ID.store(wid, Ordering::Release);
             crate::capture::invalidate_shareable_content_cache();
         }
-        panel.orderFrontRegardless();
         *guard = Some(OverlayState {
             panel,
             label,
@@ -311,6 +318,9 @@ fn hide_overlay() {
             existing.panel.orderOut(None);
         }
     });
+    if STOP_PANEL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
+        crate::capture::invalidate_shareable_content_cache();
+    }
 }
 
 fn run_ns_alert(mtm: MainThreadMarker, title: &str, message: &str) -> bool {

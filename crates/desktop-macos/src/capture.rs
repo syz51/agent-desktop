@@ -24,7 +24,7 @@ use crate::ffi::{
     self, CGImageRef, CGRect, CfOwned, K_CF_NUMBER_FLOAT64_TYPE, K_CG_BITMAP_INFO_BGRA,
     K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST, cf_string,
 };
-use crate::stream::{StreamKey, WarmCaptureStream, WarmFrame};
+use crate::stream::{StreamKey, WarmCaptureStream, WarmFrame, all_excluded};
 use crate::windows;
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -139,7 +139,7 @@ pub fn capture_raw_frame(
     };
 
     let force_fresh_content = focus_mode == FocusMode::Foreground;
-    let content = fetch_shareable_content(force_fresh_content)?;
+    let content = fetch_shareable_content_for_exclusions(force_fresh_content, &owned_overlay_ids)?;
 
     let (filter, config, out_w, out_h, display_bounds) = build_capture_plan(
         stream,
@@ -215,7 +215,7 @@ pub fn capture_visual_signature(
         None
     };
 
-    let content = fetch_shareable_content(false)?;
+    let content = fetch_shareable_content_for_exclusions(false, &owned_overlay_ids)?;
     let (filter, config, _, _, display_bounds) = build_capture_plan(
         stream,
         &content,
@@ -699,8 +699,12 @@ fn capture_window_filter(
     })
 }
 
-/// Build the ScreenCaptureKit `excludingWindows` array containing every daemon-owned macOS
+/// Build the ScreenCaptureKit `excludingWindows` array containing every visible daemon-owned macOS
 /// window (Stop pill + Guide Mode overlay panels + any window belonging to this daemon PID).
+///
+/// Only window IDs actually present in `content.windows()` and added to `excludingWindows` are
+/// recorded in the returned `Vec<u32>` so callers never falsely treat an un-excluded window as
+/// excluded when `SCShareableContent` omitted an offscreen panel.
 pub(crate) fn excluded_sc_windows(
     content: &SCShareableContent,
 ) -> (Retained<NSArray<SCWindow>>, Vec<u32>) {
@@ -709,7 +713,7 @@ pub(crate) fn excluded_sc_windows(
     // SAFETY: `content` is a valid retained SCShareableContent snapshot.
     let sc_windows = unsafe { content.windows() };
     let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
-    let mut excluded_ids = owned_ids.clone();
+    let mut excluded_ids: Vec<u32> = Vec::new();
     for win in sc_windows.iter() {
         // SAFETY: `windowID` and `owningApplication` are read-only properties on valid `SCWindow`.
         let wid = unsafe { win.windowID() };
@@ -726,6 +730,20 @@ pub(crate) fn excluded_sc_windows(
     excluded_ids.sort_unstable();
     excluded_ids.dedup();
     (NSArray::from_retained_slice(&excluded), excluded_ids)
+}
+
+fn fetch_shareable_content_for_exclusions(
+    force_fresh: bool,
+    required_excluded_ids: &[u32],
+) -> Result<Retained<SCShareableContent>, RpcError> {
+    let content = fetch_shareable_content(force_fresh)?;
+    if !force_fresh && !required_excluded_ids.is_empty() {
+        let (_, excluded_ids) = excluded_sc_windows(&content);
+        if !all_excluded(&excluded_ids, required_excluded_ids) {
+            return fetch_shareable_content(true);
+        }
+    }
+    Ok(content)
 }
 
 #[must_use]

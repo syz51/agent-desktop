@@ -72,6 +72,8 @@ pub struct MockState {
     pub active_overlay_annotations: Vec<ResolvedOverlayItem>,
     pub overlay_annotation_history: Vec<Vec<ResolvedOverlayItem>>,
     pub overlay_clear_count: usize,
+    pub dismissed_overlay_ids: Vec<String>,
+    pub fail_overlay: bool,
     pub control_active: bool,
     pub control_active_history: Vec<bool>,
     pub display_awake: bool,
@@ -385,6 +387,12 @@ impl PlatformBackend for MockBackend {
 
     fn set_overlay_annotations(&self, items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
         let mut st = self.state.lock().unwrap();
+        if st.fail_overlay {
+            return Err(RpcError::new(
+                ErrorCode::Timeout,
+                "mock overlay backend timeout",
+            ));
+        }
         st.active_overlay_annotations = items.to_vec();
         st.overlay_annotation_history.push(items.to_vec());
         Ok(())
@@ -392,9 +400,19 @@ impl PlatformBackend for MockBackend {
 
     fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
         let mut st = self.state.lock().unwrap();
+        if st.fail_overlay {
+            return Err(RpcError::new(
+                ErrorCode::Timeout,
+                "mock overlay backend timeout",
+            ));
+        }
         st.active_overlay_annotations.clear();
         st.overlay_clear_count += 1;
         Ok(())
+    }
+
+    fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().dismissed_overlay_ids)
     }
 
     fn set_control_active(&self, active: bool) {
@@ -4851,5 +4869,102 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 3);
+
+        // 9. User-dismissed overlay IDs stay dismissed and do not resurrect on later overlay calls.
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("dismiss-me".into()),
+                        target: OverlayTarget::Point { x: 40.0, y: 40.0 },
+                        style: OverlayStyle::Callout,
+                        label: Some("Dismissible".into()),
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: true,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .dismissed_overlay_ids
+            .push("dismiss-me".into());
+        let after_dismiss = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("keep-me".into()),
+                        target: OverlayTarget::Point { x: 80.0, y: 80.0 },
+                        style: OverlayStyle::Pointer,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            after_dismiss,
+            RpcResult::Overlay {
+                active: 1,
+                ids: vec!["keep-me".into()],
+                cleared: false,
+            }
+        );
+
+        // 10. Backend failure leaves active_overlays untouched (no state divergence).
+        backend.state.lock().unwrap().fail_overlay = true;
+        let fail_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![],
+                    clear: true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(fail_err.code, ErrorCode::Timeout);
+        backend.state.lock().unwrap().fail_overlay = false;
+        let still_kept = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("second".into()),
+                        target: OverlayTarget::Point { x: 90.0, y: 90.0 },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            still_kept,
+            RpcResult::Overlay {
+                active: 2,
+                ids: vec!["keep-me".into(), "second".into()],
+                cleared: false,
+            }
+        );
     }
 }

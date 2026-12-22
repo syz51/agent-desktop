@@ -159,6 +159,11 @@ pub trait PlatformBackend: Send + Sync {
     fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
         Ok(())
     }
+    /// Drain overlay IDs dismissed directly by the user (e.g. clicking a callout close button)
+    /// so engine state stays synchronized and does not resurrect dismissed items.
+    fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Notify the backend whether an active mutating/control lease is currently held.
     ///
     /// Backends with global physical kill-switches (e.g. macOS double-Esc monitor) must only

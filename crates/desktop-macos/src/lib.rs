@@ -148,6 +148,10 @@ mod macos_backend {
             Ok(())
         }
 
+        fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+            overlay::take_dismissed_overlay_ids()
+        }
+
         fn set_control_active(&self, active: bool) {
             self.kill_switch.set_control_active(active);
         }

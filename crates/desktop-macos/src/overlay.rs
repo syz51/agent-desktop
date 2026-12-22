@@ -8,7 +8,7 @@
 //! daemon-owned overlay windows from screenshots and live streams.
 
 use std::cell::RefCell;
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use desktop_core::{ResolvedOverlayGeometry, ResolvedOverlayItem};
@@ -20,7 +20,8 @@ use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSFont,
     NSFontAttributeName, NSForegroundColorAttributeName, NSLineCapStyle, NSLineJoinStyle, NSPanel,
-    NSScreen, NSStringDrawing as _, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSScreen, NSStringDrawing as _, NSStringDrawingOptions, NSStringNSExtendedStringDrawing as _,
+    NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
@@ -31,9 +32,31 @@ const DISMISS_BUTTON_LEVEL: isize = 26;
 const DISMISS_BUTTON_SIZE: f64 = 20.0;
 const MAIN_DISPATCH_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Shared registry of every macOS `CGWindowID` currently owned by Guide Mode overlay panels
-/// (both full-display drawing panels and tiny dismiss-button panels).
+/// Shared registry of every macOS `CGWindowID` currently visible and owned by Guide Mode overlay
+/// panels (both full-display drawing panels and tiny dismiss-button panels).
 static OVERLAY_WINDOW_IDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+
+/// Overlay IDs dismissed directly by the user via a dismissible close button, drained by
+/// `DesktopEngine` so subsequent overlay RPCs or periodic reaps do not resurrect them.
+static DISMISSED_OVERLAY_IDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Drain any overlay IDs dismissed by clicking a close button since the last drain.
+#[must_use]
+pub fn take_dismissed_overlay_ids() -> Vec<String> {
+    let lock = DISMISSED_OVERLAY_IDS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+fn record_dismissed_overlay_id(item_id: &str) {
+    let lock = DISMISSED_OVERLAY_IDS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = lock.lock()
+        && !guard.iter().any(|id| id == item_id)
+    {
+        guard.push(item_id.to_string());
+    }
+}
 
 /// Collect every daemon-owned macOS window ID (Stop pill + Guide Mode overlay panels), sorted
 /// and deduplicated, for `SCContentFilter(display:excludingWindows:)` self-exclusion.
@@ -88,17 +111,18 @@ struct ExpiryScheduler {
     cv: Condvar,
 }
 
-static EXPIRY_SCHEDULER: OnceLock<ExpiryScheduler> = OnceLock::new();
+static EXPIRY_SCHEDULER: OnceLock<Arc<ExpiryScheduler>> = OnceLock::new();
 
 fn schedule_next_expiry(deadline: Option<Instant>) {
     let sched = EXPIRY_SCHEDULER.get_or_init(|| {
-        let sched = ExpiryScheduler {
+        let sched = Arc::new(ExpiryScheduler {
             next_deadline: Mutex::new(None),
             cv: Condvar::new(),
-        };
+        });
+        let thread_sched = Arc::clone(&sched);
         let _ = std::thread::Builder::new()
             .name("desktopd-overlay-ttl".into())
-            .spawn(expiry_loop);
+            .spawn(move || expiry_loop(thread_sched));
         sched
     });
     if let Ok(mut guard) = sched.next_deadline.lock() {
@@ -107,10 +131,7 @@ fn schedule_next_expiry(deadline: Option<Instant>) {
     }
 }
 
-fn expiry_loop() {
-    let Some(sched) = EXPIRY_SCHEDULER.get() else {
-        return;
-    };
+fn expiry_loop(sched: Arc<ExpiryScheduler>) {
     let Ok(mut guard) = sched.next_deadline.lock() else {
         return;
     };
@@ -193,8 +214,8 @@ pub fn clear_overlay_annotations_on_main() {
             p.panel.orderOut(None);
         }
         st.dismiss_panels.clear();
-        let ids: Vec<u32> = st.display_panels.iter().map(|p| p.window_id).collect();
-        publish_overlay_window_ids(ids);
+        // Publish empty visible IDs so ScreenCaptureKit never treats hidden panels as excluded.
+        publish_overlay_window_ids(Vec::new());
     });
     schedule_next_expiry(None);
 }
@@ -238,6 +259,7 @@ fn dismiss_item_on_main(mtm: MainThreadMarker, item_id: &str) {
         let before = st.items.len();
         st.items.retain(|entry| entry.item.id != item_id);
         if st.items.len() != before {
+            record_dismissed_overlay_id(item_id);
             sync_panels_on_main(mtm, &mut st);
         }
     });
@@ -289,26 +311,63 @@ pub(crate) fn cg_point_to_view_local(pt: Point, screen_cg_bounds: Rect) -> Point
     }
 }
 
-/// Return `true` when an overlay item's anchor or bounding box intersects `screen_cg_bounds`
-/// (with generous padding so labels/arrows near screen edges render cleanly).
+/// Assign an overlay item to a single owning display index so items near multi-display borders
+/// never produce duplicate clamped badges or place dismiss buttons on the wrong monitor.
 #[must_use]
-pub(crate) fn item_intersects_screen(item: &ResolvedOverlayItem, screen_cg_bounds: Rect) -> bool {
-    const PAD: f64 = 160.0;
-    let expanded = Rect {
-        x: screen_cg_bounds.x - PAD,
-        y: screen_cg_bounds.y - PAD,
-        width: screen_cg_bounds.width + PAD * 2.0,
-        height: screen_cg_bounds.height + PAD * 2.0,
-    };
-    match item.geometry {
-        ResolvedOverlayGeometry::Point(pt) => expanded.contains(pt),
-        ResolvedOverlayGeometry::Rect(r) => {
-            r.x < expanded.x + expanded.width
-                && r.x + r.width > expanded.x
-                && r.y < expanded.y + expanded.height
-                && r.y + r.height > expanded.y
+pub(crate) fn assign_item_to_screen_index(
+    item: &ResolvedOverlayItem,
+    screen_cg_rects: &[Rect],
+) -> Option<usize> {
+    if screen_cg_rects.is_empty() {
+        return None;
+    }
+    let anchor = item.geometry.anchor_point();
+    if let Some(idx) = screen_cg_rects.iter().position(|r| r.contains(anchor)) {
+        return Some(idx);
+    }
+    if let ResolvedOverlayGeometry::Rect(target) = item.geometry {
+        let best_overlap = screen_cg_rects
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                let ix0 = target.x.max(s.x);
+                let iy0 = target.y.max(s.y);
+                let ix1 = (target.x + target.width).min(s.x + s.width);
+                let iy1 = (target.y + target.height).min(s.y + s.height);
+                let area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+                (area > 0.0).then_some((idx, area))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(idx, _)| idx);
+        if best_overlap.is_some() {
+            return best_overlap;
         }
     }
+    // Fallback for off-screen coordinates: pick the display nearest to `anchor`.
+    screen_cg_rects
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let dist_sq = |s: &Rect| {
+                let dx = if anchor.x < s.x {
+                    s.x - anchor.x
+                } else if anchor.x > s.x + s.width {
+                    anchor.x - (s.x + s.width)
+                } else {
+                    0.0
+                };
+                let dy = if anchor.y < s.y {
+                    s.y - anchor.y
+                } else if anchor.y > s.y + s.height {
+                    anchor.y - (s.y + s.height)
+                } else {
+                    0.0
+                };
+                dx * dx + dy * dy
+            };
+            dist_sq(a).total_cmp(&dist_sq(b))
+        })
+        .map(|(idx, _)| idx)
 }
 
 /// Compute the view-local bounding rect for a dismiss `×` button on a dismissible item,
@@ -553,7 +612,15 @@ define_class!(
             {
                 return;
             }
-            dismiss_item_on_main(mtm, &self.ivars().item_id);
+            // Clone item_id and defer dismissal to the next main-queue turn so `self`, the
+            // NSButton, and its DismissOverlayPanel are never deallocated while AppKit's action
+            // dispatch is still active on the stack.
+            let item_id = self.ivars().item_id.clone();
+            DispatchQueue::main().exec_async(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    dismiss_item_on_main(mtm, &item_id);
+                }
+            });
         }
     }
 );
@@ -612,8 +679,8 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
         for p in &st.display_panels {
             p.panel.orderOut(None);
         }
-        let ids: Vec<u32> = st.display_panels.iter().map(|p| p.window_id).collect();
-        publish_overlay_window_ids(ids);
+        // Only visible (on-screen) panels are published for ScreenCaptureKit self-exclusion.
+        publish_overlay_window_ids(Vec::new());
         schedule_next_expiry(None);
         return;
     }
@@ -625,9 +692,8 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
         }
     }
 
-    let mut all_window_ids = Vec::with_capacity(screen_count + st.items.len());
-    let mut created_dismiss_for: Vec<String> = Vec::new();
-
+    let mut screen_frames: Vec<(NSRect, Rect)> = Vec::with_capacity(screen_count);
+    let mut screen_cg_rects: Vec<Rect> = Vec::with_capacity(screen_count);
     for idx in 0..screen_count {
         let screen = screens.objectAtIndex(idx);
         let appkit_frame = screen.frame();
@@ -640,14 +706,22 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
             },
             primary_height,
         );
+        screen_frames.push((appkit_frame, screen_cg));
+        screen_cg_rects.push(screen_cg);
+    }
 
-        let screen_items: Vec<ResolvedOverlayItem> = st
-            .items
-            .iter()
-            .filter(|entry| item_intersects_screen(&entry.item, screen_cg))
-            .map(|entry| entry.item.clone())
-            .collect();
+    let mut per_screen_items: Vec<Vec<ResolvedOverlayItem>> = vec![Vec::new(); screen_count];
+    for entry in &st.items {
+        if let Some(owner_idx) = assign_item_to_screen_index(&entry.item, &screen_cg_rects) {
+            per_screen_items[owner_idx].push(entry.item.clone());
+        }
+    }
 
+    let mut visible_window_ids = Vec::with_capacity(screen_count + st.items.len());
+
+    for (idx, ((appkit_frame, screen_cg), screen_items)) in
+        screen_frames.into_iter().zip(per_screen_items).enumerate()
+    {
         if idx == st.display_panels.len() {
             st.display_panels
                 .push(create_display_panel(mtm, appkit_frame, screen_cg));
@@ -658,29 +732,28 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
         dp.canvas
             .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), appkit_frame.size));
         dp.canvas.set_state(screen_cg, screen_items.clone());
-        all_window_ids.push(dp.window_id);
 
         if screen_items.is_empty() {
             dp.panel.orderOut(None);
         } else {
             dp.panel.orderFrontRegardless();
+            visible_window_ids.push(dp.window_id);
             for item in &screen_items {
-                if !item.dismissible || created_dismiss_for.contains(&item.id) {
+                if !item.dismissible {
                     continue;
                 }
                 if let Some(badge_size) = measure_badge_size(item) {
                     let btn_cg = compute_dismiss_button_cg_rect(item, screen_cg, badge_size);
                     let btn_appkit = cg_rect_to_appkit_rect(btn_cg, primary_height);
                     let dismiss_panel = create_dismiss_panel(mtm, btn_appkit, item.id.clone());
-                    all_window_ids.push(dismiss_panel.window_id);
+                    visible_window_ids.push(dismiss_panel.window_id);
                     st.dismiss_panels.push(dismiss_panel);
-                    created_dismiss_for.push(item.id.clone());
                 }
             }
         }
     }
 
-    publish_overlay_window_ids(all_window_ids);
+    publish_overlay_window_ids(visible_window_ids);
     schedule_next_expiry(earliest_expiry(&st.items));
 }
 
@@ -1027,10 +1100,28 @@ fn draw_badge(item: &ResolvedOverlayItem, rect: Rect) {
         let ns_label = NSString::from_str(label);
         // SAFETY: `attrs` is a valid NSDictionary mapping `NSAttributedStringKey` -> ObjC values.
         let text_size = unsafe { ns_label.sizeWithAttributes(Some(&attrs)) };
+        let right_reserve = if item.dismissible {
+            pad_x + DISMISS_BUTTON_SIZE + 6.0
+        } else {
+            pad_x
+        };
+        let max_text_w = (rect.width - pad_x - right_reserve).max(0.0);
         let text_y = rect.y + (rect.height - text_size.height) * 0.5;
-        // SAFETY: `attrs` is valid and `drawAtPoint:withAttributes:` runs inside `drawRect:`.
+        let text_rect = NSRect::new(
+            NSPoint::new(rect.x + pad_x, text_y),
+            NSSize::new(max_text_w, text_size.height.min(rect.height)),
+        );
+        let draw_opts = NSStringDrawingOptions::UsesLineFragmentOrigin
+            | NSStringDrawingOptions::TruncatesLastVisibleLine;
+        // SAFETY: `attrs` is valid and `drawWithRect:options:attributes:context:` runs inside
+        // `drawRect:`, clipping and truncating long labels cleanly within the pill bounds.
         unsafe {
-            ns_label.drawAtPoint_withAttributes(NSPoint::new(rect.x + pad_x, text_y), Some(&attrs));
+            ns_label.drawWithRect_options_attributes_context(
+                text_rect,
+                draw_opts,
+                Some(&attrs),
+                None,
+            );
         }
     }
 
@@ -1115,35 +1206,56 @@ mod tests {
     }
 
     #[test]
-    fn screen_intersection_assigns_items_to_matching_displays() {
-        let primary = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 1440.0,
-            height: 900.0,
-        };
-        let secondary = Rect {
-            x: 1440.0,
-            y: 0.0,
-            width: 1920.0,
-            height: 1080.0,
-        };
-        let item = ResolvedOverlayItem {
-            id: "ov-1".into(),
+    fn screen_assignment_picks_single_owning_display_even_near_shared_border() {
+        let screens = [
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+            Rect {
+                x: 1440.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+        ];
+        // Item on secondary display, only 10 pt from shared border (x = 1450) -> must belong ONLY
+        // to screen 1, never duplicating onto screen 0.
+        let near_border = ResolvedOverlayItem {
+            id: "ov-border".into(),
             geometry: ResolvedOverlayGeometry::Rect(Rect {
-                x: 2000.0,
+                x: 1450.0,
                 y: 300.0,
                 width: 120.0,
                 height: 40.0,
             }),
-            style: OverlayStyle::Box,
+            style: OverlayStyle::Callout,
             label: Some("Save".into()),
-            color: OverlayStyle::Box.default_color(),
+            color: OverlayStyle::Callout.default_color(),
             ttl_ms: Some(5000),
+            dismissible: true,
+        };
+        assert_eq!(assign_item_to_screen_index(&near_border, &screens), Some(1));
+
+        // Item on primary display near right edge (x = 1400) -> belongs ONLY to screen 0.
+        let primary_edge = ResolvedOverlayItem {
+            id: "ov-primary".into(),
+            geometry: ResolvedOverlayGeometry::Point(Point {
+                x: 1430.0,
+                y: 200.0,
+            }),
+            style: OverlayStyle::Pointer,
+            label: None,
+            color: OverlayStyle::Pointer.default_color(),
+            ttl_ms: None,
             dismissible: false,
         };
-        assert!(!item_intersects_screen(&item, primary));
-        assert!(item_intersects_screen(&item, secondary));
+        assert_eq!(
+            assign_item_to_screen_index(&primary_edge, &screens),
+            Some(0)
+        );
     }
 
     #[test]

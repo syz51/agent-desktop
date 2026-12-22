@@ -176,6 +176,9 @@ pub struct DesktopEngine {
     policy: PolicyStore,
     audit: AuditLog,
     state: Mutex<EngineState>,
+    /// Serializes overlay state updates with backend rendering/clearing so concurrent
+    /// `overlay`, `reap_expired_lease`, and `trigger_stop` calls never reorder or leak overlays.
+    overlay_op_lock: Mutex<()>,
 }
 
 impl DesktopEngine {
@@ -192,6 +195,7 @@ impl DesktopEngine {
             policy,
             audit,
             state: Mutex::new(EngineState::default()),
+            overlay_op_lock: Mutex::new(()),
         }
     }
 
@@ -225,28 +229,42 @@ impl DesktopEngine {
     /// backend steps can abort and the stopped session is guaranteed to receive `StoppedByUser`.
     /// Returns `true` if an expired lease was torn down.
     pub fn reap_expired_lease(&self) -> bool {
-        let now = self.clock.now();
-        let (reaped_lease, overlay_sync) = {
+        let reaped_lease = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let had_lease = st.phase.is_active();
             self.expire_lease_if_needed(&mut st);
-            let reaped_lease = had_lease && !st.phase.is_active();
+            had_lease && !st.phase.is_active()
+        };
 
-            let before_ov = st.active_overlays.len();
-            st.active_overlays
-                .retain(|o| o.expires_at.is_none_or(|exp| now < exp));
-            let overlay_sync = if st.active_overlays.len() != before_ov {
-                Some(snapshot_active_overlays(&st.active_overlays, now))
+        let _ov_guard = self
+            .overlay_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dismissed = self.backend.take_dismissed_overlay_ids();
+        let now = self.clock.now();
+        let candidate = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = st.active_overlays.clone();
+            next.retain(|o| {
+                !dismissed.iter().any(|d| d == &o.item.id)
+                    && o.expires_at.is_none_or(|exp| now < exp)
+            });
+            if next.len() != st.active_overlays.len() {
+                let to_render = snapshot_active_overlays(&next, now);
+                Some((next, to_render))
             } else {
                 None
-            };
-            (reaped_lease, overlay_sync)
+            }
         };
-        if let Some(items) = overlay_sync {
-            if items.is_empty() {
-                let _ = self.backend.clear_overlay_annotations();
+        if let Some((next_overlays, to_render)) = candidate {
+            let res = if to_render.is_empty() {
+                self.backend.clear_overlay_annotations()
             } else {
-                let _ = self.backend.set_overlay_annotations(&items);
+                self.backend.set_overlay_annotations(&to_render)
+            };
+            if res.is_ok() {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_overlays = next_overlays;
             }
         }
         reaped_lease
@@ -256,18 +274,28 @@ impl DesktopEngine {
     pub fn trigger_stop(&self, caller: Option<&str>) -> bool {
         let now = self.clock.now();
         self.backend.stop_flag().store(true, Ordering::Release);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let had_overlays = !st.active_overlays.is_empty();
-        st.active_overlays.clear();
-        if let Some(lease) = st.phase.take_active() {
-            let _ = self.backend.take_stop_triggered_at();
-            st.phase.enter_cooldown(now, lease.info.session_id.clone());
-            self.teardown_lease(&lease, "stopped_by_user", None);
-            self.backend.stop_flag().store(false, Ordering::Release);
-            drop(st);
-            if had_overlays {
-                let _ = self.backend.clear_overlay_annotations();
+        let _ov_guard = self
+            .overlay_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = self.backend.take_dismissed_overlay_ids();
+        let stopped_lease = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_overlays.clear();
+            if let Some(lease) = st.phase.take_active() {
+                let _ = self.backend.take_stop_triggered_at();
+                st.phase.enter_cooldown(now, lease.info.session_id.clone());
+                self.teardown_lease(&lease, "stopped_by_user", None);
+                self.backend.stop_flag().store(false, Ordering::Release);
+                Some(lease)
+            } else {
+                self.backend.set_control_active(false);
+                self.backend.stop_flag().store(false, Ordering::Release);
+                None
             }
+        };
+        let _ = self.backend.clear_overlay_annotations();
+        if let Some(lease) = stopped_lease {
             self.audit.record(AuditEvent {
                 caller,
                 session_id: Some(&lease.info.session_id),
@@ -276,12 +304,6 @@ impl DesktopEngine {
             });
             true
         } else {
-            self.backend.set_control_active(false);
-            self.backend.stop_flag().store(false, Ordering::Release);
-            drop(st);
-            if had_overlays {
-                let _ = self.backend.clear_overlay_annotations();
-            }
             false
         }
     }
@@ -658,13 +680,22 @@ impl DesktopEngine {
             ));
         }
 
+        let _ov_guard = self
+            .overlay_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dismissed = self.backend.take_dismissed_overlay_ids();
         let now = self.clock.now();
-        let (to_render, ids) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_overlays
-                .retain(|o| o.expires_at.is_none_or(|exp| now < exp));
+        let (next_overlays, next_seq, to_render, ids) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next_overlays = st.active_overlays.clone();
+            let mut next_seq = st.next_overlay_seq;
+            next_overlays.retain(|o| {
+                !dismissed.iter().any(|d| d == &o.item.id)
+                    && o.expires_at.is_none_or(|exp| now < exp)
+            });
             if params.clear {
-                st.active_overlays.clear();
+                next_overlays.clear();
             }
             for (explicit_id, geometry, style, label, color, ttl_ms, dismissible) in
                 resolved_incoming
@@ -672,8 +703,8 @@ impl DesktopEngine {
                 let id = match explicit_id {
                     Some(id) => id,
                     None => {
-                        st.next_overlay_seq += 1;
-                        format!("ov-{}", st.next_overlay_seq)
+                        next_seq += 1;
+                        format!("ov-{next_seq}")
                     }
                 };
                 let expires_at = ttl_ms.map(|ms| now + chrono::Duration::milliseconds(ms as i64));
@@ -689,25 +720,33 @@ impl DesktopEngine {
                     },
                     expires_at,
                 };
-                if let Some(existing) = st.active_overlays.iter_mut().find(|o| o.item.id == id) {
+                if let Some(existing) = next_overlays.iter_mut().find(|o| o.item.id == id) {
                     *existing = entry;
                 } else {
-                    st.active_overlays.push(entry);
+                    next_overlays.push(entry);
                 }
             }
-            if st.active_overlays.len() > MAX_OVERLAY_ITEMS {
-                let overflow = st.active_overlays.len() - MAX_OVERLAY_ITEMS;
-                st.active_overlays.drain(0..overflow);
+            if next_overlays.len() > MAX_OVERLAY_ITEMS {
+                let overflow = next_overlays.len() - MAX_OVERLAY_ITEMS;
+                next_overlays.drain(0..overflow);
             }
-            let to_render = snapshot_active_overlays(&st.active_overlays, now);
+            let to_render = snapshot_active_overlays(&next_overlays, now);
             let ids: Vec<String> = to_render.iter().map(|i| i.id.clone()).collect();
-            (to_render, ids)
+            (next_overlays, next_seq, to_render, ids)
         };
 
+        // Apply on the backend before committing to EngineState so a backend error or timeout
+        // never leaves active_overlays diverged from what is on screen.
         if to_render.is_empty() {
             self.backend.clear_overlay_annotations()?;
         } else {
             self.backend.set_overlay_annotations(&to_render)?;
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_overlays = next_overlays;
+            st.next_overlay_seq = next_seq;
         }
 
         let elapsed_ms = rpc_start.elapsed().as_millis() as u64;

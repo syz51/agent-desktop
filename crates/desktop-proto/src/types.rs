@@ -1179,6 +1179,13 @@ pub fn parse_overlay_color(raw: &str) -> Result<OverlayColor, RpcError> {
         ));
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("invalid hex overlay color {raw:?}"),
+                "Use #RGB, #RGBA, #RRGGBB, #RRGGBBAA, or a named color like \"blue\" or \"red\".",
+            ));
+        }
         let parse_hex = |slice: &str| u8::from_str_radix(slice, 16).ok();
         let (r, g, b, a) = match hex.len() {
             3 => {

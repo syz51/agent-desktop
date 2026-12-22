@@ -792,6 +792,13 @@ mod tests {
         assert!(parse_overlay_color("CYAN").is_ok());
         assert!(parse_overlay_color("not-a-color").is_err());
         assert!(parse_overlay_color("#12345").is_err());
+        // Multi-byte UTF-8 hex candidates (3, 4, 6 bytes) must return InvalidInput without panicking.
+        for non_ascii in ["#红", "#🎨", "#中文", "#🔴🟢"] {
+            assert_eq!(
+                parse_overlay_color(non_ascii).unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+        }
 
         // Validation rejections: zero ttl, excessive ttl, bad rect, non-finite point, empty ref, bad id.
         let invalid_cases = vec![
