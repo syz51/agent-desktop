@@ -1546,6 +1546,36 @@ mod x11_cache_tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
     }
+
+    #[test]
+    fn open_url_focus_mode_guard_blocks_background_on_interactive_sessions_only() {
+        let interactive_x11 = SessionKind::X11 {
+            display: ":0".into(),
+        };
+        let interactive_wayland = SessionKind::Wayland {
+            wayland_display: "wayland-0".into(),
+            xwayland_display: Some(":0".into()),
+        };
+        let headless = SessionKind::HeadlessXvfb {
+            display: ":99".into(),
+        };
+
+        assert_eq!(
+            ensure_open_url_allowed_in_focus_mode(&interactive_x11, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        assert_eq!(
+            ensure_open_url_allowed_in_focus_mode(&interactive_wayland, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        assert!(ensure_open_url_allowed_in_focus_mode(&interactive_x11, false).is_ok());
+        assert!(ensure_open_url_allowed_in_focus_mode(&interactive_wayland, false).is_ok());
+        assert!(ensure_open_url_allowed_in_focus_mode(&headless, true).is_ok());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1748,35 +1778,5 @@ mod linux_live_tests {
             .unwrap();
         assert_eq!(shot.width, 800);
         assert_eq!(shot.height, 600);
-    }
-
-    #[test]
-    fn open_url_focus_mode_guard_blocks_background_on_interactive_sessions_only() {
-        let interactive_x11 = SessionKind::X11 {
-            display: ":0".into(),
-        };
-        let interactive_wayland = SessionKind::Wayland {
-            wayland_display: "wayland-0".into(),
-            x11_display: Some(":0".into()),
-        };
-        let headless = SessionKind::HeadlessXvfb {
-            display: ":99".into(),
-        };
-
-        assert_eq!(
-            ensure_open_url_allowed_in_focus_mode(&interactive_x11, true)
-                .unwrap_err()
-                .code,
-            ErrorCode::RequiresFocus
-        );
-        assert_eq!(
-            ensure_open_url_allowed_in_focus_mode(&interactive_wayland, true)
-                .unwrap_err()
-                .code,
-            ErrorCode::RequiresFocus
-        );
-        assert!(ensure_open_url_allowed_in_focus_mode(&interactive_x11, false).is_ok());
-        assert!(ensure_open_url_allowed_in_focus_mode(&interactive_wayland, false).is_ok());
-        assert!(ensure_open_url_allowed_in_focus_mode(&headless, true).is_ok());
     }
 }
