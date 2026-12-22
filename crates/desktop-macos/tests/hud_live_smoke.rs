@@ -24,18 +24,20 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos_smoke {
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     use desktop_macos::hud::{
-        HudConfig, HudHandle, HudLiveUpdate, MODEL_HYDROGEN_SLUG, hud_panel_window_id,
-        install_hud_on_main,
+        HudConfig, HudHandle, HudLiveUpdate, HudPermissionRequest, MODEL_HYDROGEN_SLUG,
+        hud_panel_window_id, install_hud_on_main,
     };
     use dispatch2::DispatchQueue;
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSVisualEffectView};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSTextField, NSVisualEffectView,
+    };
     use objc2_foundation::MainThreadMarker;
 
     fn sync_on_main<F>(f: F)
@@ -97,6 +99,33 @@ mod macos_smoke {
         );
     }
 
+    fn visible_chrome_labels(mtm: MainThreadMarker) -> Vec<String> {
+        let app = NSApplication::sharedApplication(mtm);
+        let panel = app
+            .windows()
+            .iter()
+            .find(|w| w.class().name() == c"AgentDesktopHudPanel")
+            .expect("AgentDesktopHudPanel must exist");
+        let content = panel
+            .contentView()
+            .expect("AgentDesktopHudPanel must have a contentView");
+        let mut out = Vec::new();
+        for chrome in content.subviews() {
+            for view in chrome.subviews() {
+                if view.isHidden() {
+                    continue;
+                }
+                if let Ok(tf) = view.downcast::<NSTextField>() {
+                    let s = tf.stringValue().to_string();
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new()
             .expect("hud_live_smoke must run on the OS main thread (harness = false)");
@@ -124,10 +153,10 @@ mod macos_smoke {
                     verify_layer_and_display(mtm, (60.0, 60.0));
                 });
 
-                // 2. Push working state (spinner + step trace).
+                // 2. Push working state (spinner + step trace) + live step counter + 1s timer tick.
                 driver_handle.push_live_update(HudLiveUpdate {
                     working: true,
-                    phase_label: Some("Thinking · Step 1".to_string()),
+                    phase_label: None,
                     model_slug: Some(MODEL_HYDROGEN_SLUG.to_string()),
                     model_label: Some("Hydrogen".to_string()),
                     context_tokens: Some(4_200),
@@ -140,8 +169,17 @@ mod macos_smoke {
                     reply_text: None,
                     append_reply_delta: None,
                 });
+                driver_handle.set_turn_step_count(4);
+                std::thread::sleep(Duration::from_millis(1250));
                 sync_on_main(|mtm| {
                     verify_layer_and_display(mtm, (164.0, 460.0));
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        labels
+                            .iter()
+                            .any(|s| s.contains("Working · ") && s.contains("step 4") && !s.contains("Working · 0s")),
+                        "expected live 1 Hz timer + step 4 in visible HUD labels, got {labels:?}"
+                    );
                 });
 
                 // 3. Push streaming reply deltas.
@@ -159,7 +197,7 @@ mod macos_smoke {
                     verify_layer_and_display(mtm, (164.0, 460.0));
                 });
 
-                // 4. Transition back to idle with reply visible.
+                // 4. Transition back to idle with reply visible (stops 1 Hz timer).
                 driver_handle.push_live_update(HudLiveUpdate {
                     working: false,
                     phase_label: Some("Idle".to_string()),
@@ -168,8 +206,37 @@ mod macos_smoke {
                     tracked_threads: Some(1),
                     ..HudLiveUpdate::default()
                 });
+                // Late step-count update followed by another idle update must not leak into next turn.
+                driver_handle.set_turn_step_count(9);
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    phase_label: Some("Idle".to_string()),
+                    ..HudLiveUpdate::default()
+                });
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: true,
+                    phase_label: None,
+                    ..HudLiveUpdate::default()
+                });
+                sync_on_main(|mtm| {
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        !labels.iter().any(|s| s.contains("step 9")),
+                        "stale step count leaked across idle boundary into new turn: {labels:?}"
+                    );
+                });
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    phase_label: Some("Idle".to_string()),
+                    ..HudLiveUpdate::default()
+                });
                 sync_on_main(|mtm| {
                     verify_layer_and_display(mtm, (164.0, 460.0));
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        labels.iter().any(|s| s.starts_with("Idle · ")),
+                        "expected idle footer after working -> idle transition, got {labels:?}"
+                    );
                 });
 
                 // 5. Hide and restore focus.
@@ -181,7 +248,90 @@ mod macos_smoke {
                     );
                 });
 
-                // 6. Non-activating toast while hidden, then hide again.
+                // 6. Inline permission prompt lifecycle while hidden:
+                //    show_permission_prompt reveals & expands HUD, replacement resolves prior
+                //    callback with false once, and clear_permission_prompt dismisses strip cleanly.
+                let decisions = Arc::new(Mutex::new(Vec::<(&'static str, bool)>::new()));
+                let d1 = Arc::clone(&decisions);
+                driver_handle.show_permission_prompt(
+                    HudPermissionRequest {
+                        id: "smoke-perm-1".to_string(),
+                        tool_name: "run_command".to_string(),
+                        title: "Run cargo test".to_string(),
+                        detail: Some("cargo test --workspace --locked".to_string()),
+                    },
+                    move |allow| d1.lock().unwrap().push(("perm-1", allow)),
+                );
+                sync_on_main(|mtm| {
+                    assert!(
+                        hud_panel_window_id().is_some(),
+                        "HUD window ID must publish when permission prompt reveals hidden HUD"
+                    );
+                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        labels.iter().any(|s| s == "Allow \"Run cargo test\"?"),
+                        "expected permission prompt headline in visible labels, got {labels:?}"
+                    );
+                    assert!(
+                        labels
+                            .iter()
+                            .any(|s| s == "cargo test --workspace --locked"),
+                        "expected permission detail line in visible labels, got {labels:?}"
+                    );
+                    assert!(
+                        labels.iter().any(|s| s.starts_with("Waiting for approval")),
+                        "expected approval footer status in visible labels, got {labels:?}"
+                    );
+                });
+
+                // Supersede first prompt with a second single-line prompt.
+                let d2 = Arc::clone(&decisions);
+                driver_handle.show_permission_prompt(
+                    HudPermissionRequest {
+                        id: "smoke-perm-2".to_string(),
+                        tool_name: "desktop_act".to_string(),
+                        title: "Click Confirm".to_string(),
+                        detail: None,
+                    },
+                    move |allow| d2.lock().unwrap().push(("perm-2", allow)),
+                );
+                sync_on_main(|mtm| {
+                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        labels.iter().any(|s| s == "Allow \"Click Confirm\"?"),
+                        "expected replacement permission headline in visible labels, got {labels:?}"
+                    );
+                });
+                assert_eq!(
+                    *decisions.lock().unwrap(),
+                    vec![("perm-1", false)],
+                    "superseded permission prompt must resolve false once"
+                );
+
+                // Clear active permission prompt and verify callback resolves false once.
+                driver_handle.clear_permission_prompt();
+                sync_on_main(|mtm| {
+                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        !labels.iter().any(|s| s.starts_with("Allow \"")),
+                        "permission headline must hide after clear_permission_prompt, got {labels:?}"
+                    );
+                });
+                assert_eq!(
+                    *decisions.lock().unwrap(),
+                    vec![("perm-1", false), ("perm-2", false)],
+                    "cleared permission prompt must resolve false once"
+                );
+
+                driver_handle.hide();
+                sync_on_main(|_mtm| {
+                    assert!(hud_panel_window_id().is_none());
+                });
+
+                // 7. Non-activating toast while hidden, then hide again.
                 driver_handle.show_toast("Smoke Test", "Toast notification rendered cleanly.");
                 sync_on_main(|mtm| {
                     assert!(
@@ -195,7 +345,7 @@ mod macos_smoke {
                     assert!(hud_panel_window_id().is_none());
                 });
 
-                // 7. Clean teardown and runloop termination.
+                // 8. Clean teardown and runloop termination.
                 eprintln!("hud_live_smoke: all AppKit HUD stages passed");
                 driver_handle.shutdown();
             })
