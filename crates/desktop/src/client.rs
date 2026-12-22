@@ -695,7 +695,7 @@ impl DesktopClient {
                     // Older daemon without `/v1/screenshot`: fall back seamlessly to `/v1/rpc`.
                 }
                 Err(err) => {
-                    if error_may_have_acquired_lease(err.code) {
+                    if error_may_have_acquired_lease(&method, err.code) {
                         self.remote_leases.lock().await.insert(alias.to_string());
                     }
                     return Err(err);
@@ -713,6 +713,7 @@ impl DesktopClient {
         };
 
         let url = format!("{}/v1/rpc", peer.base_url());
+        let may_acquire = method_may_acquire_lease(&req.method);
         let resp = client
             .post(&url)
             .bearer_auth(&token)
@@ -722,12 +723,27 @@ impl DesktopClient {
             .send()
             .await
             .map_err(|err| {
-                RpcError::with_next(
+                // If the request may have reached the daemon (e.g. timed out waiting for a
+                // response rather than failing to connect), track `alias` so exit cleans up any
+                // server-side lease.
+                (err.is_timeout(), err)
+            });
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err((timed_out, err)) => {
+                if may_acquire && timed_out {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(RpcError::with_next(
                     ErrorCode::BackendError,
-                    format!("could not reach host {alias:?} at {}: {err}", peer.base_url()),
+                    format!(
+                        "could not reach host {alias:?} at {}: {err}",
+                        peer.base_url()
+                    ),
                     "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
-                )
-            })?;
+                ));
+            }
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -746,6 +762,9 @@ impl DesktopClient {
             ));
         }
         if !status.is_success() {
+            if may_acquire && status.is_server_error() {
+                self.remote_leases.lock().await.insert(alias.to_string());
+            }
             let body = resp.text().await.unwrap_or_default();
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -753,26 +772,37 @@ impl DesktopClient {
             ));
         }
 
-        let bytes = resp.bytes().await.map_err(|err| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("read RPC response body from {alias:?}: {err}"),
-            )
-        })?;
-        let rpc_resp: RpcResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!(
-                    "decode RPC response from {alias:?} ({} bytes): {err}",
-                    bytes.len()
-                ),
-            )
-        })?;
+        let bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if may_acquire {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("read RPC response body from {alias:?}: {err}"),
+                ));
+            }
+        };
+        let rpc_resp: RpcResponse = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if may_acquire {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "decode RPC response from {alias:?} ({} bytes): {err}",
+                        bytes.len()
+                    ),
+                ));
+            }
+        };
         let result = match rpc_resp.into_result() {
             Ok(res) => res,
             Err(err) => {
-                if method_may_acquire_lease(&req.method) && error_may_have_acquired_lease(err.code)
-                {
+                if may_acquire && error_may_have_acquired_lease(&req.method, err.code) {
                     self.remote_leases.lock().await.insert(alias.to_string());
                 }
                 return Err(err);
@@ -961,16 +991,28 @@ fn remote_call_holds_lease(method: &RpcMethod, result: &RpcResult) -> bool {
     }
 }
 
-fn error_may_have_acquired_lease(code: ErrorCode) -> bool {
-    !matches!(
+fn error_may_have_acquired_lease(method: &RpcMethod, code: ErrorCode) -> bool {
+    // `InvalidInput`, `LeaseBusy`, and `StoppedByUser` never leave a newly acquired lease owned
+    // by this client. For `SessionStart`, `PolicyDenied` / `PermissionDenied` / `ScreenLocked`
+    // also fail before acquiring a lease; for other lease-acquiring RPCs (`Snapshot`, `Find`,
+    // `ReadText`, `Menu`, `Wait`, `Act`, `Screenshot`), `ensure_active_session` may already have
+    // acquired a lease before a post-session policy/backend check fails, so be conservative and
+    // clean up on exit.
+    if matches!(
         code,
-        ErrorCode::InvalidInput
-            | ErrorCode::PermissionDenied
-            | ErrorCode::ScreenLocked
-            | ErrorCode::LeaseBusy
-            | ErrorCode::StoppedByUser
-            | ErrorCode::PolicyDenied
-    )
+        ErrorCode::InvalidInput | ErrorCode::LeaseBusy | ErrorCode::StoppedByUser
+    ) {
+        return false;
+    }
+    if matches!(method, RpcMethod::SessionStart(_))
+        && matches!(
+            code,
+            ErrorCode::PolicyDenied | ErrorCode::PermissionDenied | ErrorCode::ScreenLocked
+        )
+    {
+        return false;
+    }
+    true
 }
 
 async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, RpcError> {

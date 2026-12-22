@@ -214,7 +214,7 @@ Every tool accepts an optional `host` parameter (default `"local"`).
 9. **`act`** — `(host?, steps[], after?: "none" | "snapshot" | "screenshot" | "annotated", expect_snapshot?, focus_mode?, release_after?, dry_run?)` — Atomic 1–25 step action batch with optional post-action perception, early lease release, non-mutating `dry_run` numbered live on-screen previews (default 5 s TTL), and per-step `confirm: true` non-blocking target highlight + confirmation pill.
 10. **`read_text`** — `(host?, ref? | window_id?, mode?: "value" | "selection" | "clipboard")` — Direct text/clipboard read.
 11. **`menu`** — `(host?, app, path[])` — Direct native menu-bar invocation.
-12. **`wait`** — `(host?, condition, timeout_ms?)` — Event-driven wait.
+12. **`wait`** — `(host?, condition, timeout_ms?, after?: "none" | "snapshot" | "screenshot" | "annotated")` — Event-driven wait with optional post-wait observation in the same RPC.
 13. **`status`** — `(host?)` — Permissions, screen lock/display state, active lease, and daemon version.
 14. **`overlay`** — `(host?, items[], clear?)` — Live click-through Guide Mode screen annotations (`box`, `circle`, `arrow`, `pointer`, `callout`) targeting `@eN` refs, rects, or points, with TTL auto-expiry, optional dismiss button, and ScreenCaptureKit self-exclusion.
 

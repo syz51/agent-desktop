@@ -481,6 +481,7 @@ impl LiveStreamHandle for MacLiveStreamHandle {}
 struct IdleTimerState {
     generation: u64,
     deadline: Option<Instant>,
+    lease_active: bool,
     shutdown: bool,
 }
 
@@ -513,23 +514,49 @@ impl WarmIdleTimer {
         self.grace
     }
 
-    /// Arm (or reset) the idle grace timer to fire after `self.grace`.
-    /// Returns `false` when `self.grace` is zero (caller should stop immediately).
-    fn arm(&self) -> bool {
+    /// Atomically update `lease_active` under the timer lock; becoming active cancels any pending
+    /// idle deadline so an active session's warm stream can never be torn down by an earlier timer.
+    fn set_lease_active(&self, active: bool) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.lease_active = active;
+            if active {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.deadline = None;
+                self.state.1.notify_all();
+            }
+        }
+    }
+
+    fn is_lease_active(&self) -> bool {
+        self.state.0.lock().is_ok_and(|guard| guard.lease_active)
+    }
+
+    /// Arm (or reset) the idle grace timer ONLY if no session lease is currently active.
+    /// Safe to call while holding `registry` (`arm_state_if_idle` only acquires `state.0`); call
+    /// [`ensure_thread_started`] after releasing `registry`.
+    fn arm_state_if_idle(&self) -> bool {
         if self.grace.is_zero() {
             self.cancel();
             return false;
         }
-        {
-            let Ok(mut guard) = self.state.0.lock() else {
-                return false;
-            };
-            if guard.shutdown {
-                return false;
-            }
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.deadline = Some(Instant::now() + self.grace);
-            self.state.1.notify_all();
+        let Ok(mut guard) = self.state.0.lock() else {
+            return false;
+        };
+        if guard.shutdown || guard.lease_active {
+            return false;
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.deadline = Some(Instant::now() + self.grace);
+        self.state.1.notify_all();
+        true
+    }
+
+    /// Arm (or reset) the idle grace timer to fire after `self.grace` if idle.
+    /// Returns `false` when `self.grace` is zero, shut down, or a lease is currently active.
+    #[cfg(test)]
+    fn arm(&self) -> bool {
+        if !self.arm_state_if_idle() {
+            return false;
         }
         self.ensure_thread_started();
         true
@@ -543,6 +570,7 @@ impl WarmIdleTimer {
         }
         if let Ok(mut guard) = self.state.0.lock()
             && !guard.shutdown
+            && !guard.lease_active
             && guard.deadline.is_some()
         {
             guard.generation = guard.generation.wrapping_add(1);
@@ -649,7 +677,7 @@ fn stop_warm_if_generation(
         let Ok(guard) = state.0.lock() else {
             return;
         };
-        if guard.generation != expected_gen || guard.deadline.is_some() {
+        if guard.lease_active || guard.generation != expected_gen || guard.deadline.is_some() {
             return;
         }
         reg.warm.take()
@@ -678,7 +706,6 @@ pub struct WarmCaptureStream {
     next_sink_id: AtomicU64,
     mutation_gen: Arc<AtomicU64>,
     last_mutation_at: Mutex<Instant>,
-    lease_active: AtomicBool,
     idle_timer: WarmIdleTimer,
 }
 
@@ -717,7 +744,6 @@ impl WarmCaptureStream {
             next_sink_id: AtomicU64::new(1),
             mutation_gen: Arc::new(AtomicU64::new(1)),
             last_mutation_at: Mutex::new(Instant::now()),
-            lease_active: AtomicBool::new(false),
             idle_timer: WarmIdleTimer::new(idle_grace, timer_state, on_expire),
         }
     }
@@ -730,29 +756,32 @@ impl WarmCaptureStream {
     }
 
     /// Notify whether a session lease is currently active. Becoming active cancels any pending
-    /// idle grace teardown so the warm stream remains live for the new session.
+    /// idle grace teardown atomically so the warm stream remains live for the new session.
     pub fn set_lease_active(&self, active: bool) {
-        self.lease_active.store(active, Ordering::Release);
-        if active {
-            self.idle_timer.cancel();
-        }
+        self.idle_timer.set_lease_active(active);
     }
 
     /// Schedule the opportunistic warm stream to stop after `idle_grace` unless refreshed by a
     /// subsequent grab or cancelled by a new session/explicit stop. Stops immediately when
     /// `idle_grace` is zero.
     pub fn schedule_warm_idle_stop(&self) {
-        let has_warm = self
-            .registry
-            .lock()
-            .ok()
-            .is_some_and(|reg| reg.warm.is_some());
-        if !has_warm {
-            self.idle_timer.cancel();
-            return;
-        }
-        if !self.idle_timer.arm() {
-            self.stop_warm();
+        let should_start_thread = {
+            let Ok(reg) = self.registry.lock() else {
+                return;
+            };
+            if reg.warm.is_none() {
+                self.idle_timer.cancel();
+                return;
+            }
+            if self.idle_timer.grace().is_zero() {
+                drop(reg);
+                self.stop_warm();
+                return;
+            }
+            self.idle_timer.arm_state_if_idle()
+        };
+        if should_start_thread {
+            self.idle_timer.ensure_thread_started();
         }
     }
 
@@ -1202,11 +1231,16 @@ impl WarmCaptureStream {
         excluded_ids: Vec<u32>,
         filter: Retained<SCContentFilter>,
     ) {
-        let needs_idle_arm = {
+        let should_start_thread = {
             let mut reg = match self.registry.lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
+            // If no lease is active and idle grace is disabled (0s), do not start or retain an
+            // un-reaped opportunistic warm stream (e.g. if a concurrent stop/disconnect raced).
+            if !self.idle_timer.is_lease_active() && self.idle_timer.grace().is_zero() {
+                return;
+            }
             // If a live stream already tracks this target with matching geometry and exclusions, reuse
             // it without starting a duplicate warm stream.
             if let Some(live) = reg.live.get(&key)
@@ -1226,12 +1260,7 @@ impl WarmCaptureStream {
                 && rect_approx_eq(existing.slot.display_bounds, display_bounds)
                 && !existing.slot.stopped.load(Ordering::SeqCst)
             {
-                if self.lease_active.load(Ordering::Acquire) {
-                    self.idle_timer.cancel();
-                    false
-                } else {
-                    true
-                }
+                self.idle_timer.arm_state_if_idle()
             } else {
                 if let Some(prev) = reg.warm.take() {
                     prev.slot.stopped.store(true, Ordering::SeqCst);
@@ -1250,19 +1279,16 @@ impl WarmCaptureStream {
                     HashMap::new(),
                 ) {
                     reg.warm = Some(active);
-                    if self.lease_active.load(Ordering::Acquire) {
-                        self.idle_timer.cancel();
-                        false
-                    } else {
-                        true
-                    }
+                    // Arm idle deadline atomically under `state.0` while holding `registry` so a
+                    // concurrent `set_lease_active(true)` cannot race with an unsynchronized arm.
+                    self.idle_timer.arm_state_if_idle()
                 } else {
                     false
                 }
             }
         };
-        if needs_idle_arm && !self.idle_timer.grace().is_zero() {
-            let _ = self.idle_timer.arm();
+        if should_start_thread {
+            self.idle_timer.ensure_thread_started();
         }
     }
 
@@ -1544,7 +1570,12 @@ mod tests {
         );
         assert!(!zero_timer.arm());
 
-        // 4. Dropping an armed timer aborts and joins the worker thread immediately without firing.
+        // 4. Active lease suppresses arming and cancels pending expiry atomically.
+        timer.set_lease_active(true);
+        assert!(!timer.arm(), "arm must not arm while lease is active");
+        timer.set_lease_active(false);
+
+        // 5. Dropping an armed timer aborts and joins the worker thread immediately without firing.
         assert!(timer.arm());
         let drop_start = Instant::now();
         drop(timer);

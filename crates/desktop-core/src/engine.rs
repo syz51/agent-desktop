@@ -580,14 +580,9 @@ impl DesktopEngine {
                 let policy = self.policy.load()?;
                 if params.dry_run {
                     self.ensure_display_ready(false)?;
-                    let existing_sid = {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        self.expire_lease_if_needed(&mut st);
-                        st.phase
-                            .active_lease()
-                            .filter(|l| l.is_owned_by(client_id, session_id))
-                            .map(|l| l.info.session_id.clone())
-                    };
+                    let existing_sid = self.check_session_for_read_only_without_acquiring(
+                        client_id, session_id, &policy,
+                    )?;
                     let result =
                         self.run_act_dry_run(params, &policy, caller, existing_sid.as_deref())?;
                     return Ok(RpcResult::Act(Box::new(result)));
@@ -677,6 +672,9 @@ impl DesktopEngine {
             RpcMethod::Wait(params) => {
                 params.validate()?;
                 let policy = self.policy.load()?;
+                let require_sc = matches!(params.condition, WaitCondition::VisualChange { .. })
+                    || matches!(params.after, PostAction::Screenshot | PostAction::Annotated);
+                self.ensure_display_ready(require_sc)?;
                 let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
@@ -684,13 +682,11 @@ impl DesktopEngine {
                     &policy,
                     SessionAccess::Observe,
                 )?;
-                let require_sc =
-                    matches!(params.after, PostAction::Screenshot | PostAction::Annotated);
-                self.ensure_display_ready(require_sc)?;
                 let (matched, elapsed_ms, detail) =
                     self.run_wait(&params.condition, params.timeout_ms, &policy, &active_sid)?;
                 let is_visual = matches!(params.condition, WaitCondition::VisualChange { .. });
-                if is_visual {
+                let bounds_changed = detail.contains("(bounds)");
+                if is_visual && !bounds_changed {
                     // Evict any pre-wait FrameRing cache entry while keeping WarmCaptureStream
                     // warm so `after: "screenshot" | "annotated"` reuses the freshly-changed frame
                     // directly from RAM without paying a settle stall or cold SCShareableContent.
@@ -698,6 +694,8 @@ impl DesktopEngine {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.frame_ring.invalidate_all(now);
                 } else {
+                    // Non-visual waits and window moves/resizes invalidate backend caches as well
+                    // so SCShareableContent / warm stream geometry refreshes cleanly.
                     self.invalidate_frame_caches();
                 }
                 let (snapshot, screenshot) = if matched && params.after != PostAction::None {
@@ -1126,7 +1124,9 @@ impl DesktopEngine {
                 message: "Session released; lease is free.".into(),
             })
         } else {
-            self.backend.release_warm_stream(true);
+            if !st.phase.is_active() {
+                self.backend.release_warm_stream(true);
+            }
             Ok(RpcResult::Released {
                 message: "No matching active session was held.".into(),
             })
@@ -1208,6 +1208,81 @@ impl DesktopEngine {
                         was_paused: false,
                         message: "Session is already running (not paused).".into(),
                     })
+                }
+            }
+        }
+    }
+
+    /// Enforce `PolicyMode::Confirm`, `LeaseBusy`, and `StoppedByUser`/cooldown for non-mutating
+    /// calls like `act(dry_run: true)` without acquiring a new lease when idle in `Open` mode.
+    fn check_session_for_read_only_without_acquiring(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        policy: &PolicyConfig,
+    ) -> Result<Option<String>, RpcError> {
+        let now = self.clock.now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_lease_if_needed(&mut st);
+
+        if st
+            .phase
+            .active_lease()
+            .is_some_and(ActiveLease::is_control_armed)
+            && self.backend.stop_flag().load(Ordering::Acquire)
+        {
+            let lease = st.phase.take_active().expect("checked above");
+            let was_owner = lease.is_owned_by(client_id, session_id);
+            let stop_time = self.backend.take_stop_triggered_at().unwrap_or(now);
+            st.phase
+                .enter_cooldown(stop_time, lease.info.session_id.clone());
+            self.backend.stop_flag().store(false, Ordering::Release);
+            self.teardown_lease(&lease, "stopped_by_user", None);
+            if was_owner || st.phase.is_cooldown_active(now) {
+                return Err(stopped_by_user_error());
+            }
+        }
+
+        match &mut st.phase {
+            SessionPhase::Active {
+                lease: existing, ..
+            } => {
+                if existing.is_owned_by(client_id, session_id) {
+                    existing.info.expires_at = now + default_lease_ttl();
+                    Ok(Some(existing.info.session_id.clone()))
+                } else {
+                    let owner = existing.info.owner.clone();
+                    Err(RpcError::with_next(
+                        ErrorCode::LeaseBusy,
+                        format!("another session ({owner}) currently controls this machine"),
+                        "Call session_start with wait_for_lease_ms or wait for it to release.",
+                    ))
+                }
+            }
+            SessionPhase::Cooldown { stopped_at, .. } => {
+                if now < *stopped_at + chrono::Duration::seconds(EXPLICIT_STOP_COOLDOWN_SECS) {
+                    return Err(stopped_by_user_error());
+                }
+                st.phase = SessionPhase::Idle;
+                if policy.mode == PolicyMode::Open {
+                    Ok(None)
+                } else {
+                    Err(RpcError::with_next(
+                        ErrorCode::PolicyDenied,
+                        "confirm policy is active; no session is started",
+                        "Call session_start first so the user can confirm.",
+                    ))
+                }
+            }
+            SessionPhase::Idle => {
+                if policy.mode == PolicyMode::Open {
+                    Ok(None)
+                } else {
+                    Err(RpcError::with_next(
+                        ErrorCode::PolicyDenied,
+                        "confirm policy is active; no session is started",
+                        "Call session_start first so the user can confirm.",
+                    ))
                 }
             }
         }
@@ -5737,6 +5812,131 @@ mod tests {
         assert_eq!(
             backend.state.lock().unwrap().warm_stream_releases,
             vec![false, true, true, true, true, true, true]
+        );
+
+        // 6. Unmatched session_end from another client while client 5 holds a lease must NOT
+        //    stop client 5's active warm stream.
+        backend.state.lock().unwrap().warm_stream_releases.clear();
+        engine
+            .handle(
+                Some(5),
+                None,
+                Some("holder"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        engine
+            .handle(Some(99), None, Some("other"), RpcMethod::SessionEnd)
+            .unwrap();
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .warm_stream_releases
+                .is_empty(),
+            "non-matching session_end while another client holds lease must not stop warm stream"
+        );
+    }
+
+    #[test]
+    fn dry_run_enforces_lease_busy_confirm_mode_and_stop_cooldown_without_acquiring_lease() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let policy_path = tmp.path().join("policy.toml");
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(policy_path.clone()),
+            AuditLog::new(tmp.path()),
+        );
+
+        let dry_params = || {
+            RpcMethod::Act(ActParams {
+                steps: vec![ActionStep::Sleep {
+                    ms: 1,
+                    confirm: false,
+                }],
+                dry_run: true,
+                ..ActParams::default()
+            })
+        };
+
+        // 1. Another client holding a lease causes dry_run to return LeaseBusy.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("holder"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        let busy = engine
+            .handle(Some(2), None, Some("other"), dry_params())
+            .unwrap_err();
+        assert_eq!(busy.code, ErrorCode::LeaseBusy);
+
+        // 2. After explicit stop, dry_run respects the stop cooldown with StoppedByUser.
+        assert!(engine.trigger_stop(Some("user")));
+        let stopped = engine
+            .handle(Some(2), None, Some("other"), dry_params())
+            .unwrap_err();
+        assert_eq!(stopped.code, ErrorCode::StoppedByUser);
+
+        // 3. After cooldown expires, PolicyMode::Confirm rejects dry_run without a session.
+        clock.advance(Duration::seconds(EXPLICIT_STOP_COOLDOWN_SECS + 1));
+        PolicyStore::new(policy_path)
+            .save(&PolicyConfig {
+                mode: PolicyMode::Confirm,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+        let denied = engine
+            .handle(Some(2), None, Some("other"), dry_params())
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PolicyDenied);
+        assert!(!engine.state.lock().unwrap().phase.is_active());
+    }
+
+    #[test]
+    fn wait_after_screenshot_fails_fast_without_lease_when_screen_recording_missing() {
+        use desktop_proto::{PermissionsStatus, WaitParams};
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().permissions = Some(PermissionsStatus {
+            accessibility: true,
+            screen_recording: false,
+        });
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend,
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::Exists {
+                        query: "Save".into(),
+                        role: None,
+                        app: None,
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::Screenshot,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(
+            !engine.state.lock().unwrap().phase.is_active(),
+            "failing wait before display ready must not leave a lease behind"
         );
     }
 }
