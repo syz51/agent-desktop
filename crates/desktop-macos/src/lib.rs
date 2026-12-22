@@ -210,7 +210,9 @@ mod macos_backend {
             target_label: &str,
         ) -> Result<bool, RpcError> {
             if let Some(ui) = &self.ui {
-                ui.confirm_step_nonblocking(title, message, target_label)
+                ui.confirm_step_nonblocking(title, message, target_label, || {
+                    capture::refresh_display_stream_exclusions(&self.stream);
+                })
             } else {
                 let full_message = if target_label.is_empty() {
                     message.to_string()

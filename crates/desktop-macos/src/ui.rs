@@ -67,6 +67,7 @@ impl ConfirmSignal {
     fn wait_with_stop(
         &self,
         stop_flag: &AtomicBool,
+        control_active: &AtomicBool,
         timeout: Duration,
     ) -> Result<ConfirmOutcome, RpcError> {
         let deadline = Instant::now() + timeout;
@@ -75,7 +76,7 @@ impl ConfirmSignal {
             if let Some(decision) = *guard {
                 return Ok(decision);
             }
-            if stop_flag.load(Ordering::Acquire) {
+            if stop_flag.load(Ordering::Acquire) || !control_active.load(Ordering::Acquire) {
                 return Ok(ConfirmOutcome::Stopped);
             }
             let now = Instant::now();
@@ -212,7 +213,9 @@ define_class!(
             }
             // Re-anchor yield-pause to the user's current pointer before re-enabling motion checks
             // so moving the mouse to click Allow never immediately trips PausedByUser on the next step.
-            self.ivars().yield_pause.arm(input::current_cursor_point());
+            if self.ivars().kill_switch.is_control_active() {
+                self.ivars().yield_pause.arm(input::current_cursor_point());
+            }
             complete_confirm_on_main(ConfirmOutcome::Allow);
         }
 
@@ -226,7 +229,9 @@ define_class!(
             {
                 return;
             }
-            self.ivars().yield_pause.arm(input::current_cursor_point());
+            if self.ivars().kill_switch.is_control_active() {
+                self.ivars().yield_pause.arm(input::current_cursor_point());
+            }
             complete_confirm_on_main(ConfirmOutcome::Cancel);
         }
     }
@@ -346,16 +351,21 @@ impl UiHandle {
     /// Prompt the user for a single risky step using the non-activating floating `NSPanel`
     /// (`Allow | Cancel | Stop`) without stealing focus from the active application.
     ///
-    /// Waits cleanly on a `Condvar` while also polling `stop_flag` so Double-Esc, Stop,
-    /// `desktop stop`, or daemon shutdown immediately unblocks and returns `StoppedByUser`.
+    /// Invokes `on_panel_shown` on the calling worker thread once the panel's `CGWindowID` is
+    /// published so callers can refresh live `SCStream` window exclusions before blocking.
+    /// Waits cleanly on a `Condvar` while also observing `stop_flag` and `control_active` so
+    /// Double-Esc, Stop, `desktop stop`, disconnect, or daemon shutdown immediately unblocks
+    /// and returns `StoppedByUser`.
     pub fn confirm_step_nonblocking(
         &self,
         _title: &str,
         message: &str,
         target_label: &str,
+        on_panel_shown: impl FnOnce(),
     ) -> Result<bool, RpcError> {
         let stop_flag = self.kill_switch.stop_flag();
-        if stop_flag.load(Ordering::Acquire) {
+        let control_active = self.kill_switch.control_active();
+        if stop_flag.load(Ordering::Acquire) || !control_active.load(Ordering::Acquire) {
             return Err(stopped_during_confirm_error());
         }
 
@@ -364,6 +374,7 @@ impl UiHandle {
         let prompt_text = confirm_overlay_label_text(message, target_label);
         register_active_confirm(req_id, Arc::clone(&signal));
 
+        let (shown_tx, shown_rx) = mpsc::sync_channel::<bool>(1);
         let kill_switch = Arc::clone(&self.kill_switch);
         let yield_pause = Arc::clone(&self.yield_pause);
         let main_signal = Arc::clone(&signal);
@@ -371,10 +382,12 @@ impl UiHandle {
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 main_signal.resolve(ConfirmOutcome::Cancel);
+                let _ = shown_tx.send(false);
                 return;
             };
-            if kill_switch.stop_flag().load(Ordering::Acquire) {
+            if kill_switch.stop_flag().load(Ordering::Acquire) || !kill_switch.is_control_active() {
                 main_signal.resolve(ConfirmOutcome::Stopped);
+                let _ = shown_tx.send(false);
                 return;
             }
             show_confirm_on_main(
@@ -385,16 +398,23 @@ impl UiHandle {
                 kill_switch,
                 yield_pause,
             );
+            let _ = shown_tx.send(true);
         });
 
-        let wait_res = signal.wait_with_stop(&stop_flag, CONFIRM_PILL_TIMEOUT);
+        if matches!(shown_rx.recv_timeout(Duration::from_millis(250)), Ok(true)) {
+            on_panel_shown();
+        }
+
+        let wait_res = signal.wait_with_stop(&stop_flag, &control_active, CONFIRM_PILL_TIMEOUT);
         clear_active_confirm(req_id);
 
         // Ensure the panel exits confirmation mode on the main thread even on timeout or external
         // stop (for button clicks this is already done and becomes a fast no-op).
+        let cleanup_ks = Arc::clone(&self.kill_switch);
+        let cleanup_yp = Arc::clone(&self.yield_pause);
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                clear_confirm_if_matching_on_main(mtm, req_id);
+                clear_confirm_if_matching_on_main(mtm, req_id, &cleanup_ks, &cleanup_yp);
             }
         });
 
@@ -930,7 +950,12 @@ fn complete_confirm_on_main(decision: ConfirmOutcome) {
     }
 }
 
-fn clear_confirm_if_matching_on_main(mtm: MainThreadMarker, req_id: u64) {
+fn clear_confirm_if_matching_on_main(
+    mtm: MainThreadMarker,
+    req_id: u64,
+    kill_switch: &EscKillSwitch,
+    yield_pause: &YieldPause,
+) {
     OVERLAY_PANEL.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(st) = guard.as_mut()
@@ -940,6 +965,9 @@ fn clear_confirm_if_matching_on_main(mtm: MainThreadMarker, req_id: u64) {
                 .is_some_and(|c| c.req_id == req_id)
         {
             st.active_confirm = None;
+            if kill_switch.is_control_active() {
+                yield_pause.arm(input::current_cursor_point());
+            }
             CONFIRM_MODE_ACTIVE.store(false, Ordering::Release);
             restore_post_confirm_visual_state(mtm, st);
         }
@@ -963,6 +991,9 @@ fn hide_overlay() {
         clear_active_confirm(active.req_id);
         active.signal.resolve(ConfirmOutcome::Stopped);
     }
+    // Also wake any in-flight confirm request registered on a worker thread whose main-queue
+    // `show_confirm_on_main` closure has not executed yet.
+    resolve_active_confirm(ConfirmOutcome::Stopped);
 }
 
 fn run_ns_alert(mtm: MainThreadMarker, title: &str, message: &str) -> bool {
@@ -1025,10 +1056,11 @@ mod tests {
     }
 
     #[test]
-    fn confirm_signal_wakes_on_allow_cancel_stop_and_timeout() {
+    fn confirm_signal_wakes_on_allow_cancel_stop_disarm_and_timeout() {
         // Allow resolves cleanly and first-writer wins.
         let sig_allow = Arc::new(ConfirmSignal::new());
         let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
         let worker_sig = Arc::clone(&sig_allow);
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(15));
@@ -1036,7 +1068,7 @@ mod tests {
             worker_sig.resolve(ConfirmOutcome::Cancel); // ignored
         });
         let outcome = sig_allow
-            .wait_with_stop(&stop, Duration::from_secs(2))
+            .wait_with_stop(&stop, &active, Duration::from_secs(2))
             .unwrap();
         t.join().unwrap();
         assert_eq!(outcome, ConfirmOutcome::Allow);
@@ -1046,7 +1078,7 @@ mod tests {
         sig_cancel.resolve(ConfirmOutcome::Cancel);
         assert_eq!(
             sig_cancel
-                .wait_with_stop(&stop, Duration::from_secs(1))
+                .wait_with_stop(&stop, &active, Duration::from_secs(1))
                 .unwrap(),
             ConfirmOutcome::Cancel
         );
@@ -1054,22 +1086,40 @@ mod tests {
         // External stop_flag wakes waiter without hanging.
         let sig_stop = Arc::new(ConfirmSignal::new());
         let stop2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(AtomicBool::new(true));
         let stop_setter = Arc::clone(&stop2);
         let t2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             stop_setter.store(true, Ordering::Release);
         });
         let outcome2 = sig_stop
-            .wait_with_stop(&stop2, Duration::from_secs(2))
+            .wait_with_stop(&stop2, &active2, Duration::from_secs(2))
             .unwrap();
         t2.join().unwrap();
         assert_eq!(outcome2, ConfirmOutcome::Stopped);
 
+        // Disarming control_active (e.g. trigger_stop resetting stop_flag or client disconnect)
+        // wakes waiter immediately with Stopped instead of hanging until timeout.
+        let sig_disarm = Arc::new(ConfirmSignal::new());
+        let stop_disarm = Arc::new(AtomicBool::new(false));
+        let active_disarm = Arc::new(AtomicBool::new(true));
+        let active_clearer = Arc::clone(&active_disarm);
+        let t3 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            active_clearer.store(false, Ordering::Release);
+        });
+        let outcome3 = sig_disarm
+            .wait_with_stop(&stop_disarm, &active_disarm, Duration::from_secs(2))
+            .unwrap();
+        t3.join().unwrap();
+        assert_eq!(outcome3, ConfirmOutcome::Stopped);
+
         // Timeout returns ErrorCode::Timeout cleanly.
         let sig_timeout = ConfirmSignal::new();
         let stop3 = AtomicBool::new(false);
+        let active3 = AtomicBool::new(true);
         let err = sig_timeout
-            .wait_with_stop(&stop3, Duration::from_millis(30))
+            .wait_with_stop(&stop3, &active3, Duration::from_millis(30))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
     }

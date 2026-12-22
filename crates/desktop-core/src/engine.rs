@@ -2096,37 +2096,43 @@ impl DesktopEngine {
             }
             let step_start = Instant::now();
             let op_name = step_op_name(&step).to_string();
-            let step_confirm_result =
-                match self.confirm_step_if_needed(index, total, &step, policy, active_sid) {
-                    Ok(confirmed) => confirmed,
-                    Err((err, confirmed_outcome)) => {
-                        let is_stop = err.code == ErrorCode::StoppedByUser;
-                        let is_pause = err.code == ErrorCode::PausedByUser;
-                        outcomes.push(StepOutcome {
-                            index,
-                            op: op_name,
-                            ok: false,
-                            detail: err.message.clone(),
-                            used_background: false,
-                            duration_ms: step_start.elapsed().as_millis() as u64,
-                            text: None,
-                            preview_bounds: None,
-                            preview_point: None,
-                            confirmed: confirmed_outcome,
-                        });
-                        if is_stop {
-                            stopped_early = true;
-                            self.finalize_user_stop(active_sid);
-                            released = true;
-                        } else if is_pause {
-                            paused_early = true;
-                            paused_step = Some(index);
-                            self.backend.set_overlay_paused(true);
-                        }
-                        failed_error = Some(err);
-                        break;
+            let step_confirm_result = match self.confirm_step_if_needed(
+                index,
+                total,
+                &step,
+                params.focus_mode,
+                policy,
+                active_sid,
+            ) {
+                Ok(confirmed) => confirmed,
+                Err((err, confirmed_outcome)) => {
+                    let is_stop = err.code == ErrorCode::StoppedByUser;
+                    let is_pause = err.code == ErrorCode::PausedByUser;
+                    outcomes.push(StepOutcome {
+                        index,
+                        op: op_name,
+                        ok: false,
+                        detail: err.message.clone(),
+                        used_background: false,
+                        duration_ms: step_start.elapsed().as_millis() as u64,
+                        text: None,
+                        preview_bounds: None,
+                        preview_point: None,
+                        confirmed: confirmed_outcome,
+                    });
+                    if is_stop {
+                        stopped_early = true;
+                        self.finalize_user_stop(active_sid);
+                        released = true;
+                    } else if is_pause {
+                        paused_early = true;
+                        paused_step = Some(index);
+                        self.backend.set_overlay_paused(true);
                     }
-                };
+                    failed_error = Some(err);
+                    break;
+                }
+            };
             let already_confirmed = step_confirm_result == Some(true);
             match self.execute_step(
                 step,
@@ -2318,7 +2324,7 @@ impl DesktopEngine {
             let step_start = Instant::now();
             let op_name = step_op_name(step).to_string();
             let step_num = index + 1;
-            match self.inspect_step_plan(step, policy) {
+            match self.inspect_step_plan(step, params.focus_mode, policy) {
                 Ok(plan) => {
                     let will_confirm = step.confirm() || plan.requires_policy_confirm;
                     let color = if will_confirm {
@@ -2385,8 +2391,12 @@ impl DesktopEngine {
             }
         }
 
-        if failed_error.is_none() && !preview_overlays.is_empty() {
-            self.apply_dry_run_overlays(preview_overlays)?;
+        if failed_error.is_none() {
+            if preview_overlays.is_empty() {
+                self.clear_dry_run_overlays();
+            } else {
+                self.apply_dry_run_overlays(preview_overlays)?;
+            }
         }
 
         let completed = outcomes.iter().filter(|s| s.ok).count();
@@ -2512,6 +2522,7 @@ impl DesktopEngine {
         index: usize,
         total: usize,
         step: &ActionStep,
+        focus_mode: FocusMode,
         policy: &PolicyConfig,
         active_sid: &str,
     ) -> Result<Option<bool>, (RpcError, Option<bool>)> {
@@ -2523,7 +2534,7 @@ impl DesktopEngine {
         }
 
         let plan = self
-            .inspect_step_plan(step, policy)
+            .inspect_step_plan(step, focus_mode, policy)
             .map_err(|err| (err, None))?;
         if !explicit_confirm && !plan.requires_policy_confirm {
             return Ok(None);
@@ -2609,6 +2620,7 @@ impl DesktopEngine {
     fn inspect_step_plan(
         &self,
         step: &ActionStep,
+        focus_mode: FocusMode,
         policy: &PolicyConfig,
     ) -> Result<StepPlan, RpcError> {
         let is_macos = self.backend.is_macos();
@@ -2686,7 +2698,7 @@ impl DesktopEngine {
             ActionStep::Hover { target, .. } => match target {
                 Target::Ref { ref_id } => {
                     let resolved = self.backend.resolve_ref(ref_id)?;
-                    let policy_confirm =
+                    let mut policy_confirm =
                         self.check_app_policy_read_only(&resolved.app, policy, false)?;
                     let bounds = resolved.bounds.filter(|b| !b.is_empty()).ok_or_else(|| {
                         RpcError::with_next(
@@ -2695,8 +2707,15 @@ impl DesktopEngine {
                             "Take a fresh snapshot or screenshot.",
                         )
                     })?;
+                    let mut app_label = resolved.app.name.clone();
+                    if let Some(top) = self.backend.app_at_point(bounds.center())? {
+                        policy_confirm |= self.check_app_policy_read_only(&top, policy, false)?;
+                        if top.name != resolved.app.name {
+                            app_label = format!("{} (under {})", resolved.app.name, top.name);
+                        }
+                    }
                     let short = format!("hover {ref_id}");
-                    let target_label = format!("{short} in {}", resolved.app.name);
+                    let target_label = format!("{short} in {app_label}");
                     Ok(StepPlan {
                         summary: format!(
                             "dry_run: {target_label} [{:.0},{:.0} {:.0}x{:.0}]",
@@ -2779,7 +2798,8 @@ impl DesktopEngine {
                         let mut policy_confirm =
                             self.check_app_policy_read_only(&resolved.app, policy, false)?;
                         let bounds = resolved.bounds.filter(|b| !b.is_empty());
-                        if let Some(b) = bounds
+                        if focus_mode != FocusMode::Background
+                            && let Some(b) = bounds
                             && let Some(top) = self.backend.app_at_point(b.center())?
                         {
                             policy_confirm |=
@@ -2930,23 +2950,21 @@ impl DesktopEngine {
                 })
             }
             ActionStep::FocusWindow { window_id, .. } => {
-                let found = self
+                let win = self
                     .backend
-                    .windows(None)
-                    .ok()
-                    .and_then(|wins| wins.into_iter().find(|w| w.id == *window_id));
-                let (policy_confirm, bounds, target_label) = match found {
-                    Some(win) => {
-                        let c = self.check_app_policy_read_only(&win.app, policy, false)?;
-                        let b = (!win.bounds.is_empty()).then_some(win.bounds);
-                        (
-                            c,
-                            b,
-                            format!("focus_window w{window_id} ({})", win.app.name),
+                    .windows(None)?
+                    .into_iter()
+                    .find(|w| w.id == *window_id)
+                    .ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("window w{window_id} not found"),
+                            "Call list_windows to inspect currently open window IDs.",
                         )
-                    }
-                    None => (false, None, format!("focus_window w{window_id}")),
-                };
+                    })?;
+                let policy_confirm = self.check_app_policy_read_only(&win.app, policy, false)?;
+                let bounds = (!win.bounds.is_empty()).then_some(win.bounds);
+                let target_label = format!("focus_window w{window_id} ({})", win.app.name);
                 let overlay_geometries = bounds
                     .map(|b| {
                         vec![(
@@ -3116,7 +3134,7 @@ impl DesktopEngine {
         match target {
             Target::Ref { ref_id } => {
                 let resolved = self.backend.resolve_ref(ref_id)?;
-                let c = self.check_app_policy_read_only(&resolved.app, policy, false)?;
+                let mut c = self.check_app_policy_read_only(&resolved.app, policy, false)?;
                 let bounds = resolved.bounds.filter(|b| !b.is_empty()).ok_or_else(|| {
                     RpcError::with_next(
                         ErrorCode::StaleRef,
@@ -3124,10 +3142,17 @@ impl DesktopEngine {
                         "Take a fresh snapshot or screenshot.",
                     )
                 })?;
+                let mut desc = ref_id.clone();
+                if let Some(top) = self.backend.app_at_point(bounds.center())? {
+                    c |= self.check_app_policy_read_only(&top, policy, false)?;
+                    if top.name != resolved.app.name {
+                        desc = format!("{ref_id} (under {})", top.name);
+                    }
+                }
                 Ok((
                     bounds.center(),
                     ResolvedOverlayGeometry::Rect(bounds),
-                    ref_id.clone(),
+                    desc,
                     c,
                 ))
             }
@@ -4593,7 +4618,93 @@ mod tests {
             assert_eq!(ovs[1].color, CONFIRM_ACCENT_COLOR);
         }
 
+        // A subsequent non-spatial dry_run (e.g. key/sleep only) clears stale dry-run-* overlays
+        // without touching unrelated Guide Mode overlays.
+        let non_spatial_dry = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Key {
+                        combo: "Return".into(),
+                        repeat: 1,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(non_spatial_dry.completed, 1);
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .is_empty(),
+            "non-spatial dry_run must clear stale dry-run-* overlays"
+        );
+
+        // Missing FocusWindow target in dry_run fails cleanly with NotFound.
+        let missing_win_dry = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::FocusWindow {
+                        window_id: 999_999,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(missing_win_dry.completed, 0);
+        assert_eq!(missing_win_dry.error.unwrap().code, ErrorCode::NotFound);
+
         // Advancing clock past default dry-run TTL expires and clears overlays on reap.
+        let _ = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .len(),
+            1
+        );
         clock.advance(Duration::milliseconds(
             DEFAULT_DRY_RUN_OVERLAY_TTL_MS as i64 + 1,
         ));
