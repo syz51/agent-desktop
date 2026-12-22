@@ -210,8 +210,18 @@ while IFS= read -r line; do
           printf '{{"jsonrpc":"2.0","id":400%d,"method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-sh-%d","name":"run_command","title":"Run shell command","kind":"execute","args":{{"CommandLine":"echo hi"}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"deny","name":"Deny","kind":"reject_once"}}]}}}}\n' "$TURN" "$SESSION_ID" "$TURN"
           IFS= read -r perm_resp
           OPT_ID="$(extract_str "$perm_resp" "optionId")"
-          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"shell_perm=%s"}}}}}}}}\n' "$SESSION_ID" "$OPT_ID"
-          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":250,"outputTokens":8,"cachedReadTokens":50,"thoughtTokens":0,"totalTokens":258}}}}}}\n' "$ID"
+          if [ -z "$OPT_ID" ]; then
+            while IFS= read -r next_line; do
+              NEXT_METHOD="$(extract_str "$next_line" "method")"
+              if [ "$NEXT_METHOD" = "session/cancel" ]; then
+                printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled","usage":{{"inputTokens":250,"outputTokens":4,"cachedReadTokens":50,"thoughtTokens":0,"totalTokens":254}}}}}}\n' "$ID"
+                break
+              fi
+            done
+          else
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"shell_perm=%s"}}}}}}}}\n' "$SESSION_ID" "$OPT_ID"
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":250,"outputTokens":8,"cachedReadTokens":50,"thoughtTokens":0,"totalTokens":258}}}}}}\n' "$ID"
+          fi
           ;;
         *)
           printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-e2e-%d","name":"run_command","title":"Run git status","status":"in_progress","args":{{"CommandLine":"git status -sb"}}}}}}}}\n' "$SESSION_ID" "$TURN"
@@ -610,7 +620,11 @@ async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() 
     assert_eq!(t1.reply, "Workspace clean on gemini-4-hydrogen.");
     let pid1 = session.child_pid().expect("warm pid after turn 1");
 
-    // 2. Hot model + effort switch via session/set_config_option keeps exact same PID.
+    // 2. Hot model + effort switch via session/set_config_option keeps exact same PID
+    //    AND preserves live session usage across the hot switch.
+    let usage_before_switch = session.usage();
+    assert_eq!(usage_before_switch.context_tokens, 7600);
+    assert_eq!(usage_before_switch.cache_read_tokens, 6200);
     session
         .set_model("gemini-4-neon")
         .expect("hot model switch");
@@ -618,6 +632,9 @@ async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() 
         .set_effort(LlmEffort::High)
         .expect("hot effort switch");
     assert_eq!(session.child_pid(), Some(pid1));
+    let usage_after_switch = session.usage();
+    assert_eq!(usage_after_switch.context_tokens, 7600);
+    assert_eq!(usage_after_switch.cache_read_tokens, 6200);
 
     let t2 = session
         .send_turn("After hot switch", opts(), &stop)
@@ -663,14 +680,28 @@ async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() 
     assert_eq!(t3.reply, "auto_perm=allow");
     assert_eq!(session.child_pid(), Some(pid1));
 
-    // 5. Non-allowlisted permission request: headless denies, callback allows.
+    // 5. Non-allowlisted permission request: headless denies, interactive callback Deny/Allow/Cancel.
     let t4 = session
         .send_turn("E2E_PERM_SHELL", opts(), &stop)
         .await
         .expect("headless deny");
     assert_eq!(t4.reply, "shell_perm=deny");
 
-    let allow_cb: PermissionPromptHandler = Arc::new(|_req, _stop| PermissionDecision::Allow);
+    let deny_cb: PermissionPromptHandler = Arc::new(|req, _stop| {
+        assert_eq!(req.tool_name, "run_command");
+        PermissionDecision::Deny
+    });
+    let t4b = session
+        .send_turn_with_permissions("E2E_PERM_SHELL", opts(), Some(deny_cb), &stop)
+        .await
+        .expect("interactive callback deny");
+    assert_eq!(t4b.reply, "shell_perm=deny");
+    assert_eq!(session.child_pid(), Some(pid1));
+
+    let allow_cb: PermissionPromptHandler = Arc::new(|req, _stop| {
+        assert_eq!(req.tool_name, "run_command");
+        PermissionDecision::Allow
+    });
     let t5 = session
         .send_turn_with_permissions("E2E_PERM_SHELL", opts(), Some(allow_cb), &stop)
         .await
@@ -678,7 +709,41 @@ async fn acp_session_e2e_warm_reuse_hot_switch_in_band_cancel_and_permissions() 
     assert_eq!(t5.reply, "shell_perm=allow");
     assert_eq!(session.child_pid(), Some(pid1));
 
-    // Confirm only ONE ACP child process was spawned across all 6 interactions.
+    // 6. Stop tripped while an interactive permission prompt is waiting -> Cancel + in-band
+    //    session/cancel preserves the warm PID.
+    let perm_cancel_flag = Arc::new(AtomicBool::new(false));
+    let perm_trigger = Arc::clone(&perm_cancel_flag);
+    let cancel_cb: PermissionPromptHandler = Arc::new(move |_req, cb_stop| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !cb_stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if cb_stop.load(Ordering::Relaxed) {
+            PermissionDecision::Cancel
+        } else {
+            PermissionDecision::Deny
+        }
+    });
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        perm_trigger.store(true, Ordering::Relaxed);
+    });
+    let perm_cancelled = session
+        .send_turn_with_permissions("E2E_PERM_SHELL", opts(), Some(cancel_cb), &perm_cancel_flag)
+        .await;
+    assert!(matches!(perm_cancelled, Err(CopilotError::Cancelled(_))));
+    assert_eq!(
+        session.child_pid(),
+        Some(pid1),
+        "cancelling during permission prompt must preserve warm ACP process"
+    );
+
+    // 7. Passive WAL checkpoint succeeds cleanly after turns.
+    memory
+        .checkpoint_wal()
+        .expect("passive WAL checkpoint after ACP turns");
+
+    // Confirm only ONE ACP child process was spawned across all interactions.
     let arg_lines: Vec<String> = fs::read_to_string(&args_log)
         .unwrap()
         .lines()
