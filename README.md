@@ -9,29 +9,41 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
 - **Accessibility-first, vision-ready**: inspects native UI trees (`AXUIElement` on macOS,
   AT-SPI2 on Linux) with compact `@eN` element refs, plus in-memory Set-of-Marks screenshots
   when visual grounding is needed.
+- **Live change-gated streaming**: `desktop stream` (local UDS NDJSON and authenticated
+  Tailscale HTTP `POST /v1/stream`) fans out live screen frames and UI events (`window_changed`,
+  `lease_changed`, `stopped_by_user`) with per-subscriber FPS caps (`1..=10`), 8×8 luma
+  visual-delta gating, lazy encoding, and `SCStream` push on macOS.
+- **Live Guide Mode overlays**: `overlay` MCP tool and `desktop overlay` CLI draw transparent,
+  click-through macOS vector annotations (`box`, `circle`, `arrow`, `pointer`, `callout`)
+  targeting `@eN` refs, rects, or points with TTL expiry, optional dismiss buttons, and
+  `SCContentFilter` self-exclusion from screenshots and live display streams.
 - **Background-capable**: `focus_mode = "auto" | "background" | "foreground"` uses
   `SCContentFilter(desktopIndependentWindow:)` and semantic actions without stealing focus
   when supported, and 100% isolated headless `Xvfb` sessions on Linux servers.
-- **Owner-first policy**: runs unrestricted (`PolicyMode::Open`) by default with zero modal
-  nagging, while preserving a physical double-`Esc` / clickable Stop button kill-switch during
-  active control sessions, `desktop stop`, JSONL audit trail, and opt-in `deny_apps`,
-  `confirm_apps`, and `redact_passwords` in `policy.toml`.
-- **Private Tailscale fleet**: routes CLI and MCP calls seamlessly across your own Macs and
-  Linux hosts (`desktop --host <alias> ...`) over `100.64.0.0/10` with constant-time 256-bit
-  bearer auth and automatic lease release on disconnect.
+- **Owner-first interactive safety**: runs unrestricted (`PolicyMode::Open`) by default with
+  zero modal nagging, while enabling human-priority physical mouse/keyboard yield-pause by
+  default (`yield_on_mouse_move = true`, `mouse_deadband_px = 16.0` in `policy.toml`, macOS
+  `Paused (you have control) · Resume | Stop` pill + `resume` MCP/CLI), non-mutating
+  `act --dry-run` live on-screen previews, non-blocking per-step `confirm: true` target
+  highlights (`Allow | Cancel | Stop` pill), physical double-`Esc` / `Stop` kill-switch,
+  JSONL audit trail, and opt-in `deny_apps`, `confirm_apps`, and `redact_passwords` in
+  `policy.toml`.
+- **Private Tailscale fleet**: routes CLI, MCP, and `/v1/stream` calls seamlessly across your
+  own Macs and Linux hosts (`desktop --host <alias> ...`) over `100.64.0.0/10` with
+  constant-time 256-bit bearer auth, Tailscale WhoIs verification, and automatic lease release
+  on disconnect.
 
-Status: early development. Architecture and protocol design live in
-[`docs/DESIGN.md`](docs/DESIGN.md).
+Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Architecture
 
 | Crate / Binary | Role |
 |---|---|
-| `desktopd` (`crates/desktop-daemon`) | Persistent per-machine daemon (`0600` local UDS + optional Tailscale HTTP RPC) |
-| `desktop` (`crates/desktop`) | Thin CLI + 13-tool stdio MCP server (`desktop mcp` via `rmcp`) |
-| `desktop-proto` (`crates/desktop-proto`) | Wire types, validation, coordinate mapping, macOS/X11 key tables, fleet config |
-| `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, batch action runner, tree search, Set-of-Marks annotator, audit log |
-| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit`, `CGEvent`, `IOKit`, `AppKit` Stop pill + Guide Mode click-through overlays) |
+| `desktopd` (`crates/desktop-daemon`) | Persistent per-machine daemon (`0600` local UDS RPC + NDJSON push streams, optional Tailscale HTTP `/v1/rpc`, `/v1/screenshot`, `/v1/stream`) |
+| `desktop` (`crates/desktop`) | Thin CLI + 14-tool stdio MCP server (`desktop mcp` via `rmcp`) + `desktop stream` NDJSON client |
+| `desktop-proto` (`crates/desktop-proto`) | Wire types, stream/overlay/dry-run schemas, validation, coordinate mapping, macOS/X11 key tables, fleet config |
+| `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, `StreamHub`, `YieldPause`, `EscKillSwitch`, batch action + `dry_run`/confirm runner, tree search, Set-of-Marks annotator, audit log |
+| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill + Guide Mode click-through overlays) |
 | `desktop-linux` (`crates/desktop-linux`) | Pure-Rust (`#![forbid(unsafe_code)]`) Linux backend (`x11rb` X11/RandR/XTest, authenticated `Xvfb`, AT-SPI2 via `zbus`, Wayland portal/`grim`) |
 
 ## Install
@@ -99,6 +111,23 @@ desktop fleet init
 # restart desktopd, then inspect reachability and latency across your fleet:
 desktop hosts
 desktop --host <alias> windows
+```
+
+### Live Streaming, Guide Overlays & Interactive Safety (macOS)
+
+```sh
+# Stream change-gated frames and UI events as NDJSON (or save frames with --out-dir)
+desktop stream --target display --fps 4 --metadata-only --max-events 10
+
+# Render a click-through Guide Mode callout (auto-excluded from screenshots & streams)
+desktop overlay --ref @e3 --style callout --label "Click Save" --color blue --ttl-ms 8000 --dismissible
+desktop overlay --clear
+
+# Preview a multi-step action batch on screen without mutating desktop state
+desktop act --dry-run '[{"op":"click","ref":"@e3"},{"op":"set_text","ref":"@e2","text":"hello","confirm":true}]'
+
+# Resume a control session soft-paused by physical mouse/keyboard movement
+desktop resume
 ```
 
 ## Development
