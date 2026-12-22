@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
@@ -8,10 +9,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand, ValueEnum};
 use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
 use desktop_proto::{
-    ActParams, ActionStep, DEFAULT_REMOTE_PORT, FindParams, FocusMode, ImageFormat,
-    ListWindowsParams, MenuParams, PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod,
+    ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
+    FindParams, FocusMode, ImageFormat, ListWindowsParams, MenuParams, OverlayItem, OverlayParams,
+    OverlayStyle, OverlayTarget, PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod,
     RpcResult, ScreenshotParams, ScreenshotTarget, SnapshotParams, SnapshotRenderOptions,
-    WaitCondition, WaitParams,
+    StreamEvent, StreamParams, WaitCondition, WaitParams,
 };
 use rand::RngExt as _;
 use tracing_subscriber::EnvFilter;
@@ -41,7 +43,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the thin stdio MCP server (13 lean tools).
+    /// Run the thin stdio MCP server (14 lean tools).
     Mcp,
     /// List local and configured Tailscale fleet hosts with live status and latency.
     Hosts,
@@ -104,6 +106,45 @@ enum Command {
         #[arg(long, value_enum, default_value = "auto")]
         focus: CliFocusMode,
     },
+    /// Stream live change-gated screen frames and UI events as NDJSON (or write frames to --out-dir).
+    Stream {
+        /// Target spec: `display`, `display:<index>`, `window:<id>`, `app:<name>`, or `region:<x,y,w,h>`.
+        #[arg(long, value_parser = parse_stream_target, conflicts_with_all = ["display", "window", "app"])]
+        target: Option<ScreenshotTarget>,
+        /// Shorthand display index to stream.
+        #[arg(long, conflicts_with_all = ["target", "window", "app"])]
+        display: Option<u32>,
+        /// Shorthand window ID to stream.
+        #[arg(long, conflicts_with_all = ["target", "display", "app"])]
+        window: Option<u32>,
+        /// Shorthand app name or bundle ID to stream.
+        #[arg(long, conflicts_with_all = ["target", "display", "window"])]
+        app: Option<String>,
+        /// Maximum frames per second to emit (1..=10).
+        #[arg(long, default_value_t = DEFAULT_STREAM_FPS, value_parser = clap::value_parser!(u8).range(1..=10))]
+        fps: u8,
+        /// Encoded frame image format.
+        #[arg(long, value_enum, default_value = "jpeg")]
+        format: CliImageFormat,
+        /// Minimum 8x8 luma visual delta (0..=255) required to emit a new frame.
+        #[arg(long, default_value_t = DEFAULT_STREAM_MIN_DELTA)]
+        min_delta: u8,
+        /// Write decoded frame images into this directory (`frame-000001.jpg`/`.png`) while printing metadata NDJSON to stdout.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Emit frame metadata only without base64 image payloads.
+        #[arg(long)]
+        metadata_only: bool,
+        /// Suppress UI state events (`window_changed`, `lease_changed`, `stopped_by_user`).
+        #[arg(long)]
+        no_events: bool,
+        /// Heartbeat interval in milliseconds (0 disables heartbeats; default 5000 ms).
+        #[arg(long)]
+        heartbeat_ms: Option<u64>,
+        /// Stop cleanly after emitting this many events.
+        #[arg(long)]
+        max_events: Option<usize>,
+    },
     /// Execute one or more UI action steps from a JSON array.
     Act {
         /// JSON array of ActionStep objects (e.g. '[{"op":"key","combo":"Return"}]').
@@ -136,6 +177,52 @@ enum Command {
         timeout_ms: u64,
         #[command(subcommand)]
         condition: WaitAction,
+    },
+    /// Show or clear live Guide Mode click-through screen overlays.
+    Overlay {
+        /// Clear existing overlays (use alone to clear all, or with items to replace).
+        #[arg(long)]
+        clear: bool,
+        /// JSON array of OverlayItem objects (for multiple overlays in one call).
+        #[arg(long, conflicts_with_all = ["ref_id", "rect", "point"])]
+        items_json: Option<String>,
+        /// Optional stable ID for a single overlay item.
+        #[arg(long)]
+        id: Option<String>,
+        /// Target an Accessibility @eN ref (resolved to live screen bounds).
+        #[arg(long = "ref", conflicts_with_all = ["rect", "point"])]
+        ref_id: Option<String>,
+        /// Target a rectangle in global display points: `x,y,width,height`.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = parse_region_arg,
+            conflicts_with_all = ["ref_id", "point"]
+        )]
+        rect: Option<(f64, f64, f64, f64)>,
+        /// Target a point in global display points: `x,y`.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = parse_point_arg,
+            conflicts_with_all = ["ref_id", "rect"]
+        )]
+        point: Option<(f64, f64)>,
+        /// Visual style for the single overlay item.
+        #[arg(long, value_enum, default_value = "box")]
+        style: CliOverlayStyle,
+        /// Optional text label or callout caption.
+        #[arg(long)]
+        label: Option<String>,
+        /// Named color (red, blue, green, amber, ...) or hex (#RRGGBB).
+        #[arg(long)]
+        color: Option<String>,
+        /// Auto-expire after this many milliseconds (1..=300000).
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        /// Show a small non-activating close button so the user can dismiss the overlay.
+        #[arg(long)]
+        dismissible: bool,
     },
     /// Release an active desktop control session lease without triggering a stop cooldown.
     #[command(alias = "session-end")]
@@ -235,6 +322,63 @@ enum WaitAction {
     },
 }
 
+fn parse_stream_target(raw: &str) -> std::result::Result<ScreenshotTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("display") {
+        return Ok(ScreenshotTarget::Display { index: None });
+    }
+    if let Some((kind, value)) = trimmed.split_once(':') {
+        let kind_lc = kind.trim().to_ascii_lowercase();
+        let val = value.trim();
+        match kind_lc.as_str() {
+            "display" => {
+                if val.is_empty() {
+                    return Ok(ScreenshotTarget::Display { index: None });
+                }
+                let index: u32 = val
+                    .parse()
+                    .map_err(|_| format!("invalid display index {val:?}"))?;
+                Ok(ScreenshotTarget::Display { index: Some(index) })
+            }
+            "window" => {
+                let num = val
+                    .strip_prefix('w')
+                    .or_else(|| val.strip_prefix('W'))
+                    .unwrap_or(val);
+                let window_id: u32 = num
+                    .parse()
+                    .map_err(|_| format!("invalid window ID {val:?}"))?;
+                Ok(ScreenshotTarget::Window { window_id })
+            }
+            "app" => {
+                if val.is_empty() {
+                    return Err("app target requires a non-empty app name or bundle ID".into());
+                }
+                Ok(ScreenshotTarget::App {
+                    app: val.to_string(),
+                })
+            }
+            "region" => {
+                let (x, y, width, height) = parse_region_arg(val)?;
+                Ok(ScreenshotTarget::Region {
+                    x,
+                    y,
+                    width,
+                    height,
+                    display: None,
+                })
+            }
+            _ => Err(format!(
+                "unknown target kind {kind:?}; expected display, display:<index>, window:<id>, app:<name>, or region:<x,y,w,h>"
+            )),
+        }
+    } else {
+        Err(format!(
+            "invalid target {trimmed:?}; expected display, display:<index>, window:<id>, app:<name>, or region:<x,y,w,h>"
+        ))
+    }
+}
+
 fn parse_region_arg(raw: &str) -> std::result::Result<(f64, f64, f64, f64), String> {
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
     if parts.len() != 4 {
@@ -262,6 +406,23 @@ fn parse_region_arg(raw: &str) -> std::result::Result<(f64, f64, f64, f64), Stri
         return Err("region requires finite x,y and positive width,height".into());
     }
     Ok((x, y, width, height))
+}
+
+fn parse_point_arg(raw: &str) -> std::result::Result<(f64, f64), String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err("point must be two comma-separated numbers: x,y".into());
+    }
+    let x: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid point x {:?}", parts[0]))?;
+    let y: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid point y {:?}", parts[1]))?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("point requires finite x,y coordinates".into());
+    }
+    Ok((x, y))
 }
 
 impl From<WaitAction> for WaitCondition {
@@ -390,6 +551,27 @@ impl From<CliReadTextMode> for ReadTextMode {
 enum CliPolicyMode {
     Open,
     Confirm,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliOverlayStyle {
+    Box,
+    Circle,
+    Arrow,
+    Pointer,
+    Callout,
+}
+
+impl From<CliOverlayStyle> for OverlayStyle {
+    fn from(v: CliOverlayStyle) -> Self {
+        match v {
+            CliOverlayStyle::Box => Self::Box,
+            CliOverlayStyle::Circle => Self::Circle,
+            CliOverlayStyle::Arrow => Self::Arrow,
+            CliOverlayStyle::Pointer => Self::Pointer,
+            CliOverlayStyle::Callout => Self::Callout,
+        }
+    }
 }
 
 #[tokio::main]
@@ -654,6 +836,95 @@ async fn run_cli_command(
                 }
             }
         }
+        Command::Stream {
+            target,
+            display,
+            window,
+            app,
+            fps,
+            format,
+            min_delta,
+            out_dir,
+            metadata_only,
+            no_events,
+            heartbeat_ms,
+            max_events,
+        } => {
+            let resolved_target = if let Some(t) = target {
+                t
+            } else if let Some(window_id) = window {
+                ScreenshotTarget::Window { window_id }
+            } else if let Some(app) = app {
+                ScreenshotTarget::App { app }
+            } else {
+                ScreenshotTarget::Display { index: display }
+            };
+            let params = StreamParams {
+                target: resolved_target,
+                max_fps: fps,
+                format: format.into(),
+                min_delta,
+                include_events: !no_events,
+                metadata_only,
+                heartbeat_ms,
+                focus_mode: FocusMode::Background,
+            };
+            if let Some(ref dir) = out_dir {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("create out-dir {}", dir.display()))?;
+            }
+            let mut stream = client.subscribe_stream(host, params).await?;
+            let mut emitted = 0usize;
+            let mut stdout = std::io::stdout().lock();
+
+            loop {
+                if max_events.is_some_and(|limit| emitted >= limit) {
+                    break;
+                }
+                let next = tokio::select! {
+                    biased;
+                    _ = tokio::signal::ctrl_c() => break,
+                    ev = stream.next_event() => ev?,
+                };
+                let Some(event) = next else {
+                    break;
+                };
+                match (out_dir.as_ref(), event) {
+                    (Some(dir), StreamEvent::Frame(mut frame)) => {
+                        let saved_path = if let Some(b64) = frame.data_base64.take() {
+                            let bytes =
+                                BASE64.decode(&b64).context("decode stream frame base64")?;
+                            let ext = if frame.mime_type.contains("png") {
+                                "png"
+                            } else {
+                                "jpg"
+                            };
+                            let path = dir.join(format!("frame-{:06}.{ext}", frame.seq));
+                            std::fs::write(&path, &bytes)
+                                .with_context(|| format!("write {}", path.display()))?;
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        let mut val = serde_json::to_value(StreamEvent::Frame(frame))?;
+                        if let Some(path) = saved_path
+                            && let Some(obj) = val.as_object_mut()
+                        {
+                            obj.insert(
+                                "file".into(),
+                                serde_json::Value::String(path.display().to_string()),
+                            );
+                        }
+                        writeln!(stdout, "{}", serde_json::to_string(&val)?)?;
+                    }
+                    (_, other) => {
+                        writeln!(stdout, "{}", serde_json::to_string(&other)?)?;
+                    }
+                }
+                stdout.flush()?;
+                emitted += 1;
+            }
+        }
         Command::Act {
             steps_json,
             after,
@@ -732,6 +1003,66 @@ async fn run_cli_command(
             } = res
             {
                 anyhow::bail!("wait timed out after {elapsed_ms} ms ({detail})");
+            }
+        }
+        Command::Overlay {
+            clear,
+            items_json,
+            id,
+            ref_id,
+            rect,
+            point,
+            style,
+            label,
+            color,
+            ttl_ms,
+            dismissible,
+        } => {
+            let items = if let Some(raw_json) = items_json {
+                serde_json::from_str::<Vec<OverlayItem>>(&raw_json)
+                    .context("parse --items-json array")?
+            } else if let Some(target) = if let Some(ref_id) = ref_id {
+                Some(OverlayTarget::Ref { ref_id })
+            } else if let Some((x, y, width, height)) = rect {
+                Some(OverlayTarget::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+            } else {
+                point.map(|(x, y)| OverlayTarget::Point { x, y })
+            } {
+                vec![OverlayItem {
+                    id,
+                    target,
+                    style: style.into(),
+                    label,
+                    color,
+                    ttl_ms,
+                    dismissible,
+                }]
+            } else {
+                Vec::new()
+            };
+            let res = client
+                .call(host, RpcMethod::Overlay(OverlayParams { items, clear }))
+                .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let RpcResult::Overlay {
+                active,
+                ids,
+                cleared,
+            } = res
+            {
+                if active == 0 {
+                    println!("overlay: cleared");
+                } else if cleared {
+                    println!("overlay: replaced ({active} active: {})", ids.join(", "));
+                } else {
+                    println!("overlay: {active} active ({})", ids.join(", "));
+                }
             }
         }
         Command::Release { session } => {
@@ -1382,5 +1713,91 @@ mod tests {
             cli_resume_default.command,
             Command::Resume { session: None }
         ));
+    }
+
+    #[test]
+    fn parses_stream_cli_subcommand_and_targets() {
+        let cli = Cli::try_parse_from([
+            "desktop",
+            "--host",
+            "pro",
+            "stream",
+            "--target",
+            "app:Notes",
+            "--fps",
+            "8",
+            "--format",
+            "png",
+            "--out-dir",
+            "/tmp/frames",
+            "--metadata-only",
+            "--min-delta",
+            "12",
+            "--max-events",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(cli.host, "pro");
+        match cli.command {
+            Command::Stream {
+                target,
+                fps,
+                format,
+                min_delta,
+                out_dir,
+                metadata_only,
+                max_events,
+                ..
+            } => {
+                assert_eq!(
+                    target,
+                    Some(ScreenshotTarget::App {
+                        app: "Notes".into()
+                    })
+                );
+                assert_eq!(fps, 8);
+                assert!(matches!(format, CliImageFormat::Png));
+                assert_eq!(min_delta, 12);
+                assert_eq!(out_dir, Some(PathBuf::from("/tmp/frames")));
+                assert!(metadata_only);
+                assert_eq!(max_events, Some(5));
+            }
+            other => panic!("expected Stream, got {other:?}"),
+        }
+
+        assert_eq!(
+            parse_stream_target("display").unwrap(),
+            ScreenshotTarget::Display { index: None }
+        );
+        assert_eq!(
+            parse_stream_target("display:1").unwrap(),
+            ScreenshotTarget::Display { index: Some(1) }
+        );
+        assert_eq!(
+            parse_stream_target("window:101").unwrap(),
+            ScreenshotTarget::Window { window_id: 101 }
+        );
+        assert_eq!(
+            parse_stream_target("window:w202").unwrap(),
+            ScreenshotTarget::Window { window_id: 202 }
+        );
+        assert_eq!(
+            parse_stream_target("region:10,20,300,200").unwrap(),
+            ScreenshotTarget::Region {
+                x: 10.0,
+                y: 20.0,
+                width: 300.0,
+                height: 200.0,
+                display: None,
+            }
+        );
+
+        // Out-of-range FPS and conflicting targets are rejected at parse time.
+        assert!(Cli::try_parse_from(["desktop", "stream", "--fps", "0"]).is_err());
+        assert!(Cli::try_parse_from(["desktop", "stream", "--fps", "11"]).is_err());
+        assert!(
+            Cli::try_parse_from(["desktop", "stream", "--target", "display", "--app", "Notes"])
+                .is_err()
+        );
     }
 }

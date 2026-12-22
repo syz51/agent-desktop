@@ -10,11 +10,12 @@ use desktop_proto::{
 };
 
 use crate::backend::{
-    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef, StepExecInfo, Timestamp,
-    VisualSample, VisualSource,
+    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayItem, ResolvedRef,
+    StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
+use crate::stream_hub::{LiveFrameSink, LiveStreamHandle, RawScreenshotPushedFrame};
 
 /// Two-party timed rendezvous used by concurrency tests to prove two operations overlap in time
 /// (fails fast on timeout instead of deadlocking if execution ever regresses to sequential).
@@ -71,6 +72,11 @@ pub struct MockState {
     pub overlay_history: Vec<Option<String>>,
     pub overlay_paused_history: Vec<bool>,
     pub yield_pause_config: Option<(bool, f64)>,
+    pub active_overlay_annotations: Vec<ResolvedOverlayItem>,
+    pub overlay_annotation_history: Vec<Vec<ResolvedOverlayItem>>,
+    pub overlay_clear_count: usize,
+    pub dismissed_overlay_ids: Vec<String>,
+    pub fail_overlay: bool,
     pub control_active: bool,
     pub control_active_history: Vec<bool>,
     pub display_awake: bool,
@@ -105,6 +111,10 @@ pub struct MockState {
     pub fail_capture: bool,
     pub window_capture_size: Option<(u32, u32)>,
     pub click_points: Vec<Point>,
+    pub use_push_stream: bool,
+    pub live_stream_starts: usize,
+    pub live_stream_stops: usize,
+    pub active_live_streams: usize,
 }
 
 pub struct MockBackend {
@@ -115,6 +125,8 @@ pub struct MockBackend {
     pub yield_pause: Arc<YieldPause>,
     pub state: Arc<Mutex<MockState>>,
     pub overlap_rendezvous: Mutex<Option<Arc<OverlapRendezvous>>>,
+    live_sinks: Arc<Mutex<Vec<(u64, LiveFrameSink)>>>,
+    next_sink_id: std::sync::atomic::AtomicU64,
 }
 
 impl Default for MockBackend {
@@ -158,9 +170,80 @@ impl MockBackend {
                 ..MockState::default()
             })),
             overlap_rendezvous: Mutex::new(None),
+            live_sinks: Arc::new(Mutex::new(Vec::new())),
+            next_sink_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Push a live frame to all active mock push-stream subscribers (when `use_push_stream = true`).
+    pub fn push_live_frame(&self, raw: RawScreenshot) {
+        let format = if raw.mime_type.contains("png") {
+            ImageFormat::Png
+        } else {
+            ImageFormat::Jpeg
+        };
+        let frame = Arc::new(RawScreenshotPushedFrame::new(raw, format));
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.push(Arc::clone(&frame) as Arc<dyn crate::stream_hub::PushedFrame>);
+        }
+    }
+
+    /// Push a live stream error to all active mock push-stream subscribers.
+    pub fn push_live_error(&self, err: RpcError) {
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.notify_error(err.clone());
+        }
+    }
+
+    /// Simulate an external OS stream stop (e.g. macOS `SCStream` `didStopWithError`) on all
+    /// currently attached mock push sinks.
+    pub fn close_live_streams(&self, err: RpcError) {
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.mark_closed(err.clone());
         }
     }
 }
+
+struct MockLiveStreamHandle {
+    sink_id: u64,
+    state: Arc<Mutex<MockState>>,
+    live_sinks: Arc<Mutex<Vec<(u64, LiveFrameSink)>>>,
+}
+
+impl Drop for MockLiveStreamHandle {
+    fn drop(&mut self) {
+        self.live_sinks
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != self.sink_id);
+        let mut st = self.state.lock().unwrap();
+        st.active_live_streams = st.active_live_streams.saturating_sub(1);
+        st.live_stream_stops += 1;
+    }
+}
+
+impl LiveStreamHandle for MockLiveStreamHandle {}
 
 fn sample_app() -> AppInfo {
     AppInfo {
@@ -388,6 +471,36 @@ impl PlatformBackend for MockBackend {
             .unwrap()
             .overlay_history
             .push(text.map(str::to_string));
+    }
+
+    fn set_overlay_annotations(&self, items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_overlay {
+            return Err(RpcError::new(
+                ErrorCode::Timeout,
+                "mock overlay backend timeout",
+            ));
+        }
+        st.active_overlay_annotations = items.to_vec();
+        st.overlay_annotation_history.push(items.to_vec());
+        Ok(())
+    }
+
+    fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_overlay {
+            return Err(RpcError::new(
+                ErrorCode::Timeout,
+                "mock overlay backend timeout",
+            ));
+        }
+        st.active_overlay_annotations.clear();
+        st.overlay_clear_count += 1;
+        Ok(())
+    }
+
+    fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().dismissed_overlay_ids)
     }
 
     fn set_control_active(&self, active: bool) {
@@ -763,6 +876,30 @@ impl PlatformBackend for MockBackend {
 
     fn wait_for_visual_frame(&self, _target: &ScreenshotTarget, timeout: std::time::Duration) {
         std::thread::sleep(timeout.min(std::time::Duration::from_millis(5)));
+    }
+
+    fn start_live_stream(
+        &self,
+        _target: &ScreenshotTarget,
+        _max_fps: u8,
+        sink: LiveFrameSink,
+    ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+        let mut st = self.state.lock().unwrap();
+        if !st.use_push_stream {
+            return Ok(None);
+        }
+        st.live_stream_starts += 1;
+        st.active_live_streams += 1;
+        drop(st);
+        let sink_id = self
+            .next_sink_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.live_sinks.lock().unwrap().push((sink_id, sink));
+        Ok(Some(Box::new(MockLiveStreamHandle {
+            sink_id,
+            state: Arc::clone(&self.state),
+            live_sinks: Arc::clone(&self.live_sinks),
+        })))
     }
 
     fn click_ref(
@@ -4619,5 +4756,375 @@ mod tests {
             }
             other => panic!("expected Wait result, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overlay_resolves_refs_tracks_ttl_upserts_and_clears_cleanly() {
+        use crate::backend::ResolvedOverlayGeometry;
+        use desktop_proto::{OverlayItem, OverlayParams, OverlayStyle, OverlayTarget};
+
+        let (engine, backend, clock, _tmp) = make_engine();
+
+        // 1. Render a ref-targeted callout (resolved to live bounds) + timed pointer.
+        let res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![
+                        OverlayItem {
+                            id: Some("save-hint".into()),
+                            target: OverlayTarget::Ref {
+                                ref_id: "@e3".into(),
+                            },
+                            style: OverlayStyle::Callout,
+                            label: Some("Click Save\u{202E}".into()),
+                            color: Some("blue".into()),
+                            ttl_ms: Some(4_000),
+                            dismissible: true,
+                        },
+                        OverlayItem {
+                            id: None,
+                            target: OverlayTarget::Point { x: 500.0, y: 300.0 },
+                            style: OverlayStyle::Pointer,
+                            label: Some("Here".into()),
+                            color: None,
+                            ttl_ms: Some(10_000),
+                            dismissible: false,
+                        },
+                    ],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        match res {
+            RpcResult::Overlay {
+                active,
+                ids,
+                cleared,
+            } => {
+                assert_eq!(active, 2);
+                assert_eq!(ids, vec!["save-hint", "ov-1"]);
+                assert!(!cleared);
+            }
+            other => panic!("expected Overlay result, got {other:?}"),
+        }
+
+        // Verify @e3 was resolved to MockBackend's live Rect bounds and label was sanitized.
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.active_overlay_annotations.len(), 2);
+            let first = &st.active_overlay_annotations[0];
+            assert_eq!(first.id, "save-hint");
+            assert_eq!(
+                first.geometry,
+                ResolvedOverlayGeometry::Rect(Rect {
+                    x: 340.0,
+                    y: 120.0,
+                    width: 80.0,
+                    height: 28.0,
+                })
+            );
+            assert_eq!(first.label.as_deref(), Some("Click Save"));
+            assert!(first.dismissible);
+            assert_eq!(first.ttl_ms, Some(4_000));
+            // Guide Mode overlay must NOT arm the control kill-switch or show the Stop pill.
+            assert!(!st.control_active);
+            assert!(st.overlay_history.is_empty());
+        }
+
+        // 2. Client disconnect does NOT wipe Guide Mode overlays (CLI calls disconnect right away).
+        engine.on_client_disconnect(1);
+        assert_eq!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .len(),
+            2
+        );
+
+        // 3. Stale ref fails atomically without clobbering existing active overlays.
+        backend.state.lock().unwrap().ref_gone = true;
+        let stale_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: None,
+                        target: OverlayTarget::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::StaleRef);
+        assert_eq!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .len(),
+            2
+        );
+        backend.state.lock().unwrap().ref_gone = false;
+
+        // 4. Advance clock by 5s -> "save-hint" (4s TTL) expires while "ov-1" (10s TTL) stays alive.
+        clock.advance(Duration::seconds(5));
+        engine.reap_expired_lease();
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.active_overlay_annotations.len(), 1);
+            assert_eq!(st.active_overlay_annotations[0].id, "ov-1");
+            assert_eq!(st.active_overlay_annotations[0].ttl_ms, Some(5_000));
+        }
+
+        // 5. Upserting an existing id replaces it in place.
+        let upserted = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("ov-1".into()),
+                        target: OverlayTarget::Rect {
+                            x: 10.0,
+                            y: 20.0,
+                            width: 100.0,
+                            height: 50.0,
+                        },
+                        style: OverlayStyle::Arrow,
+                        label: Some("Updated".into()),
+                        color: Some("#22C55E".into()),
+                        ttl_ms: Some(2_000),
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            upserted,
+            RpcResult::Overlay {
+                active: 1,
+                ids: vec!["ov-1".into()],
+                cleared: false,
+            }
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().active_overlay_annotations[0]
+                .label
+                .as_deref(),
+            Some("Updated")
+        );
+
+        // 6. Advancing past remaining 2s TTL -> reap clears annotations cleanly.
+        clock.advance(Duration::seconds(3));
+        engine.reap_expired_lease();
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(st.active_overlay_annotations.is_empty());
+            assert_eq!(st.overlay_clear_count, 1);
+        }
+
+        // 7. Explicit clear=true clears any persistent overlay.
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("persist".into()),
+                        target: OverlayTarget::Point { x: 100.0, y: 100.0 },
+                        style: OverlayStyle::Circle,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .len(),
+            1
+        );
+
+        let cleared = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![],
+                    clear: true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            cleared,
+            RpcResult::Overlay {
+                active: 0,
+                ids: vec![],
+                cleared: true,
+            }
+        );
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .is_empty()
+        );
+        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 2);
+
+        // 8. Emergency `desktop stop` also clears active Guide Mode overlays.
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("emergency".into()),
+                        target: OverlayTarget::Point { x: 20.0, y: 20.0 },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        engine.trigger_stop(Some("user"));
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .is_empty()
+        );
+        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 3);
+
+        // 9. User-dismissed overlay IDs stay dismissed and do not resurrect on later overlay calls.
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("dismiss-me".into()),
+                        target: OverlayTarget::Point { x: 40.0, y: 40.0 },
+                        style: OverlayStyle::Callout,
+                        label: Some("Dismissible".into()),
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: true,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .dismissed_overlay_ids
+            .push("dismiss-me".into());
+        let after_dismiss = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("keep-me".into()),
+                        target: OverlayTarget::Point { x: 80.0, y: 80.0 },
+                        style: OverlayStyle::Pointer,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            after_dismiss,
+            RpcResult::Overlay {
+                active: 1,
+                ids: vec!["keep-me".into()],
+                cleared: false,
+            }
+        );
+
+        // 10. Backend failure leaves active_overlays untouched (no state divergence).
+        backend.state.lock().unwrap().fail_overlay = true;
+        let fail_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![],
+                    clear: true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(fail_err.code, ErrorCode::Timeout);
+        backend.state.lock().unwrap().fail_overlay = false;
+        let still_kept = engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("second".into()),
+                        target: OverlayTarget::Point { x: 90.0, y: 90.0 },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            still_kept,
+            RpcResult::Overlay {
+                active: 2,
+                ids: vec!["keep-me".into(), "second".into()],
+                cleared: false,
+            }
+        );
     }
 }

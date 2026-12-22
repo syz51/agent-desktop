@@ -11,13 +11,14 @@ pub mod kill_switch;
 pub mod mock;
 pub mod policy;
 pub mod ref_store;
+pub mod stream_hub;
 pub mod tree;
 
 pub use annotate::{draw_annotations_bgra, draw_annotations_rgba};
 pub use audit::AuditLog;
 pub use backend::{
-    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef, StepExecInfo, Timestamp,
-    VisualSample, VisualSource,
+    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayGeometry,
+    ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 pub use clock::{Clock, SystemClock};
 pub use engine::{DesktopEngine, EXPLICIT_STOP_COOLDOWN_SECS};
@@ -27,3 +28,7 @@ pub use frame_ring::{
 pub use kill_switch::{DOUBLE_ESC_WINDOW, EscKillSwitch, PauseReason, YieldPause, YieldState};
 pub use policy::PolicyStore;
 pub use ref_store::{DEFAULT_REF_SNAPSHOT_CAPACITY, SnapshotRefLru};
+pub use stream_hub::{
+    FrameDecision, FrameGate, LiveFrameSink, LiveStreamHandle, PushedFrame,
+    RawScreenshotPushedFrame, StreamHub, StreamSubscription,
+};

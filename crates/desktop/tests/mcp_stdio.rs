@@ -87,7 +87,7 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     stdin.write_all(&notif).await.unwrap();
     stdin.flush().await.unwrap();
 
-    // 3. tools/list returns all 13 tools with rich schemas for act and wait.
+    // 3. tools/list returns all 14 tools with rich schemas for act, wait, overlay, and resume.
     let list = rpc_roundtrip(
         &mut stdin,
         &mut stdout,
@@ -95,8 +95,9 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     assert!(tools.iter().any(|t| t["name"] == "resume"));
+    assert!(tools.iter().any(|t| t["name"] == "overlay"));
 
     let act_tool = tools.iter().find(|t| t["name"] == "act").unwrap();
     let act_ops: Vec<&str> = act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]
@@ -225,6 +226,45 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
             .unwrap()
             .contains("released")
     );
+
+    let ov = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "overlay",
+                "arguments": {
+                    "items": [
+                        { "id": "guide-1", "target": { "ref": "@e3" }, "style": "arrow", "label": "Click here", "ttl_ms": 5000 }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ov["result"]["isError"], Value::Bool(false));
+    assert!(
+        ov["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("overlay: 1 active (guide-1)")
+    );
+
+    let ov_clear = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "overlay", "arguments": { "clear": true } }
+        }),
+    )
+    .await;
+    assert_eq!(ov_clear["result"]["content"][0]["text"], "overlay: cleared");
 
     // Close stdin -> MCP exits cleanly.
     drop(stdin);

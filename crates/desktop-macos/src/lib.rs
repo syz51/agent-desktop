@@ -9,6 +9,8 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
 mod power;
 #[cfg(target_os = "macos")]
 mod stream;
@@ -24,8 +26,9 @@ mod macos_backend {
     use std::time::Duration;
 
     use desktop_core::{
-        AnnotateBox, EscKillSwitch, PauseReason, PlatformBackend, RawFrame, RawScreenshot,
-        ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource, YieldPause,
+        AnnotateBox, EscKillSwitch, LiveFrameSink, LiveStreamHandle, PauseReason, PlatformBackend,
+        RawFrame, RawScreenshot, ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp,
+        VisualSample, VisualSource, YieldPause,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
@@ -33,7 +36,7 @@ mod macos_backend {
         ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
     };
 
-    use crate::{ax, capture, input, power, stream, ui, windows};
+    use crate::{ax, capture, input, overlay, power, stream, ui, windows};
 
     pub use crate::ui::{UiHandle, run_main_loop};
 
@@ -126,7 +129,7 @@ mod macos_backend {
         fn set_display_awake(&self, active: bool) {
             self.awake.set_active(active);
             if !active {
-                self.stream.stop();
+                self.stream.stop_warm();
             }
         }
 
@@ -138,7 +141,27 @@ mod macos_backend {
         fn set_overlay(&self, text: Option<&str>) {
             if let Some(ui) = &self.ui {
                 ui.set_overlay(text);
+                capture::refresh_display_stream_exclusions(&self.stream);
             }
+        }
+
+        fn set_overlay_annotations(&self, items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
+            if self.ui.is_some() {
+                overlay::set_overlay_annotations(items)?;
+                capture::refresh_display_stream_exclusions(&self.stream);
+            }
+            Ok(())
+        }
+
+        fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
+            if self.ui.is_some() {
+                overlay::clear_overlay_annotations()?;
+            }
+            Ok(())
+        }
+
+        fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+            overlay::take_dismissed_overlay_ids()
         }
 
         fn set_control_active(&self, active: bool) {
@@ -271,6 +294,15 @@ mod macos_backend {
 
         fn wait_for_visual_frame(&self, target: &ScreenshotTarget, timeout: Duration) {
             capture::wait_for_visual_frame(&self.stream, target, timeout, &self.stop_flag);
+        }
+
+        fn start_live_stream(
+            &self,
+            target: &ScreenshotTarget,
+            max_fps: u8,
+            sink: LiveFrameSink,
+        ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+            capture::start_live_stream(&self.stream, target, max_fps, sink)
         }
 
         fn click_ref(

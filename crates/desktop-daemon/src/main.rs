@@ -201,7 +201,8 @@ async fn run_with_signals(
         }
     });
 
-    let res = serve_uds(socket, engine, rx).await;
+    let res = serve_uds(socket, Arc::clone(&engine), rx).await;
+    engine.shutdown_streams();
     let _ = tx.send(true);
     let _ = reaper_task.await;
     if let Some(task) = remote_task {

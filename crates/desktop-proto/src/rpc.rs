@@ -3,10 +3,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::stream::StreamParams;
 use crate::types::{
     ActResult, ActionStep, DisplayInfo, FindMatch, FocusMode, HostStatus, ImageFormat, LeaseInfo,
-    PolicyConfig, PostAction, ReadTextMode, ReadTextResult, ScreenshotResult, ScreenshotTarget,
-    Snapshot, WaitCondition, WindowInfo,
+    OverlayItem, OverlayTarget, PolicyConfig, PostAction, ReadTextMode, ReadTextResult,
+    ScreenshotResult, ScreenshotTarget, Snapshot, WaitCondition, WindowInfo, parse_overlay_color,
 };
 
 pub const MAX_BATCH_STEPS: usize = 25;
@@ -16,6 +17,10 @@ pub const MAX_SLEEP_MS: u64 = 5_000;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_SNAPSHOT_DEPTH: usize = 32;
 pub const MAX_SNAPSHOT_NODES: usize = 1_000;
+pub const MAX_OVERLAY_ITEMS: usize = 32;
+pub const MAX_OVERLAY_LABEL_CHARS: usize = 200;
+pub const MAX_OVERLAY_ID_CHARS: usize = 64;
+pub const MAX_OVERLAY_TTL_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,10 +144,12 @@ pub enum RpcMethod {
     ReadText(ReadTextParams),
     Menu(MenuParams),
     Wait(WaitParams),
+    Overlay(OverlayParams),
     Stop,
     Resume,
     PolicyGet,
     PolicySet(PolicyConfig),
+    Stream(StreamParams),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +457,110 @@ impl WaitParams {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OverlayParams {
+    #[serde(default)]
+    pub items: Vec<OverlayItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear: bool,
+}
+
+impl OverlayParams {
+    pub fn validate(&self) -> Result<(), RpcError> {
+        if !self.clear && self.items.is_empty() {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "overlay requires at least one item or clear: true",
+                "Pass items to render or set clear: true to remove active overlays.",
+            ));
+        }
+        if self.items.len() > MAX_OVERLAY_ITEMS {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("overlay accepts at most {MAX_OVERLAY_ITEMS} items"),
+                "Reduce the number of simultaneous annotations or clear older items first.",
+            ));
+        }
+        for (idx, item) in self.items.iter().enumerate() {
+            if let Some(id) = &item.id {
+                let trimmed = id.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > MAX_OVERLAY_ID_CHARS {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "item {idx}: id must be 1..={MAX_OVERLAY_ID_CHARS} non-whitespace characters"
+                        ),
+                    ));
+                }
+            }
+            match &item.target {
+                OverlayTarget::Ref { ref_id } => {
+                    if ref_id.trim().is_empty() {
+                        return Err(RpcError::with_next(
+                            ErrorCode::InvalidInput,
+                            format!("item {idx}: target ref must not be empty"),
+                            "Pass an @eN ref from snapshot or find.",
+                        ));
+                    }
+                }
+                OverlayTarget::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if !x.is_finite()
+                        || !y.is_finite()
+                        || !width.is_finite()
+                        || !height.is_finite()
+                        || *width <= 0.0
+                        || *height <= 0.0
+                    {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "item {idx}: rect target requires finite coordinates and positive width/height"
+                            ),
+                        ));
+                    }
+                }
+                OverlayTarget::Point { x, y } => {
+                    if !x.is_finite() || !y.is_finite() {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidInput,
+                            format!("item {idx}: point target requires finite coordinates"),
+                        ));
+                    }
+                }
+            }
+            if let Some(label) = &item.label
+                && label.chars().count() > MAX_OVERLAY_LABEL_CHARS
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("item {idx}: label exceeds {MAX_OVERLAY_LABEL_CHARS} characters"),
+                ));
+            }
+            if let Some(color) = &item.color {
+                parse_overlay_color(color).map_err(|err| RpcError {
+                    code: err.code,
+                    message: format!("item {idx}: {}", err.message),
+                    next: err.next,
+                })?;
+            }
+            if let Some(ttl_ms) = item.ttl_ms
+                && (ttl_ms == 0 || ttl_ms > MAX_OVERLAY_TTL_MS)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("item {idx}: ttl_ms must be 1..={MAX_OVERLAY_TTL_MS}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RpcResult {
@@ -481,6 +592,11 @@ pub enum RpcResult {
         elapsed_ms: u64,
         detail: String,
     },
+    Overlay {
+        active: usize,
+        ids: Vec<String>,
+        cleared: bool,
+    },
     Stopped {
         had_active_session: bool,
     },
@@ -489,6 +605,13 @@ pub enum RpcResult {
         message: String,
     },
     Policy(PolicyConfig),
+    StreamStarted {
+        subscriber_id: u64,
+        target: ScreenshotTarget,
+        max_fps: u8,
+        format: ImageFormat,
+        metadata_only: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -703,5 +826,184 @@ mod tests {
         assert_eq!(paused_val["paused_step"], serde_json::json!(1));
         let paused_rt: ActResult = serde_json::from_value(paused_val).unwrap();
         assert_eq!(paused_rt, paused_act);
+    }
+
+    #[test]
+    fn validates_overlay_params_colors_and_roundtrips() {
+        use crate::types::{OverlayItem, OverlayStyle, OverlayTarget, parse_overlay_color};
+
+        // Empty items without clear is invalid.
+        assert_eq!(
+            OverlayParams::default().validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        // Empty items WITH clear=true is valid.
+        assert!(
+            OverlayParams {
+                items: vec![],
+                clear: true
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // Full JSON roundtrip covering ref, rect, point, all 5 styles, colors, ttl_ms, dismissible.
+        let params: OverlayParams = serde_json::from_str(
+            r##"{
+                "clear": true,
+                "items": [
+                    {"id": "step-1", "target": {"ref": "@e3"}, "style": "box", "label": "Click Save", "color": "#3B82F6", "ttl_ms": 5000},
+                    {"target": {"x": 10, "y": 20, "width": 120, "height": 40}, "style": "circle", "color": "amber"},
+                    {"target": {"x": 50, "y": 60}, "style": "arrow", "color": "#f00"},
+                    {"target": {"x": 80, "y": 90}, "style": "pointer", "color": "#112233cc"},
+                    {"target": {"ref": "@e2"}, "style": "callout", "label": "Enter title", "dismissible": true}
+                ]
+            }"##,
+        )
+        .unwrap();
+        assert!(params.validate().is_ok());
+        assert_eq!(params.items.len(), 5);
+        assert!(matches!(params.items[0].target, OverlayTarget::Ref { .. }));
+        assert!(matches!(params.items[1].target, OverlayTarget::Rect { .. }));
+        assert!(matches!(
+            params.items[2].target,
+            OverlayTarget::Point { .. }
+        ));
+        assert_eq!(params.items[4].style, OverlayStyle::Callout);
+        assert!(params.items[4].dismissible);
+        let roundtrip: OverlayParams =
+            serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+        assert_eq!(roundtrip, params);
+
+        // Color parsing edge cases.
+        let c3 = parse_overlay_color("#0f8").unwrap();
+        assert!((c3.r - 0.0).abs() < 1e-6 && (c3.g - 1.0).abs() < 1e-6);
+        let c4 = parse_overlay_color("#f008").unwrap();
+        assert!((c4.a - (0x88 as f64 / 255.0)).abs() < 1e-6);
+        assert!(parse_overlay_color("CYAN").is_ok());
+        assert!(parse_overlay_color("not-a-color").is_err());
+        assert!(parse_overlay_color("#12345").is_err());
+        // Multi-byte UTF-8 hex candidates (3, 4, 6 bytes) must return InvalidInput without panicking.
+        for non_ascii in ["#红", "#🎨", "#中文", "#🔴🟢"] {
+            assert_eq!(
+                parse_overlay_color(non_ascii).unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+        }
+
+        // Validation rejections: zero ttl, excessive ttl, bad rect, non-finite point, empty ref, bad id.
+        let invalid_cases = vec![
+            OverlayItem {
+                id: Some("   ".into()),
+                target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                style: OverlayStyle::Pointer,
+                label: None,
+                color: None,
+                ttl_ms: None,
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Ref {
+                    ref_id: "  ".into(),
+                },
+                style: OverlayStyle::Box,
+                label: None,
+                color: None,
+                ttl_ms: None,
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 10.0,
+                },
+                style: OverlayStyle::Box,
+                label: None,
+                color: None,
+                ttl_ms: None,
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Point {
+                    x: f64::NAN,
+                    y: 5.0,
+                },
+                style: OverlayStyle::Pointer,
+                label: None,
+                color: None,
+                ttl_ms: None,
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                style: OverlayStyle::Box,
+                label: None,
+                color: Some("#xyz".into()),
+                ttl_ms: None,
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                style: OverlayStyle::Box,
+                label: None,
+                color: None,
+                ttl_ms: Some(0),
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                style: OverlayStyle::Box,
+                label: None,
+                color: None,
+                ttl_ms: Some(MAX_OVERLAY_TTL_MS + 1),
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                style: OverlayStyle::Callout,
+                label: Some("x".repeat(MAX_OVERLAY_LABEL_CHARS + 1)),
+                color: None,
+                ttl_ms: None,
+                dismissible: false,
+            },
+        ];
+        for bad in invalid_cases {
+            let err = OverlayParams {
+                items: vec![bad],
+                clear: false,
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+
+        // Exceeding MAX_OVERLAY_ITEMS fails validation.
+        let too_many = OverlayParams {
+            items: (0..=MAX_OVERLAY_ITEMS)
+                .map(|_| OverlayItem {
+                    id: None,
+                    target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                    style: OverlayStyle::Pointer,
+                    label: None,
+                    color: None,
+                    ttl_ms: None,
+                    dismissible: false,
+                })
+                .collect(),
+            clear: false,
+        };
+        assert_eq!(
+            too_many.validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 }

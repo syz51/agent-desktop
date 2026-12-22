@@ -6,9 +6,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use desktop_proto::{
     ActParams, FindParams, HostEntryStatus, HostStatus, ListWindowsParams, MenuParams,
-    ReadTextParams, RpcMethod, RpcResult, ScreenshotParams, SessionStartParams, SnapshotParams,
-    SnapshotRenderOptions, WaitParams, is_input_value_role, rendered_display_name, sanitize_text,
-    write_visible_actions,
+    OverlayParams, ReadTextParams, RpcMethod, RpcResult, ScreenshotParams, SessionStartParams,
+    SnapshotParams, SnapshotRenderOptions, WaitParams, is_input_value_role, rendered_display_name,
+    sanitize_text, write_visible_actions,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -108,6 +108,10 @@ impl DesktopMcp {
             "wait" => {
                 let p: WaitParams = parse_args(name, args)?;
                 RpcMethod::Wait(p)
+            }
+            "overlay" => {
+                let p: OverlayParams = parse_args(name, args)?;
+                RpcMethod::Overlay(p)
             }
             other => {
                 return Err(format!("unknown tool {other:?}; call tools/list"));
@@ -300,6 +304,20 @@ pub fn render_result_with_options(
             vec![ContentBlock::text(format!(
                 "wait: {state} in {elapsed_ms}ms ({detail})"
             ))]
+        }
+        RpcResult::Overlay {
+            active,
+            ids,
+            cleared,
+        } => {
+            let text = if active == 0 {
+                "overlay: cleared".into()
+            } else if cleared {
+                format!("overlay: replaced ({active} active: {})", ids.join(", "))
+            } else {
+                format!("overlay: {active} active ({})", ids.join(", "))
+            };
+            vec![ContentBlock::text(text)]
         }
         other => vec![ContentBlock::text(
             serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
@@ -746,6 +764,35 @@ pub fn tools() -> Vec<Tool> {
                 "additionalProperties": false
             }),
         ),
+        make_tool(
+            "overlay",
+            "Show or clear click-through Guide Mode screen annotations (excluded from screenshots).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": host_prop,
+                    "clear": { "type": "boolean", "default": false },
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["target"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "target": { "type": "object", "description": "{ref}|{x,y,width,height}|{x,y}" },
+                                "style": { "type": "string", "enum": ["box", "circle", "arrow", "pointer", "callout"] },
+                                "label": { "type": "string" },
+                                "color": { "type": "string" },
+                                "ttl_ms": { "type": "integer" },
+                                "dismissible": { "type": "boolean" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -824,8 +871,8 @@ mod tests {
 
         let mcp = DesktopMcp::new(sock);
 
-        // Verify exact 13-tool surface (including `resume`).
-        assert_eq!(tools().len(), 13);
+        // Verify exact 14-tool surface (including `overlay` and `resume`).
+        assert_eq!(tools().len(), 14);
 
         // Snapshot works directly (auto-lease) and omits child bounds by default.
         let snap_blocks = mcp.dispatch("snapshot", json!({})).await.unwrap();
@@ -896,6 +943,31 @@ mod tests {
         assert!(act_txt.contains("snapshot_id:"));
         assert!(!act_txt.contains("(background)"));
 
+        // Guide Mode overlay tool resolves @eN refs and clears cleanly.
+        let ov_blocks = mcp
+            .dispatch(
+                "overlay",
+                json!({
+                    "items": [
+                        { "id": "hint", "target": { "ref": "@e3" }, "style": "callout", "label": "Save", "dismissible": true }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ov_blocks[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("overlay: 1 active (hint)")
+        );
+        let ov_clear = mcp
+            .dispatch("overlay", json!({ "clear": true }))
+            .await
+            .unwrap();
+        assert_eq!(ov_clear[0].as_text().unwrap().text, "overlay: cleared");
+
         // Explicit session_end remains safe & idempotent after release_after.
         let end_blocks = mcp.dispatch("session_end", json!({})).await.unwrap();
         let end_txt = end_blocks[0].as_text().unwrap().text.as_str();
@@ -958,7 +1030,7 @@ mod tests {
     #[test]
     fn mcp_tools_schema_documents_every_act_op_and_wait_condition() {
         let all_tools = tools();
-        assert_eq!(all_tools.len(), 13);
+        assert_eq!(all_tools.len(), 14);
 
         for tool in &all_tools {
             let schema_val = Value::Object((*tool.input_schema).clone());
@@ -1131,8 +1203,22 @@ mod tests {
             .map(|t| serde_json::to_string(t).unwrap().len())
             .sum();
         assert!(
-            total_tools_bytes < 6_700,
-            "tools/list compact JSON ({total_tools_bytes} B) exceeded 6700 B ceiling"
+            total_tools_bytes < 7_400,
+            "tools/list compact JSON ({total_tools_bytes} B) exceeded 7400 B ceiling"
+        );
+
+        let overlay = all_tools.iter().find(|t| t.name == "overlay").unwrap();
+        let overlay_schema = Value::Object((*overlay.input_schema).clone());
+        let overlay_styles: Vec<&str> =
+            overlay_schema["properties"]["items"]["items"]["properties"]["style"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+        assert_eq!(
+            overlay_styles,
+            vec!["box", "circle", "arrow", "pointer", "callout"]
         );
 
         // Verify find preserves explicit `value=` on populated input fields matching their title.

@@ -10,10 +10,12 @@ pub type Timestamp = DateTime<Utc>;
 
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FocusMode, ImageFormat, KeyCombo,
-    Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect, RpcError,
-    ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod,
-    WindowInfo,
+    Modifiers, MouseButton, OverlayColor, OverlayStyle, PermissionsStatus, Point, ReadTextMode,
+    ReadTextResult, Rect, RpcError, ScreenState, ScreenshotTarget, ScrollDirection, Snapshot,
+    SnapshotParams, TextMethod, WindowInfo,
 };
+
+use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
 
 /// Capture engine that produced a [`VisualSample`], kept consistent across a single
 /// `wait(visual_change)` call so renderer differences between a live stream and one-shot
@@ -45,6 +47,49 @@ pub struct VisualSample {
 pub struct AnnotateBox {
     pub ref_id: String,
     pub bounds: Rect,
+}
+
+/// Concrete screen-space geometry for a resolved Guide Mode overlay item (global display points).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedOverlayGeometry {
+    Rect(Rect),
+    Point(Point),
+}
+
+impl ResolvedOverlayGeometry {
+    #[must_use]
+    pub fn anchor_point(&self) -> Point {
+        match *self {
+            Self::Rect(r) => r.center(),
+            Self::Point(p) => p,
+        }
+    }
+
+    #[must_use]
+    pub fn bounds(&self) -> Rect {
+        match *self {
+            Self::Rect(r) => r,
+            Self::Point(p) => Rect {
+                x: p.x,
+                y: p.y,
+                width: 0.0,
+                height: 0.0,
+            },
+        }
+    }
+}
+
+/// Validated, ref-resolved Guide Mode screen annotation ready for platform rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedOverlayItem {
+    pub id: String,
+    pub geometry: ResolvedOverlayGeometry,
+    pub style: OverlayStyle,
+    pub label: Option<String>,
+    pub color: OverlayColor,
+    /// Remaining lifetime in milliseconds from when this snapshot was dispatched to the backend.
+    pub ttl_ms: Option<u64>,
+    pub dismissible: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +151,21 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Show, update, or hide the floating status + Stop pill.
     fn set_overlay(&self, text: Option<&str>);
+    /// Render live Guide Mode click-through screen annotations (box, circle, arrow, pointer, callout).
+    /// Defaults to a no-op so backends without native overlay panels compile cleanly.
+    fn set_overlay_annotations(&self, _items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
+        Ok(())
+    }
+    /// Clear all live Guide Mode click-through screen annotations.
+    /// Defaults to a no-op so backends without native overlay panels compile cleanly.
+    fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
+        Ok(())
+    }
+    /// Drain overlay IDs dismissed directly by the user (e.g. clicking a callout close button)
+    /// so engine state stays synchronized and does not resurrect dismissed items.
+    fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Notify the backend whether an active mutating/control lease is currently held.
     ///
     /// Backends with global physical kill-switches (e.g. macOS double-Esc monitor) must only
@@ -225,6 +285,18 @@ pub trait PlatformBackend: Send + Sync {
     /// falling back to a short sleep when no live stream is active.
     fn wait_for_visual_frame(&self, _target: &ScreenshotTarget, timeout: Duration) {
         std::thread::sleep(timeout.min(Duration::from_millis(40)));
+    }
+
+    /// Start a continuous backend-driven push stream (e.g. macOS `SCStream`) delivering live
+    /// frames into `sink`. Backends returning `Ok(None)` fall back cleanly to change-gated
+    /// polling inside [`crate::StreamHub`].
+    fn start_live_stream(
+        &self,
+        _target: &ScreenshotTarget,
+        _max_fps: u8,
+        _sink: LiveFrameSink,
+    ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+        Ok(None)
     }
 
     fn click_ref(

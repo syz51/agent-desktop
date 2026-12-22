@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 
 use block2::RcBlock;
@@ -96,6 +96,15 @@ thread_local! {
     static OVERLAY_PANEL: RefCell<Option<OverlayState>> = const { RefCell::new(None) };
 }
 
+static STOP_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Return the macOS `CGWindowID` of the floating Stop pill `NSPanel`, if created.
+#[must_use]
+pub fn stop_panel_window_id() -> Option<u32> {
+    let id = STOP_PANEL_WINDOW_ID.load(Ordering::Acquire);
+    (id != 0).then_some(id)
+}
+
 struct OverlayState {
     panel: Retained<NSPanel>,
     label: Retained<NSTextField>,
@@ -179,6 +188,7 @@ impl UiHandle {
         DispatchQueue::main().exec_async(|| {
             if let Some(mtm) = MainThreadMarker::new() {
                 hide_overlay();
+                crate::overlay::clear_overlay_annotations_on_main();
                 let app = NSApplication::sharedApplication(mtm);
                 app.terminate(None);
             }
@@ -262,7 +272,7 @@ pub fn run_main_loop(kill_switch: Arc<EscKillSwitch>, yield_pause: Arc<YieldPaus
     std::process::exit(0);
 }
 
-fn is_synthetic_event(ev: &NSEvent) -> bool {
+pub(crate) fn is_synthetic_event(ev: &NSEvent) -> bool {
     ev.CGEvent()
         .map(|cg| {
             let raw = (&*cg as *const objc2_core_graphics::CGEvent)
@@ -357,6 +367,13 @@ fn show_or_update_overlay(
             existing.paused = is_paused;
             apply_overlay_visual_state(existing);
             existing.panel.orderFrontRegardless();
+            let win_num = existing.panel.windowNumber();
+            if let Ok(wid) = u32::try_from(win_num)
+                && wid != 0
+                && STOP_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid
+            {
+                crate::capture::invalidate_shareable_content_cache();
+            }
             return;
         }
 
@@ -450,7 +467,6 @@ fn show_or_update_overlay(
             content.addSubview(&resume_button);
             content.addSubview(&stop_button);
         }
-
         let state = OverlayState {
             panel,
             label,
@@ -463,6 +479,13 @@ fn show_or_update_overlay(
         };
         apply_overlay_visual_state(&state);
         state.panel.orderFrontRegardless();
+        let win_num = state.panel.windowNumber();
+        if let Ok(wid) = u32::try_from(win_num)
+            && wid != 0
+        {
+            STOP_PANEL_WINDOW_ID.store(wid, Ordering::Release);
+            crate::capture::invalidate_shareable_content_cache();
+        }
         *guard = Some(state);
     });
 }
@@ -475,6 +498,9 @@ fn hide_overlay() {
             existing.panel.orderOut(None);
         }
     });
+    if STOP_PANEL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
+        crate::capture::invalidate_shareable_content_cache();
+    }
 }
 
 fn run_ns_alert(mtm: MainThreadMarker, title: &str, message: &str) -> bool {

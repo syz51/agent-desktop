@@ -177,7 +177,7 @@ Every `snapshot`, `screenshot`, and `act` call supports `focus_mode`:
 
 ---
 
-## 4. MCP & CLI Surface (13 Lean Tools)
+## 4. MCP & CLI Surface (14 Lean Tools)
 
 Every tool accepts an optional `host` parameter (default `"local"`).
 
@@ -194,6 +194,7 @@ Every tool accepts an optional `host` parameter (default `"local"`).
 11. **`menu`** — `(host?, app, path[])` — Direct native menu-bar invocation.
 12. **`wait`** — `(host?, condition, timeout_ms?)` — Event-driven wait.
 13. **`status`** — `(host?)` — Permissions, screen lock/display state, active lease, and daemon version.
+14. **`overlay`** — `(host?, items[], clear?)` — Live click-through Guide Mode screen annotations (`box`, `circle`, `arrow`, `pointer`, `callout`) targeting `@eN` refs, rects, or points, with TTL auto-expiry, optional dismiss button, and ScreenCaptureKit self-exclusion.
 
 *(Note: When an agent calls `snapshot`, `screenshot`, or `act` without calling `session_start` first in default `open` mode, the daemon can **auto-acquire** an implicit session lease bound to the MCP connection — saving yet another LLM round-trip! Explicit `session_start`/`session_end` remain available for scoped control or clean early handoff.)*
 

@@ -19,6 +19,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSAlert",
     "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
     "NSButton",
     "NSColor",
     "NSControl",
@@ -29,6 +31,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
+    "NSStringDrawing",
     "NSTextField",
     "NSView",
     "NSWindow",
@@ -41,7 +44,9 @@ objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMTime", "o
 objc2-core-video = { version = "0.3", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSAttributedString",
     "NSBundle",
+    "NSDictionary",
     "NSError",
     "NSGeometry",
     "NSObjCRuntime",

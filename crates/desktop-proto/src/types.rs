@@ -1120,6 +1120,197 @@ pub struct ReadTextResult {
     pub source: String,
 }
 
+/// Target geometry for a Guide Mode click-through overlay annotation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OverlayTarget {
+    /// Accessibility ref (e.g. `"@e5"`) resolved to live screen bounds by the daemon.
+    Ref {
+        #[serde(rename = "ref")]
+        ref_id: String,
+    },
+    /// Explicit rectangle in global display points (top-left origin).
+    Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    /// Explicit point in global display points (top-left origin).
+    Point { x: f64, y: f64 },
+}
+
+/// Visual rendering style for a Guide Mode overlay item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayStyle {
+    /// Highlighted rounded bounding box around a target region.
+    #[default]
+    Box,
+    /// Pulsing/crisp circular or elliptical halo around a target region or point.
+    Circle,
+    /// Directional arrow pointing at the target.
+    Arrow,
+    /// High-visibility pointer / target reticle at the target point or center.
+    Pointer,
+    /// Floating callout badge with label text anchored near the target.
+    Callout,
+}
+
+/// Parsed sRGB RGBA color in `[0.0, 1.0]` for Guide Mode overlay rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OverlayColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl OverlayStyle {
+    /// Default high-contrast accent color for this overlay style when no explicit color is passed.
+    #[must_use]
+    pub fn default_color(self) -> OverlayColor {
+        match self {
+            Self::Box => OverlayColor {
+                r: 0.231,
+                g: 0.510,
+                b: 0.965,
+                a: 1.0,
+            }, // #3B82F6 blue
+            Self::Circle => OverlayColor {
+                r: 0.961,
+                g: 0.620,
+                b: 0.043,
+                a: 1.0,
+            }, // #F59E0B amber
+            Self::Arrow | Self::Pointer => OverlayColor {
+                r: 0.937,
+                g: 0.267,
+                b: 0.267,
+                a: 1.0,
+            }, // #EF4444 red
+            Self::Callout => OverlayColor {
+                r: 0.145,
+                g: 0.388,
+                b: 0.922,
+                a: 1.0,
+            }, // #2563EB indigo-blue
+        }
+    }
+}
+
+/// Parse a named color (`red`, `blue`, `green`, `yellow`, `amber`, `orange`, `purple`,
+/// `violet`, `magenta`, `pink`, `cyan`, `teal`, `white`, `black`) or hex color
+/// (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) into normalized sRGB components.
+pub fn parse_overlay_color(raw: &str) -> Result<OverlayColor, RpcError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "overlay color must not be empty",
+            "Pass a named color (e.g. \"red\", \"blue\", \"amber\") or hex (\"#3B82F6\").",
+        ));
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("invalid hex overlay color {raw:?}"),
+                "Use #RGB, #RGBA, #RRGGBB, #RRGGBBAA, or a named color like \"blue\" or \"red\".",
+            ));
+        }
+        let parse_hex = |slice: &str| u8::from_str_radix(slice, 16).ok();
+        let (r, g, b, a) = match hex.len() {
+            3 => {
+                let r = parse_hex(&hex[0..1]).map(|v| v * 17);
+                let g = parse_hex(&hex[1..2]).map(|v| v * 17);
+                let b = parse_hex(&hex[2..3]).map(|v| v * 17);
+                (r, g, b, Some(255))
+            }
+            4 => {
+                let r = parse_hex(&hex[0..1]).map(|v| v * 17);
+                let g = parse_hex(&hex[1..2]).map(|v| v * 17);
+                let b = parse_hex(&hex[2..3]).map(|v| v * 17);
+                let a = parse_hex(&hex[3..4]).map(|v| v * 17);
+                (r, g, b, a)
+            }
+            6 => (
+                parse_hex(&hex[0..2]),
+                parse_hex(&hex[2..4]),
+                parse_hex(&hex[4..6]),
+                Some(255),
+            ),
+            8 => (
+                parse_hex(&hex[0..2]),
+                parse_hex(&hex[2..4]),
+                parse_hex(&hex[4..6]),
+                parse_hex(&hex[6..8]),
+            ),
+            _ => (None, None, None, None),
+        };
+        if let (Some(r), Some(g), Some(b), Some(a)) = (r, g, b, a) {
+            return Ok(OverlayColor {
+                r: f64::from(r) / 255.0,
+                g: f64::from(g) / 255.0,
+                b: f64::from(b) / 255.0,
+                a: f64::from(a) / 255.0,
+            });
+        }
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("invalid hex overlay color {raw:?}"),
+            "Use #RGB, #RGBA, #RRGGBB, #RRGGBBAA, or a named color like \"blue\" or \"red\".",
+        ));
+    }
+
+    let named = match s.to_ascii_lowercase().as_str() {
+        "red" => (0.937, 0.267, 0.267, 1.0),
+        "blue" => (0.231, 0.510, 0.965, 1.0),
+        "green" => (0.133, 0.773, 0.369, 1.0),
+        "yellow" => (0.918, 0.702, 0.031, 1.0),
+        "amber" | "orange" => (0.961, 0.620, 0.043, 1.0),
+        "purple" | "violet" => (0.659, 0.333, 0.969, 1.0),
+        "magenta" | "pink" => (0.925, 0.282, 0.600, 1.0),
+        "cyan" | "teal" => (0.024, 0.714, 0.831, 1.0),
+        "white" => (1.0, 1.0, 1.0, 1.0),
+        "black" => (0.0, 0.0, 0.0, 1.0),
+        _ => {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("unknown overlay color {raw:?}"),
+                "Use a named color (red, blue, green, yellow, amber, orange, purple, magenta, cyan, white, black) or hex (#RRGGBB).",
+            ));
+        }
+    };
+    Ok(OverlayColor {
+        r: named.0,
+        g: named.1,
+        b: named.2,
+        a: named.3,
+    })
+}
+
+/// One live Guide Mode screen annotation item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayItem {
+    /// Optional stable caller-assigned ID for updating or replacing an existing overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub target: OverlayTarget,
+    #[serde(default)]
+    pub style: OverlayStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Auto-expire time in milliseconds (1..=300000). Omit to keep until cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// Allow the user to dismiss a callout badge via a hover close button without stealing focus.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dismissible: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
