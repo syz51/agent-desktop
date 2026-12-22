@@ -1,9 +1,10 @@
-//! Native macOS Menu-Bar item, global hotkey, and floating Spotlight-style Copilot HUD.
+//! Native macOS Menu-Bar item, global hotkey, and floating Spotlight/Raycast-style Copilot HUD.
 //!
-//! Provides a self-contained AppKit UI surface (`NSStatusBar` + floating borderless `NSPanel`)
-//! driven over `std::sync::mpsc` and [`HudHandle`] so callers (such as `desktop copilot hud` or a
-//! co-hosted daemon) can bridge an async Tokio runtime with the macOS main thread without
-//! introducing any dependency from `desktop-macos` onto higher-level copilot crates.
+//! Provides a self-contained AppKit UI surface (`NSStatusBar` + frosted-glass draggable
+//! borderless `NSPanel`) driven over `std::sync::mpsc` and [`HudHandle`] so callers (such as
+//! `desktop copilot hud` or a co-hosted daemon) can bridge an async Tokio runtime with the macOS
+//! main thread without introducing any dependency from `desktop-macos` onto higher-level copilot
+//! crates.
 //!
 //! All HUD panels publish their `CGWindowID` via [`hud_panel_window_id`] and are automatically
 //! included in [`crate::overlay::daemon_owned_window_ids`] so ScreenCaptureKit screenshots and
@@ -19,18 +20,27 @@ use block2::RcBlock;
 use desktop_proto::{Point, Rect, sanitize_text};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBezierPath, NSBorderType, NSButton, NSColor, NSControl, NSControlTextEditingDelegate,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSMenu,
-    NSMenuItem, NSPanel, NSRunningApplication, NSScreen, NSScrollView, NSStatusBar, NSStatusItem,
-    NSTextField, NSTextFieldDelegate, NSTextView, NSVariableStatusItemLength, NSView,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSBezierPath, NSBorderType, NSButton, NSColor, NSControl, NSControlSize,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName, NSImage,
+    NSImageResizingMode, NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
+    NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSRunningApplication, NSScreen, NSScrollView, NSStatusBar,
+    NSStatusItem, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{MainThreadMarker, NSNotification, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets,
+    NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 
 use crate::ui::is_synthetic_event;
 
@@ -39,34 +49,57 @@ pub const KEY_CODE_SPACE: u16 = 49;
 /// macOS virtual key code for Escape (`kVK_Escape`).
 const KEY_CODE_ESCAPE: u16 = 53;
 
+/// Canonical model slug for fast Gemini 4 Hydrogen turns.
+pub const MODEL_HYDROGEN_SLUG: &str = "gemini-4-hydrogen";
+/// Canonical model slug for deep Gemini 4 Neon turns.
+pub const MODEL_NEON_SLUG: &str = "gemini-4-neon";
+
 const DEFAULT_PANEL_WIDTH: f64 = 640.0;
 const MIN_PANEL_WIDTH: f64 = 420.0;
 const MAX_PANEL_WIDTH: f64 = 960.0;
-const MIN_PANEL_HEIGHT: f64 = 130.0;
-const MAX_PANEL_HEIGHT: f64 = 240.0;
+
+/// Single-row Spotlight/Raycast frosted command bar height when idle and empty.
+const COLLAPSED_PANEL_HEIGHT: f64 = 60.0;
+const COMMAND_BAR_HEIGHT: f64 = 60.0;
+const MIN_EXPANDED_HEIGHT: f64 = 164.0;
+const MAX_EXPANDED_HEIGHT: f64 = 460.0;
+const FOOTER_HEIGHT: f64 = 32.0;
+
 const SCREEN_MARGIN: f64 = 16.0;
 /// Fraction down from the top of `visibleFrame` for the HUD panel's top edge, placing the panel
 /// squarely in the upper third of the active display.
 const UPPER_THIRD_TOP_FRACTION: f64 = 0.18;
 
-const PANEL_CORNER_RADIUS: f64 = 14.0;
-const INPUT_WELL_CORNER_RADIUS: f64 = 8.0;
-const H_PADDING: f64 = 14.0;
-const TOP_BAR_Y: f64 = 10.0;
-const TOP_BAR_HEIGHT: f64 = 24.0;
-const INPUT_WELL_Y: f64 = 40.0;
-const INPUT_WELL_HEIGHT: f64 = 36.0;
-const RESPONSE_TOP_Y: f64 = 84.0;
-const BOTTOM_PADDING: f64 = 12.0;
-const RESET_BTN_WIDTH: f64 = 58.0;
-const STOP_BTN_WIDTH: f64 = 52.0;
-const BADGE_WIDTH: f64 = 82.0;
-const BTN_GAP: f64 = 6.0;
+const PANEL_CORNER_RADIUS: f64 = 16.0;
+const BAR_LEFT_INSET: f64 = 18.0;
+const BAR_RIGHT_INSET: f64 = 16.0;
+const INPUT_LEFT_X: f64 = 48.0;
+const BODY_H_INSET: f64 = 12.0;
+const BODY_TEXT_INSET_X: f64 = 8.0;
+const BODY_TEXT_INSET_Y: f64 = 10.0;
+
+const STOP_BTN_WIDTH: f64 = 72.0;
+const STOP_BTN_HEIGHT: f64 = 26.0;
+const MIN_SHORTCUT_HINT_WIDTH: f64 = 46.0;
+const MAX_SHORTCUT_HINT_WIDTH: f64 = 128.0;
+const FOOTER_BTN_HEIGHT: f64 = 22.0;
+const FOOTER_BTN_GAP: f64 = 4.0;
+const FOOTER_RESET_WIDTH: f64 = 50.0;
+const FOOTER_COPY_WIDTH: f64 = 54.0;
+const FOOTER_PIN_WIDTH: f64 = 56.0;
+const FOOTER_MODEL_WIDTH: f64 = 82.0;
+
+const MAX_ACTIVITY_LINES: usize = 12;
+const MAX_ACTIVITY_LINE_CHARS: usize = 160;
+const MAX_REPLY_LINES: usize = 200;
+const MAX_REPLY_CHARS: usize = 16_000;
 
 /// Status window level (`NSStatusWindowLevel` = 25) so the HUD floats above normal windows.
 const HUD_WINDOW_LEVEL: isize = 25;
 /// Default duration before a non-blocking background toast auto-hides when the HUD was closed.
 const TOAST_AUTO_HIDE_DURATION: Duration = Duration::from_secs(5);
+/// Duration to display `"Copied"` confirmation on the footer Copy button before reverting.
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 /// Configurable global hotkey descriptor for toggling the Copilot HUD.
 ///
@@ -178,7 +211,7 @@ pub struct HudConfig {
     pub panel_width: f64,
     /// Placeholder text shown inside the command input field.
     pub input_placeholder: String,
-    /// Short readiness suffix shown in the idle status bar (e.g. `"Air/Pro ready"`).
+    /// Short readiness suffix shown in legacy status summaries (e.g. `"Air/Pro ready"`).
     pub ready_hint: String,
     /// Whether the floating HUD panel starts visible on launch (default: `false`).
     pub start_visible: bool,
@@ -190,7 +223,7 @@ impl Default for HudConfig {
             menu_bar_title: "◈".to_string(),
             hotkey: HudHotkey::default(),
             panel_width: DEFAULT_PANEL_WIDTH,
-            input_placeholder: "Ask or steer Air/Pro... (Enter to send, Esc to hide)".to_string(),
+            input_placeholder: "Ask Copilot…".to_string(),
             ready_hint: "Air/Pro ready".to_string(),
             start_visible: false,
         }
@@ -202,6 +235,9 @@ impl Default for HudConfig {
 pub enum HudCommand {
     /// User pressed Enter in the HUD input field with non-empty text.
     Submit(String),
+    /// User selected a different Copilot model via the HUD model switcher or menu bar
+    /// (e.g. `"gemini-4-hydrogen"` or `"gemini-4-neon"`).
+    SelectModel(String),
     /// User triggered Reset (HUD button or menu bar item).
     ResetContext,
     /// User triggered Stop (HUD button or menu bar item).
@@ -229,6 +265,33 @@ pub struct HudStatusUpdate {
     /// Optional response text to display in the compact scrollable response area.
     /// `None` preserves existing text; `Some("")` clears it.
     pub reply_text: Option<String>,
+}
+
+/// Rich incremental/streaming update pushed from the Copilot runtime via
+/// [`HudHandle::push_live_update`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HudLiveUpdate {
+    /// True while a Copilot turn is actively running (shows native spinner + Stop pill).
+    pub working: bool,
+    /// Optional explicit phase text (e.g. `"Thinking · Step 2"`). `None` preserves the current
+    /// phase while `working` stays unchanged, and resets to the default on working transitions.
+    pub phase_label: Option<String>,
+    /// Optional short human model label displayed in the model chip (e.g. `"Hydrogen"`, `"Neon"`).
+    pub model_label: Option<String>,
+    /// Optional canonical model slug (e.g. `"gemini-4-hydrogen"`, `"gemini-4-neon"`).
+    pub model_slug: Option<String>,
+    /// Optional real active context window token count (`None` preserves existing value).
+    pub context_tokens: Option<u64>,
+    /// Optional real cached prompt token count (`None` preserves existing value).
+    pub cached_tokens: Option<u64>,
+    /// Optional active tracked T3 thread count (`None` preserves existing value).
+    pub tracked_threads: Option<usize>,
+    /// Optional live step trace lines (`None` preserves, `Some(vec![])` clears).
+    pub activity_lines: Option<Vec<String>>,
+    /// Optional full reply replacement (`None` preserves, `Some("")` clears).
+    pub reply_text: Option<String>,
+    /// Optional streaming text delta appended to the current reply without replacing it.
+    pub append_reply_delta: Option<String>,
 }
 
 /// Thread-safe handle allowing Tokio / background worker threads to safely dispatch HUD updates
@@ -266,6 +329,19 @@ impl HudHandle {
         });
     }
 
+    /// Push a rich incremental or streaming update (live spinner, step trace, streaming reply
+    /// deltas, real context/cached token counts, and model indicator) to the HUD.
+    pub fn push_live_update(&self, update: HudLiveUpdate) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                apply_live_update_on_main(mtm, update);
+            }
+        });
+    }
+
     /// Display a brief non-blocking notice on the HUD (for example, when an async T3 thread
     /// finishes). If the HUD was hidden, it floats briefly without stealing focus from the user's
     /// active app and auto-hides after a few seconds unless the user interacts with it.
@@ -294,7 +370,8 @@ impl HudHandle {
         });
     }
 
-    /// Summon and focus the HUD input box on the display containing the mouse cursor.
+    /// Summon and focus the HUD input box on the display containing the mouse cursor (or at the
+    /// user's remembered dragged position).
     pub fn show(&self) {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return;
@@ -322,7 +399,7 @@ impl HudHandle {
     /// AppKit runloop.
     pub fn shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
-        cancel_toast_auto_hide();
+        cancel_all_hud_timers();
         DispatchQueue::main().exec_async(|| {
             if let Some(mtm) = MainThreadMarker::new() {
                 teardown_hud_on_main(mtm);
@@ -425,6 +502,10 @@ fn clear_hud_panel_window_id() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust geometry, view model, and formatting helpers (unit-testable)
+// ---------------------------------------------------------------------------
+
 /// Pair of AppKit screen geometry rectangles (`frame` and `visibleFrame`) in bottom-left points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ScreenRectPair {
@@ -440,6 +521,18 @@ pub(crate) fn is_bare_escape_key(
     synthetic: bool,
 ) -> bool {
     !synthetic && !is_repeat && key_code == KEY_CODE_ESCAPE && !mods.has_primary_modifiers()
+}
+
+/// Whether clicking outside / losing key focus should auto-hide the HUD panel.
+///
+/// Pinned panels stay visible when switching apps; bare `Esc` still dismisses them explicitly.
+#[must_use]
+pub(crate) const fn should_auto_hide_on_resign_key(
+    visible: bool,
+    toast_only_visible: bool,
+    pinned: bool,
+) -> bool {
+    visible && !toast_only_visible && !pinned
 }
 
 /// Compute the AppKit bottom-left frame for the floating HUD panel centered horizontally in the
@@ -469,12 +562,12 @@ pub(crate) fn compute_hud_frame_appkit(
         });
 
     let max_w = (visible.width - SCREEN_MARGIN * 2.0).max(240.0);
-    let max_h = (visible.height - SCREEN_MARGIN * 2.0).max(MIN_PANEL_HEIGHT);
+    let max_h = (visible.height - SCREEN_MARGIN * 2.0).max(COLLAPSED_PANEL_HEIGHT);
     let width = panel_width
         .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
         .min(max_w);
     let height = panel_height
-        .clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+        .clamp(COLLAPSED_PANEL_HEIGHT, MAX_EXPANDED_HEIGHT)
         .min(max_h);
 
     let min_x = visible.x + SCREEN_MARGIN;
@@ -495,36 +588,269 @@ pub(crate) fn compute_hud_frame_appkit(
     }
 }
 
+/// Compute the AppKit bottom-left frame for the HUD panel, honoring a user-dragged top-left
+/// anchor (`saved_top_left`) when present and clamping cleanly inside visible display bounds if
+/// monitors were unplugged or rearranged.
+#[must_use]
+pub(crate) fn compute_hud_frame_with_saved_origin(
+    screens: &[ScreenRectPair],
+    mouse_location: Point,
+    fallback_visible: Option<Rect>,
+    saved_top_left: Option<Point>,
+    panel_width: f64,
+    panel_height: f64,
+) -> Rect {
+    let Some(top_left) = saved_top_left else {
+        return compute_hud_frame_appkit(
+            screens,
+            mouse_location,
+            fallback_visible,
+            panel_width,
+            panel_height,
+        );
+    };
+
+    let nominal_w = panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+    let anchor_probe = Point {
+        x: top_left.x + nominal_w * 0.5,
+        y: top_left.y - 1.0,
+    };
+    let visible = screens
+        .iter()
+        .find(|s| rect_contains_inclusive(s.frame, anchor_probe))
+        .or_else(|| {
+            screens
+                .iter()
+                .find(|s| rect_contains_inclusive(s.frame, top_left))
+        })
+        .map(|s| s.visible_frame)
+        .or(fallback_visible)
+        .or_else(|| screens.first().map(|s| s.visible_frame))
+        .unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+
+    let max_w = (visible.width - SCREEN_MARGIN * 2.0).max(240.0);
+    let max_h = (visible.height - SCREEN_MARGIN * 2.0).max(COLLAPSED_PANEL_HEIGHT);
+    let width = nominal_w.min(max_w);
+    let height = panel_height
+        .clamp(COLLAPSED_PANEL_HEIGHT, MAX_EXPANDED_HEIGHT)
+        .min(max_h);
+
+    let min_x = visible.x + SCREEN_MARGIN;
+    let max_x = (visible.x + visible.width - SCREEN_MARGIN - width).max(min_x);
+    let x = top_left.x.clamp(min_x, max_x);
+
+    let min_y = visible.y + SCREEN_MARGIN;
+    let max_y = (visible.y + visible.height - SCREEN_MARGIN - height).max(min_y);
+    let y = (top_left.y - height).clamp(min_y, max_y);
+
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Resize an already-visible HUD panel downward from its current top edge while clamping both
+/// height and vertical bounds cleanly inside the owning display's `visibleFrame`.
+#[must_use]
+pub(crate) fn compute_visible_resize_frame(
+    screens: &[ScreenRectPair],
+    fallback_visible: Option<Rect>,
+    current_frame: Rect,
+    target_height: f64,
+) -> Rect {
+    let center = Point {
+        x: current_frame.x + current_frame.width * 0.5,
+        y: current_frame.y + current_frame.height * 0.5,
+    };
+    let visible = screens
+        .iter()
+        .find(|s| rect_contains_inclusive(s.frame, center))
+        .map(|s| s.visible_frame)
+        .or(fallback_visible)
+        .or_else(|| screens.first().map(|s| s.visible_frame))
+        .unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+
+    let max_h = (visible.height - SCREEN_MARGIN * 2.0).max(COLLAPSED_PANEL_HEIGHT);
+    let height = target_height
+        .clamp(COLLAPSED_PANEL_HEIGHT, MAX_EXPANDED_HEIGHT)
+        .min(max_h);
+
+    let top_edge = current_frame.y + current_frame.height;
+    let min_y = visible.y + SCREEN_MARGIN;
+    let max_y = (visible.y + visible.height - SCREEN_MARGIN - height).max(min_y);
+    let new_y = (top_edge - height).clamp(min_y, max_y);
+
+    Rect {
+        x: current_frame.x,
+        y: new_y,
+        width: current_frame.width,
+        height,
+    }
+}
+
+/// Compute a right-aligned width for the command bar shortcut hint label so longer custom
+/// multi-modifier shortcuts (e.g. `"⌃⌥⇧⌘Space"` or `"⌥Key(123)"`) never clip.
+#[must_use]
+pub(crate) fn shortcut_hint_width_for_label(label: &str) -> f64 {
+    (label.chars().count() as f64 * 7.8 + 8.0)
+        .clamp(MIN_SHORTCUT_HINT_WIDTH, MAX_SHORTCUT_HINT_WIDTH)
+}
+
 #[must_use]
 fn rect_contains_inclusive(r: Rect, p: Point) -> bool {
     p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
 }
 
-/// Compute adaptive HUD panel height (`130..=240` pt) based on the compact response text length
-/// and line count so short replies stay compact and longer replies expand up to ~6 visible lines.
+/// Whether the HUD should expand below the 60pt single-row command bar.
 #[must_use]
-pub(crate) fn hud_panel_height_for_text(text: &str, panel_width: f64) -> f64 {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return MIN_PANEL_HEIGHT;
-    }
-    let usable_width = (panel_width - H_PADDING * 2.0 - 20.0).max(200.0);
-    // Conservative ~7.2 pt average glyph advance at 12.5 pt system font.
-    let chars_per_line = (usable_width / 7.2).floor().max(24.0) as usize;
-    let mut visual_lines = 0usize;
-    for raw_line in trimmed.lines() {
-        let len = raw_line.chars().count();
-        visual_lines += len.max(1).div_ceil(chars_per_line);
-        if visual_lines >= 6 {
-            break;
-        }
-    }
-    let visible_lines = visual_lines.clamp(2, 6) as f64;
-    let response_height = visible_lines * 18.0 + 18.0;
-    (RESPONSE_TOP_Y + response_height + BOTTOM_PADDING).clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+pub(crate) fn should_expand_hud(
+    working: bool,
+    activity_lines: &[String],
+    response_text: &str,
+) -> bool {
+    working || !activity_lines.is_empty() || !response_text.trim().is_empty()
 }
 
-/// Format a token count compactly for the HUD header and menu bar.
+/// Compute adaptive HUD panel height:
+/// - `60.0pt` single-row Spotlight command bar when idle with no activity or reply
+/// - `164.0..=460.0pt` expanded view when working, showing live step trace, or showing a reply
+#[must_use]
+pub(crate) fn hud_panel_height_for_state(
+    working: bool,
+    activity_lines: &[String],
+    response_text: &str,
+    panel_width: f64,
+) -> f64 {
+    if !should_expand_hud(working, activity_lines, response_text) {
+        return COLLAPSED_PANEL_HEIGHT;
+    }
+
+    let usable_width = (panel_width - (BODY_H_INSET + BODY_TEXT_INSET_X) * 2.0 - 16.0).max(200.0);
+
+    let mut content_h = 0.0;
+    let has_activity = !activity_lines.is_empty();
+    let trimmed_reply = response_text.trim();
+    let has_reply = !trimmed_reply.is_empty();
+
+    if has_activity {
+        let mono_chars_per_line = (usable_width / 7.0).floor().max(24.0) as usize;
+        let mut activity_visual_lines = 0usize;
+        for line in activity_lines {
+            let len = line.chars().count();
+            activity_visual_lines += len.max(1).div_ceil(mono_chars_per_line);
+        }
+        content_h += activity_visual_lines as f64 * 17.5;
+    }
+
+    if has_activity && has_reply {
+        content_h += 12.0;
+    }
+
+    if has_reply {
+        let body_chars_per_line = (usable_width / 7.4).floor().max(24.0) as usize;
+        let mut reply_visual_lines = 0usize;
+        for raw_line in trimmed_reply.lines() {
+            let len = raw_line.chars().count();
+            reply_visual_lines += len.max(1).div_ceil(body_chars_per_line);
+            if reply_visual_lines >= 20 {
+                break;
+            }
+        }
+        content_h += reply_visual_lines.max(1) as f64 * 20.5;
+    } else if !has_activity {
+        // Working placeholder ("Thinking…") before the first step or token arrives.
+        content_h += 24.0;
+    }
+
+    let total = COMMAND_BAR_HEIGHT + BODY_TEXT_INSET_Y * 2.0 + content_h + FOOTER_HEIGHT + 8.0;
+    total.clamp(MIN_EXPANDED_HEIGHT, MAX_EXPANDED_HEIGHT)
+}
+
+/// Compute adaptive HUD panel height from reply text alone (collapses to `60.0pt` when empty).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn hud_panel_height_for_text(text: &str, panel_width: f64) -> f64 {
+    hud_panel_height_for_state(false, &[], text, panel_width)
+}
+
+/// Cycle between the two primary Copilot models (`gemini-4-hydrogen` <-> `gemini-4-neon`).
+#[must_use]
+pub(crate) fn next_model_in_cycle(current_slug: &str) -> (&'static str, &'static str) {
+    if current_slug.eq_ignore_ascii_case(MODEL_HYDROGEN_SLUG) {
+        (MODEL_NEON_SLUG, "Neon")
+    } else {
+        (MODEL_HYDROGEN_SLUG, "Hydrogen")
+    }
+}
+
+/// Derive a crisp short chip label from a model slug and optional explicit label.
+#[must_use]
+pub(crate) fn short_model_label(slug: &str, explicit_label: Option<&str>) -> String {
+    if let Some(label) = explicit_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_text(s, 16))
+        && !label.is_empty()
+    {
+        return label;
+    }
+    let lowered = slug.trim().to_ascii_lowercase();
+    if lowered.contains("hydrogen") {
+        "Hydrogen".to_string()
+    } else if lowered.contains("neon") {
+        "Neon".to_string()
+    } else {
+        let stripped = slug.trim().strip_prefix("gemini-4-").unwrap_or(slug.trim());
+        let clean = sanitize_text(stripped, 16);
+        if clean.is_empty() {
+            "Hydrogen".to_string()
+        } else {
+            let mut chars = clean.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Hydrogen".to_string(),
+            }
+        }
+    }
+}
+
+/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working).
+#[must_use]
+pub(crate) fn format_menu_bar_title(base_title: &str, working: bool) -> String {
+    let base = base_title.trim();
+    let glyph = if base.is_empty() { "◈" } else { base };
+    if working {
+        format!("{glyph}·")
+    } else {
+        glyph.to_string()
+    }
+}
+
+/// Format a token count compactly as a bare number (`0`, `420`, `17.7k`, `1.50M`).
+#[must_use]
+pub(crate) fn format_compact_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    }
+}
+
+/// Format a token count compactly for legacy status headers.
 #[must_use]
 pub(crate) fn format_token_count(tokens: u64) -> String {
     if tokens == 1 {
@@ -538,7 +864,235 @@ pub(crate) fn format_token_count(tokens: u64) -> String {
     }
 }
 
-/// Format the top status bar string displayed inside the floating HUD.
+/// Pure-Rust view model backing the native macOS HUD, shared by `HudHandle::set_status`,
+/// `HudHandle::push_live_update`, and unit tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HudViewModel {
+    pub working: bool,
+    pub phase_label: Option<String>,
+    pub model_slug: String,
+    pub model_label: String,
+    pub context_tokens: u64,
+    pub cached_tokens: u64,
+    pub tracked_threads: usize,
+    pub activity_lines: Vec<String>,
+    pub response_text: String,
+    pub pinned: bool,
+}
+
+impl Default for HudViewModel {
+    fn default() -> Self {
+        Self {
+            working: false,
+            phase_label: None,
+            model_slug: MODEL_HYDROGEN_SLUG.to_string(),
+            model_label: "Hydrogen".to_string(),
+            context_tokens: 0,
+            cached_tokens: 0,
+            tracked_threads: 0,
+            activity_lines: Vec::new(),
+            response_text: String::new(),
+            pinned: false,
+        }
+    }
+}
+
+impl HudViewModel {
+    pub(crate) fn is_expanded(&self) -> bool {
+        should_expand_hud(self.working, &self.activity_lines, &self.response_text)
+    }
+
+    pub(crate) fn apply_live_update(&mut self, update: HudLiveUpdate) {
+        let working_changed = self.working != update.working;
+        self.working = update.working;
+
+        match update.phase_label {
+            Some(phase) => {
+                let trimmed = phase.trim();
+                self.phase_label = (!trimmed.is_empty()).then(|| sanitize_text(trimmed, 48));
+            }
+            None if working_changed => {
+                self.phase_label = None;
+            }
+            None => {}
+        }
+
+        let explicit_label = update.model_label.as_deref();
+        if let Some(slug) = update.model_slug {
+            let trimmed = slug.trim();
+            if !trimmed.is_empty() {
+                self.model_slug = sanitize_text(trimmed, 48);
+                self.model_label = short_model_label(&self.model_slug, explicit_label);
+            }
+        } else if explicit_label.is_some() {
+            self.model_label = short_model_label(&self.model_slug, explicit_label);
+        }
+
+        if let Some(ctx) = update.context_tokens {
+            self.context_tokens = ctx;
+        }
+        if let Some(cached) = update.cached_tokens {
+            self.cached_tokens = cached;
+        }
+        if let Some(threads) = update.tracked_threads {
+            self.tracked_threads = threads;
+        }
+        if let Some(lines) = update.activity_lines {
+            self.activity_lines = sanitize_activity_lines(&lines);
+        }
+        if let Some(reply) = update.reply_text {
+            self.response_text = sanitize_multiline_reply(&reply);
+        }
+        if let Some(delta) = update.append_reply_delta {
+            append_sanitized_reply_delta(&mut self.response_text, &delta);
+        }
+    }
+
+    pub(crate) fn apply_status_update(&mut self, status: HudStatusUpdate) {
+        let clearing_reply = status
+            .reply_text
+            .as_deref()
+            .is_some_and(|text| text.trim().is_empty());
+        let phase = status
+            .phase_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_text(s, 48));
+        self.working = status.working;
+        self.phase_label = phase;
+        self.context_tokens = status.token_count;
+        self.cached_tokens = 0;
+        self.tracked_threads = status.tracked_threads;
+        if let Some(reply) = status.reply_text {
+            self.response_text = sanitize_multiline_reply(&reply);
+        }
+        if !status.working && clearing_reply {
+            self.activity_lines.clear();
+        }
+    }
+
+    pub(crate) fn apply_local_reset(&mut self) {
+        self.working = false;
+        self.phase_label = None;
+        self.context_tokens = 0;
+        self.cached_tokens = 0;
+        self.activity_lines.clear();
+        self.response_text.clear();
+    }
+
+    pub(crate) fn select_model(&mut self, slug: &str, label: &str) {
+        self.model_slug = slug.to_string();
+        self.model_label = label.to_string();
+    }
+
+    pub(crate) fn cycle_model(&mut self) -> (&'static str, &'static str) {
+        let (slug, label) = next_model_in_cycle(&self.model_slug);
+        self.select_model(slug, label);
+        (slug, label)
+    }
+
+    /// Apply a non-blocking background toast without destroying an active streaming turn or
+    /// leaving stale activity traces above an idle notification.
+    pub(crate) fn apply_toast(&mut self, title: &str, body: &str) -> bool {
+        let formatted = format_toast_text(title, body);
+        if formatted.is_empty() {
+            return false;
+        }
+        if self.working {
+            let summary = formatted.replace('\n', ": ");
+            let mut next_lines = self.activity_lines.clone();
+            next_lines.push(format!("• {summary}"));
+            self.activity_lines = sanitize_activity_lines(&next_lines);
+        } else {
+            self.activity_lines.clear();
+            self.response_text = formatted;
+        }
+        true
+    }
+
+    /// Return the best text to copy when the user clicks the footer `Copy` button.
+    #[must_use]
+    pub(crate) fn copyable_text(&self) -> Option<String> {
+        let reply = self.response_text.trim();
+        if !reply.is_empty() {
+            return Some(reply.to_string());
+        }
+        if !self.activity_lines.is_empty() {
+            return Some(self.activity_lines.join("\n"));
+        }
+        None
+    }
+}
+
+/// Format the compact 11.5pt footer status string:
+/// - While working: `Thinking · Step 2 · 17.7k ctx`
+/// - While idle: `Idle · 19.9k ctx (15.6k cached) · 0 tok/s`
+/// - Appends `· N thread(s)` when `tracked_threads > 0`
+#[must_use]
+pub(crate) fn format_footer_status(vm: &HudViewModel) -> String {
+    let phase = vm
+        .phase_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_text(s, 40))
+        .unwrap_or_else(|| {
+            if vm.working {
+                "Thinking…".to_string()
+            } else {
+                "Idle".to_string()
+            }
+        });
+
+    let ctx_str = format_compact_tokens(vm.context_tokens);
+    let token_part = if vm.cached_tokens > 0 {
+        format!(
+            "{ctx_str} ctx ({} cached)",
+            format_compact_tokens(vm.cached_tokens)
+        )
+    } else {
+        format!("{ctx_str} ctx")
+    };
+
+    let mut out = format!("{phase} · {token_part}");
+    if !vm.working {
+        out.push_str(" · 0 tok/s");
+    }
+    if let Some(badge) = format_tracked_threads_badge(vm.tracked_threads) {
+        out.push_str(" · ");
+        out.push_str(&badge);
+    }
+    out
+}
+
+/// Format the live informational status line shown inside the `NSStatusBar` dropdown menu.
+#[must_use]
+pub(crate) fn format_menu_status_from_model(vm: &HudViewModel) -> String {
+    let phase = vm
+        .phase_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_text(s, 36))
+        .unwrap_or_else(|| {
+            if vm.working {
+                "Working…".to_string()
+            } else {
+                "Idle".to_string()
+            }
+        });
+    let ctx = format_compact_tokens(vm.context_tokens);
+    let mut out = format!("{phase} · {ctx} ctx · {}", vm.model_label);
+    if let Some(badge) = format_tracked_threads_badge(vm.tracked_threads) {
+        out.push_str(" · ");
+        out.push_str(&badge);
+    }
+    out
+}
+
+/// Format the legacy top status bar string (kept for existing tests and diagnostics).
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn format_hud_status_header(
     status: &HudStatusUpdate,
@@ -586,7 +1140,8 @@ pub(crate) fn format_tracked_threads_badge(tracked_threads: usize) -> Option<Str
     }
 }
 
-/// Format the live informational status line shown inside the `NSStatusBar` dropdown menu.
+/// Format the legacy menu-bar status line from a [`HudStatusUpdate`].
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn format_menu_status_line(status: &HudStatusUpdate) -> String {
     let phase = status
@@ -610,7 +1165,7 @@ pub(crate) fn format_menu_status_line(status: &HudStatusUpdate) -> String {
     }
 }
 
-/// Sanitize and format a non-blocking toast title + body for display in the compact response area.
+/// Sanitize and format a non-blocking toast title + body for display in the HUD body.
 #[must_use]
 pub(crate) fn format_toast_text(title: &str, body: &str) -> String {
     let clean_title = sanitize_text(title.trim(), 72);
@@ -629,96 +1184,260 @@ pub(crate) fn format_toast_text(title: &str, body: &str) -> String {
     }
 }
 
-/// Sanitize a multi-line reply string while preserving intentional newlines (capped to prevent
-/// unbounded text growth in the compact HUD view).
+/// Sanitize and bound activity trace lines (keeps the latest `MAX_ACTIVITY_LINES` non-empty entries).
+#[must_use]
+pub(crate) fn sanitize_activity_lines(lines: &[String]) -> Vec<String> {
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|line| sanitize_text(line.trim(), MAX_ACTIVITY_LINE_CHARS))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if cleaned.len() > MAX_ACTIVITY_LINES {
+        cleaned[cleaned.len() - MAX_ACTIVITY_LINES..].to_vec()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitize a multi-line reply string while preserving indentation, internal spacing, and
+/// intentional newlines consistently with streaming deltas (capped to prevent unbounded growth).
 #[must_use]
 fn sanitize_multiline_reply(text: &str) -> String {
-    text.lines()
-        .take(40)
-        .map(|line| sanitize_text(line.trim_end(), 220))
+    let joined = text
+        .lines()
+        .take(MAX_REPLY_LINES)
+        .map(|line| sanitize_stream_chunk(line.trim_end()))
         .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+        .join("\n");
+    let trimmed = joined.trim_matches(|c| c == '\n' || c == '\r');
+    truncate_to_max_chars(trimmed, MAX_REPLY_CHARS)
+}
+
+/// Append a streaming token delta without stripping meaningful leading/trailing spaces or newlines.
+pub(crate) fn append_sanitized_reply_delta(buf: &mut String, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    let cleaned = sanitize_stream_chunk(delta);
+    if cleaned.is_empty() {
+        return;
+    }
+    let current_chars = buf.chars().count();
+    if current_chars >= MAX_REPLY_CHARS {
+        return;
+    }
+    let remaining = MAX_REPLY_CHARS - current_chars;
+    for ch in cleaned.chars().take(remaining) {
+        buf.push(ch);
+    }
+}
+
+/// Strip dangerous control/bidi characters from a streaming chunk while keeping `\n`, `\t`, and spaces.
+#[must_use]
+fn sanitize_stream_chunk(chunk: &str) -> String {
+    let mut out = String::with_capacity(chunk.len());
+    for ch in chunk.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+const fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn truncate_to_max_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityTone {
+    Success,
+    Error,
+    Active,
+    Neutral,
+}
+
+fn classify_activity_line(line: &str) -> ActivityTone {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('✓') || trimmed.starts_with('✔') {
+        ActivityTone::Success
+    } else if trimmed.starts_with('✗')
+        || trimmed.starts_with('✕')
+        || trimmed.starts_with('✖')
+        || trimmed.starts_with('!')
+    {
+        ActivityTone::Error
+    } else if trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '⠋'..='⠏' | '•' | '…' | '◉'))
+        || trimmed.starts_with("Working")
+        || trimmed.starts_with("Thinking")
+    {
+        ActivityTone::Active
+    } else {
+        ActivityTone::Neutral
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Toast auto-hide background scheduler (single reusable waiter thread)
+// Single reusable background scheduler for toast auto-hide & Copy label reset
 // ---------------------------------------------------------------------------
 
-struct ToastAutoHideState {
-    deadline: Option<(u64, Instant)>,
+struct HudTimerState {
+    toast_deadline: Option<(u64, Instant)>,
+    copy_reset_deadline: Option<(u64, Instant)>,
 }
 
-struct ToastScheduler {
-    state: Mutex<ToastAutoHideState>,
+struct HudTimerScheduler {
+    state: Mutex<HudTimerState>,
     cv: Condvar,
 }
 
 static TOAST_GEN: AtomicU64 = AtomicU64::new(1);
-static TOAST_SCHEDULER: OnceLock<Arc<ToastScheduler>> = OnceLock::new();
+static COPY_GEN: AtomicU64 = AtomicU64::new(1);
+static HUD_TIMER_SCHEDULER: OnceLock<Arc<HudTimerScheduler>> = OnceLock::new();
 
-fn schedule_toast_auto_hide(generation: u64, delay: Duration) {
-    let sched = TOAST_SCHEDULER.get_or_init(|| {
-        let sched = Arc::new(ToastScheduler {
-            state: Mutex::new(ToastAutoHideState { deadline: None }),
+fn hud_timer_scheduler() -> &'static Arc<HudTimerScheduler> {
+    HUD_TIMER_SCHEDULER.get_or_init(|| {
+        let sched = Arc::new(HudTimerScheduler {
+            state: Mutex::new(HudTimerState {
+                toast_deadline: None,
+                copy_reset_deadline: None,
+            }),
             cv: Condvar::new(),
         });
         let worker_sched = Arc::clone(&sched);
         let _ = std::thread::Builder::new()
-            .name("desktop-hud-toast".into())
-            .spawn(move || toast_auto_hide_loop(worker_sched));
+            .name("desktop-hud-timer".into())
+            .spawn(move || hud_timer_loop(worker_sched));
         sched
-    });
+    })
+}
+
+fn schedule_toast_auto_hide(generation: u64, delay: Duration) {
+    let sched = hud_timer_scheduler();
     if let Ok(mut guard) = sched.state.lock() {
-        guard.deadline = Some((generation, Instant::now() + delay));
+        guard.toast_deadline = Some((generation, Instant::now() + delay));
         sched.cv.notify_all();
     }
 }
 
 fn cancel_toast_auto_hide() {
     TOAST_GEN.fetch_add(1, Ordering::AcqRel);
-    if let Some(sched) = TOAST_SCHEDULER.get()
+    if let Some(sched) = HUD_TIMER_SCHEDULER.get()
         && let Ok(mut guard) = sched.state.lock()
     {
-        guard.deadline = None;
+        guard.toast_deadline = None;
         sched.cv.notify_all();
     }
 }
 
-fn toast_auto_hide_loop(sched: Arc<ToastScheduler>) {
+fn schedule_copy_label_reset(generation: u64, delay: Duration) {
+    let sched = hud_timer_scheduler();
+    if let Ok(mut guard) = sched.state.lock() {
+        guard.copy_reset_deadline = Some((generation, Instant::now() + delay));
+        sched.cv.notify_all();
+    }
+}
+
+fn cancel_all_hud_timers() {
+    TOAST_GEN.fetch_add(1, Ordering::AcqRel);
+    COPY_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(sched) = HUD_TIMER_SCHEDULER.get()
+        && let Ok(mut guard) = sched.state.lock()
+    {
+        guard.toast_deadline = None;
+        guard.copy_reset_deadline = None;
+        sched.cv.notify_all();
+    }
+}
+
+fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
     let Ok(mut guard) = sched.state.lock() else {
         return;
     };
     loop {
-        match guard.deadline {
+        let now = Instant::now();
+        let mut fired_toast = None;
+        let mut fired_copy = None;
+
+        if let Some((generation, deadline)) = guard.toast_deadline
+            && now >= deadline
+        {
+            guard.toast_deadline = None;
+            fired_toast = Some(generation);
+        }
+        if let Some((generation, deadline)) = guard.copy_reset_deadline
+            && now >= deadline
+        {
+            guard.copy_reset_deadline = None;
+            fired_copy = Some(generation);
+        }
+
+        if fired_toast.is_some() || fired_copy.is_some() {
+            drop(guard);
+            if let Some(generation) = fired_toast {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        auto_hide_toast_if_matching_on_main(mtm, generation);
+                    }
+                });
+            }
+            if let Some(generation) = fired_copy {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        reset_copy_button_if_matching_on_main(mtm, generation);
+                    }
+                });
+            }
+            guard = match sched.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            continue;
+        }
+
+        let next_deadline = match (guard.toast_deadline, guard.copy_reset_deadline) {
+            (Some((_, a)), Some((_, b))) => Some(a.min(b)),
+            (Some((_, a)), None) => Some(a),
+            (None, Some((_, b))) => Some(b),
+            (None, None) => None,
+        };
+
+        match next_deadline {
             None => {
                 guard = match sched.cv.wait(guard) {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
             }
-            Some((generation, deadline)) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    guard.deadline = None;
-                    drop(guard);
-                    DispatchQueue::main().exec_async(move || {
-                        if let Some(mtm) = MainThreadMarker::new() {
-                            auto_hide_toast_if_matching_on_main(mtm, generation);
-                        }
-                    });
-                    guard = match sched.state.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                } else {
-                    let wait_for = deadline.saturating_duration_since(now);
-                    guard = match sched.cv.wait_timeout(guard, wait_for) {
-                        Ok((g, _)) => g,
-                        Err(e) => e.into_inner().0,
-                    };
-                }
+            Some(deadline) => {
+                let wait_for = deadline.saturating_duration_since(Instant::now());
+                guard = match sched.cv.wait_timeout(guard, wait_for) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
             }
         }
     }
@@ -727,6 +1446,35 @@ fn toast_auto_hide_loop(sched: Arc<ToastScheduler>) {
 // ---------------------------------------------------------------------------
 // AppKit subclasses & delegates
 // ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Guard flag set during programmatic `setFrame` calls so `windowDidMove:` only records
+    /// actual user drags and never re-enters `HUD_STATE`.
+    static PROGRAMMATIC_MOVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ProgrammaticMoveGuard {
+    prev: bool,
+}
+
+impl ProgrammaticMoveGuard {
+    fn enter() -> Self {
+        let prev = PROGRAMMATIC_MOVE.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for ProgrammaticMoveGuard {
+    fn drop(&mut self) {
+        PROGRAMMATIC_MOVE.with(|flag| flag.set(self.prev));
+    }
+}
+
+fn set_panel_frame_programmatic(panel: &HudPanel, frame: Rect, display: bool) {
+    let _guard = ProgrammaticMoveGuard::enter();
+    panel.setFrame_display(rect_to_ns_rect(frame), display);
+    panel.invalidateShadow();
+}
 
 define_class!(
     #[unsafe(super(NSPanel))]
@@ -767,18 +1515,18 @@ impl HudPanel {
     }
 }
 
-struct BackdropIvars {
-    has_response: Cell<bool>,
+struct ChromeIvars {
+    expanded: Cell<bool>,
 }
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AgentDesktopHudBackdropView"]
-    #[ivars = BackdropIvars]
-    struct HudBackdropView;
+    #[name = "AgentDesktopHudChromeView"]
+    #[ivars = ChromeIvars]
+    struct HudChromeView;
 
-    impl HudBackdropView {
+    impl HudChromeView {
         #[allow(non_snake_case)]
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
@@ -786,81 +1534,371 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            true
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             let bounds = self.bounds();
-            let card_rect = NSRect::new(
+
+            // Crisp 1pt inner hairline border around the frosted glass card.
+            let border_rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
                 NSSize::new(
                     (bounds.size.width - 1.0).max(1.0),
                     (bounds.size.height - 1.0).max(1.0),
                 ),
             );
-            let card = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                card_rect,
-                PANEL_CORNER_RADIUS,
-                PANEL_CORNER_RADIUS,
+            let card_border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                border_rect,
+                PANEL_CORNER_RADIUS - 0.5,
+                PANEL_CORNER_RADIUS - 0.5,
             );
-            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.09, 0.12, 0.94);
-            bg.setFill();
-            card.fill();
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.14).setStroke();
+            card_border.setLineWidth(1.0);
+            card_border.stroke();
 
-            let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.15);
-            border.setStroke();
-            card.setLineWidth(1.0);
-            card.stroke();
+            if self.ivars().expanded.get() {
+                // Hairline divider separating the 60pt command bar from the expanded body.
+                let top_div = NSBezierPath::bezierPath();
+                top_div.moveToPoint(NSPoint::new(1.0, COMMAND_BAR_HEIGHT + 0.5));
+                top_div.lineToPoint(NSPoint::new(
+                    (bounds.size.width - 1.0).max(1.0),
+                    COMMAND_BAR_HEIGHT + 0.5,
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setStroke();
+                top_div.setLineWidth(1.0);
+                top_div.stroke();
 
-            // Subtle translucent input well behind the single-line command input field.
-            let well_rect = NSRect::new(
-                NSPoint::new(H_PADDING, INPUT_WELL_Y),
-                NSSize::new(
-                    (bounds.size.width - H_PADDING * 2.0).max(40.0),
-                    INPUT_WELL_HEIGHT,
-                ),
-            );
-            let well = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                well_rect,
-                INPUT_WELL_CORNER_RADIUS,
-                INPUT_WELL_CORNER_RADIUS,
-            );
-            let well_bg = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.07);
-            well_bg.setFill();
-            well.fill();
-
-            let well_border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.12);
-            well_border.setStroke();
-            well.setLineWidth(1.0);
-            well.stroke();
-
-            if self.ivars().has_response.get() {
-                let divider = NSBezierPath::bezierPath();
-                let y = RESPONSE_TOP_Y - 4.0;
-                divider.moveToPoint(NSPoint::new(H_PADDING, y));
-                divider.lineToPoint(NSPoint::new(bounds.size.width - H_PADDING, y));
-                let div_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.09);
-                div_color.setStroke();
-                divider.setLineWidth(1.0);
-                divider.stroke();
+                // Hairline divider above the 32pt footer bar.
+                let footer_y = (bounds.size.height - FOOTER_HEIGHT).max(COMMAND_BAR_HEIGHT + 1.0);
+                let footer_div = NSBezierPath::bezierPath();
+                footer_div.moveToPoint(NSPoint::new(1.0, footer_y + 0.5));
+                footer_div.lineToPoint(NSPoint::new(
+                    (bounds.size.width - 1.0).max(1.0),
+                    footer_y + 0.5,
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.07).setStroke();
+                footer_div.setLineWidth(1.0);
+                footer_div.stroke();
             }
         }
     }
 );
 
-impl HudBackdropView {
+impl HudChromeView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(BackdropIvars {
-            has_response: Cell::new(false),
+        let this = Self::alloc(mtm).set_ivars(ChromeIvars {
+            expanded: Cell::new(false),
         });
         // SAFETY: `initWithFrame:` is the designated `NSView` initializer on a freshly allocated
-        // `HudBackdropView` whose ivars have been initialized above.
+        // `HudChromeView` whose ivars have been initialized above.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn set_has_response(&self, has_response: bool) {
-        if self.ivars().has_response.replace(has_response) != has_response {
+    fn set_expanded(&self, expanded: bool) {
+        if self.ivars().expanded.replace(expanded) != expanded {
             self.setNeedsDisplay(true);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PillStyle {
+    fill: (f64, f64, f64, f64),
+    highlight_fill: (f64, f64, f64, f64),
+    border: (f64, f64, f64, f64),
+    radius: f64,
+}
+
+impl PillStyle {
+    const fn ghost() -> Self {
+        Self {
+            fill: (1.0, 1.0, 1.0, 0.0),
+            highlight_fill: (1.0, 1.0, 1.0, 0.12),
+            border: (1.0, 1.0, 1.0, 0.0),
+            radius: 6.0,
+        }
+    }
+
+    const fn subtle_chip() -> Self {
+        Self {
+            fill: (1.0, 1.0, 1.0, 0.08),
+            highlight_fill: (1.0, 1.0, 1.0, 0.16),
+            border: (1.0, 1.0, 1.0, 0.12),
+            radius: 7.0,
+        }
+    }
+
+    const fn stop_crimson() -> Self {
+        Self {
+            fill: (0.94, 0.27, 0.30, 0.18),
+            highlight_fill: (0.94, 0.27, 0.30, 0.30),
+            border: (0.98, 0.36, 0.38, 0.34),
+            radius: 7.0,
+        }
+    }
+
+    const fn pinned_blue() -> Self {
+        Self {
+            fill: (0.24, 0.56, 1.0, 0.20),
+            highlight_fill: (0.24, 0.56, 1.0, 0.32),
+            border: (0.42, 0.74, 1.0, 0.34),
+            radius: 6.0,
+        }
+    }
+
+    const fn copied_emerald() -> Self {
+        Self {
+            fill: (0.22, 0.78, 0.52, 0.18),
+            highlight_fill: (0.22, 0.78, 0.52, 0.28),
+            border: (0.38, 0.86, 0.62, 0.32),
+            radius: 6.0,
+        }
+    }
+}
+
+struct PillButtonIvars {
+    style: Cell<PillStyle>,
+}
+
+define_class!(
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AgentDesktopHudPillButton"]
+    #[ivars = PillButtonIvars]
+    struct HudPillButton;
+
+    impl HudPillButton {
+        #[allow(non_snake_case)]
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let style = self.ivars().style.get();
+            let (fr, fg, fb, fa) = if self.isHighlighted() {
+                style.highlight_fill
+            } else {
+                style.fill
+            };
+            let pill_rect = NSRect::new(
+                NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
+                NSSize::new(
+                    (bounds.size.width - 1.0).max(1.0),
+                    (bounds.size.height - 1.0).max(1.0),
+                ),
+            );
+            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                pill_rect,
+                style.radius,
+                style.radius,
+            );
+            if fa > 0.001 {
+                NSColor::colorWithSRGBRed_green_blue_alpha(fr, fg, fb, fa).setFill();
+                pill.fill();
+            }
+            let (br, bg, bb, ba) = style.border;
+            if ba > 0.001 {
+                NSColor::colorWithSRGBRed_green_blue_alpha(br, bg, bb, ba).setStroke();
+                pill.setLineWidth(1.0);
+                pill.stroke();
+            }
+            // SAFETY: Invoking superclass `NSButton::drawRect:` renders the centered attributed
+            // label over our custom frosted pill background.
+            unsafe {
+                let _: () = msg_send![super(self), drawRect: dirty_rect];
+            }
+        }
+    }
+);
+
+impl HudPillButton {
+    fn new(
+        mtm: MainThreadMarker,
+        title: &str,
+        font_size: f64,
+        text_color: &NSColor,
+        style: PillStyle,
+        target: &AnyObject,
+        action: Sel,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PillButtonIvars {
+            style: Cell::new(style),
+        });
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(60.0, 24.0));
+        // SAFETY: `initWithFrame:` is the designated `NSButton` / `NSControl` initializer on a
+        // freshly allocated `HudPillButton` whose ivars have been initialized above.
+        let button: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        button.setBordered(false);
+        button.setFocusRingType(NSFocusRingType::None);
+        // SAFETY: `target` is `HudActionTarget` implementing `action`, retained in `HudState` for
+        // the full lifetime of the button until `teardown_hud_on_main` clears targets.
+        unsafe {
+            button.setTarget(Some(target));
+            button.setAction(Some(action));
+        }
+        button.set_styled_title(title, font_size, text_color);
+        button
+    }
+
+    fn set_pill_style(&self, style: PillStyle) {
+        self.ivars().style.set(style);
+        NSView::setNeedsDisplay(self, true);
+    }
+
+    fn set_styled_title(&self, title: &str, font_size: f64, color: &NSColor) {
+        // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+        let font = NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium });
+        let para = NSMutableParagraphStyle::new();
+        para.setAlignment(NSTextAlignment::Center);
+        para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let attr = make_attributed_string(title, &font, color, Some(&para));
+        self.setAttributedTitle(&attr);
+    }
+}
+
+/// Create a tiny stretchable rounded-rect `NSImage` mask for `NSVisualEffectView::setMaskImage:`.
+///
+/// AppKit recommends the smallest possible mask image with `capInsets` equal to the corner radius
+/// so the window shadow automatically tracks the rounded frosted glass silhouette at any height.
+fn create_rounded_mask_image(radius: f64) -> Retained<NSImage> {
+    let dim = radius * 2.0 + 2.0;
+    let draw_block = RcBlock::new(move |rect: NSRect| -> Bool {
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
+        NSColor::blackColor().setFill();
+        path.fill();
+        Bool::YES
+    });
+    let mask =
+        NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(dim, dim), false, &draw_block);
+    mask.setCapInsets(NSEdgeInsets {
+        top: radius,
+        left: radius,
+        bottom: radius,
+        right: radius,
+    });
+    mask.setResizingMode(NSImageResizingMode::Stretch);
+    mask
+}
+
+fn make_attributed_string(
+    text: &str,
+    font: &NSFont,
+    color: &NSColor,
+    paragraph: Option<&NSMutableParagraphStyle>,
+) -> Retained<NSAttributedString> {
+    let ns_text = NSString::from_str(text);
+    // SAFETY: `NSFontAttributeName`, `NSForegroundColorAttributeName`, and
+    // `NSParagraphStyleAttributeName` are valid constant AppKit attributed-string keys.
+    let (font_key, color_key, para_key) = unsafe {
+        (
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        )
+    };
+    let font_obj: &AnyObject = font;
+    let color_obj: &AnyObject = color;
+    let dict: Retained<NSDictionary<NSAttributedStringKey, AnyObject>> =
+        if let Some(para) = paragraph {
+            let para_obj: &AnyObject = para;
+            NSDictionary::from_slices(
+                &[font_key, color_key, para_key],
+                &[font_obj, color_obj, para_obj],
+            )
+        } else {
+            NSDictionary::from_slices(&[font_key, color_key], &[font_obj, color_obj])
+        };
+    // SAFETY: `dict` maps valid `NSAttributedStringKey` constants to matching AppKit objects
+    // (`NSFont`, `NSColor`, `NSParagraphStyle`).
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &ns_text,
+            Some(&dict),
+        )
+    }
+}
+
+fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttributedString> {
+    let out = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(""),
+    );
+
+    let has_activity = !vm.activity_lines.is_empty();
+    let trimmed_reply = vm.response_text.trim_end();
+    let has_reply = !trimmed_reply.is_empty();
+
+    if has_activity {
+        // SAFETY: `NSFontWeightRegular` is a valid AppKit font weight constant.
+        let mono_font =
+            NSFont::monospacedSystemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
+        let last_idx = vm.activity_lines.len().saturating_sub(1);
+
+        for (idx, line) in vm.activity_lines.iter().enumerate() {
+            let color = match classify_activity_line(line) {
+                ActivityTone::Success => {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.42, 0.85, 0.60, 0.94)
+                }
+                ActivityTone::Error => {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.56, 0.42, 0.95)
+                }
+                ActivityTone::Active => {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.96)
+                }
+                ActivityTone::Neutral => {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.88)
+                }
+            };
+            let para = NSMutableParagraphStyle::new();
+            para.setLineSpacing(2.5);
+            if idx == last_idx && has_reply {
+                para.setParagraphSpacing(10.0);
+            } else {
+                para.setParagraphSpacing(2.0);
+            }
+            let suffix = if idx < last_idx || has_reply {
+                "\n"
+            } else {
+                ""
+            };
+            let chunk = format!("{line}{suffix}");
+            let attr = make_attributed_string(&chunk, &mono_font, &color, Some(&para));
+            out.appendAttributedString(&attr);
+        }
+    }
+
+    if has_reply {
+        let body_font = NSFont::systemFontOfSize(13.5);
+        let body_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.96);
+        let para = NSMutableParagraphStyle::new();
+        para.setLineSpacing(4.5);
+        let attr = make_attributed_string(trimmed_reply, &body_font, &body_color, Some(&para));
+        out.appendAttributedString(&attr);
+    } else if vm.working && !has_activity {
+        let hint_text = vm
+            .phase_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Thinking…");
+        let hint_font = NSFont::systemFontOfSize(13.0);
+        let hint_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.72, 0.82, 0.82);
+        let para = NSMutableParagraphStyle::new();
+        para.setLineSpacing(3.5);
+        let attr = make_attributed_string(hint_text, &hint_font, &hint_color, Some(&para));
+        out.appendAttributedString(&attr);
+    }
+
+    out
 }
 
 struct HudActionTargetIvars {
@@ -889,9 +1927,18 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             if let Some(mtm) = MainThreadMarker::new() {
-                // User clicked outside or switched apps; hide without stealing focus back.
+                // User clicked outside or switched apps; hide unless pinned.
                 on_window_resigned_key_on_main(mtm);
             }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _notification: &NSNotification) {
+            if PROGRAMMATIC_MOVE.with(Cell::get) {
+                return;
+            }
+            record_user_drag_position_on_main();
         }
     }
 
@@ -911,6 +1958,7 @@ define_class!(
                 true
             } else if command_selector == sel!(cancelOperation:) {
                 if let Some(mtm) = MainThreadMarker::new() {
+                    // Explicit Esc always dismisses the HUD even when pinned.
                     hide_hud_on_main(mtm, true);
                 }
                 true
@@ -931,6 +1979,72 @@ define_class!(
             }
             if let Some(mtm) = MainThreadMarker::new() {
                 toggle_hud_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onCycleModel:))]
+        fn on_cycle_model(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                cycle_model_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onSelectHydrogen:))]
+        fn on_select_hydrogen(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                select_model_on_main(mtm, MODEL_HYDROGEN_SLUG, "Hydrogen");
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onSelectNeon:))]
+        fn on_select_neon(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                select_model_on_main(mtm, MODEL_NEON_SLUG, "Neon");
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onTogglePin:))]
+        fn on_toggle_pin(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                toggle_pin_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onCenterWindow:))]
+        fn on_center_window(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                center_window_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onCopyClicked:))]
+        fn on_copy_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                copy_reply_on_main(mtm);
             }
         }
 
@@ -965,7 +2079,7 @@ define_class!(
                 return;
             }
             let delivered = self.ivars().command_tx.send(HudCommand::Quit).is_ok();
-            cancel_toast_auto_hide();
+            cancel_all_hud_timers();
             // Defer state teardown/hide to the next main-queue turn so `&self` (retained by
             // `HudState._target`) and the active `NSMenu` finish unwinding action dispatch first.
             // When the command receiver is alive, let it shut down cleanly and call
@@ -1006,35 +2120,48 @@ struct HudState {
     config: HudConfig,
     command_tx: mpsc::Sender<HudCommand>,
     panel: Retained<HudPanel>,
-    backdrop: Retained<HudBackdropView>,
-    status_label: Retained<NSTextField>,
-    thread_badge: Retained<NSTextField>,
-    reset_button: Retained<NSButton>,
-    stop_button: Retained<NSButton>,
+    effect_view: Retained<NSVisualEffectView>,
+    chrome: Retained<HudChromeView>,
+    brand_icon: Retained<NSTextField>,
+    spinner: Retained<NSProgressIndicator>,
     input_field: Retained<NSTextField>,
-    response_scroll: Retained<NSScrollView>,
-    response_view: Retained<NSTextView>,
+    bar_model_button: Retained<HudPillButton>,
+    shortcut_hint: Retained<NSTextField>,
+    stop_button: Retained<HudPillButton>,
+    body_scroll: Retained<NSScrollView>,
+    body_view: Retained<NSTextView>,
+    footer_status: Retained<NSTextField>,
+    footer_model_button: Retained<HudPillButton>,
+    pin_button: Retained<HudPillButton>,
+    copy_button: Retained<HudPillButton>,
+    reset_button: Retained<HudPillButton>,
     status_item: Retained<NSStatusItem>,
     _menu: Retained<NSMenu>,
     menu_status_item: Retained<NSMenuItem>,
+    menu_hydrogen_item: Retained<NSMenuItem>,
+    menu_neon_item: Retained<NSMenuItem>,
+    menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
     global_monitor: Option<Retained<AnyObject>>,
     local_monitor: Option<Retained<AnyObject>>,
     previous_app: Option<Retained<NSRunningApplication>>,
-    status: HudStatusUpdate,
-    response_text: String,
+    vm: HudViewModel,
+    /// Remembered top-left panel corner in AppKit coordinates after the user drags the panel.
+    saved_top_left: Option<Point>,
     visible: bool,
     /// True when the panel was revealed non-activating by `show_toast` while otherwise hidden.
     toast_only_visible: bool,
     active_toast_gen: u64,
+    active_copy_gen: u64,
+    copy_feedback_active: bool,
 }
 
 thread_local! {
     static HUD_STATE: RefCell<Option<HudState>> = const { RefCell::new(None) };
 }
 
-/// Install the Menu-Bar item, global/local hotkey monitors, and floating Spotlight-style HUD
+/// Install the Menu-Bar item, global/local hotkey monitors, and floating Spotlight/Raycast HUD
 /// onto the active macOS AppKit main thread.
 ///
 /// Can be called directly before `NSApplication::run()` if co-hosting the HUD inside an existing
@@ -1047,7 +2174,7 @@ pub fn install_hud_on_main(
     teardown_hud_on_main(mtm);
 
     let panel_width = config.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-    let initial_frame = current_hud_frame_on_main(mtm, panel_width, MIN_PANEL_HEIGHT);
+    let initial_frame = current_hud_frame_on_main(mtm, None, panel_width, COLLAPSED_PANEL_HEIGHT);
     let panel = HudPanel::new(mtm, rect_to_ns_rect(initial_frame));
     panel.setLevel(HUD_WINDOW_LEVEL);
     panel.setFloatingPanel(true);
@@ -1056,6 +2183,8 @@ pub fn install_hud_on_main(
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
     panel.setIgnoresMouseEvents(false);
+    panel.setMovable(true);
+    panel.setMovableByWindowBackground(true);
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::MoveToActiveSpace
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
@@ -1070,71 +2199,47 @@ pub fn install_hud_on_main(
         NSPoint::new(0.0, 0.0),
         NSSize::new(initial_frame.width, initial_frame.height),
     );
-    let backdrop = HudBackdropView::new(mtm, content_rect);
-    panel.setContentView(Some(&backdrop));
+    let effect_view =
+        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content_rect);
+    effect_view.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    effect_view.setState(NSVisualEffectState::Active);
+    let mask_image = create_rounded_mask_image(PANEL_CORNER_RADIUS);
+    effect_view.setMaskImage(Some(&mask_image));
+    panel.setContentView(Some(&effect_view));
+
+    let chrome = HudChromeView::new(mtm, content_rect);
+    effect_view.addSubview(&chrome);
 
     let target = HudActionTarget::new(mtm, command_tx.clone());
     let target_obj: &AnyObject = &target;
     let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(&*target);
     panel.setDelegate(Some(window_delegate));
 
-    let initial_status = HudStatusUpdate::default();
-    let initial_header = format_hud_status_header(&initial_status, &config.ready_hint);
+    let initial_vm = HudViewModel::default();
 
-    let status_label = NSTextField::labelWithString(&NSString::from_str(&initial_header), mtm);
-    status_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.78, 0.82, 0.88, 1.0,
+    // Command bar left slot: crisp `◈` icon when idle, real native spinning indicator when busy.
+    let brand_icon = NSTextField::labelWithString(&NSString::from_str("◈"), mtm);
+    brand_icon.setFont(Some(&NSFont::systemFontOfSize(18.0)));
+    brand_icon.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        1.0, 1.0, 1.0, 0.85,
     )));
-    status_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+    brand_icon.setAlignment(NSTextAlignment::Center);
 
-    let thread_badge = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    thread_badge.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.48, 0.78, 1.0, 1.0,
-    )));
-    thread_badge.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-    thread_badge.setHidden(true);
+    let spinner = NSProgressIndicator::initWithFrame(
+        NSProgressIndicator::alloc(mtm),
+        NSRect::new(NSPoint::new(20.0, 22.0), NSSize::new(16.0, 16.0)),
+    );
+    spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+    spinner.setControlSize(NSControlSize::Small);
+    spinner.setIndeterminate(true);
+    spinner.setDisplayedWhenStopped(false);
+    spinner.setHidden(true);
 
-    let reset_title = NSString::from_str("Reset");
-    // SAFETY: `target` implements `onResetClicked:` and is retained in `HudState` for the
-    // lifetime of `reset_button`.
-    let reset_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &reset_title,
-            Some(target_obj),
-            Some(sel!(onResetClicked:)),
-            mtm,
-        )
-    };
-    reset_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-    reset_button.setBezelColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.26, 0.29, 0.35, 1.0,
-    )));
-
-    let stop_title = NSString::from_str("Stop");
-    // SAFETY: `target` implements `onStopClicked:` and is retained in `HudState` for the
-    // lifetime of `stop_button`.
-    let stop_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &stop_title,
-            Some(target_obj),
-            Some(sel!(onStopClicked:)),
-            mtm,
-        )
-    };
-    stop_button.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-    stop_button.setBezelColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.78, 0.22, 0.24, 1.0,
-    )));
-
+    // Command bar center: borderless Spotlight-style input field (17pt SF Pro regular).
     let input_field = NSTextField::initWithFrame(
         NSTextField::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(H_PADDING + 10.0, INPUT_WELL_Y + 7.0),
-            NSSize::new(
-                (initial_frame.width - H_PADDING * 2.0 - 20.0).max(100.0),
-                22.0,
-            ),
-        ),
+        NSRect::new(NSPoint::new(INPUT_LEFT_X, 18.0), NSSize::new(360.0, 24.0)),
     );
     input_field.setEditable(true);
     input_field.setSelectable(true);
@@ -1143,66 +2248,179 @@ pub fn install_hud_on_main(
     input_field.setDrawsBackground(false);
     input_field.setFocusRingType(NSFocusRingType::None);
     input_field.setUsesSingleLineMode(true);
-    input_field.setFont(Some(&NSFont::systemFontOfSize(14.5)));
-    input_field.setTextColor(Some(&NSColor::whiteColor()));
-    input_field.setPlaceholderString(Some(&NSString::from_str(&config.input_placeholder)));
+    let input_font = NSFont::systemFontOfSize(17.0);
+    input_field.setFont(Some(&input_font));
+    input_field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        1.0, 1.0, 1.0, 0.96,
+    )));
+    let placeholder_text = if config.input_placeholder.trim().is_empty() {
+        "Ask Copilot…"
+    } else {
+        config.input_placeholder.as_str()
+    };
+    let placeholder_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.36);
+    let placeholder_attr =
+        make_attributed_string(placeholder_text, &input_font, &placeholder_color, None);
+    input_field.setPlaceholderAttributedString(Some(&placeholder_attr));
     let tf_delegate: &ProtocolObject<dyn NSTextFieldDelegate> = ProtocolObject::from_ref(&*target);
     // SAFETY: `target` conforms to `NSTextFieldDelegate` and is retained in `HudState` until
     // `teardown_hud_on_main` clears the delegate.
     unsafe { input_field.setDelegate(Some(tf_delegate)) };
 
-    let scroll_frame = NSRect::new(
-        NSPoint::new(H_PADDING, RESPONSE_TOP_Y),
-        NSSize::new(
-            (initial_frame.width - H_PADDING * 2.0).max(100.0),
-            (initial_frame.height - RESPONSE_TOP_Y - BOTTOM_PADDING).max(24.0),
+    // Command bar right slot: model pill + subtle shortcut hint when idle; Stop pill when working.
+    let bar_model_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.76);
+    let bar_model_button = HudPillButton::new(
+        mtm,
+        &initial_vm.model_label,
+        11.5,
+        &bar_model_color,
+        PillStyle::subtle_chip(),
+        target_obj,
+        sel!(onCycleModel:),
+    );
+    bar_model_button.setToolTip(Some(&NSString::from_str("Switch Copilot model")));
+
+    let shortcut_hint =
+        NSTextField::labelWithString(&NSString::from_str(&config.hotkey.display_shortcut()), mtm);
+    // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+    shortcut_hint.setFont(Some(&NSFont::systemFontOfSize_weight(11.5, unsafe {
+        NSFontWeightMedium
+    })));
+    shortcut_hint.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        1.0, 1.0, 1.0, 0.34,
+    )));
+    shortcut_hint.setAlignment(NSTextAlignment::Right);
+    shortcut_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    shortcut_hint.setMaximumNumberOfLines(1);
+
+    let stop_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.54, 0.56, 0.98);
+    let stop_button = HudPillButton::new(
+        mtm,
+        "■ Stop",
+        12.0,
+        &stop_color,
+        PillStyle::stop_crimson(),
+        target_obj,
+        sel!(onStopClicked:),
+    );
+    stop_button.setHidden(true);
+
+    // Expanded scrollable body (live step trace + streaming reply).
+    let body_scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(BODY_H_INSET, COMMAND_BAR_HEIGHT + 1.0),
+            NSSize::new(400.0, 80.0),
         ),
     );
-    let response_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), scroll_frame);
-    response_scroll.setHasVerticalScroller(true);
-    response_scroll.setHasHorizontalScroller(false);
-    response_scroll.setDrawsBackground(false);
-    response_scroll.setBorderType(NSBorderType::NoBorder);
+    body_scroll.setHasVerticalScroller(true);
+    body_scroll.setHasHorizontalScroller(false);
+    body_scroll.setDrawsBackground(false);
+    body_scroll.setBorderType(NSBorderType::NoBorder);
+    body_scroll.setHidden(true);
 
-    let text_frame = NSRect::new(NSPoint::new(0.0, 0.0), scroll_frame.size);
-    let response_view = NSTextView::initWithFrame(NSTextView::alloc(mtm), text_frame);
-    response_view.setEditable(false);
-    response_view.setSelectable(true);
-    response_view.setRichText(false);
-    response_view.setDrawsBackground(false);
-    response_view.setFont(Some(&NSFont::systemFontOfSize(12.5)));
-    response_view.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.88, 0.90, 0.94, 1.0,
-    )));
-    response_view.setHorizontallyResizable(false);
-    response_view.setVerticallyResizable(true);
-    response_view.setMinSize(NSSize::new(0.0, 24.0));
-    response_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
-    response_view.setTextContainerInset(NSSize::new(2.0, 2.0));
-    // SAFETY: `response_view` owns its default `NSTextContainer` after `initWithFrame:`.
-    if let Some(container) = unsafe { response_view.textContainer() } {
+    let body_view = NSTextView::initWithFrame(
+        NSTextView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 80.0)),
+    );
+    body_view.setEditable(false);
+    body_view.setSelectable(true);
+    body_view.setRichText(true);
+    body_view.setDrawsBackground(false);
+    body_view.setHorizontallyResizable(false);
+    body_view.setVerticallyResizable(true);
+    body_view.setMinSize(NSSize::new(0.0, 24.0));
+    body_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+    body_view.setTextContainerInset(NSSize::new(BODY_TEXT_INSET_X, BODY_TEXT_INSET_Y));
+    // SAFETY: `body_view` owns its default `NSTextContainer` after `initWithFrame:`.
+    if let Some(container) = unsafe { body_view.textContainer() } {
         container.setWidthTracksTextView(true);
-        container.setContainerSize(NSSize::new(scroll_frame.size.width, f64::MAX));
+        container.setContainerSize(NSSize::new(400.0, f64::MAX));
     }
-    response_scroll.setDocumentView(Some(&response_view));
+    body_scroll.setDocumentView(Some(&body_view));
 
-    backdrop.addSubview(&status_label);
-    backdrop.addSubview(&thread_badge);
-    backdrop.addSubview(&reset_button);
-    backdrop.addSubview(&stop_button);
-    backdrop.addSubview(&input_field);
-    backdrop.addSubview(&response_scroll);
+    // Expanded 32pt footer bar: muted real token status on left + borderless ghost buttons on right.
+    let footer_status =
+        NSTextField::labelWithString(&NSString::from_str(&format_footer_status(&initial_vm)), mtm);
+    // SAFETY: `NSFontWeightRegular` is a valid AppKit font weight constant.
+    footer_status.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+        11.5,
+        unsafe { NSFontWeightRegular },
+    )));
+    footer_status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.66, 0.70, 0.78, 0.88,
+    )));
+    footer_status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    footer_status.setMaximumNumberOfLines(1);
+    footer_status.setHidden(true);
 
-    // Build native macOS Menu-Bar item (`NSStatusBar`) + dropdown `NSMenu`.
+    let ghost_text_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+    let footer_model_button = HudPillButton::new(
+        mtm,
+        &format!("{} ▾", initial_vm.model_label),
+        11.5,
+        &ghost_text_color,
+        PillStyle::ghost(),
+        target_obj,
+        sel!(onCycleModel:),
+    );
+    footer_model_button.setHidden(true);
+
+    let pin_button = HudPillButton::new(
+        mtm,
+        "Pin",
+        11.5,
+        &ghost_text_color,
+        PillStyle::ghost(),
+        target_obj,
+        sel!(onTogglePin:),
+    );
+    pin_button.setToolTip(Some(&NSString::from_str(
+        "Keep floating window visible when switching apps",
+    )));
+    pin_button.setHidden(true);
+
+    let copy_button = HudPillButton::new(
+        mtm,
+        "Copy",
+        11.5,
+        &ghost_text_color,
+        PillStyle::ghost(),
+        target_obj,
+        sel!(onCopyClicked:),
+    );
+    copy_button.setHidden(true);
+
+    let reset_button = HudPillButton::new(
+        mtm,
+        "Reset",
+        11.5,
+        &ghost_text_color,
+        PillStyle::ghost(),
+        target_obj,
+        sel!(onResetClicked:),
+    );
+    reset_button.setHidden(true);
+
+    chrome.addSubview(&brand_icon);
+    chrome.addSubview(&spinner);
+    chrome.addSubview(&input_field);
+    chrome.addSubview(&bar_model_button);
+    chrome.addSubview(&shortcut_hint);
+    chrome.addSubview(&stop_button);
+    chrome.addSubview(&body_scroll);
+    chrome.addSubview(&footer_status);
+    chrome.addSubview(&footer_model_button);
+    chrome.addSubview(&pin_button);
+    chrome.addSubview(&copy_button);
+    chrome.addSubview(&reset_button);
+
+    // Build native macOS Menu-Bar item (`NSStatusBar`) + polished dropdown `NSMenu`.
     let status_bar = NSStatusBar::systemStatusBar();
     let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
-    let bar_title = if config.menu_bar_title.trim().is_empty() {
-        "◈"
-    } else {
-        config.menu_bar_title.trim()
-    };
+    let bar_title = format_menu_bar_title(&config.menu_bar_title, false);
     if let Some(button) = status_item.button(mtm) {
-        button.setTitle(&NSString::from_str(bar_title));
+        button.setTitle(&NSString::from_str(&bar_title));
         let tip = format!(
             "Agent Desktop Copilot ({})",
             config.hotkey.display_shortcut()
@@ -1222,10 +2440,47 @@ pub fn install_hud_on_main(
     );
     menu.addItem(&toggle_item);
 
-    let menu_status_title = format_menu_status_line(&initial_status);
+    let menu_status_title = format_menu_status_from_model(&initial_vm);
     let menu_status_item = make_menu_item(mtm, &menu_status_title, None, None);
     menu_status_item.setEnabled(false);
     menu.addItem(&menu_status_item);
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let menu_hydrogen_item = make_menu_item(
+        mtm,
+        "Model: Hydrogen (Fast)",
+        Some(sel!(onSelectHydrogen:)),
+        Some(target_obj),
+    );
+    menu_hydrogen_item.setState(NSControlStateValueOn);
+    menu.addItem(&menu_hydrogen_item);
+
+    let menu_neon_item = make_menu_item(
+        mtm,
+        "Model: Neon (Smart)",
+        Some(sel!(onSelectNeon:)),
+        Some(target_obj),
+    );
+    menu_neon_item.setState(NSControlStateValueOff);
+    menu.addItem(&menu_neon_item);
+
+    let menu_pin_item = make_menu_item(
+        mtm,
+        "Pin Floating Window",
+        Some(sel!(onTogglePin:)),
+        Some(target_obj),
+    );
+    menu_pin_item.setState(NSControlStateValueOff);
+    menu.addItem(&menu_pin_item);
+
+    let center_item = make_menu_item(
+        mtm,
+        "Center Window",
+        Some(sel!(onCenterWindow:)),
+        Some(target_obj),
+    );
+    menu.addItem(&center_item);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -1289,6 +2544,7 @@ pub fn install_hud_on_main(
             && is_hud_visible_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
+            // Explicit Esc always dismisses the HUD even when pinned.
             hide_hud_on_main(mtm, true);
             return ptr::null_mut();
         }
@@ -1305,26 +2561,38 @@ pub fn install_hud_on_main(
         config,
         command_tx,
         panel,
-        backdrop,
-        status_label,
-        thread_badge,
-        reset_button,
-        stop_button,
+        effect_view,
+        chrome,
+        brand_icon,
+        spinner,
         input_field,
-        response_scroll,
-        response_view,
+        bar_model_button,
+        shortcut_hint,
+        stop_button,
+        body_scroll,
+        body_view,
+        footer_status,
+        footer_model_button,
+        pin_button,
+        copy_button,
+        reset_button,
         status_item,
         _menu: menu,
         menu_status_item,
+        menu_hydrogen_item,
+        menu_neon_item,
+        menu_pin_item,
         _target: target,
         global_monitor,
         local_monitor,
         previous_app: None,
-        status: initial_status,
-        response_text: String::new(),
+        vm: initial_vm,
+        saved_top_left: None,
         visible: false,
         toast_only_visible: false,
         active_toast_gen: 0,
+        active_copy_gen: 0,
+        copy_feedback_active: false,
     };
     layout_hud_subviews(&mut state, initial_frame.width, initial_frame.height);
 
@@ -1334,7 +2602,7 @@ pub fn install_hud_on_main(
 
     tracing::info!(
         shortcut = %hotkey.display_shortcut(),
-        "installed macOS Copilot menu bar and floating HUD"
+        "installed macOS Spotlight frosted-glass Copilot HUD"
     );
 
     if start_visible {
@@ -1343,7 +2611,7 @@ pub fn install_hud_on_main(
 }
 
 /// Start the macOS AppKit runloop on the process main thread with the Copilot Menu-Bar item,
-/// global hotkey monitor, and floating Spotlight-style HUD installed.
+/// global hotkey monitor, and floating Spotlight/Raycast-style HUD installed.
 ///
 /// Must be called on the main thread (typically after spawning a background Tokio runtime holding
 /// a [`HudHandle`] and the matching `mpsc::Receiver<HudCommand>`).
@@ -1360,7 +2628,7 @@ pub fn run_hud_main_loop(config: HudConfig, command_tx: mpsc::Sender<HudCommand>
 }
 
 /// Install a minimal main menu with a standard Edit submenu so `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, and
-/// `⇧⌘Z` route through the responder chain inside `input_field` and `response_view`.
+/// `⇧⌘Z` route through the responder chain inside `input_field` and `body_view`.
 fn install_edit_menu_if_missing(mtm: MainThreadMarker, app: &NSApplication) {
     if app.mainMenu().is_some() {
         return;
@@ -1458,7 +2726,12 @@ fn make_menu_item_with_key(
     item
 }
 
-fn current_hud_frame_on_main(mtm: MainThreadMarker, panel_width: f64, panel_height: f64) -> Rect {
+fn current_hud_frame_on_main(
+    mtm: MainThreadMarker,
+    saved_top_left: Option<Point>,
+    panel_width: f64,
+    panel_height: f64,
+) -> Rect {
     let screens: Vec<ScreenRectPair> = NSScreen::screens(mtm)
         .iter()
         .map(|s| ScreenRectPair {
@@ -1472,120 +2745,257 @@ fn current_hud_frame_on_main(mtm: MainThreadMarker, panel_width: f64, panel_heig
         x: mouse_ns.x,
         y: mouse_ns.y,
     };
-    compute_hud_frame_appkit(&screens, mouse, fallback_visible, panel_width, panel_height)
+    compute_hud_frame_with_saved_origin(
+        &screens,
+        mouse,
+        fallback_visible,
+        saved_top_left,
+        panel_width,
+        panel_height,
+    )
 }
 
 fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
-    let has_response = !st.response_text.trim().is_empty();
-    st.backdrop.set_has_response(has_response);
-    st.backdrop.setFrame(NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(width, height),
+    let expanded = st.vm.is_expanded();
+    let working = st.vm.working;
+
+    let full_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+    st.effect_view.setFrame(full_rect);
+    st.chrome.setFrame(full_rect);
+    st.chrome.set_expanded(expanded);
+
+    // Command bar left slot (`x = 18`).
+    st.brand_icon.setFrame(NSRect::new(
+        NSPoint::new(BAR_LEFT_INSET, 17.0),
+        NSSize::new(22.0, 26.0),
+    ));
+    st.spinner.setFrame(NSRect::new(
+        NSPoint::new(BAR_LEFT_INSET + 2.0, 22.0),
+        NSSize::new(16.0, 16.0),
     ));
 
-    let stop_x = width - H_PADDING - STOP_BTN_WIDTH;
-    let reset_x = stop_x - BTN_GAP - RESET_BTN_WIDTH;
-    st.stop_button.setFrame(NSRect::new(
-        NSPoint::new(stop_x, TOP_BAR_Y),
-        NSSize::new(STOP_BTN_WIDTH, TOP_BAR_HEIGHT),
-    ));
-    st.reset_button.setFrame(NSRect::new(
-        NSPoint::new(reset_x, TOP_BAR_Y),
-        NSSize::new(RESET_BTN_WIDTH, TOP_BAR_HEIGHT),
-    ));
-
-    let badge_text = format_tracked_threads_badge(st.status.tracked_threads);
-    let status_right_edge = if let Some(badge) = badge_text {
-        let badge_x = reset_x - BTN_GAP - BADGE_WIDTH;
-        st.thread_badge.setStringValue(&NSString::from_str(&badge));
-        st.thread_badge.setFrame(NSRect::new(
-            NSPoint::new(badge_x, TOP_BAR_Y + 4.0),
-            NSSize::new(BADGE_WIDTH, 16.0),
+    // Command bar right slot.
+    let right_controls_left = if working {
+        let stop_x = width - BAR_RIGHT_INSET - STOP_BTN_WIDTH;
+        st.stop_button.setFrame(NSRect::new(
+            NSPoint::new(stop_x, (COMMAND_BAR_HEIGHT - STOP_BTN_HEIGHT) * 0.5),
+            NSSize::new(STOP_BTN_WIDTH, STOP_BTN_HEIGHT),
         ));
-        st.thread_badge.setHidden(false);
-        badge_x - 8.0
+        st.stop_button.setHidden(false);
+        st.bar_model_button.setHidden(true);
+        st.shortcut_hint.setHidden(true);
+        stop_x - 10.0
     } else {
-        st.thread_badge.setHidden(true);
-        reset_x - 8.0
+        st.stop_button.setHidden(true);
+        let shortcut_label = st.config.hotkey.display_shortcut();
+        let hint_w = shortcut_hint_width_for_label(&shortcut_label);
+        let hint_x = width - BAR_RIGHT_INSET - hint_w;
+        st.shortcut_hint.setFrame(NSRect::new(
+            NSPoint::new(hint_x, 22.0),
+            NSSize::new(hint_w, 16.0),
+        ));
+        st.shortcut_hint.setHidden(false);
+
+        let chip_w = (st.vm.model_label.chars().count() as f64 * 7.0 + 20.0).clamp(58.0, 108.0);
+        let chip_x = hint_x - 8.0 - chip_w;
+        st.bar_model_button.setFrame(NSRect::new(
+            NSPoint::new(chip_x, 18.0),
+            NSSize::new(chip_w, 24.0),
+        ));
+        st.bar_model_button.setHidden(false);
+        chip_x - 10.0
     };
 
-    let status_width = (status_right_edge - H_PADDING).max(120.0);
-    st.status_label.setFrame(NSRect::new(
-        NSPoint::new(H_PADDING, TOP_BAR_Y + 4.0),
-        NSSize::new(status_width, 17.0),
-    ));
-
+    // Borderless 17pt command input centered vertically in the 60pt bar.
+    let input_w = (right_controls_left - INPUT_LEFT_X).max(120.0);
     st.input_field.setFrame(NSRect::new(
-        NSPoint::new(H_PADDING + 10.0, INPUT_WELL_Y + 7.0),
-        NSSize::new((width - H_PADDING * 2.0 - 20.0).max(120.0), 22.0),
+        NSPoint::new(INPUT_LEFT_X, 18.0),
+        NSSize::new(input_w, 24.0),
     ));
 
-    let scroll_w = (width - H_PADDING * 2.0).max(120.0);
-    let scroll_h = (height - RESPONSE_TOP_Y - BOTTOM_PADDING).max(24.0);
-    st.response_scroll.setFrame(NSRect::new(
-        NSPoint::new(H_PADDING, RESPONSE_TOP_Y),
-        NSSize::new(scroll_w, scroll_h),
-    ));
-    st.response_view.setMinSize(NSSize::new(0.0, scroll_h));
-    st.response_view.setMaxSize(NSSize::new(scroll_w, f64::MAX));
-    let current_doc_h = st.response_view.frame().size.height.max(scroll_h);
-    st.response_view
-        .setFrameSize(NSSize::new(scroll_w, current_doc_h));
-    // SAFETY: `response_view` retains its text container for its entire lifetime.
-    if let Some(container) = unsafe { st.response_view.textContainer() } {
-        container.setContainerSize(NSSize::new(scroll_w, f64::MAX));
+    // Expanded body & 32pt footer bar.
+    st.body_scroll.setHidden(!expanded);
+    st.footer_status.setHidden(!expanded);
+    st.footer_model_button.setHidden(!expanded);
+    st.pin_button.setHidden(!expanded);
+    st.copy_button.setHidden(!expanded);
+    st.reset_button.setHidden(!expanded);
+
+    if expanded {
+        let footer_top = (height - FOOTER_HEIGHT).max(COMMAND_BAR_HEIGHT + 1.0);
+        let scroll_w = (width - BODY_H_INSET * 2.0).max(120.0);
+        let scroll_h = (footer_top - COMMAND_BAR_HEIGHT - 2.0).max(24.0);
+        st.body_scroll.setFrame(NSRect::new(
+            NSPoint::new(BODY_H_INSET, COMMAND_BAR_HEIGHT + 1.0),
+            NSSize::new(scroll_w, scroll_h),
+        ));
+        let content_size = st.body_scroll.contentSize();
+        let content_w = content_size.width.max(100.0);
+        let content_h = content_size.height.max(24.0);
+        st.body_view.setMinSize(NSSize::new(0.0, content_h));
+        st.body_view.setMaxSize(NSSize::new(content_w, f64::MAX));
+        let doc_h = st.body_view.frame().size.height.max(content_h);
+        st.body_view.setFrameSize(NSSize::new(content_w, doc_h));
+        // SAFETY: `body_view` retains its default `NSTextContainer` for its entire lifetime.
+        if let Some(container) = unsafe { st.body_view.textContainer() } {
+            let text_w = (content_w - BODY_TEXT_INSET_X * 2.0).max(80.0);
+            container.setContainerSize(NSSize::new(text_w, f64::MAX));
+        }
+        st.body_view.sizeToFit();
+
+        let btn_y = footer_top + (FOOTER_HEIGHT - FOOTER_BTN_HEIGHT) * 0.5;
+        let reset_x = width - 12.0 - FOOTER_RESET_WIDTH;
+        let copy_x = reset_x - FOOTER_BTN_GAP - FOOTER_COPY_WIDTH;
+        let pin_x = copy_x - FOOTER_BTN_GAP - FOOTER_PIN_WIDTH;
+        let model_x = pin_x - FOOTER_BTN_GAP - FOOTER_MODEL_WIDTH;
+
+        st.reset_button.setFrame(NSRect::new(
+            NSPoint::new(reset_x, btn_y),
+            NSSize::new(FOOTER_RESET_WIDTH, FOOTER_BTN_HEIGHT),
+        ));
+        st.copy_button.setFrame(NSRect::new(
+            NSPoint::new(copy_x, btn_y),
+            NSSize::new(FOOTER_COPY_WIDTH, FOOTER_BTN_HEIGHT),
+        ));
+        st.pin_button.setFrame(NSRect::new(
+            NSPoint::new(pin_x, btn_y),
+            NSSize::new(FOOTER_PIN_WIDTH, FOOTER_BTN_HEIGHT),
+        ));
+        st.footer_model_button.setFrame(NSRect::new(
+            NSPoint::new(model_x, btn_y),
+            NSSize::new(FOOTER_MODEL_WIDTH, FOOTER_BTN_HEIGHT),
+        ));
+
+        let status_w = (model_x - 24.0).max(80.0);
+        st.footer_status.setFrame(NSRect::new(
+            NSPoint::new(16.0, footer_top + 8.0),
+            NSSize::new(status_w, 16.0),
+        ));
     }
-    // Re-fit vertically so multi-line replies longer than `scroll_h` remain scrollable.
-    st.response_view.sizeToFit();
 }
 
-fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState) {
-    let header = format_hud_status_header(&st.status, &st.config.ready_hint);
-    st.status_label.setStringValue(&NSString::from_str(&header));
+fn update_pin_visuals(st: &HudState) {
+    if st.vm.pinned {
+        let active_blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.78, 1.0, 1.0);
+        st.pin_button.set_pill_style(PillStyle::pinned_blue());
+        st.pin_button.set_styled_title("Pinned", 11.5, &active_blue);
+        st.menu_pin_item.setState(NSControlStateValueOn);
+    } else {
+        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+        st.pin_button.set_pill_style(PillStyle::ghost());
+        st.pin_button.set_styled_title("Pin", 11.5, &muted);
+        st.menu_pin_item.setState(NSControlStateValueOff);
+    }
+}
 
-    let menu_line = format_menu_status_line(&st.status);
+fn update_copy_visuals(st: &HudState) {
+    if st.copy_feedback_active {
+        let emerald = NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.90, 0.65, 1.0);
+        st.copy_button.set_pill_style(PillStyle::copied_emerald());
+        st.copy_button.set_styled_title("Copied", 11.5, &emerald);
+    } else {
+        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+        st.copy_button.set_pill_style(PillStyle::ghost());
+        st.copy_button.set_styled_title("Copy", 11.5, &muted);
+    }
+}
+
+fn update_model_visuals(st: &HudState) {
+    let bar_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.76);
+    st.bar_model_button
+        .set_styled_title(&st.vm.model_label, 11.5, &bar_color);
+
+    let footer_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+    st.footer_model_button.set_styled_title(
+        &format!("{} ▾", st.vm.model_label),
+        11.5,
+        &footer_color,
+    );
+
+    let is_hydrogen = st.vm.model_slug.eq_ignore_ascii_case(MODEL_HYDROGEN_SLUG);
+    let is_neon = st.vm.model_slug.eq_ignore_ascii_case(MODEL_NEON_SLUG);
+    st.menu_hydrogen_item.setState(if is_hydrogen {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    st.menu_neon_item.setState(if is_neon {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+}
+
+fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_bottom: bool) {
+    // Update menu bar busy glyph (`◈` vs `◈·`) and dropdown live status line.
+    if let Some(button) = st.status_item.button(mtm) {
+        let bar_title = format_menu_bar_title(&st.config.menu_bar_title, st.vm.working);
+        button.setTitle(&NSString::from_str(&bar_title));
+    }
+    let menu_line = format_menu_status_from_model(&st.vm);
     st.menu_status_item
         .setTitle(&NSString::from_str(&menu_line));
 
-    let display_body = if st.response_text.trim().is_empty() {
-        "Ready. Type a command and press Enter, or Esc to hide."
+    // Toggle brand icon vs real native spinning NSProgressIndicator.
+    if st.vm.working {
+        st.brand_icon.setHidden(true);
+        st.spinner.setHidden(false);
+        // SAFETY: Passing `None` as sender to `startAnimation:` is valid per AppKit documentation.
+        unsafe { st.spinner.startAnimation(None) };
     } else {
-        st.response_text.as_str()
-    };
-    st.response_view
-        .setString(&NSString::from_str(display_body));
-    let body_color = if st.response_text.trim().is_empty() {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.59, 0.66, 1.0)
+        // SAFETY: Passing `None` as sender to `stopAnimation:` is valid per AppKit documentation.
+        unsafe { st.spinner.stopAnimation(None) };
+        st.spinner.setHidden(true);
+        st.brand_icon.setHidden(false);
+    }
+
+    update_model_visuals(st);
+    update_pin_visuals(st);
+    update_copy_visuals(st);
+
+    let footer_text = format_footer_status(&st.vm);
+    st.footer_status
+        .setStringValue(&NSString::from_str(&footer_text));
+
+    // Render live activity trace + streaming reply inside `body_view`'s `NSTextStorage`.
+    let attr_body = build_body_attributed_string(&st.vm);
+    // SAFETY: `body_view` owns its `NSTextStorage` for its entire lifetime on the main thread.
+    let written_utf16_len = if let Some(storage) = unsafe { st.body_view.textStorage() } {
+        storage.setAttributedString(&attr_body);
+        attr_body.length()
     } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.90, 0.92, 0.96, 1.0)
+        let fallback_ns = NSString::from_str(&st.vm.response_text);
+        st.body_view.setString(&fallback_ns);
+        fallback_ns.length()
     };
-    st.response_view.setTextColor(Some(&body_color));
 
     let target_w = st
         .config
         .panel_width
         .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-    let target_h = hud_panel_height_for_text(&st.response_text, target_w);
+    let target_h = hud_panel_height_for_state(
+        st.vm.working,
+        &st.vm.activity_lines,
+        &st.vm.response_text,
+        target_w,
+    );
 
     if st.visible {
-        // Keep the top edge anchored in place while adapting height smoothly downward, clamped
-        // within the active display's vertical margins.
+        // Keep the top edge anchored in place while expanding/collapsing smoothly downward,
+        // clamped cleanly inside the active display's vertical margins and max height.
         let cur = ns_rect_to_rect(st.panel.frame());
-        let top_edge = cur.y + cur.height;
-        let min_y = visible_bottom_floor_for_panel_on_main(mtm, cur);
-        let new_y = (top_edge - target_h).max(min_y);
-        let new_frame = Rect {
-            x: cur.x,
-            y: new_y,
-            width: cur.width,
-            height: target_h,
-        };
-        st.panel.setFrame_display(rect_to_ns_rect(new_frame), true);
+        let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
+        set_panel_frame_programmatic(&st.panel, new_frame, true);
         layout_hud_subviews(st, new_frame.width, new_frame.height);
     } else {
-        let frame = current_hud_frame_on_main(mtm, target_w, target_h);
-        st.panel.setFrame_display(rect_to_ns_rect(frame), false);
+        let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
+        set_panel_frame_programmatic(&st.panel, frame, false);
         layout_hud_subviews(st, frame.width, frame.height);
+    }
+
+    if (scroll_to_bottom || st.vm.working) && st.vm.is_expanded() && written_utf16_len > 0 {
+        st.body_view
+            .scrollRangeToVisible(NSRange::new(written_utf16_len, 0));
     }
 }
 
@@ -1627,18 +3037,25 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
             .config
             .panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-        let target_h = hud_panel_height_for_text(&st.response_text, target_w);
-        let frame = current_hud_frame_on_main(mtm, target_w, target_h);
-        st.panel.setFrame_display(rect_to_ns_rect(frame), false);
-        layout_hud_subviews(st, frame.width, frame.height);
+        let target_h = hud_panel_height_for_state(
+            st.vm.working,
+            &st.vm.activity_lines,
+            &st.vm.response_text,
+            target_w,
+        );
+        let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
+        set_panel_frame_programmatic(&st.panel, frame, false);
         st.visible = true;
         st.toast_only_visible = false;
+        refresh_hud_visuals_on_main(mtm, st, st.vm.working);
         Some((st.panel.clone(), st.input_field.clone()))
     });
 
     if let Some((panel, input_field)) = handles {
         // Activate our Accessory app cleanly (no Dock icon, no menu bar takeover) so the HUD
-        // input box receives keyboard input immediately from any frontmost app.
+        // input box receives keyboard input immediately from any frontmost app. Guard against
+        // AppKit Spaces/constrain moves during order-front being misrecorded as a user drag.
+        let _guard = ProgrammaticMoveGuard::enter();
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
         panel.makeKeyAndOrderFront(None);
@@ -1676,21 +3093,68 @@ fn hide_hud_on_main(mtm: MainThreadMarker, restore_previous_app: bool) {
     }
 }
 
-fn visible_bottom_floor_for_panel_on_main(mtm: MainThreadMarker, panel_rect: Rect) -> f64 {
-    let center = Point {
-        x: panel_rect.x + panel_rect.width * 0.5,
-        y: panel_rect.y + panel_rect.height * 0.5,
-    };
-    let visible = NSScreen::screens(mtm)
+fn visible_resize_frame_on_main(
+    mtm: MainThreadMarker,
+    current_frame: Rect,
+    target_height: f64,
+) -> Rect {
+    let screens: Vec<ScreenRectPair> = NSScreen::screens(mtm)
         .iter()
         .map(|s| ScreenRectPair {
             frame: ns_rect_to_rect(s.frame()),
             visible_frame: ns_rect_to_rect(s.visibleFrame()),
         })
-        .find(|s| rect_contains_inclusive(s.frame, center))
-        .map(|s| s.visible_frame)
-        .or_else(|| NSScreen::mainScreen(mtm).map(|s| ns_rect_to_rect(s.visibleFrame())));
-    visible.map_or(SCREEN_MARGIN, |v| v.y + SCREEN_MARGIN)
+        .collect();
+    let fallback_visible = NSScreen::mainScreen(mtm).map(|s| ns_rect_to_rect(s.visibleFrame()));
+    compute_visible_resize_frame(&screens, fallback_visible, current_frame, target_height)
+}
+
+fn record_user_drag_position_on_main() {
+    // Only persist `windowDidMove:` when the user is actively dragging with the primary mouse
+    // button held down, ignoring macOS Spaces transitions, display reconfigurations, or system
+    // frame constraints.
+    if (NSEvent::pressedMouseButtons() & 1) == 0 {
+        return;
+    }
+    HUD_STATE.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.visible {
+            return;
+        }
+        let frame = ns_rect_to_rect(st.panel.frame());
+        st.saved_top_left = Some(Point {
+            x: frame.x,
+            y: frame.y + frame.height,
+        });
+    });
+}
+
+fn center_window_on_main(mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.saved_top_left = None;
+        let target_w = st
+            .config
+            .panel_width
+            .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+        let target_h = hud_panel_height_for_state(
+            st.vm.working,
+            &st.vm.activity_lines,
+            &st.vm.response_text,
+            target_w,
+        );
+        let frame = current_hud_frame_on_main(mtm, None, target_w, target_h);
+        set_panel_frame_programmatic(&st.panel, frame, st.visible);
+        layout_hud_subviews(st, frame.width, frame.height);
+    });
 }
 
 fn promote_toast_to_interactive_on_main() {
@@ -1713,9 +3177,9 @@ fn promote_toast_to_interactive_on_main() {
 
 fn on_window_resigned_key_on_main(mtm: MainThreadMarker) {
     let should_hide = HUD_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.visible && !st.toast_only_visible)
+        slot.borrow().as_ref().is_some_and(|st| {
+            should_auto_hide_on_resign_key(st.visible, st.toast_only_visible, st.vm.pinned)
+        })
     });
     if should_hide {
         hide_hud_on_main(mtm, false);
@@ -1734,10 +3198,89 @@ fn submit_input_on_main(mtm: MainThreadMarker) {
             return;
         }
         st.input_field.setStringValue(&NSString::from_str(""));
-        st.status.working = true;
-        st.status.phase_label = Some("Working...".to_string());
+        st.vm.working = true;
+        st.vm.phase_label = Some("Thinking…".to_string());
+        st.vm.activity_lines.clear();
+        st.vm.response_text.clear();
         let _ = st.command_tx.send(HudCommand::Submit(trimmed));
-        refresh_hud_visuals_on_main(mtm, st);
+        refresh_hud_visuals_on_main(mtm, st, true);
+    });
+}
+
+fn cycle_model_on_main(mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let (slug, _label) = st.vm.cycle_model();
+        let _ = st
+            .command_tx
+            .send(HudCommand::SelectModel(slug.to_string()));
+        refresh_hud_visuals_on_main(mtm, st, false);
+    });
+}
+
+fn select_model_on_main(mtm: MainThreadMarker, slug: &str, label: &str) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.vm.select_model(slug, label);
+        let _ = st
+            .command_tx
+            .send(HudCommand::SelectModel(slug.to_string()));
+        refresh_hud_visuals_on_main(mtm, st, false);
+    });
+}
+
+fn toggle_pin_on_main(mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.vm.pinned = !st.vm.pinned;
+        refresh_hud_visuals_on_main(mtm, st, false);
+    });
+}
+
+fn copy_reply_on_main(_mtm: MainThreadMarker) {
+    let copied_gen = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        let text = st.vm.copyable_text()?;
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        let ns_str = NSString::from_str(&text);
+        // SAFETY: `NSPasteboardTypeString` is a valid constant AppKit pasteboard type.
+        let ok = pasteboard.setString_forType(&ns_str, unsafe { NSPasteboardTypeString });
+        if !ok {
+            return None;
+        }
+        let next_gen = COPY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        st.active_copy_gen = next_gen;
+        st.copy_feedback_active = true;
+        update_copy_visuals(st);
+        Some(next_gen)
+    });
+
+    if let Some(generation) = copied_gen {
+        schedule_copy_label_reset(generation, COPY_FEEDBACK_DURATION);
+    }
+}
+
+fn reset_copy_button_if_matching_on_main(_mtm: MainThreadMarker, generation: u64) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.copy_feedback_active && st.active_copy_gen == generation {
+            st.copy_feedback_active = false;
+            update_copy_visuals(st);
+        }
     });
 }
 
@@ -1747,12 +3290,10 @@ fn apply_local_reset_feedback_on_main(mtm: MainThreadMarker) {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        st.status.working = false;
-        st.status.phase_label = None;
-        st.status.token_count = 0;
-        st.response_text.clear();
+        st.vm.apply_local_reset();
+        st.copy_feedback_active = false;
         st.input_field.setStringValue(&NSString::from_str(""));
-        refresh_hud_visuals_on_main(mtm, st);
+        refresh_hud_visuals_on_main(mtm, st, false);
     });
 }
 
@@ -1762,58 +3303,74 @@ fn apply_local_stop_feedback_on_main(mtm: MainThreadMarker) {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        st.status.working = false;
-        st.status.phase_label = Some("Stopped".to_string());
-        refresh_hud_visuals_on_main(mtm, st);
+        st.vm.working = false;
+        st.vm.phase_label = Some("Stopped".to_string());
+        refresh_hud_visuals_on_main(mtm, st, false);
     });
 }
 
-fn apply_status_update_on_main(mtm: MainThreadMarker, mut update: HudStatusUpdate) {
+fn apply_status_update_on_main(mtm: MainThreadMarker, update: HudStatusUpdate) {
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(st) = guard.as_mut() else {
             return;
         };
-        if let Some(reply) = update.reply_text.take() {
-            st.response_text = sanitize_multiline_reply(&reply);
-        }
-        st.status = update;
-        refresh_hud_visuals_on_main(mtm, st);
+        let scroll = update.working || update.reply_text.is_some();
+        st.vm.apply_status_update(update);
+        refresh_hud_visuals_on_main(mtm, st, scroll);
+    });
+}
+
+fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let scroll = update.working
+            || update.append_reply_delta.is_some()
+            || update.activity_lines.is_some();
+        st.vm.apply_live_update(update);
+        refresh_hud_visuals_on_main(mtm, st, scroll);
     });
 }
 
 fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
-    let formatted = format_toast_text(title, body);
-    if formatted.is_empty() {
-        return;
-    }
     let next_gen = TOAST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let panel_to_order_front = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let st = guard.as_mut()?;
-        st.response_text = formatted;
+        if !st.vm.apply_toast(title, body) {
+            return None;
+        }
         let was_interactive = st.visible && !st.toast_only_visible;
         if !was_interactive {
             let target_w = st
                 .config
                 .panel_width
                 .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-            let target_h = hud_panel_height_for_text(&st.response_text, target_w);
-            let frame = current_hud_frame_on_main(mtm, target_w, target_h);
-            st.panel.setFrame_display(rect_to_ns_rect(frame), false);
+            let target_h = hud_panel_height_for_state(
+                st.vm.working,
+                &st.vm.activity_lines,
+                &st.vm.response_text,
+                target_w,
+            );
+            let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
+            set_panel_frame_programmatic(&st.panel, frame, false);
             st.visible = true;
             st.toast_only_visible = true;
             st.active_toast_gen = next_gen;
-            refresh_hud_visuals_on_main(mtm, st);
+            refresh_hud_visuals_on_main(mtm, st, st.vm.working);
             Some(st.panel.clone())
         } else {
-            refresh_hud_visuals_on_main(mtm, st);
+            refresh_hud_visuals_on_main(mtm, st, st.vm.working);
             None
         }
     });
     if let Some(panel) = panel_to_order_front {
         // Non-activating order-front outside `HUD_STATE` borrow so async T3 completion toasts
         // never steal keyboard focus or risk re-entrant `RefCell` borrows.
+        let _guard = ProgrammaticMoveGuard::enter();
         panel.orderFrontRegardless();
         publish_hud_panel_window_id(&panel);
         schedule_toast_auto_hide(next_gen, TOAST_AUTO_HIDE_DURATION);
@@ -1832,11 +3389,13 @@ fn auto_hide_toast_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
 }
 
 fn teardown_hud_on_main(_mtm: MainThreadMarker) {
-    cancel_toast_auto_hide();
+    cancel_all_hud_timers();
     // Take `HudState` out of the `RefCell` before calling AppKit teardown methods so any
-    // synchronous delegate notification (`windowDidResignKey:`) sees `None` cleanly.
+    // synchronous delegate notification (`windowDidResignKey:` / `windowDidMove:`) sees `None`.
     let taken = HUD_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(st) = taken {
+        // SAFETY: Stopping animation with `None` sender is valid per AppKit documentation.
+        unsafe { st.spinner.stopAnimation(None) };
         if let Some(ref mon) = st.global_monitor {
             // SAFETY: `mon` was returned by `addGlobalMonitorForEventsMatchingMask_handler`.
             unsafe { NSEvent::removeMonitor(mon) };
@@ -1849,8 +3408,12 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         // SAFETY: Clearing weak/unretained delegate and control targets before dropping `_target`.
         unsafe {
             st.input_field.setDelegate(None);
-            st.reset_button.setTarget(None);
+            st.bar_model_button.setTarget(None);
             st.stop_button.setTarget(None);
+            st.footer_model_button.setTarget(None);
+            st.pin_button.setTarget(None);
+            st.copy_button.setTarget(None);
+            st.reset_button.setTarget(None);
         }
         st.status_item.setMenu(None);
         st.panel.orderOut(None);
@@ -1914,10 +3477,10 @@ mod tests {
             Point { x: 600.0, y: 970.0 },
             Some(primary.visible_frame),
             640.0,
-            160.0,
+            60.0,
         );
         assert!((primary_rect.width - 640.0).abs() < 1e-6);
-        assert!((primary_rect.height - 160.0).abs() < 1e-6);
+        assert!((primary_rect.height - 60.0).abs() < 1e-6);
         let expected_x = (1512.0 - 640.0) * 0.5;
         assert!((primary_rect.x - expected_x).abs() < 1e-6);
         // Center Y must sit inside the upper third of visible_frame (AppKit Y increases upward).
@@ -1936,7 +3499,7 @@ mod tests {
             },
             Some(primary.visible_frame),
             640.0,
-            180.0,
+            240.0,
         );
         let expected_sec_x = -2560.0 + (2560.0 - 640.0) * 0.5;
         assert!((secondary_rect.x - expected_sec_x).abs() < 1e-6);
@@ -1955,7 +3518,7 @@ mod tests {
             },
             Some(secondary_left.visible_frame),
             640.0,
-            130.0,
+            60.0,
         );
         assert!((fallback_rect.x - expected_sec_x).abs() < 1e-6);
 
@@ -1975,11 +3538,244 @@ mod tests {
             },
         };
         let clamped =
-            compute_hud_frame_appkit(&[tiny], Point { x: 100.0, y: 100.0 }, None, 640.0, 240.0);
+            compute_hud_frame_appkit(&[tiny], Point { x: 100.0, y: 100.0 }, None, 640.0, 460.0);
         assert!(clamped.width <= 500.0 - SCREEN_MARGIN * 2.0 + 1e-6);
         assert!(clamped.x >= SCREEN_MARGIN - 1e-6);
         assert!(clamped.y >= SCREEN_MARGIN - 1e-6);
         assert!(clamped.y + clamped.height <= 280.0 - SCREEN_MARGIN + 1e-6);
+    }
+
+    #[test]
+    fn dragged_position_persists_clamps_across_monitor_changes_and_resets_when_centered() {
+        let primary = ScreenRectPair {
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1512.0,
+                height: 982.0,
+            },
+            visible_frame: Rect {
+                x: 0.0,
+                y: 70.0,
+                width: 1512.0,
+                height: 874.0,
+            },
+        };
+        let external = ScreenRectPair {
+            frame: Rect {
+                x: 1512.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            visible_frame: Rect {
+                x: 1512.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1415.0,
+            },
+        };
+
+        // User dragged panel to top-left (1900, 1100) on the external monitor.
+        let saved = Point {
+            x: 1900.0,
+            y: 1100.0,
+        };
+        let on_external = compute_hud_frame_with_saved_origin(
+            &[primary, external],
+            Point { x: 200.0, y: 500.0 }, // mouse is on primary, saved origin wins
+            Some(primary.visible_frame),
+            Some(saved),
+            640.0,
+            60.0,
+        );
+        assert!((on_external.x - 1900.0).abs() < 1e-6);
+        assert!((on_external.y + on_external.height - 1100.0).abs() < 1e-6);
+
+        // External monitor is unplugged: saved origin clamps cleanly inside primary visible_frame.
+        let clamped_after_unplug = compute_hud_frame_with_saved_origin(
+            &[primary],
+            Point { x: 200.0, y: 500.0 },
+            Some(primary.visible_frame),
+            Some(saved),
+            640.0,
+            260.0,
+        );
+        assert!(clamped_after_unplug.x >= primary.visible_frame.x + SCREEN_MARGIN - 1e-6);
+        assert!(
+            clamped_after_unplug.x + clamped_after_unplug.width
+                <= primary.visible_frame.x + primary.visible_frame.width - SCREEN_MARGIN + 1e-6
+        );
+        assert!(clamped_after_unplug.y >= primary.visible_frame.y + SCREEN_MARGIN - 1e-6);
+        assert!(
+            clamped_after_unplug.y + clamped_after_unplug.height
+                <= primary.visible_frame.y + primary.visible_frame.height - SCREEN_MARGIN + 1e-6
+        );
+
+        // "Center Window" clears `saved_top_left` back to `None`, centering in upper third.
+        let recentered = compute_hud_frame_with_saved_origin(
+            &[primary],
+            Point { x: 200.0, y: 500.0 },
+            Some(primary.visible_frame),
+            None,
+            640.0,
+            60.0,
+        );
+        assert!((recentered.x - (1512.0 - 640.0) * 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn collapsed_60pt_idle_bar_and_expanded_adaptive_height_bounds() {
+        // Idle & empty collapses cleanly to the 60pt single-row command bar.
+        assert!((hud_panel_height_for_state(false, &[], "", 640.0) - 60.0).abs() < 1e-6);
+        assert!((hud_panel_height_for_text("   \n ", 640.0) - 60.0).abs() < 1e-6);
+
+        // Working with no text yet expands to at least MIN_EXPANDED_HEIGHT (164pt).
+        let working_h = hud_panel_height_for_state(true, &[], "", 640.0);
+        assert!((working_h - MIN_EXPANDED_HEIGHT).abs() < 1e-6);
+
+        // Activity lines alone expand cleanly.
+        let trace = vec![
+            "✓ run_command: git status -sb (0.3s)".to_string(),
+            "⠋ desktop_snapshot: Frontmost window…".to_string(),
+        ];
+        let trace_h = hud_panel_height_for_state(true, &trace, "", 640.0);
+        assert!((MIN_EXPANDED_HEIGHT..=MAX_EXPANDED_HEIGHT).contains(&trace_h));
+
+        // Adding a multi-line reply grows height monotonically up to MAX_EXPANDED_HEIGHT (460pt).
+        let short_reply_h = hud_panel_height_for_state(false, &[], "All checks passed.", 640.0);
+        let long_reply = (1..=30)
+            .map(|i| format!("Line {i}: Detailed status summary for build and checks."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_reply_h = hud_panel_height_for_state(false, &trace, &long_reply, 640.0);
+        assert!(short_reply_h >= MIN_EXPANDED_HEIGHT);
+        assert!(long_reply_h > short_reply_h);
+        assert!((long_reply_h - MAX_EXPANDED_HEIGHT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn footer_status_menu_bar_glyph_model_cycle_and_pin_semantics() {
+        // Menu bar title shows busy indicator only while working.
+        assert_eq!(format_menu_bar_title("◈", false), "◈");
+        assert_eq!(format_menu_bar_title("◈", true), "◈·");
+        assert_eq!(format_menu_bar_title("  ", true), "◈·");
+
+        // Model cycle switches cleanly between Hydrogen and Neon.
+        assert_eq!(
+            next_model_in_cycle(MODEL_HYDROGEN_SLUG),
+            (MODEL_NEON_SLUG, "Neon")
+        );
+        assert_eq!(
+            next_model_in_cycle(MODEL_NEON_SLUG),
+            (MODEL_HYDROGEN_SLUG, "Hydrogen")
+        );
+        assert_eq!(short_model_label(MODEL_HYDROGEN_SLUG, None), "Hydrogen");
+        assert_eq!(short_model_label(MODEL_NEON_SLUG, None), "Neon");
+        assert_eq!(short_model_label("gemini-4-custom", None), "Custom");
+
+        // Footer formatting while working (no `0 tok/s` suffix).
+        let mut vm = HudViewModel {
+            working: true,
+            phase_label: Some("Thinking · Step 2".to_string()),
+            context_tokens: 17_700,
+            cached_tokens: 0,
+            tracked_threads: 0,
+            ..HudViewModel::default()
+        };
+        assert_eq!(format_footer_status(&vm), "Thinking · Step 2 · 17.7k ctx");
+
+        // Footer formatting while idle with cached tokens and tracked threads.
+        vm.working = false;
+        vm.phase_label = None;
+        vm.context_tokens = 19_900;
+        vm.cached_tokens = 15_600;
+        vm.tracked_threads = 2;
+        assert_eq!(
+            format_footer_status(&vm),
+            "Idle · 19.9k ctx (15.6k cached) · 0 tok/s · 2 threads"
+        );
+        assert_eq!(
+            format_menu_status_from_model(&vm),
+            "Idle · 19.9k ctx · Hydrogen · 2 threads"
+        );
+
+        // Pinning prevents auto-hide on resign-key while unpinned auto-hides.
+        assert!(should_auto_hide_on_resign_key(true, false, false));
+        assert!(!should_auto_hide_on_resign_key(true, false, true));
+        assert!(!should_auto_hide_on_resign_key(true, true, false));
+        assert!(!should_auto_hide_on_resign_key(false, false, false));
+    }
+
+    #[test]
+    fn live_updates_stream_deltas_preserve_whitespace_and_bound_activity_trace() {
+        let mut vm = HudViewModel::default();
+        assert!(!vm.is_expanded());
+
+        // Start turn with activity lines and real context count.
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            phase_label: Some("Thinking · Step 1".to_string()),
+            model_slug: Some(MODEL_NEON_SLUG.to_string()),
+            context_tokens: Some(14_200),
+            cached_tokens: Some(11_000),
+            tracked_threads: Some(1),
+            activity_lines: Some(vec![
+                "✓ run_command: git status\u{202E} (0.2s)".to_string(),
+                "   ".to_string(),
+                "⠋ desktop_snapshot: Frontmost window…".to_string(),
+            ]),
+            ..HudLiveUpdate::default()
+        });
+        assert!(vm.is_expanded());
+        assert_eq!(vm.model_label, "Neon");
+        assert_eq!(vm.activity_lines.len(), 2);
+        assert!(!vm.activity_lines[0].contains('\u{202E}'));
+
+        // Streaming token deltas preserve leading spaces & newlines without clobbering phase/trace.
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            append_reply_delta: Some("Hello".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            append_reply_delta: Some(" world!\nSecond line".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        assert_eq!(vm.response_text, "Hello world!\nSecond line");
+        assert_eq!(vm.phase_label.as_deref(), Some("Thinking · Step 1"));
+        assert_eq!(vm.activity_lines.len(), 2);
+        assert_eq!(
+            vm.copyable_text().as_deref(),
+            Some("Hello world!\nSecond line")
+        );
+
+        // Activity list truncates cleanly to the latest MAX_ACTIVITY_LINES entries.
+        let many_lines: Vec<String> = (1..=20).map(|i| format!("✓ step {i}")).collect();
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            activity_lines: Some(many_lines),
+            ..HudLiveUpdate::default()
+        });
+        assert_eq!(vm.activity_lines.len(), MAX_ACTIVITY_LINES);
+        assert_eq!(
+            vm.activity_lines.first().map(String::as_str),
+            Some("✓ step 9")
+        );
+        assert_eq!(
+            vm.activity_lines.last().map(String::as_str),
+            Some("✓ step 20")
+        );
+
+        // Local reset clears working/trace/reply and collapses back to the 60pt bar.
+        vm.apply_local_reset();
+        assert!(!vm.is_expanded());
+        assert_eq!(vm.context_tokens, 0);
+        assert_eq!(vm.cached_tokens, 0);
+        assert!(vm.activity_lines.is_empty());
+        assert!(vm.response_text.is_empty());
+        assert_eq!(vm.copyable_text(), None);
     }
 
     #[test]
@@ -2066,7 +3862,7 @@ mod tests {
     }
 
     #[test]
-    fn status_header_menu_line_and_adaptive_height_format_cleanly() {
+    fn legacy_status_header_menu_line_and_toast_format_cleanly() {
         let idle = HudStatusUpdate::default();
         assert_eq!(
             format_hud_status_header(&idle, "Air/Pro ready"),
@@ -2111,18 +3907,6 @@ mod tests {
         assert!(!header.contains('\u{202E}'));
         assert!(header.contains("1.50M tokens"));
 
-        // Adaptive panel height grows monotonically within [130, 240].
-        let empty_h = hud_panel_height_for_text("", 640.0);
-        let short_h = hud_panel_height_for_text("Done on Pro.", 640.0);
-        let multi_h = hud_panel_height_for_text(
-            "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7",
-            640.0,
-        );
-        assert!((empty_h - MIN_PANEL_HEIGHT).abs() < 1e-6);
-        assert!(short_h > empty_h);
-        assert!(multi_h >= short_h);
-        assert!(multi_h <= MAX_PANEL_HEIGHT);
-
         // Toast formatting joins sanitized title and body cleanly.
         assert_eq!(
             format_toast_text("T3 Thread Finished", "PR #41 checks passed."),
@@ -2165,5 +3949,72 @@ mod tests {
         assert_eq!(*wid_events.lock().unwrap(), vec![Some(98_765), None]);
 
         clear_hud_window_id_hook();
+    }
+
+    #[test]
+    fn visible_resize_clamps_to_short_display_and_preserves_multiline_formatting_and_toasts() {
+        // Short display (height 320pt, visible height 300pt) clamps expanded height & top edge.
+        let short_display = ScreenRectPair {
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 320.0,
+            },
+            visible_frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 300.0,
+            },
+        };
+        let current = Rect {
+            x: 320.0,
+            y: 224.0,
+            width: 640.0,
+            height: 60.0,
+        };
+        let resized = compute_visible_resize_frame(
+            &[short_display],
+            Some(short_display.visible_frame),
+            current,
+            MAX_EXPANDED_HEIGHT,
+        );
+        assert!(resized.height <= 300.0 - SCREEN_MARGIN * 2.0 + 1e-6);
+        assert!(resized.y >= SCREEN_MARGIN - 1e-6);
+        assert!(resized.y + resized.height <= 300.0 - SCREEN_MARGIN + 1e-6);
+
+        // Shortcut hint width expands cleanly for multi-modifier hotkeys.
+        let default_w = shortcut_hint_width_for_label("⌥Space");
+        let multi_w = shortcut_hint_width_for_label("⌃⌥⇧⌘Space");
+        assert!(multi_w > default_w);
+        assert!(multi_w <= MAX_SHORTCUT_HINT_WIDTH);
+
+        // Final reply sanitization preserves code indentation and internal spacing consistently
+        // with streaming deltas while stripping bidi/control characters.
+        let code_reply = "Here is the diff:\n    let x  =  1;\n\tprintln!(\"ok\");\u{202E}";
+        let sanitized = sanitize_multiline_reply(code_reply);
+        assert_eq!(
+            sanitized,
+            "Here is the diff:\n    let x  =  1;\n\tprintln!(\"ok\");"
+        );
+
+        // Toast during active streaming preserves the streaming reply and appends to activity.
+        let mut vm = HudViewModel {
+            working: true,
+            response_text: "Streaming answer...".to_string(),
+            activity_lines: vec!["✓ run_command: cargo test".to_string()],
+            ..HudViewModel::default()
+        };
+        assert!(vm.apply_toast("T3 Thread Finished", "PR #99 ready."));
+        assert_eq!(vm.response_text, "Streaming answer...");
+        assert_eq!(vm.activity_lines.len(), 2);
+        assert!(vm.activity_lines[1].contains("T3 Thread Finished"));
+
+        // Toast while idle clears stale activity lines and shows the notification cleanly.
+        vm.working = false;
+        assert!(vm.apply_toast("T3 Thread Finished", "Build green."));
+        assert!(vm.activity_lines.is_empty());
+        assert_eq!(vm.response_text, "T3 Thread Finished\nBuild green.");
     }
 }
