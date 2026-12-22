@@ -214,6 +214,7 @@ impl DesktopEngine {
     /// Close all active live stream subscriptions and stop their underlying capture feeds.
     pub fn shutdown_streams(&self) {
         self.stream_hub.shutdown();
+        self.backend.release_warm_stream(true);
     }
 
     /// Validate policy, screen lock, and Screen Recording permission, then open a live
@@ -353,6 +354,7 @@ impl DesktopEngine {
                 Some(lease)
             } else {
                 self.backend.set_control_active(false);
+                self.backend.release_warm_stream(true);
                 self.backend.stop_flag().store(false, Ordering::Release);
                 None
             }
@@ -578,14 +580,11 @@ impl DesktopEngine {
                 let policy = self.policy.load()?;
                 if params.dry_run {
                     self.ensure_display_ready(false)?;
-                    let active_sid = self.ensure_active_session(
-                        client_id,
-                        session_id,
-                        caller,
-                        &policy,
-                        SessionAccess::Observe,
+                    let existing_sid = self.check_session_for_read_only_without_acquiring(
+                        client_id, session_id, &policy,
                     )?;
-                    let result = self.run_act_dry_run(params, &policy, caller, &active_sid)?;
+                    let result =
+                        self.run_act_dry_run(params, &policy, caller, existing_sid.as_deref())?;
                     return Ok(RpcResult::Act(Box::new(result)));
                 }
                 self.ensure_display_ready(true)?;
@@ -673,6 +672,9 @@ impl DesktopEngine {
             RpcMethod::Wait(params) => {
                 params.validate()?;
                 let policy = self.policy.load()?;
+                let require_sc = matches!(params.condition, WaitCondition::VisualChange { .. })
+                    || matches!(params.after, PostAction::Screenshot | PostAction::Annotated);
+                self.ensure_display_ready(require_sc)?;
                 let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
@@ -680,10 +682,27 @@ impl DesktopEngine {
                     &policy,
                     SessionAccess::Observe,
                 )?;
-                self.ensure_display_ready(false)?;
                 let (matched, elapsed_ms, detail) =
                     self.run_wait(&params.condition, params.timeout_ms, &policy, &active_sid)?;
-                self.invalidate_frame_caches();
+                let is_visual = matches!(params.condition, WaitCondition::VisualChange { .. });
+                let bounds_changed = detail.contains("(bounds)");
+                if is_visual && !bounds_changed {
+                    // Evict any pre-wait FrameRing cache entry while keeping WarmCaptureStream
+                    // warm so `after: "screenshot" | "annotated"` reuses the freshly-changed frame
+                    // directly from RAM without paying a settle stall or cold SCShareableContent.
+                    let now = self.clock.now();
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.frame_ring.invalidate_all(now);
+                } else {
+                    // Non-visual waits and window moves/resizes invalidate backend caches as well
+                    // so SCShareableContent / warm stream geometry refreshes cleanly.
+                    self.invalidate_frame_caches();
+                }
+                let (snapshot, screenshot) = if matched && params.after != PostAction::None {
+                    self.capture_post_wait(params.after, &params.condition, &policy)
+                } else {
+                    (None, None)
+                };
                 if !matched || elapsed_ms >= SLOW_RPC_AUDIT_MS {
                     self.audit.record(AuditEvent {
                         caller,
@@ -699,24 +718,20 @@ impl DesktopEngine {
                     matched,
                     elapsed_ms,
                     detail,
+                    snapshot: snapshot.map(Box::new),
+                    screenshot: screenshot.map(Box::new),
                 })
             }
             RpcMethod::Overlay(params) => self.handle_overlay(params, caller, rpc_start),
         }
     }
 
-    fn handle_overlay(
+    fn resolve_overlay_items(
         &self,
-        params: OverlayParams,
-        caller: Option<&str>,
-        rpc_start: Instant,
-    ) -> Result<RpcResult, RpcError> {
-        params.validate()?;
-
-        // Resolve all incoming targets (including live @eN refs) BEFORE mutating active state
-        // so a stale ref error leaves existing overlays untouched.
-        let mut resolved_incoming = Vec::with_capacity(params.items.len());
-        for item in &params.items {
+        items: &[desktop_proto::OverlayItem],
+    ) -> Result<Vec<ResolvedOverlaySpec>, RpcError> {
+        let mut resolved_incoming = Vec::with_capacity(items.len());
+        for item in items {
             let geometry = match &item.target {
                 OverlayTarget::Ref { ref_id } => {
                     let resolved = self.backend.resolve_ref(ref_id)?;
@@ -754,16 +769,27 @@ impl DesktopEngine {
                 .map(|s| sanitize_text(s, MAX_OVERLAY_LABEL_CHARS))
                 .filter(|s| !s.is_empty());
             let explicit_id = item.id.as_deref().map(|s| s.trim().to_string());
-            resolved_incoming.push((
+            resolved_incoming.push(ResolvedOverlaySpec {
                 explicit_id,
                 geometry,
-                item.style,
+                style: item.style,
                 label,
                 color,
-                item.ttl_ms,
-                item.dismissible,
-            ));
+                ttl_ms: item.ttl_ms,
+                dismissible: item.dismissible,
+            });
         }
+        Ok(resolved_incoming)
+    }
+
+    fn apply_overlay(
+        &self,
+        items: &[desktop_proto::OverlayItem],
+        clear: bool,
+    ) -> Result<(usize, Vec<String>), RpcError> {
+        // Resolve all incoming targets (including live @eN refs) BEFORE mutating active state
+        // so a stale ref error leaves existing overlays untouched.
+        let resolved_incoming = self.resolve_overlay_items(items)?;
 
         let _ov_guard = self
             .overlay_op_lock
@@ -779,29 +805,29 @@ impl DesktopEngine {
                 !dismissed.iter().any(|d| d == &o.item.id)
                     && o.expires_at.is_none_or(|exp| now < exp)
             });
-            if params.clear {
+            if clear {
                 next_overlays.clear();
             }
-            for (explicit_id, geometry, style, label, color, ttl_ms, dismissible) in
-                resolved_incoming
-            {
-                let id = match explicit_id {
+            for spec in resolved_incoming {
+                let id = match spec.explicit_id {
                     Some(id) => id,
                     None => {
                         next_seq += 1;
                         format!("ov-{next_seq}")
                     }
                 };
-                let expires_at = ttl_ms.map(|ms| now + chrono::Duration::milliseconds(ms as i64));
+                let expires_at = spec
+                    .ttl_ms
+                    .map(|ms| now + chrono::Duration::milliseconds(ms as i64));
                 let entry = ActiveOverlay {
                     item: ResolvedOverlayItem {
                         id: id.clone(),
-                        geometry,
-                        style,
-                        label,
-                        color,
-                        ttl_ms,
-                        dismissible,
+                        geometry: spec.geometry,
+                        style: spec.style,
+                        label: spec.label,
+                        color: spec.color,
+                        ttl_ms: spec.ttl_ms,
+                        dismissible: spec.dismissible,
                     },
                     expires_at,
                 };
@@ -834,9 +860,21 @@ impl DesktopEngine {
             st.next_overlay_seq = next_seq;
         }
 
+        Ok((ids.len(), ids))
+    }
+
+    fn handle_overlay(
+        &self,
+        params: OverlayParams,
+        caller: Option<&str>,
+        rpc_start: Instant,
+    ) -> Result<RpcResult, RpcError> {
+        params.validate()?;
+        let (active, ids) = self.apply_overlay(&params.items, params.clear)?;
+
         let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
         if elapsed_ms >= SLOW_RPC_AUDIT_MS {
-            let detail = format!("{} active (clear={})", ids.len(), params.clear);
+            let detail = format!("{active} active (clear={})", params.clear);
             self.audit.record(AuditEvent {
                 caller,
                 rpc: Some("overlay"),
@@ -847,7 +885,7 @@ impl DesktopEngine {
         }
 
         Ok(RpcResult::Overlay {
-            active: ids.len(),
+            active,
             ids,
             cleared: params.clear,
         })
@@ -1086,6 +1124,9 @@ impl DesktopEngine {
                 message: "Session released; lease is free.".into(),
             })
         } else {
+            if !st.phase.is_active() {
+                self.backend.release_warm_stream(true);
+            }
             Ok(RpcResult::Released {
                 message: "No matching active session was held.".into(),
             })
@@ -1167,6 +1208,81 @@ impl DesktopEngine {
                         was_paused: false,
                         message: "Session is already running (not paused).".into(),
                     })
+                }
+            }
+        }
+    }
+
+    /// Enforce `PolicyMode::Confirm`, `LeaseBusy`, and `StoppedByUser`/cooldown for non-mutating
+    /// calls like `act(dry_run: true)` without acquiring a new lease when idle in `Open` mode.
+    fn check_session_for_read_only_without_acquiring(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        policy: &PolicyConfig,
+    ) -> Result<Option<String>, RpcError> {
+        let now = self.clock.now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_lease_if_needed(&mut st);
+
+        if st
+            .phase
+            .active_lease()
+            .is_some_and(ActiveLease::is_control_armed)
+            && self.backend.stop_flag().load(Ordering::Acquire)
+        {
+            let lease = st.phase.take_active().expect("checked above");
+            let was_owner = lease.is_owned_by(client_id, session_id);
+            let stop_time = self.backend.take_stop_triggered_at().unwrap_or(now);
+            st.phase
+                .enter_cooldown(stop_time, lease.info.session_id.clone());
+            self.backend.stop_flag().store(false, Ordering::Release);
+            self.teardown_lease(&lease, "stopped_by_user", None);
+            if was_owner || st.phase.is_cooldown_active(now) {
+                return Err(stopped_by_user_error());
+            }
+        }
+
+        match &mut st.phase {
+            SessionPhase::Active {
+                lease: existing, ..
+            } => {
+                if existing.is_owned_by(client_id, session_id) {
+                    existing.info.expires_at = now + default_lease_ttl();
+                    Ok(Some(existing.info.session_id.clone()))
+                } else {
+                    let owner = existing.info.owner.clone();
+                    Err(RpcError::with_next(
+                        ErrorCode::LeaseBusy,
+                        format!("another session ({owner}) currently controls this machine"),
+                        "Call session_start with wait_for_lease_ms or wait for it to release.",
+                    ))
+                }
+            }
+            SessionPhase::Cooldown { stopped_at, .. } => {
+                if now < *stopped_at + chrono::Duration::seconds(EXPLICIT_STOP_COOLDOWN_SECS) {
+                    return Err(stopped_by_user_error());
+                }
+                st.phase = SessionPhase::Idle;
+                if policy.mode == PolicyMode::Open {
+                    Ok(None)
+                } else {
+                    Err(RpcError::with_next(
+                        ErrorCode::PolicyDenied,
+                        "confirm policy is active; no session is started",
+                        "Call session_start first so the user can confirm.",
+                    ))
+                }
+            }
+            SessionPhase::Idle => {
+                if policy.mode == PolicyMode::Open {
+                    Ok(None)
+                } else {
+                    Err(RpcError::with_next(
+                        ErrorCode::PolicyDenied,
+                        "confirm policy is active; no session is started",
+                        "Call session_start first so the user can confirm.",
+                    ))
                 }
             }
         }
@@ -1440,6 +1556,11 @@ impl DesktopEngine {
         self.backend.set_control_active(false);
         self.backend.set_overlay(None);
         self.backend.set_display_awake(false);
+        // Normal client disconnects keep the warm capture stream alive for a short bounded idle
+        // grace window so back-to-back standalone grabs stay warm; explicit session_end, user
+        // stop, and expired leases tear it down immediately with zero grace.
+        self.backend
+            .release_warm_stream(reason != "client_disconnect");
         self.stream_hub.emit_lease_changed(now, None, reason);
         if reason == "stopped_by_user" {
             self.stream_hub
@@ -1943,6 +2064,81 @@ impl DesktopEngine {
         }
     }
 
+    fn capture_post_wait(
+        &self,
+        after: PostAction,
+        condition: &WaitCondition,
+        policy: &PolicyConfig,
+    ) -> (Option<Snapshot>, Option<ScreenshotResult>) {
+        if after == PostAction::None {
+            return (None, None);
+        }
+
+        // For `wait(visual_change, after: "screenshot" | "annotated")`, capture the exact
+        // `visual_change` target (including display index and region crops) directly.
+        if matches!(after, PostAction::Screenshot | PostAction::Annotated)
+            && let WaitCondition::VisualChange { target } = condition
+        {
+            let annotate = after == PostAction::Annotated;
+            let primary = self.capture_screenshot(
+                &ScreenshotParams {
+                    target: target.clone(),
+                    annotate,
+                    focus_mode: FocusMode::Background,
+                    ..ScreenshotParams::default()
+                },
+                policy,
+            );
+            let shot = match primary {
+                Ok(s) => Some(s),
+                Err(err) if err.code == ErrorCode::PolicyDenied => None,
+                Err(_) if *target != ScreenshotTarget::Display { index: None } => self
+                    .capture_screenshot(
+                        &ScreenshotParams {
+                            annotate,
+                            focus_mode: FocusMode::Background,
+                            ..ScreenshotParams::default()
+                        },
+                        policy,
+                    )
+                    .ok(),
+                Err(_) => None,
+            };
+            return (None, shot);
+        }
+
+        let post_target = self.post_target_for_wait_condition(condition);
+        self.capture_post_action(after, FocusMode::Background, post_target.as_ref(), policy)
+    }
+
+    fn post_target_for_wait_condition(&self, condition: &WaitCondition) -> Option<ActPostTarget> {
+        match condition {
+            WaitCondition::FocusedApp { app } => {
+                let key = self
+                    .backend
+                    .focused_app()
+                    .ok()
+                    .flatten()
+                    .filter(|focused| focused.matches_query(app))
+                    .map(|focused| app_target_key(&focused, app))
+                    .unwrap_or_else(|| app.clone());
+                Some(ActPostTarget::App(key))
+            }
+            WaitCondition::Exists { app: Some(app), .. }
+            | WaitCondition::Gone { app: Some(app), .. }
+            | WaitCondition::WindowTitleContains { app: Some(app), .. } => {
+                Some(ActPostTarget::App(app.clone()))
+            }
+            WaitCondition::VisualChange {
+                target: ScreenshotTarget::Window { window_id },
+            } => Some(ActPostTarget::Window(*window_id)),
+            WaitCondition::VisualChange {
+                target: ScreenshotTarget::App { app },
+            } => Some(ActPostTarget::App(app.clone())),
+            _ => None,
+        }
+    }
+
     fn capture_post_action(
         &self,
         after: PostAction,
@@ -2297,7 +2493,7 @@ impl DesktopEngine {
         params: ActParams,
         policy: &PolicyConfig,
         caller: Option<&str>,
-        active_sid: &str,
+        active_sid: Option<&str>,
     ) -> Result<ActResult, RpcError> {
         let batch_start = Instant::now();
         if let Some(expected) = &params.expect_snapshot {
@@ -2404,7 +2600,7 @@ impl DesktopEngine {
         let audit_detail = format!("dry_run: {completed}/{total} steps");
         self.audit.record(AuditEvent {
             caller,
-            session_id: Some(active_sid),
+            session_id: active_sid,
             detail: Some(&audit_detail),
             rpc: Some("act"),
             duration_ms: Some(duration_ms),
@@ -3115,6 +3311,36 @@ impl DesktopEngine {
                     requires_policy_confirm: false,
                 })
             }
+            ActionStep::Overlay { items, clear, .. } => {
+                let resolved = self.resolve_overlay_items(items)?;
+                let preview_bounds = resolved.first().and_then(|s| match s.geometry {
+                    ResolvedOverlayGeometry::Rect(r) => Some(r),
+                    ResolvedOverlayGeometry::Point(_) => None,
+                });
+                let preview_point = resolved.first().map(|s| s.geometry.anchor_point());
+                let overlay_geometries = resolved
+                    .into_iter()
+                    .map(|spec| {
+                        let short = spec.label.unwrap_or_else(|| "overlay".into());
+                        (spec.geometry, spec.style, short)
+                    })
+                    .collect();
+                let target_label = if items.is_empty() && *clear {
+                    "overlay clear".into()
+                } else if *clear {
+                    format!("overlay replace ({} item(s))", items.len())
+                } else {
+                    format!("overlay {} item(s)", items.len())
+                };
+                Ok(StepPlan {
+                    summary: format!("dry_run: {target_label}"),
+                    target_label,
+                    preview_bounds,
+                    preview_point,
+                    overlay_geometries,
+                    requires_policy_confirm: false,
+                })
+            }
             ActionStep::SessionEnd { .. } => Ok(StepPlan {
                 summary: "dry_run: release session".into(),
                 target_label: "release session".into(),
@@ -3463,30 +3689,7 @@ impl DesktopEngine {
                         "Take a snapshot or screenshot to inspect current UI state.",
                     ));
                 }
-                let post_target = match &until {
-                    WaitCondition::FocusedApp { app } => {
-                        let key = self
-                            .backend
-                            .focused_app()
-                            .ok()
-                            .flatten()
-                            .filter(|focused| focused.matches_query(app))
-                            .map(|focused| app_target_key(&focused, app))
-                            .unwrap_or_else(|| app.clone());
-                        Some(ActPostTarget::App(key))
-                    }
-                    WaitCondition::Exists { app: Some(app), .. }
-                    | WaitCondition::WindowTitleContains { app: Some(app), .. } => {
-                        Some(ActPostTarget::App(app.clone()))
-                    }
-                    WaitCondition::VisualChange {
-                        target: ScreenshotTarget::Window { window_id },
-                    } => Some(ActPostTarget::Window(*window_id)),
-                    WaitCondition::VisualChange {
-                        target: ScreenshotTarget::App { app },
-                    } => Some(ActPostTarget::App(app.clone())),
-                    _ => None,
-                };
+                let post_target = self.post_target_for_wait_condition(&until);
                 Ok(StepRun::mutating(detail, true).with_optional_target(post_target))
             }
             ActionStep::Sleep { ms, .. } => {
@@ -3497,6 +3700,24 @@ impl DesktopEngine {
                     std::thread::sleep(rem.min(StdDuration::from_millis(25)));
                 }
                 Ok(StepRun::mutating(format!("slept {ms} ms"), true))
+            }
+            ActionStep::Overlay { items, clear, .. } => {
+                let (active, ids) = self.apply_overlay(&items, clear)?;
+                let detail = if active == 0 {
+                    "overlay: cleared".into()
+                } else if clear {
+                    format!("overlay: replaced ({active} active: {})", ids.join(", "))
+                } else {
+                    format!("overlay: {active} active ({})", ids.join(", "))
+                };
+                Ok(StepRun {
+                    detail,
+                    used_background: true,
+                    text: None,
+                    released_session: false,
+                    mutated_screen: false,
+                    post_target: PostTargetUpdate::Keep,
+                })
             }
             ActionStep::SessionEnd { .. } => Ok(StepRun {
                 detail: "Session released; lease is free.".into(),
@@ -3899,6 +4120,16 @@ fn scroll_direction_label(direction: ScrollDirection) -> &'static str {
     }
 }
 
+struct ResolvedOverlaySpec {
+    explicit_id: Option<String>,
+    geometry: ResolvedOverlayGeometry,
+    style: OverlayStyle,
+    label: Option<String>,
+    color: OverlayColor,
+    ttl_ms: Option<u64>,
+    dismissible: bool,
+}
+
 fn step_op_name(step: &ActionStep) -> &'static str {
     match step {
         ActionStep::Click { .. } => "click",
@@ -3913,6 +4144,7 @@ fn step_op_name(step: &ActionStep) -> &'static str {
         ActionStep::ReadText { .. } => "read_text",
         ActionStep::Wait { .. } => "wait",
         ActionStep::Sleep { .. } => "sleep",
+        ActionStep::Overlay { .. } => "overlay",
         ActionStep::SessionEnd { .. } => "session_end",
     }
 }
@@ -5130,6 +5362,581 @@ mod tests {
                 .unwrap()
                 .active_overlay_annotations
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn wait_after_captures_snapshot_screenshot_and_preserves_warm_stream_on_visual_change() {
+        use crate::backend::{VisualSample, VisualSource};
+        use desktop_proto::WaitParams;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // 1. wait(exists, after: "snapshot") returns the post-wait snapshot in one RPC.
+        let exists_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::Exists {
+                        query: "Save".into(),
+                        role: Some("button".into()),
+                        app: Some("Notes".into()),
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::Snapshot,
+                }),
+            )
+            .unwrap();
+        match exists_res {
+            RpcResult::Wait {
+                matched,
+                snapshot,
+                screenshot,
+                ..
+            } => {
+                assert!(matched);
+                assert!(snapshot.is_some());
+                assert!(screenshot.is_none());
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // 2. wait timeout with after: "snapshot" must NOT attach a snapshot or screenshot.
+        let timeout_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::Exists {
+                        query: "DoesNotExist".into(),
+                        role: None,
+                        app: Some("Notes".into()),
+                    },
+                    timeout_ms: 25,
+                    after: PostAction::Snapshot,
+                }),
+            )
+            .unwrap();
+        match timeout_res {
+            RpcResult::Wait {
+                matched,
+                snapshot,
+                screenshot,
+                ..
+            } => {
+                assert!(!matched);
+                assert!(snapshot.is_none());
+                assert!(screenshot.is_none());
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // 3. wait(visual_change, target: Window(101), after: "screenshot"):
+        //    First prime FrameRing with pre-wait bytes so we verify FrameRing IS invalidated while
+        //    backend.invalidate_caches() is NOT called (keeping WarmCaptureStream warm!).
+        backend.state.lock().unwrap().screenshot_bytes = b"pre-wait-frame".to_vec();
+        let pre_shot = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Screenshot(s) => s,
+            other => panic!("expected Screenshot, got {other:?}"),
+        };
+
+        let win_bounds = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let inv_before = {
+            let mut st = backend.state.lock().unwrap();
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([20u8; 64]),
+                source: VisualSource::Stream,
+                bounds: Some(win_bounds),
+            });
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([180u8; 64]),
+                source: VisualSource::Stream,
+                bounds: Some(win_bounds),
+            });
+            st.screenshot_bytes = b"post-wait-changed-frame".to_vec();
+            st.invalidate_caches_count
+        };
+
+        let vis_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Window { window_id: 101 },
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::Screenshot,
+                }),
+            )
+            .unwrap();
+        match vis_res {
+            RpcResult::Wait {
+                matched,
+                snapshot,
+                screenshot,
+                ..
+            } => {
+                assert!(matched);
+                assert!(snapshot.is_none());
+                let shot = screenshot
+                    .expect("wait(visual_change, after=screenshot) must attach screenshot");
+                assert_ne!(
+                    shot.hash, pre_shot.hash,
+                    "post-wait screenshot must not serve stale pre-wait FrameRing entry"
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(
+                st.invalidate_caches_count, inv_before,
+                "visual_change wait must not invalidate WarmCaptureStream caches before post-wait capture"
+            );
+            assert_eq!(
+                st.capture_calls.last(),
+                Some(&(ScreenshotTarget::Window { window_id: 101 }, false))
+            );
+        }
+
+        // 4. wait(visual_change, target: Region, after: "annotated") targets the exact Region.
+        let region = ScreenshotTarget::Region {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 150.0,
+            display: Some(0),
+        };
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([10u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: None,
+            });
+            st.scripted_visual_samples.push_back(VisualSample {
+                sha: None,
+                visual_sig: Some([220u8; 64]),
+                source: VisualSource::OneShot,
+                bounds: None,
+            });
+            st.screenshot_bytes = b"region-post-wait".to_vec();
+        }
+        let region_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::VisualChange {
+                        target: region.clone(),
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::Annotated,
+                }),
+            )
+            .unwrap();
+        match region_res {
+            RpcResult::Wait {
+                matched,
+                screenshot,
+                ..
+            } => {
+                assert!(matched);
+                assert!(screenshot.is_some());
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.last(),
+            Some(&(region, true))
+        );
+    }
+
+    #[test]
+    fn inline_act_overlay_supports_dry_run_confirm_and_live_execution() {
+        use crate::mock::MockConfirmOutcome;
+        use desktop_proto::OverlayItem;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // 1. Standalone act(dry_run: true) with inline Overlay resolves @e3 bounds without
+        //    acquiring a lease or mutating user overlays.
+        let dry = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Overlay {
+                        items: vec![OverlayItem {
+                            id: Some("guide-1".into()),
+                            target: OverlayTarget::Ref {
+                                ref_id: "@e3".into(),
+                            },
+                            style: OverlayStyle::Callout,
+                            label: Some("Save here".into()),
+                            color: Some("blue".into()),
+                            ttl_ms: Some(4000),
+                            dismissible: true,
+                        }],
+                        clear: false,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(dry.dry_run);
+        assert_eq!(dry.completed, 1);
+        assert!(dry.steps[0].preview_bounds.is_some());
+        assert!(dry.steps[0].preview_point.is_some());
+        assert!(
+            !engine.state.lock().unwrap().phase.is_active(),
+            "standalone dry_run must not acquire a lease"
+        );
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                st.active_overlay_annotations
+                    .iter()
+                    .all(|o| o.id.starts_with("dry-run-")),
+                "dry_run must only render preview overlays, not live guide-1: {:?}",
+                st.active_overlay_annotations
+            );
+        }
+
+        // 2. Real act batch combines confirm-gated inline Overlay, Click, and Overlay clear.
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_confirm_outcomes
+            .push_back(MockConfirmOutcome::Allow);
+        let live = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Overlay {
+                            items: vec![OverlayItem {
+                                id: Some("guide-1".into()),
+                                target: OverlayTarget::Ref {
+                                    ref_id: "@e3".into(),
+                                },
+                                style: OverlayStyle::Callout,
+                                label: Some("Save here".into()),
+                                color: Some("green".into()),
+                                ttl_ms: None,
+                                dismissible: false,
+                            }],
+                            clear: false,
+                            confirm: true,
+                        },
+                        ActionStep::Click {
+                            target: Target::Ref {
+                                ref_id: "@e3".into(),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: desktop_proto::ClickMode::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Overlay {
+                            items: vec![],
+                            clear: true,
+                            confirm: false,
+                        },
+                    ],
+                    release_after: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(live.completed, 3);
+        assert!(live.released);
+        assert_eq!(live.steps[0].op, "overlay");
+        assert_eq!(live.steps[0].confirmed, Some(true));
+        assert!(live.steps[0].detail.contains("guide-1"));
+        assert_eq!(live.steps[2].detail, "overlay: cleared");
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.confirm_step_calls.len(), 1);
+            assert!(
+                st.overlay_annotation_history
+                    .iter()
+                    .any(|snap| snap.iter().any(|o| o.id == "guide-1")),
+                "inline overlay step must render guide-1"
+            );
+            assert!(
+                st.active_overlay_annotations.is_empty(),
+                "trailing overlay clear must clear annotations"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_stream_release_uses_idle_grace_only_on_client_disconnect() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // 1. Normal client disconnect after standalone observe -> grace keepalive (`immediate = false`).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("cli"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap();
+        engine.on_client_disconnect(1);
+        assert_eq!(
+            backend.state.lock().unwrap().warm_stream_releases,
+            vec![false]
+        );
+
+        // 2. Explicit session_end (both active and idle) -> immediate stop (`immediate = true`).
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("mcp"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        engine
+            .handle(Some(2), None, Some("mcp"), RpcMethod::SessionEnd)
+            .unwrap();
+        engine
+            .handle(Some(2), None, Some("mcp"), RpcMethod::SessionEnd)
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().warm_stream_releases,
+            vec![false, true, true]
+        );
+
+        // 3. Explicit stop (active and idle) -> immediate stop (`immediate = true`).
+        engine
+            .handle(
+                Some(3),
+                None,
+                Some("mcp"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        assert!(engine.trigger_stop(Some("user")));
+        assert!(!engine.trigger_stop(Some("user")));
+        assert_eq!(
+            backend.state.lock().unwrap().warm_stream_releases,
+            vec![false, true, true, true, true]
+        );
+
+        // 4. Lease TTL expiry -> immediate stop (`immediate = true`).
+        clock.advance(Duration::seconds(EXPLICIT_STOP_COOLDOWN_SECS + 1));
+        engine
+            .handle(
+                Some(4),
+                None,
+                Some("mcp"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap();
+        clock.advance(Duration::minutes(15));
+        assert!(engine.reap_expired_lease());
+        assert_eq!(
+            backend.state.lock().unwrap().warm_stream_releases,
+            vec![false, true, true, true, true, true]
+        );
+
+        // 5. Daemon shutdown_streams -> immediate stop (`immediate = true`).
+        engine.shutdown_streams();
+        assert_eq!(
+            backend.state.lock().unwrap().warm_stream_releases,
+            vec![false, true, true, true, true, true, true]
+        );
+
+        // 6. Unmatched session_end from another client while client 5 holds a lease must NOT
+        //    stop client 5's active warm stream.
+        backend.state.lock().unwrap().warm_stream_releases.clear();
+        engine
+            .handle(
+                Some(5),
+                None,
+                Some("holder"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        engine
+            .handle(Some(99), None, Some("other"), RpcMethod::SessionEnd)
+            .unwrap();
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .warm_stream_releases
+                .is_empty(),
+            "non-matching session_end while another client holds lease must not stop warm stream"
+        );
+    }
+
+    #[test]
+    fn dry_run_enforces_lease_busy_confirm_mode_and_stop_cooldown_without_acquiring_lease() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let policy_path = tmp.path().join("policy.toml");
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(policy_path.clone()),
+            AuditLog::new(tmp.path()),
+        );
+
+        let dry_params = || {
+            RpcMethod::Act(ActParams {
+                steps: vec![ActionStep::Sleep {
+                    ms: 1,
+                    confirm: false,
+                }],
+                dry_run: true,
+                ..ActParams::default()
+            })
+        };
+
+        // 1. Another client holding a lease causes dry_run to return LeaseBusy.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("holder"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        let busy = engine
+            .handle(Some(2), None, Some("other"), dry_params())
+            .unwrap_err();
+        assert_eq!(busy.code, ErrorCode::LeaseBusy);
+
+        // 2. After explicit stop, dry_run respects the stop cooldown with StoppedByUser.
+        assert!(engine.trigger_stop(Some("user")));
+        let stopped = engine
+            .handle(Some(2), None, Some("other"), dry_params())
+            .unwrap_err();
+        assert_eq!(stopped.code, ErrorCode::StoppedByUser);
+
+        // 3. After cooldown expires, PolicyMode::Confirm rejects dry_run without a session.
+        clock.advance(Duration::seconds(EXPLICIT_STOP_COOLDOWN_SECS + 1));
+        PolicyStore::new(policy_path)
+            .save(&PolicyConfig {
+                mode: PolicyMode::Confirm,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+        let denied = engine
+            .handle(Some(2), None, Some("other"), dry_params())
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PolicyDenied);
+        assert!(!engine.state.lock().unwrap().phase.is_active());
+    }
+
+    #[test]
+    fn wait_after_screenshot_fails_fast_without_lease_when_screen_recording_missing() {
+        use desktop_proto::{PermissionsStatus, WaitParams};
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().permissions = Some(PermissionsStatus {
+            accessibility: true,
+            screen_recording: false,
+        });
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend,
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::Exists {
+                        query: "Save".into(),
+                        role: None,
+                        app: None,
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::Screenshot,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(
+            !engine.state.lock().unwrap().phase.is_active(),
+            "failing wait before display ready must not leave a lease behind"
         );
     }
 }

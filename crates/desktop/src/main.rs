@@ -178,6 +178,9 @@ enum Command {
         /// Maximum time to wait in milliseconds (1..=15000).
         #[arg(long, global = true, default_value_t = 5000)]
         timeout_ms: u64,
+        /// Optional post-wait observation to capture in the same RPC once matched.
+        #[arg(long, global = true, value_enum, default_value = "none")]
+        after: CliPostAction,
         #[command(subcommand)]
         condition: WaitAction,
     },
@@ -596,12 +599,8 @@ async fn main() -> Result<()> {
     }
 
     let client = DesktopClient::new_with_fleet(socket.clone(), fleet.clone(), "cli");
-    let host_owned = cli.host.clone();
-    let is_remote = host_owned != "local" && !host_owned.is_empty();
     let result = run_cli_command(&client, cli.json, cli.command, &socket, &fleet, host).await;
-    if is_remote {
-        let _ = client.disconnect_remote(&host_owned).await;
-    }
+    client.disconnect_all_remotes().await;
     result
 }
 
@@ -979,6 +978,7 @@ async fn run_cli_command(
         }
         Command::Wait {
             timeout_ms,
+            after,
             condition,
         } => {
             let res = client
@@ -987,6 +987,7 @@ async fn run_cli_command(
                     RpcMethod::Wait(WaitParams {
                         condition: condition.into(),
                         timeout_ms,
+                        after: after.into(),
                     }),
                 )
                 .await?;
@@ -996,15 +997,31 @@ async fn run_cli_command(
                 matched,
                 elapsed_ms,
                 ref detail,
+                ref snapshot,
+                ref screenshot,
             } = res
             {
                 let state = if matched { "matched" } else { "timed out" };
                 println!("wait: {state} in {elapsed_ms}ms ({detail})");
+                if let Some(snap) = snapshot {
+                    print!("{}", snap.render_compact());
+                }
+                if let Some(shot) = screenshot {
+                    println!(
+                        "captured {}x{} ({}, hash={}, annotated={})",
+                        shot.width,
+                        shot.height,
+                        shot.mime_type,
+                        shot.hash,
+                        shot.annotated_refs.len()
+                    );
+                }
             }
             if let RpcResult::Wait {
                 matched: false,
                 elapsed_ms,
                 detail,
+                ..
             } = res
             {
                 anyhow::bail!("wait timed out after {elapsed_ms} ms ({detail})");
@@ -1585,9 +1602,11 @@ mod tests {
         match cli.command {
             Command::Wait {
                 timeout_ms,
+                after,
                 condition,
             } => {
                 assert_eq!(timeout_ms, 2500);
+                assert_eq!(PostAction::from(after), PostAction::None);
                 assert_eq!(
                     WaitCondition::from(condition),
                     WaitCondition::Exists {
@@ -1600,12 +1619,14 @@ mod tests {
             other => panic!("expected Wait, got {other:?}"),
         }
 
-        // --timeout-ms works before the wait subcommand as well.
+        // --timeout-ms and --after work before or after the wait subcommand.
         let cli_gone = Cli::try_parse_from([
             "desktop",
             "wait",
             "--timeout-ms",
             "1200",
+            "--after",
+            "annotated",
             "gone",
             "--ref",
             "@e3",
@@ -1614,9 +1635,11 @@ mod tests {
         match cli_gone.command {
             Command::Wait {
                 timeout_ms,
+                after,
                 condition,
             } => {
                 assert_eq!(timeout_ms, 1200);
+                assert_eq!(PostAction::from(after), PostAction::Annotated);
                 assert_eq!(
                     WaitCondition::from(condition),
                     WaitCondition::Gone {

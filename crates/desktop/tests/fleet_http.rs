@@ -398,3 +398,268 @@ async fn remote_rpc_surfaces_serde_decode_error_and_distinguishes_body_read_erro
         read_err.message
     );
 }
+
+#[tokio::test]
+async fn non_lease_remote_calls_skip_v1_disconnect_while_lease_calls_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use desktop_proto::{
+        ListWindowsParams, OverlayItem, OverlayParams, OverlayStyle, OverlayTarget,
+        SessionStartParams,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let tmp = TempDir::new().unwrap();
+    let local_sock = tmp.path().join("unused.sock");
+    let token_path = tmp.path().join("token");
+    std::fs::write(&token_path, "disconnect-count-token\n").unwrap();
+
+    let peer_engine = Arc::new(DesktopEngine::new(
+        Arc::new(MockBackend::new()),
+        Arc::new(SystemClock),
+        PolicyStore::new(tmp.path().join("peer-policy.toml")),
+        AuditLog::new(&tmp.path().join("peer-state")),
+    ));
+    let listen = ListenConfig {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        token: None,
+        token_file: Some(token_path.display().to_string()),
+        require_tailscale: true,
+        allow_non_tailscale: false,
+    };
+    let (listener, real_peer_addr, router) = bind_http(&listen, peer_engine).await.unwrap();
+    let (tx, rx) = watch::channel(false);
+    let http_task = tokio::spawn(async move { serve_http_listener(listener, router, rx).await });
+
+    // Transparent TCP proxy that counts every HTTP `POST /v1/disconnect` request line.
+    let disconnect_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let hits_for_proxy = Arc::clone(&disconnect_hits);
+    let mut proxy_rx = tx.subscribe();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = proxy_rx.wait_for(|v| *v) => break,
+                accepted = proxy_listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break; };
+                    let hits = Arc::clone(&hits_for_proxy);
+                    tokio::spawn(async move {
+                        let Ok(mut outbound) = tokio::net::TcpStream::connect(real_peer_addr).await else {
+                            return;
+                        };
+                        let (mut in_r, mut in_w) = inbound.split();
+                        let (mut out_r, mut out_w) = outbound.split();
+                        let c2s = async {
+                            let mut buf = [0u8; 8192];
+                            let mut window = Vec::<u8>::new();
+                            loop {
+                                match in_r.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        window.extend_from_slice(&buf[..n]);
+                                        let needle = b"POST /v1/disconnect ";
+                                        let mut search_from = 0usize;
+                                        while let Some(pos) = window[search_from..]
+                                            .windows(needle.len())
+                                            .position(|w| w == needle)
+                                        {
+                                            hits.fetch_add(1, Ordering::SeqCst);
+                                            search_from += pos + needle.len();
+                                        }
+                                        // Keep only a small tail in case a request line spans reads.
+                                        if window.len() > needle.len() {
+                                            let drain_to = window.len() - needle.len();
+                                            window.drain(..drain_to);
+                                        }
+                                        if out_w.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = out_w.shutdown().await;
+                        };
+                        let s2c = async {
+                            let _ = tokio::io::copy(&mut out_r, &mut in_w).await;
+                            let _ = in_w.shutdown().await;
+                        };
+                        let _ = tokio::join!(c2s, s2c);
+                    });
+                }
+            }
+        }
+    });
+
+    let fleet_path = tmp.path().join("fleet.toml");
+    std::fs::write(
+        &fleet_path,
+        format!(
+            "[hosts.peer]\naddr = \"{proxy_addr}\"\ntoken_file = \"{}\"\n",
+            token_path.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Non-lease remote RPCs must NOT trigger /v1/disconnect on disconnect_all_remotes() or disconnect_remote().
+    let client = DesktopClient::new_with_fleet(local_sock.clone(), fleet_path.clone(), "cli-1");
+    client.call(Some("peer"), RpcMethod::Status).await.unwrap();
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::ListWindows(ListWindowsParams::default()),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::Overlay(OverlayParams {
+                items: vec![OverlayItem {
+                    id: Some("o1".into()),
+                    target: OverlayTarget::Point { x: 10.0, y: 20.0 },
+                    style: OverlayStyle::Pointer,
+                    label: None,
+                    color: None,
+                    ttl_ms: None,
+                    dismissible: false,
+                }],
+                clear: true,
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::Act(ActParams {
+                steps: vec![ActionStep::Sleep {
+                    ms: 1,
+                    confirm: false,
+                }],
+                dry_run: true,
+                ..ActParams::default()
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::Act(ActParams {
+                steps: vec![ActionStep::Sleep {
+                    ms: 1,
+                    confirm: false,
+                }],
+                release_after: true,
+                ..ActParams::default()
+            }),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::SessionStart(SessionStartParams::default()),
+        )
+        .await
+        .unwrap();
+    client
+        .call(Some("peer"), RpcMethod::SessionEnd)
+        .await
+        .unwrap();
+
+    client.disconnect_all_remotes().await;
+    client.disconnect_remote("peer").await.unwrap();
+    assert_eq!(
+        disconnect_hits.load(Ordering::SeqCst),
+        0,
+        "non-lease and already-released remote calls must NOT send /v1/disconnect"
+    );
+
+    // Verify peer has no leaked lease after dry_run / release_after / session_end.
+    let RpcResult::Status(st) = client.call(Some("peer"), RpcMethod::Status).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert!(st.active_lease.is_none());
+
+    // 2. CLI subprocesses for non-lease commands also trigger ZERO /v1/disconnect calls on exit.
+    let bin = env!("CARGO_BIN_EXE_desktop");
+    for args in [
+        vec!["status"],
+        vec!["windows"],
+        vec!["overlay", "--clear"],
+        vec!["act", "--dry-run", r#"[{"op":"sleep","ms":1}]"#],
+        vec!["act", "--release-after", r#"[{"op":"sleep","ms":1}]"#],
+    ] {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args([
+            "--socket",
+            local_sock.to_str().unwrap(),
+            "--fleet",
+            fleet_path.to_str().unwrap(),
+            "--host",
+            "peer",
+        ]);
+        cmd.args(&args);
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "CLI {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        disconnect_hits.load(Ordering::SeqCst),
+        0,
+        "non-lease remote CLI commands must NOT send /v1/disconnect on exit"
+    );
+
+    // 3. Lease-acquiring calls (Snapshot, Screenshot, Act without release_after) MUST send /v1/disconnect
+    //    on cleanup and release the server-side lease cleanly.
+    client
+        .call(Some("peer"), RpcMethod::Snapshot(SnapshotParams::default()))
+        .await
+        .unwrap();
+    client.disconnect_all_remotes().await;
+    assert_eq!(disconnect_hits.load(Ordering::SeqCst), 1);
+
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::Screenshot(ScreenshotParams::default()),
+        )
+        .await
+        .unwrap();
+    client.disconnect_remote("peer").await.unwrap();
+    assert_eq!(disconnect_hits.load(Ordering::SeqCst), 2);
+
+    client
+        .call(
+            Some("peer"),
+            RpcMethod::Act(ActParams {
+                steps: vec![ActionStep::Sleep {
+                    ms: 1,
+                    confirm: false,
+                }],
+                release_after: false,
+                dry_run: false,
+                ..ActParams::default()
+            }),
+        )
+        .await
+        .unwrap();
+    client.disconnect_all_remotes().await;
+    assert_eq!(disconnect_hits.load(Ordering::SeqCst), 3);
+
+    let RpcResult::Status(st_final) = client.call(Some("peer"), RpcMethod::Status).await.unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert!(st_final.active_lease.is_none());
+
+    let _ = tx.send(true);
+    let _ = proxy_task.await;
+    let _ = http_task.await;
+}

@@ -287,6 +287,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_post_action_none(v: &PostAction) -> bool {
+    *v == PostAction::None
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActParams {
     pub steps: Vec<ActionStep>,
@@ -397,6 +401,13 @@ fn validate_step(
                 ));
             }
         }
+        ActionStep::Overlay { items, clear, .. } => {
+            validate_overlay_items(items, *clear).map_err(|err| RpcError {
+                code: err.code,
+                message: format!("step {idx}: {}", err.message),
+                next: err.next,
+            })?;
+        }
         ActionStep::SessionEnd { .. } => {
             if idx + 1 != total {
                 return Err(RpcError::with_next(
@@ -446,6 +457,8 @@ pub struct WaitParams {
     pub condition: WaitCondition,
     #[serde(default = "default_wait_ms")]
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "is_post_action_none")]
+    pub after: PostAction,
 }
 
 impl WaitParams {
@@ -470,98 +483,102 @@ pub struct OverlayParams {
 
 impl OverlayParams {
     pub fn validate(&self) -> Result<(), RpcError> {
-        if !self.clear && self.items.is_empty() {
-            return Err(RpcError::with_next(
-                ErrorCode::InvalidInput,
-                "overlay requires at least one item or clear: true",
-                "Pass items to render or set clear: true to remove active overlays.",
-            ));
+        validate_overlay_items(&self.items, self.clear)
+    }
+}
+
+fn validate_overlay_items(items: &[OverlayItem], clear: bool) -> Result<(), RpcError> {
+    if !clear && items.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "overlay requires at least one item or clear: true",
+            "Pass items to render or set clear: true to remove active overlays.",
+        ));
+    }
+    if items.len() > MAX_OVERLAY_ITEMS {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("overlay accepts at most {MAX_OVERLAY_ITEMS} items"),
+            "Reduce the number of simultaneous annotations or clear older items first.",
+        ));
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(id) = &item.id {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_OVERLAY_ID_CHARS {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "item {idx}: id must be 1..={MAX_OVERLAY_ID_CHARS} non-whitespace characters"
+                    ),
+                ));
+            }
         }
-        if self.items.len() > MAX_OVERLAY_ITEMS {
-            return Err(RpcError::with_next(
-                ErrorCode::InvalidInput,
-                format!("overlay accepts at most {MAX_OVERLAY_ITEMS} items"),
-                "Reduce the number of simultaneous annotations or clear older items first.",
-            ));
-        }
-        for (idx, item) in self.items.iter().enumerate() {
-            if let Some(id) = &item.id {
-                let trimmed = id.trim();
-                if trimmed.is_empty() || trimmed.chars().count() > MAX_OVERLAY_ID_CHARS {
+        match &item.target {
+            OverlayTarget::Ref { ref_id } => {
+                if ref_id.trim().is_empty() {
+                    return Err(RpcError::with_next(
+                        ErrorCode::InvalidInput,
+                        format!("item {idx}: target ref must not be empty"),
+                        "Pass an @eN ref from snapshot or find.",
+                    ));
+                }
+            }
+            OverlayTarget::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !width.is_finite()
+                    || !height.is_finite()
+                    || *width <= 0.0
+                    || *height <= 0.0
+                {
                     return Err(RpcError::new(
                         ErrorCode::InvalidInput,
                         format!(
-                            "item {idx}: id must be 1..={MAX_OVERLAY_ID_CHARS} non-whitespace characters"
+                            "item {idx}: rect target requires finite coordinates and positive width/height"
                         ),
                     ));
                 }
             }
-            match &item.target {
-                OverlayTarget::Ref { ref_id } => {
-                    if ref_id.trim().is_empty() {
-                        return Err(RpcError::with_next(
-                            ErrorCode::InvalidInput,
-                            format!("item {idx}: target ref must not be empty"),
-                            "Pass an @eN ref from snapshot or find.",
-                        ));
-                    }
+            OverlayTarget::Point { x, y } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidInput,
+                        format!("item {idx}: point target requires finite coordinates"),
+                    ));
                 }
-                OverlayTarget::Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                } => {
-                    if !x.is_finite()
-                        || !y.is_finite()
-                        || !width.is_finite()
-                        || !height.is_finite()
-                        || *width <= 0.0
-                        || *height <= 0.0
-                    {
-                        return Err(RpcError::new(
-                            ErrorCode::InvalidInput,
-                            format!(
-                                "item {idx}: rect target requires finite coordinates and positive width/height"
-                            ),
-                        ));
-                    }
-                }
-                OverlayTarget::Point { x, y } => {
-                    if !x.is_finite() || !y.is_finite() {
-                        return Err(RpcError::new(
-                            ErrorCode::InvalidInput,
-                            format!("item {idx}: point target requires finite coordinates"),
-                        ));
-                    }
-                }
-            }
-            if let Some(label) = &item.label
-                && label.chars().count() > MAX_OVERLAY_LABEL_CHARS
-            {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidInput,
-                    format!("item {idx}: label exceeds {MAX_OVERLAY_LABEL_CHARS} characters"),
-                ));
-            }
-            if let Some(color) = &item.color {
-                parse_overlay_color(color).map_err(|err| RpcError {
-                    code: err.code,
-                    message: format!("item {idx}: {}", err.message),
-                    next: err.next,
-                })?;
-            }
-            if let Some(ttl_ms) = item.ttl_ms
-                && (ttl_ms == 0 || ttl_ms > MAX_OVERLAY_TTL_MS)
-            {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidInput,
-                    format!("item {idx}: ttl_ms must be 1..={MAX_OVERLAY_TTL_MS}"),
-                ));
             }
         }
-        Ok(())
+        if let Some(label) = &item.label
+            && label.chars().count() > MAX_OVERLAY_LABEL_CHARS
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidInput,
+                format!("item {idx}: label exceeds {MAX_OVERLAY_LABEL_CHARS} characters"),
+            ));
+        }
+        if let Some(color) = &item.color {
+            parse_overlay_color(color).map_err(|err| RpcError {
+                code: err.code,
+                message: format!("item {idx}: {}", err.message),
+                next: err.next,
+            })?;
+        }
+        if let Some(ttl_ms) = item.ttl_ms
+            && (ttl_ms == 0 || ttl_ms > MAX_OVERLAY_TTL_MS)
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidInput,
+                format!("item {idx}: ttl_ms must be 1..={MAX_OVERLAY_TTL_MS}"),
+            ));
+        }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -594,6 +611,10 @@ pub enum RpcResult {
         matched: bool,
         elapsed_ms: u64,
         detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<Box<Snapshot>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screenshot: Option<Box<ScreenshotResult>>,
     },
     Overlay {
         active: usize,
@@ -1061,5 +1082,80 @@ mod tests {
             too_many.validate().unwrap_err().code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn validates_wait_after_and_inline_overlay_step_v1_compat() {
+        // Legacy /v1 WaitParams without `after` defaults to PostAction::None and omits it on wire.
+        let legacy_wait: WaitParams = serde_json::from_str(
+            r#"{"condition":{"kind":"focused_app","app":"Notes"},"timeout_ms":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_wait.after, PostAction::None);
+        assert!(legacy_wait.validate().is_ok());
+        let encoded_legacy = serde_json::to_value(&legacy_wait).unwrap();
+        assert!(encoded_legacy.get("after").is_none());
+
+        // Explicit `after` round-trips cleanly.
+        let with_after: WaitParams = serde_json::from_str(
+            r#"{"condition":{"kind":"visual_change"},"timeout_ms":2000,"after":"annotated"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_after.after, PostAction::Annotated);
+        let encoded_after = serde_json::to_value(&with_after).unwrap();
+        assert_eq!(encoded_after["after"], serde_json::json!("annotated"));
+        assert_eq!(
+            serde_json::from_value::<WaitParams>(encoded_after).unwrap(),
+            with_after
+        );
+
+        // Legacy /v1 RpcResult::Wait without snapshot/screenshot deserializes cleanly and omits None fields.
+        let legacy_wait_res: RpcResult = serde_json::from_str(
+            r#"{"kind":"wait","matched":true,"elapsed_ms":12,"detail":"matched"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_wait_res,
+            RpcResult::Wait {
+                matched: true,
+                elapsed_ms: 12,
+                snapshot: None,
+                screenshot: None,
+                ..
+            }
+        ));
+        let encoded_wait_res = serde_json::to_value(&legacy_wait_res).unwrap();
+        assert!(encoded_wait_res.get("snapshot").is_none());
+        assert!(encoded_wait_res.get("screenshot").is_none());
+
+        // Inline ActionStep::Overlay validates and round-trips (items, clear, confirm).
+        let act_overlay: ActParams = serde_json::from_str(
+            r##"{
+                "steps": [
+                    {
+                        "op": "overlay",
+                        "items": [
+                            {"id": "step-hint", "target": {"ref": "@e3"}, "style": "callout", "label": "Click Save", "color": "#3B82F6", "ttl_ms": 3000}
+                        ],
+                        "confirm": true
+                    },
+                    {"op": "overlay", "clear": true}
+                ]
+            }"##,
+        )
+        .unwrap();
+        assert!(act_overlay.validate(true).is_ok());
+        assert!(act_overlay.steps[0].confirm());
+        assert!(!act_overlay.steps[1].confirm());
+        let rt: ActParams =
+            serde_json::from_str(&serde_json::to_string(&act_overlay).unwrap()).unwrap();
+        assert_eq!(rt, act_overlay);
+
+        // Empty inline overlay without clear fails validation with step index prefix.
+        let bad_overlay: ActParams =
+            serde_json::from_str(r#"{"steps":[{"op":"overlay"}]}"#).unwrap();
+        let err = bad_overlay.validate(true).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("step 0:"));
     }
 }

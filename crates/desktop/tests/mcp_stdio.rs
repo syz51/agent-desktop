@@ -107,8 +107,9 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(act_ops.len(), 13);
+    assert_eq!(act_ops.len(), 14);
     assert!(act_ops.contains(&"read_text"));
+    assert!(act_ops.contains(&"overlay"));
     assert!(act_ops.contains(&"session_end"));
     assert_eq!(
         act_tool["inputSchema"]["properties"]["release_after"]["type"],
@@ -134,6 +135,10 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     assert_eq!(wait_kinds.len(), 5);
     assert!(wait_kinds.contains(&"window_title_contains"));
     assert!(wait_kinds.contains(&"visual_change"));
+    assert_eq!(
+        wait_tool["inputSchema"]["properties"]["after"]["enum"],
+        json!(["none", "snapshot", "screenshot", "annotated"])
+    );
 
     // 4. Call status.
     let status = rpc_roundtrip(

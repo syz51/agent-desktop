@@ -539,6 +539,7 @@ async fn run_live_e2e_checks(
                     },
                 },
                 timeout_ms: wait_timeout_ms,
+                after: desktop_proto::PostAction::None,
             }),
         )
         .await
@@ -552,6 +553,7 @@ async fn run_live_e2e_checks(
         matched,
         elapsed_ms,
         detail,
+        ..
     } = wait_res
     else {
         return Err(format!("unexpected wait response: {wait_res:?}"));

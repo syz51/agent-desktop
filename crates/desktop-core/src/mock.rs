@@ -95,6 +95,8 @@ pub struct MockState {
     pub control_active: bool,
     pub control_active_history: Vec<bool>,
     pub display_awake: bool,
+    pub warm_stream_releases: Vec<bool>,
+    pub invalidate_caches_count: usize,
     pub woke_count: usize,
     pub confirm_result: bool,
     pub confirm_step_calls: Vec<RecordedConfirmStep>,
@@ -480,6 +482,18 @@ impl PlatformBackend for MockBackend {
 
     fn set_display_awake(&self, active: bool) {
         self.state.lock().unwrap().display_awake = active;
+    }
+
+    fn release_warm_stream(&self, immediate: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .warm_stream_releases
+            .push(immediate);
+    }
+
+    fn invalidate_caches(&self) {
+        self.state.lock().unwrap().invalidate_caches_count += 1;
     }
 
     fn set_overlay(&self, text: Option<&str>) {
@@ -1514,6 +1528,7 @@ mod tests {
                         app: None,
                     },
                     timeout_ms: 500,
+                    after: PostAction::None,
                 }),
             )
             .unwrap()
@@ -3117,6 +3132,7 @@ mod tests {
                         target: ScreenshotTarget::Display { index: None },
                     },
                     timeout_ms: 500,
+                    after: PostAction::None,
                 }),
             )
             .unwrap();
@@ -3150,6 +3166,7 @@ mod tests {
                         app: Some("Notes".into()),
                     },
                     timeout_ms: 40,
+                    after: PostAction::None,
                 }),
             )
             .unwrap();
@@ -4565,6 +4582,7 @@ mod tests {
                         app: None,
                     },
                     timeout_ms: 15,
+                    after: PostAction::None,
                 }),
             )
             .unwrap();
@@ -4836,6 +4854,7 @@ mod tests {
                         target: ScreenshotTarget::Window { window_id: 101 },
                     },
                     timeout_ms: 40,
+                    after: PostAction::None,
                 }),
             )
             .unwrap();
@@ -4884,6 +4903,7 @@ mod tests {
                         target: ScreenshotTarget::Window { window_id: 101 },
                     },
                     timeout_ms: 200,
+                    after: PostAction::None,
                 }),
             )
             .unwrap();
@@ -4927,6 +4947,7 @@ mod tests {
                         target: ScreenshotTarget::Window { window_id: 101 },
                     },
                     timeout_ms: 200,
+                    after: PostAction::None,
                 }),
             )
             .unwrap();

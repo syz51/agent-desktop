@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -195,9 +195,14 @@ pub struct DesktopClient {
     /// `(mtime, byte_len)`-keyed cache of bearer token files so remote RPCs avoid reading token
     /// files on every call while still reloading on rotation.
     token_cache: Mutex<TokenCache>,
-    /// Tracks active hosts (`Some(session_id)` for explicit sessions, `None` for auto-acquired
-    /// remote sessions that still need `/v1/disconnect` cleanup on exit).
+    /// Tracks active session IDs by host (`Some(session_id)` for explicit sessions or
+    /// `set_session_id`, `None` for auto-acquired leases).
     sessions: Mutex<HashMap<String, Option<String>>>,
+    /// Remote host aliases where THIS client actually acquired/holds a server-side lease and
+    /// therefore needs `POST /v1/disconnect` cleanup on exit. Read-only/non-lease remote calls
+    /// (`Status`, `ListWindows`, `Overlay`, `Act(dry_run=true)`, `Act(released=true)`, etc.) are
+    /// excluded so CLI/MCP exit skips wasted `/v1/disconnect` round-trips.
+    remote_leases: Mutex<HashSet<String>>,
     next_id: AtomicU64,
 }
 
@@ -230,6 +235,7 @@ impl DesktopClient {
             fleet_cache: Mutex::new(None),
             token_cache: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            remote_leases: Mutex::new(HashSet::new()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -555,10 +561,16 @@ impl DesktopClient {
     }
 
     /// Notify a remote peer that this client is disconnecting so its lease frees immediately.
+    /// No-ops without an HTTP round-trip when this client does not hold a lease on `alias`.
     pub async fn disconnect_remote(&self, alias: &str) -> Result<(), RpcError> {
         if alias.is_empty() || alias == "local" {
             return Ok(());
         }
+        let had_lease = self.remote_leases.lock().await.remove(alias);
+        if !had_lease {
+            return Ok(());
+        }
+        self.sessions.lock().await.remove(alias);
         let fleet = self.load_fleet_cached().await?;
         let Some(peer) = fleet.hosts.get(alias) else {
             return Ok(());
@@ -573,20 +585,22 @@ impl DesktopClient {
             .timeout(Duration::from_secs(2))
             .send()
             .await;
-        self.sessions.lock().await.remove(alias);
         Ok(())
     }
 
-    /// Release leases on every remote peer this client contacted concurrently (called when MCP stdio exits).
+    /// Release leases on every remote peer where this client holds an active lease (called on CLI/MCP exit).
     pub async fn disconnect_all_remotes(&self) {
         let remotes: Vec<String> = {
-            let guard = self.sessions.lock().await;
+            let guard = self.remote_leases.lock().await;
             guard
-                .keys()
+                .iter()
                 .filter(|k| k.as_str() != "local")
                 .cloned()
                 .collect()
         };
+        if remotes.is_empty() {
+            return;
+        }
         join_all(remotes.into_iter().map(|alias| async move {
             let _ = self.disconnect_remote(&alias).await;
         }))
@@ -674,12 +688,18 @@ impl DesktopClient {
                         .await
                         .entry(alias.to_string())
                         .or_insert(None);
+                    self.remote_leases.lock().await.insert(alias.to_string());
                     return Ok(RpcResult::Screenshot(Box::new(shot)));
                 }
                 Ok(None) => {
                     // Older daemon without `/v1/screenshot`: fall back seamlessly to `/v1/rpc`.
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if error_may_have_acquired_lease(&method, err.code) {
+                        self.remote_leases.lock().await.insert(alias.to_string());
+                    }
+                    return Err(err);
+                }
             }
         }
 
@@ -693,6 +713,7 @@ impl DesktopClient {
         };
 
         let url = format!("{}/v1/rpc", peer.base_url());
+        let may_acquire = method_may_acquire_lease(&req.method);
         let resp = client
             .post(&url)
             .bearer_auth(&token)
@@ -702,12 +723,27 @@ impl DesktopClient {
             .send()
             .await
             .map_err(|err| {
-                RpcError::with_next(
+                // If the request may have reached the daemon (e.g. timed out waiting for a
+                // response rather than failing to connect), track `alias` so exit cleans up any
+                // server-side lease.
+                (err.is_timeout(), err)
+            });
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err((timed_out, err)) => {
+                if may_acquire && timed_out {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(RpcError::with_next(
                     ErrorCode::BackendError,
-                    format!("could not reach host {alias:?} at {}: {err}", peer.base_url()),
+                    format!(
+                        "could not reach host {alias:?} at {}: {err}",
+                        peer.base_url()
+                    ),
                     "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
-                )
-            })?;
+                ));
+            }
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -726,6 +762,9 @@ impl DesktopClient {
             ));
         }
         if !status.is_success() {
+            if may_acquire && status.is_server_error() {
+                self.remote_leases.lock().await.insert(alias.to_string());
+            }
             let body = resp.text().await.unwrap_or_default();
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -733,28 +772,50 @@ impl DesktopClient {
             ));
         }
 
-        let bytes = resp.bytes().await.map_err(|err| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("read RPC response body from {alias:?}: {err}"),
-            )
-        })?;
-        let rpc_resp: RpcResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!(
-                    "decode RPC response from {alias:?} ({} bytes): {err}",
-                    bytes.len()
-                ),
-            )
-        })?;
-        let result = rpc_resp.into_result()?;
-        // Track that this client touched `alias` so `disconnect_all_remotes()` cleans up auto-leases too.
-        self.sessions
-            .lock()
-            .await
-            .entry(alias.to_string())
-            .or_insert(None);
+        let bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if may_acquire {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("read RPC response body from {alias:?}: {err}"),
+                ));
+            }
+        };
+        let rpc_resp: RpcResponse = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if may_acquire {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "decode RPC response from {alias:?} ({} bytes): {err}",
+                        bytes.len()
+                    ),
+                ));
+            }
+        };
+        let result = match rpc_resp.into_result() {
+            Ok(res) => res,
+            Err(err) => {
+                if may_acquire && error_may_have_acquired_lease(&req.method, err.code) {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(err);
+            }
+        };
+        if remote_call_holds_lease(&req.method, &result) {
+            self.sessions
+                .lock()
+                .await
+                .entry(alias.to_string())
+                .or_insert(None);
+            self.remote_leases.lock().await.insert(alias.to_string());
+        }
         self.update_session_cache(alias, &result).await;
         Ok(result)
     }
@@ -863,12 +924,17 @@ impl DesktopClient {
                     .lock()
                     .await
                     .insert(alias.to_string(), Some(lease.session_id.clone()));
+                if alias != "local" {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
             }
             RpcResult::Released { .. } | RpcResult::Stopped { .. } => {
                 self.sessions.lock().await.remove(alias);
+                self.remote_leases.lock().await.remove(alias);
             }
             RpcResult::Act(act) if act.released => {
                 self.sessions.lock().await.remove(alias);
+                self.remote_leases.lock().await.remove(alias);
             }
             _ => {}
         }
@@ -891,6 +957,62 @@ impl DesktopClient {
             writer: w,
         })
     }
+}
+
+fn method_may_acquire_lease(method: &RpcMethod) -> bool {
+    match method {
+        RpcMethod::SessionStart(_)
+        | RpcMethod::Snapshot(_)
+        | RpcMethod::Find(_)
+        | RpcMethod::Screenshot(_)
+        | RpcMethod::ReadText(_)
+        | RpcMethod::Menu(_)
+        | RpcMethod::Wait(_) => true,
+        RpcMethod::Act(params) => !params.dry_run,
+        RpcMethod::Status
+        | RpcMethod::RequestPermissions
+        | RpcMethod::ListWindows(_)
+        | RpcMethod::SessionEnd
+        | RpcMethod::Overlay(_)
+        | RpcMethod::Stop
+        | RpcMethod::Resume
+        | RpcMethod::PolicyGet
+        | RpcMethod::PolicySet(_)
+        | RpcMethod::Stream(_) => false,
+    }
+}
+
+fn remote_call_holds_lease(method: &RpcMethod, result: &RpcResult) -> bool {
+    match (method, result) {
+        (RpcMethod::Act(params), RpcResult::Act(act)) => {
+            !params.dry_run && !act.dry_run && !act.released
+        }
+        (m, _) => method_may_acquire_lease(m),
+    }
+}
+
+fn error_may_have_acquired_lease(method: &RpcMethod, code: ErrorCode) -> bool {
+    // `InvalidInput`, `LeaseBusy`, and `StoppedByUser` never leave a newly acquired lease owned
+    // by this client. For `SessionStart`, `PolicyDenied` / `PermissionDenied` / `ScreenLocked`
+    // also fail before acquiring a lease; for other lease-acquiring RPCs (`Snapshot`, `Find`,
+    // `ReadText`, `Menu`, `Wait`, `Act`, `Screenshot`), `ensure_active_session` may already have
+    // acquired a lease before a post-session policy/backend check fails, so be conservative and
+    // clean up on exit.
+    if matches!(
+        code,
+        ErrorCode::InvalidInput | ErrorCode::LeaseBusy | ErrorCode::StoppedByUser
+    ) {
+        return false;
+    }
+    if matches!(method, RpcMethod::SessionStart(_))
+        && matches!(
+            code,
+            ErrorCode::PolicyDenied | ErrorCode::PermissionDenied | ErrorCode::ScreenLocked
+        )
+    {
+        return false;
+    }
+    true
 }
 
 async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, RpcError> {
@@ -1003,5 +1125,80 @@ mod tests {
             )
             .await;
         assert!(!client.sessions.lock().await.contains_key("pro"));
+        assert!(!client.remote_leases.lock().await.contains("pro"));
+    }
+
+    #[test]
+    fn remote_lease_classification_excludes_read_only_and_released_calls() {
+        use desktop_proto::{
+            ActParams, ActResult, ListWindowsParams, OverlayParams, PolicyConfig, SnapshotParams,
+        };
+
+        assert!(!method_may_acquire_lease(&RpcMethod::Status));
+        assert!(!method_may_acquire_lease(&RpcMethod::ListWindows(
+            ListWindowsParams::default()
+        )));
+        assert!(!method_may_acquire_lease(&RpcMethod::Overlay(
+            OverlayParams::default()
+        )));
+        assert!(!method_may_acquire_lease(&RpcMethod::PolicyGet));
+        assert!(!method_may_acquire_lease(&RpcMethod::PolicySet(
+            PolicyConfig::default()
+        )));
+        assert!(!method_may_acquire_lease(&RpcMethod::Stop));
+        assert!(!method_may_acquire_lease(&RpcMethod::SessionEnd));
+        assert!(!method_may_acquire_lease(&RpcMethod::Resume));
+        assert!(!method_may_acquire_lease(&RpcMethod::Act(ActParams {
+            dry_run: true,
+            ..ActParams::default()
+        })));
+
+        assert!(method_may_acquire_lease(&RpcMethod::Snapshot(
+            SnapshotParams::default()
+        )));
+        assert!(method_may_acquire_lease(&RpcMethod::Act(
+            ActParams::default()
+        )));
+
+        let released_act = RpcResult::Act(Box::new(ActResult {
+            completed: 1,
+            total: 1,
+            stopped_early: false,
+            paused_early: false,
+            paused_step: None,
+            dry_run: false,
+            error: None,
+            duration_ms: 1,
+            steps: vec![],
+            snapshot: None,
+            screenshot: None,
+            released: true,
+        }));
+        assert!(!remote_call_holds_lease(
+            &RpcMethod::Act(ActParams {
+                release_after: true,
+                ..ActParams::default()
+            }),
+            &released_act
+        ));
+
+        let held_act = RpcResult::Act(Box::new(ActResult {
+            completed: 1,
+            total: 1,
+            stopped_early: false,
+            paused_early: false,
+            paused_step: None,
+            dry_run: false,
+            error: None,
+            duration_ms: 1,
+            steps: vec![],
+            snapshot: None,
+            screenshot: None,
+            released: false,
+        }));
+        assert!(remote_call_holds_lease(
+            &RpcMethod::Act(ActParams::default()),
+            &held_act
+        ));
     }
 }
