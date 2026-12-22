@@ -75,6 +75,7 @@ impl DesktopMcp {
                 RpcMethod::SessionStart(p)
             }
             "session_end" => RpcMethod::SessionEnd,
+            "resume" => RpcMethod::Resume,
             "list_windows" => {
                 let p: ListWindowsParams = parse_args(name, args)?;
                 RpcMethod::ListWindows(p)
@@ -225,6 +226,7 @@ pub fn render_result_with_options(
             vec![ContentBlock::text(line)]
         }
         RpcResult::Released { message } => vec![ContentBlock::text(message)],
+        RpcResult::Resumed { message, .. } => vec![ContentBlock::text(message)],
         RpcResult::Snapshot(snap) => {
             vec![ContentBlock::text(
                 snap.render_compact_with_options(snap_opts),
@@ -243,6 +245,12 @@ pub fn render_result_with_options(
             );
             if act.stopped_early {
                 summary.push_str(" (stopped early)");
+            } else if act.paused_early {
+                if let Some(step) = act.paused_step {
+                    let _ = write!(summary, " (paused by user at step {step})");
+                } else {
+                    summary.push_str(" (paused by user)");
+                }
             }
             if act.released {
                 summary.push_str(" · session released");
@@ -626,6 +634,11 @@ pub fn tools() -> Vec<Tool> {
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
+            "resume",
+            "Resume yield-paused control session.",
+            json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
+        ),
+        make_tool(
             "list_windows",
             "List displays and visible windows.",
             json!({
@@ -858,8 +871,8 @@ mod tests {
 
         let mcp = DesktopMcp::new(sock);
 
-        // Verify exact 13-tool surface (including overlay).
-        assert_eq!(tools().len(), 13);
+        // Verify exact 14-tool surface (including `overlay` and `resume`).
+        assert_eq!(tools().len(), 14);
 
         // Snapshot works directly (auto-lease) and omits child bounds by default.
         let snap_blocks = mcp.dispatch("snapshot", json!({})).await.unwrap();
@@ -961,6 +974,33 @@ mod tests {
         assert!(end_txt.contains("No matching active session"));
         assert!(!end_txt.starts_with('{'));
 
+        // Resume works over MCP cleanly when idle and renders concise paused act summaries.
+        let resume_blocks = mcp.dispatch("resume", json!({})).await.unwrap();
+        let resume_txt = resume_blocks[0].as_text().unwrap().text.as_str();
+        assert!(resume_txt.contains("No active desktop session"));
+
+        let paused_blocks = render_result(RpcResult::Act(Box::new(desktop_proto::ActResult {
+            completed: 1,
+            total: 3,
+            stopped_early: false,
+            paused_early: true,
+            paused_step: Some(1),
+            error: Some(desktop_proto::RpcError::with_next(
+                desktop_proto::ErrorCode::PausedByUser,
+                "paused by the user (physical mouse movement); session lease is preserved",
+                "Wait for the user to finish or click Resume on the pill, then call resume.",
+            )),
+            duration_ms: 25,
+            steps: vec![],
+            snapshot: None,
+            screenshot: None,
+            released: false,
+        })));
+        let paused_txt = paused_blocks[0].as_text().unwrap().text.as_str();
+        assert!(paused_txt.contains("paused by user at step 1"));
+        assert!(paused_txt.contains("PausedByUser"));
+        assert!(paused_txt.contains("call resume"));
+
         let _ = tx.send(true);
         let _ = server.await;
     }
@@ -990,7 +1030,7 @@ mod tests {
     #[test]
     fn mcp_tools_schema_documents_every_act_op_and_wait_condition() {
         let all_tools = tools();
-        assert_eq!(all_tools.len(), 13);
+        assert_eq!(all_tools.len(), 14);
 
         for tool in &all_tools {
             let schema_val = Value::Object((*tool.input_schema).clone());

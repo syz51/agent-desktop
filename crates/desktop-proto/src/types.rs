@@ -366,7 +366,9 @@ pub enum PolicyMode {
     Confirm,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const DEFAULT_MOUSE_DEADBAND_PX: f64 = 16.0;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub mode: PolicyMode,
@@ -383,10 +385,35 @@ pub struct PolicyConfig {
     /// control lease. True by default.
     #[serde(default = "default_true")]
     pub overlay: bool,
+    /// Pause active HID control when the human moves the physical mouse past `mouse_deadband_px`
+    /// or clicks/types physically (without releasing the lease). True by default.
+    #[serde(default = "default_true")]
+    pub yield_on_mouse_move: bool,
+    /// Euclidean cursor displacement (in display points/px) required for physical mouse movement
+    /// to trigger yield-pause. Defaults to `16.0`.
+    #[serde(default = "default_mouse_deadband_px")]
+    pub mouse_deadband_px: f64,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_mouse_deadband_px() -> f64 {
+    DEFAULT_MOUSE_DEADBAND_PX
+}
+
+impl PolicyConfig {
+    pub fn validate(&self) -> Result<(), RpcError> {
+        if !self.mouse_deadband_px.is_finite() || self.mouse_deadband_px < 0.0 {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "mouse_deadband_px must be a finite non-negative number",
+                "Set mouse_deadband_px to a value >= 0.0 (default 16.0).",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for PolicyConfig {
@@ -397,6 +424,8 @@ impl Default for PolicyConfig {
             confirm_apps: Vec::new(),
             redact_passwords: false,
             overlay: true,
+            yield_on_mouse_move: true,
+            mouse_deadband_px: DEFAULT_MOUSE_DEADBAND_PX,
         }
     }
 }
@@ -1060,6 +1089,10 @@ pub struct ActResult {
     pub completed: usize,
     pub total: usize,
     pub stopped_early: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused_early: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_step: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
     pub duration_ms: u64,

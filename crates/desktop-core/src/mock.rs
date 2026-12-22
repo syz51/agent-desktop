@@ -14,7 +14,7 @@ use crate::backend::{
     StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
-use crate::kill_switch::EscKillSwitch;
+use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
 use crate::stream_hub::{LiveFrameSink, LiveStreamHandle, RawScreenshotPushedFrame};
 
 /// Two-party timed rendezvous used by concurrency tests to prove two operations overlap in time
@@ -70,6 +70,8 @@ pub struct MockState {
     pub screen_state: Option<ScreenState>,
     pub permissions: Option<PermissionsStatus>,
     pub overlay_history: Vec<Option<String>>,
+    pub overlay_paused_history: Vec<bool>,
+    pub yield_pause_config: Option<(bool, f64)>,
     pub active_overlay_annotations: Vec<ResolvedOverlayItem>,
     pub overlay_annotation_history: Vec<Vec<ResolvedOverlayItem>>,
     pub overlay_clear_count: usize,
@@ -101,6 +103,8 @@ pub struct MockState {
     pub ref_requires_focus: bool,
     pub ref_gone: bool,
     pub stop_on_drag: bool,
+    pub pause_on_drag: bool,
+    pub pause_after_click_ref: bool,
     pub non_finite_snapshot_bounds: bool,
     pub snapshot_truncated: bool,
     pub fail_snapshot: bool,
@@ -115,8 +119,10 @@ pub struct MockState {
 
 pub struct MockBackend {
     pub stop: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
     pub control_active_flag: Arc<AtomicBool>,
     pub kill_switch: Arc<EscKillSwitch>,
+    pub yield_pause: Arc<YieldPause>,
     pub state: Arc<Mutex<MockState>>,
     pub overlap_rendezvous: Mutex<Option<Arc<OverlapRendezvous>>>,
     live_sinks: Arc<Mutex<Vec<(u64, LiveFrameSink)>>>,
@@ -138,16 +144,20 @@ impl MockBackend {
     #[must_use]
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let control_active_flag = Arc::new(AtomicBool::new(false));
         let kill_switch = Arc::new(EscKillSwitch::with_clock(
             Arc::clone(&stop),
             Arc::clone(&control_active_flag),
-            clock,
+            Arc::clone(&clock),
         ));
+        let yield_pause = Arc::new(YieldPause::with_clock(Arc::clone(&paused), clock));
         Self {
             stop,
+            paused,
             control_active_flag,
             kill_switch,
+            yield_pause,
             state: Arc::new(Mutex::new(MockState {
                 screen_state: Some(ScreenState::Unlocked),
                 permissions: Some(PermissionsStatus {
@@ -495,9 +505,39 @@ impl PlatformBackend for MockBackend {
 
     fn set_control_active(&self, active: bool) {
         self.kill_switch.set_control_active(active);
+        if active {
+            self.yield_pause.arm(Some(Point { x: 100.0, y: 100.0 }));
+        } else {
+            self.yield_pause.disarm();
+        }
         let mut st = self.state.lock().unwrap();
         st.control_active = active;
         st.control_active_history.push(active);
+    }
+
+    fn configure_yield_pause(&self, enabled: bool, deadband_px: f64) {
+        self.yield_pause.configure(enabled, deadband_px);
+        self.state.lock().unwrap().yield_pause_config = Some((enabled, deadband_px));
+    }
+
+    fn is_paused(&self) -> bool {
+        self.yield_pause.is_paused()
+    }
+
+    fn pause_reason(&self) -> Option<PauseReason> {
+        self.yield_pause.pause_reason()
+    }
+
+    fn resume_control(&self) -> bool {
+        self.yield_pause.resume(Some(Point { x: 100.0, y: 100.0 }))
+    }
+
+    fn set_overlay_paused(&self, paused: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .overlay_paused_history
+            .push(paused);
     }
 
     fn confirm_dialog(&self, _title: &str, _message: &str) -> Result<bool, RpcError> {
@@ -880,9 +920,16 @@ impl PlatformBackend for MockBackend {
             ));
         }
         st.actions_log.push(format!("click_ref:{ref_id}"));
+        let trigger_pause = st.pause_after_click_ref;
+        let used_bg = !st.ref_requires_focus;
+        drop(st);
+        if trigger_pause {
+            self.yield_pause
+                .on_mouse_move(Point { x: 200.0, y: 200.0 }, false);
+        }
         Ok(StepExecInfo {
             detail: format!("pressed {ref_id} via AXPress"),
-            used_background: !st.ref_requires_focus,
+            used_background: used_bg,
         })
     }
 
@@ -934,6 +981,16 @@ impl PlatformBackend for MockBackend {
         }
         if self.stop.load(Ordering::Acquire) {
             return Err(RpcError::new(ErrorCode::StoppedByUser, "stopped"));
+        }
+        if self.state.lock().unwrap().pause_on_drag {
+            self.yield_pause.pause(PauseReason::MouseMoved);
+        }
+        if self.yield_pause.is_paused() {
+            return Err(RpcError::with_next(
+                ErrorCode::PausedByUser,
+                "paused by the user during drag",
+                "Call resume after the user finishes.",
+            ));
         }
         self.state.lock().unwrap().actions_log.push(format!(
             "drag:{:.0},{:.0}->{:.0},{:.0}",
@@ -1414,6 +1471,7 @@ mod tests {
                     confirm_apps: vec![],
                     redact_passwords: true,
                     overlay: true,
+                    ..PolicyConfig::default()
                 }),
             )
             .unwrap();

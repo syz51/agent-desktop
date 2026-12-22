@@ -24,6 +24,7 @@ use crate::backend::{
 };
 use crate::clock::{Clock, default_lease_ttl};
 use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
+use crate::kill_switch::PauseReason;
 use crate::policy::{PolicyStore, check_app_policy};
 use crate::stream_hub::{StreamHub, StreamSubscription};
 use crate::tree::{collect_annotate_boxes, find_in_snapshot};
@@ -443,7 +444,10 @@ impl DesktopEngine {
             RpcMethod::ListWindows(params) => self.handle_list_windows(params),
             RpcMethod::PolicyGet => Ok(RpcResult::Policy(self.policy.load()?)),
             RpcMethod::PolicySet(cfg) => {
+                cfg.validate()?;
                 self.policy.save(&cfg)?;
+                self.backend
+                    .configure_yield_pause(cfg.yield_on_mouse_move, cfg.mouse_deadband_px);
                 self.audit.record(AuditEvent {
                     caller,
                     session_id,
@@ -460,6 +464,7 @@ impl DesktopEngine {
                 let had_active_session = self.trigger_stop(caller);
                 Ok(RpcResult::Stopped { had_active_session })
             }
+            RpcMethod::Resume => self.handle_resume(client_id, session_id, caller),
             RpcMethod::Stream(_) => Err(RpcError::with_next(
                 ErrorCode::InvalidInput,
                 "stream requires a streaming transport connection",
@@ -626,6 +631,7 @@ impl DesktopEngine {
                     &policy,
                     SessionAccess::Control,
                 )?;
+                self.check_session_not_paused(&active_sid)?;
                 let resolved_app = self.ensure_app_allowed_by_query(&params.app, &policy)?;
                 let detail = self.backend.menu(&params.app, &params.path)?;
                 self.invalidate_frame_caches();
@@ -990,6 +996,8 @@ impl DesktopEngine {
                 let _ = self.backend.take_stop_triggered_at();
                 self.backend.stop_flag().store(false, Ordering::Release);
                 self.backend.set_display_awake(true);
+                self.backend
+                    .configure_yield_pause(policy.yield_on_mouse_move, policy.mouse_deadband_px);
                 self.backend.set_control_active(true);
                 if policy.overlay {
                     let scope = params
@@ -1071,6 +1079,86 @@ impl DesktopEngine {
         }
     }
 
+    fn handle_resume(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        caller: Option<&str>,
+    ) -> Result<RpcResult, RpcError> {
+        let policy = self.policy.load()?;
+        self.backend
+            .configure_yield_pause(policy.yield_on_mouse_move, policy.mouse_deadband_px);
+
+        let now = self.clock.now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_lease_if_needed(&mut st);
+
+        // Hard stop (Double-Esc / Stop button) cannot be resumed in-place; tear down and report.
+        if st
+            .phase
+            .active_lease()
+            .is_some_and(ActiveLease::is_control_armed)
+            && self.backend.stop_flag().load(Ordering::Acquire)
+        {
+            let lease = st.phase.take_active().expect("checked above");
+            let stop_time = self.backend.take_stop_triggered_at().unwrap_or(now);
+            st.phase
+                .enter_cooldown(stop_time, lease.info.session_id.clone());
+            self.backend.stop_flag().store(false, Ordering::Release);
+            self.teardown_lease(&lease, "stopped_by_user", None);
+            return Err(stopped_by_user_error());
+        }
+
+        match &mut st.phase {
+            SessionPhase::Cooldown { stopped_at, .. }
+                if now < *stopped_at + chrono::Duration::seconds(EXPLICIT_STOP_COOLDOWN_SECS) =>
+            {
+                Err(stopped_by_user_error())
+            }
+            SessionPhase::Idle | SessionPhase::Cooldown { .. } => Ok(RpcResult::Resumed {
+                was_paused: false,
+                message: "No active desktop session to resume.".into(),
+            }),
+            SessionPhase::Active { lease, .. } => {
+                if !(lease.is_owned_by(client_id, session_id)
+                    || (session_id.is_none() && client_id.is_none()))
+                {
+                    let owner = lease.info.owner.clone();
+                    return Err(RpcError::with_next(
+                        ErrorCode::LeaseBusy,
+                        format!("another session ({owner}) currently controls this machine"),
+                        "Wait for the active session to release or pass its session ID.",
+                    ));
+                }
+                lease.info.expires_at = now + default_lease_ttl();
+                let sid = lease.info.session_id.clone();
+                let was_paused = self.backend.resume_control();
+                if was_paused {
+                    self.backend.set_overlay_paused(false);
+                }
+                drop(st);
+                if was_paused {
+                    self.audit.record(AuditEvent {
+                        caller,
+                        session_id: Some(&sid),
+                        rpc: Some("resume"),
+                        detail: Some("resumed from user yield-pause"),
+                        ..AuditEvent::new(now, "resume")
+                    });
+                    Ok(RpcResult::Resumed {
+                        was_paused: true,
+                        message: "Resumed paused desktop session.".into(),
+                    })
+                } else {
+                    Ok(RpcResult::Resumed {
+                        was_paused: false,
+                        message: "Session is already running (not paused).".into(),
+                    })
+                }
+            }
+        }
+    }
+
     fn ensure_active_session(
         &self,
         client_id: Option<u64>,
@@ -1112,6 +1200,12 @@ impl DesktopEngine {
                 if existing.is_owned_by(client_id, session_id) {
                     existing.info.expires_at = now + default_lease_ttl();
                     let sid = existing.info.session_id.clone();
+                    if access == SessionAccess::Control {
+                        self.backend.configure_yield_pause(
+                            policy.yield_on_mouse_move,
+                            policy.mouse_deadband_px,
+                        );
+                    }
                     if !existing.is_control_armed() && access == SessionAccess::Control {
                         existing.access = SessionAccess::Control;
                         let owner = existing.info.owner.clone();
@@ -1188,6 +1282,8 @@ impl DesktopEngine {
             self.backend.stop_flag().store(false, Ordering::Release);
             self.backend.set_display_awake(true);
             if control_armed {
+                self.backend
+                    .configure_yield_pause(policy.yield_on_mouse_move, policy.mouse_deadband_px);
                 self.backend.set_control_active(true);
                 if policy.overlay {
                     self.backend
@@ -1273,6 +1369,21 @@ impl DesktopEngine {
             SessionPhase::Cooldown { .. } => Err(stopped_by_user_error()),
             SessionPhase::Idle => Ok(()),
         }
+    }
+
+    fn check_session_not_paused(&self, active_sid: &str) -> Result<(), RpcError> {
+        self.check_session_not_stopped(active_sid)?;
+        let is_control_lease = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase
+                .active_lease()
+                .is_some_and(|l| l.info.session_id == active_sid && l.is_control_armed())
+        };
+        if is_control_lease && self.backend.is_paused() {
+            self.backend.set_overlay_paused(true);
+            return Err(paused_by_user_error(self.backend.pause_reason()));
+        }
+        Ok(())
     }
 
     fn finalize_user_stop(&self, active_sid: &str) {
@@ -1924,15 +2035,22 @@ impl DesktopEngine {
         let mut outcomes = Vec::with_capacity(total);
         let mut failed_error: Option<RpcError> = None;
         let mut stopped_early = false;
+        let mut paused_early = false;
+        let mut paused_step: Option<usize> = None;
         let mut deferred_session_end = false;
         let mut released = false;
         let mut post_target: Option<ActPostTarget> = None;
         let mut sticky_update = PostTargetUpdate::Keep;
 
         for (index, step) in params.steps.into_iter().enumerate() {
-            if let Err(err) = self.check_session_not_stopped(active_sid) {
-                stopped_early = true;
-                released = true;
+            if let Err(err) = self.check_session_not_paused(active_sid) {
+                if err.code == ErrorCode::StoppedByUser {
+                    stopped_early = true;
+                    released = true;
+                } else {
+                    paused_early = true;
+                    paused_step = Some(index);
+                }
                 failed_error = Some(err);
                 break;
             }
@@ -1971,6 +2089,7 @@ impl DesktopEngine {
                 }
                 Err(err) => {
                     let is_stop = err.code == ErrorCode::StoppedByUser;
+                    let is_pause = err.code == ErrorCode::PausedByUser;
                     outcomes.push(StepOutcome {
                         index,
                         op: op_name,
@@ -1987,6 +2106,10 @@ impl DesktopEngine {
                         // StoppedByUser directly without going through check_session_not_stopped().
                         self.finalize_user_stop(active_sid);
                         released = true;
+                    } else if is_pause {
+                        paused_early = true;
+                        paused_step = Some(index);
+                        self.backend.set_overlay_paused(true);
                     }
                     failed_error = Some(err);
                     break;
@@ -2011,7 +2134,12 @@ impl DesktopEngine {
         };
 
         let duration_ms = batch_start.elapsed().as_millis() as u64;
-        let detail = if let Some(failed_step) = outcomes.iter().find(|s| !s.ok) {
+        let detail = if paused_early {
+            format!(
+                "{completed}/{total} steps (paused by user at step {})",
+                paused_step.unwrap_or(completed)
+            )
+        } else if let Some(failed_step) = outcomes.iter().find(|s| !s.ok) {
             format!(
                 "{completed}/{total} steps (failed at step {}: {})",
                 failed_step.index, failed_step.op
@@ -2050,7 +2178,7 @@ impl DesktopEngine {
             ..AuditEvent::new(self.clock.now(), "act")
         });
 
-        if (params.release_after || deferred_session_end) && !released {
+        if (params.release_after || deferred_session_end) && !released && !paused_early {
             let _ = self.handle_session_end(client_id, Some(active_sid), caller);
             released = true;
         }
@@ -2059,6 +2187,8 @@ impl DesktopEngine {
             completed,
             total,
             stopped_early,
+            paused_early,
+            paused_step,
             error: failed_error,
             duration_ms,
             steps: outcomes,
@@ -2343,7 +2473,7 @@ impl DesktopEngine {
             ActionStep::Sleep { ms } => {
                 let deadline = Instant::now() + StdDuration::from_millis(ms);
                 while Instant::now() < deadline {
-                    self.check_session_not_stopped(active_sid)?;
+                    self.check_session_not_paused(active_sid)?;
                     let rem = deadline.saturating_duration_since(Instant::now());
                     std::thread::sleep(rem.min(StdDuration::from_millis(25)));
                 }
@@ -2382,7 +2512,7 @@ impl DesktopEngine {
         };
 
         loop {
-            self.check_session_not_stopped(active_sid)?;
+            self.check_session_not_paused(active_sid)?;
             let mut observe_pid: Option<u32> = None;
             match condition {
                 WaitCondition::Exists { query, role, app } => {
@@ -2573,6 +2703,15 @@ fn stopped_by_user_error() -> RpcError {
     )
 }
 
+fn paused_by_user_error(reason: Option<PauseReason>) -> RpcError {
+    let trigger = reason.map_or("physical mouse or keyboard input", PauseReason::as_str);
+    RpcError::with_next(
+        ErrorCode::PausedByUser,
+        format!("paused by the user ({trigger}); session lease is preserved"),
+        "Wait for the user to finish or click Resume on the pill, then call resume (or retry act after Resume).",
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActPostTarget {
     Window(u32),
@@ -2696,6 +2835,7 @@ fn rpc_method_name(method: &RpcMethod) -> &'static str {
         RpcMethod::PolicyGet => "policy_get",
         RpcMethod::PolicySet(_) => "policy_set",
         RpcMethod::Stop => "stop",
+        RpcMethod::Resume => "resume",
         RpcMethod::SessionStart(_) => "session_start",
         RpcMethod::SessionEnd => "session_end",
         RpcMethod::Snapshot(_) => "snapshot",
@@ -2735,6 +2875,7 @@ fn error_code_label(code: ErrorCode) -> &'static str {
         ErrorCode::ScreenLocked => "screen_locked",
         ErrorCode::LeaseBusy => "lease_busy",
         ErrorCode::StoppedByUser => "stopped_by_user",
+        ErrorCode::PausedByUser => "paused_by_user",
         ErrorCode::RequiresFocus => "requires_focus",
         ErrorCode::PolicyDenied => "policy_denied",
         ErrorCode::Timeout => "timeout",
@@ -2892,5 +3033,297 @@ mod tests {
             engine.state.lock().unwrap().phase,
             SessionPhase::Idle
         ));
+    }
+
+    #[test]
+    fn engine_mid_batch_yield_pause_preserves_lease_and_resumes_cleanly() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // Start explicit control session.
+        let session_id = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent-1"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+        assert!(backend.yield_pause.is_armed());
+        assert_eq!(
+            backend.state.lock().unwrap().yield_pause_config,
+            Some((true, 16.0))
+        );
+
+        // Simulate physical mouse movement past deadband right after step 0 (`click_ref`).
+        backend.state.lock().unwrap().pause_after_click_ref = true;
+        let act_res = match engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Click {
+                            target: Target::Ref {
+                                ref_id: "@e3".into(),
+                            },
+                            button: desktop_proto::MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: desktop_proto::ClickMode::Auto,
+                        },
+                        ActionStep::Click {
+                            target: Target::Ref {
+                                ref_id: "@e3".into(),
+                            },
+                            button: desktop_proto::MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: desktop_proto::ClickMode::Auto,
+                        },
+                    ],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: true,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => *act,
+            other => panic!("expected Act, got {other:?}"),
+        };
+
+        // Step 0 completed; step 1 paused cleanly without releasing the lease.
+        assert_eq!(act_res.completed, 1);
+        assert_eq!(act_res.total, 2);
+        assert!(!act_res.stopped_early);
+        assert!(act_res.paused_early);
+        assert_eq!(act_res.paused_step, Some(1));
+        assert!(
+            !act_res.released,
+            "yield-pause must preserve the active lease"
+        );
+        let err = act_res.error.expect("expected PausedByUser error");
+        assert_eq!(err.code, ErrorCode::PausedByUser);
+        assert!(err.next.as_deref().unwrap_or("").contains("resume"));
+        assert!(
+            engine.state.lock().unwrap().phase.is_active(),
+            "lease must remain active while paused"
+        );
+        assert!(backend.is_paused());
+
+        // Calling `act` again while still paused fails immediately at step 0 without releasing lease.
+        backend.state.lock().unwrap().pause_after_click_ref = false;
+        let retry_while_paused = match engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep { ms: 5 }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => *act,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(retry_while_paused.completed, 0);
+        assert!(retry_while_paused.paused_early);
+        assert_eq!(retry_while_paused.paused_step, Some(0));
+        assert!(!retry_while_paused.released);
+
+        // Read-only `snapshot` still works while paused so the agent can inspect human changes.
+        let snap = engine.handle(
+            Some(1),
+            Some(&session_id),
+            Some("agent-1"),
+            RpcMethod::Snapshot(SnapshotParams::default()),
+        );
+        assert!(snap.is_ok());
+
+        // `menu` refuses while paused without tearing down the lease.
+        let menu_err = engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Menu(desktop_proto::MenuParams {
+                    app: "Notes".into(),
+                    path: vec!["File".into(), "New Note".into()],
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(menu_err.code, ErrorCode::PausedByUser);
+
+        // `RpcMethod::Resume` clears pause, updates overlay, and allows subsequent `act` to run.
+        let resumed = engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Resume,
+            )
+            .unwrap();
+        assert!(matches!(
+            resumed,
+            RpcResult::Resumed {
+                was_paused: true,
+                ..
+            }
+        ));
+        assert!(!backend.is_paused());
+        assert_eq!(
+            backend.state.lock().unwrap().overlay_paused_history.last(),
+            Some(&false)
+        );
+
+        let after_resume = match engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep { ms: 5 }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => *act,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(after_resume.completed, 1);
+        assert!(!after_resume.paused_early);
+        assert_eq!(after_resume.paused_step, None);
+
+        // Mid-step backend pause (during drag) also returns paused_early without releasing lease.
+        backend.state.lock().unwrap().pause_on_drag = true;
+        let drag_paused = match engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Drag {
+                        from: Target::Point {
+                            x: 10.0,
+                            y: 10.0,
+                            display: None,
+                        },
+                        to: Target::Point {
+                            x: 50.0,
+                            y: 50.0,
+                            display: None,
+                        },
+                        modifiers: vec![],
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => *act,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(drag_paused.paused_early);
+        assert_eq!(drag_paused.paused_step, Some(0));
+        assert!(!drag_paused.stopped_early);
+        assert!(!drag_paused.released);
+        assert_eq!(drag_paused.error.unwrap().code, ErrorCode::PausedByUser);
+
+        // Hard stop (Double-Esc / Stop button) while paused STILL tears down the lease.
+        let now = Instant::now();
+        assert!(!backend.kill_switch.on_physical_esc_at(now));
+        assert!(
+            backend
+                .kill_switch
+                .on_physical_esc_at(now + StdDuration::from_millis(100))
+        );
+        let resume_after_hard_stop = engine
+            .handle(
+                Some(1),
+                Some(&session_id),
+                Some("agent-1"),
+                RpcMethod::Resume,
+            )
+            .unwrap_err();
+        assert_eq!(resume_after_hard_stop.code, ErrorCode::StoppedByUser);
+        assert!(!engine.state.lock().unwrap().phase.is_active());
+    }
+
+    #[test]
+    fn policy_set_configures_yield_pause_and_rejects_invalid_deadband() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // Reject negative / NaN deadband.
+        let bad = engine
+            .handle(
+                Some(1),
+                None,
+                Some("cli"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    mouse_deadband_px: -2.0,
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad.code, ErrorCode::InvalidInput);
+
+        // Update policy to disable yield_on_mouse_move and set custom deadband.
+        let updated = PolicyConfig {
+            yield_on_mouse_move: false,
+            mouse_deadband_px: 32.0,
+            ..PolicyConfig::default()
+        };
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("cli"),
+                RpcMethod::PolicySet(updated.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().yield_pause_config,
+            Some((false, 32.0))
+        );
+
+        // Verify persisted policy round-trips via PolicyGet.
+        let fetched = engine
+            .handle(Some(1), None, Some("cli"), RpcMethod::PolicyGet)
+            .unwrap();
+        assert_eq!(fetched, RpcResult::Policy(updated));
     }
 }

@@ -25,7 +25,7 @@ pub use engine::{DesktopEngine, EXPLICIT_STOP_COOLDOWN_SECS};
 pub use frame_ring::{
     FrameKey, FrameRing, has_visual_change, max_visual_delta, visual_signature_from_pixels,
 };
-pub use kill_switch::{DOUBLE_ESC_WINDOW, EscKillSwitch};
+pub use kill_switch::{DOUBLE_ESC_WINDOW, EscKillSwitch, PauseReason, YieldPause, YieldState};
 pub use policy::PolicyStore;
 pub use ref_store::{DEFAULT_REF_SNAPSHOT_CAPACITY, SnapshotRefLru};
 pub use stream_hub::{

@@ -84,13 +84,15 @@ impl PolicyStore {
                         ));
                     }
                 };
-                toml::from_str(&text).map_err(|err| {
+                let cfg: PolicyConfig = toml::from_str(&text).map_err(|err| {
                     RpcError::with_next(
                         ErrorCode::InvalidInput,
                         format!("invalid TOML in {}: {err}", self.path.display()),
                         "Fix policy.toml syntax or delete it to restore the default open policy.",
                     )
-                })?
+                })?;
+                cfg.validate()?;
+                cfg
             }
         };
         if stamp != PolicyFileStamp::Uncacheable {
@@ -204,5 +206,12 @@ mod tests {
         let cfg3 = store.load().unwrap();
         assert_eq!(cfg3.mode, PolicyMode::Open);
         assert!(cfg3.deny_apps.is_empty());
+
+        // Invalid deadband values in policy.toml (e.g. TOML nan or negative) are rejected on load.
+        for bad_toml in ["mouse_deadband_px = nan\n", "mouse_deadband_px = -5.0\n"] {
+            fs::write(&path, bad_toml).unwrap();
+            let err = store.load().unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
     }
 }
