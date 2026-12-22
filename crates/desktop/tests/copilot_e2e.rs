@@ -700,6 +700,14 @@ async fn desktop_copilot_cli_state_reset_and_memory_commands_work_end_to_end() {
     let state_json: Value = serde_json::from_slice(&out_state.stdout).unwrap();
     assert_eq!(state_json["desk_state"]["last_host"], "pro");
     assert_eq!(state_json["playbooks"][0], "pr-triage");
+    assert!(
+        state_json["agy_run_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("agy-run")
+    );
+    assert!(state_json["t3_bin"].as_str().unwrap().ends_with("t3"));
+    assert!(state_json["board_bin"].as_str().unwrap().ends_with("board"));
 
     let out_reset = Command::new(bin)
         .args([

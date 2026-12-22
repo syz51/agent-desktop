@@ -88,6 +88,9 @@ struct CopilotStateView {
     desk_state_path: PathBuf,
     history_db_path: PathBuf,
     default_host: String,
+    agy_run_path: PathBuf,
+    t3_bin: PathBuf,
+    board_bin: PathBuf,
     playbooks: Vec<String>,
     desk_state: desktop_copilot::DeskState,
 }
@@ -107,6 +110,9 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
             desk_state_path: cfg.desk_state_path.clone(),
             history_db_path: cfg.history_db_path.clone(),
             default_host: cfg.default_host.clone(),
+            agy_run_path: cfg.agy_run_path.clone(),
+            t3_bin: cfg.t3_bin.clone(),
+            board_bin: cfg.board_bin.clone(),
             playbooks,
             desk_state,
         };
@@ -123,6 +129,12 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     );
     println!("desk_state: {}", cfg.desk_state_path.display());
     println!("history_db: {}", cfg.history_db_path.display());
+    println!(
+        "binaries:   agy-run={} t3={} board={}",
+        cfg.agy_run_path.display(),
+        cfg.t3_bin.display(),
+        cfg.board_bin.display(),
+    );
     println!(
         "pointers:   host={} window={} pr={} file={}",
         desk_state.last_host.as_deref().unwrap_or("-"),

@@ -1,7 +1,8 @@
 //! 4-rung router primitives, headless Gemini 4 Neon (`agy-run`) LLM adapter,
 //! effort escalation policy, and bounded local CLI / T3 / board executors.
 //!
-//! All LLM invocations route strictly through `~/.local/bin/agy-run` with
+//! All LLM invocations route strictly through `agy-run` (defaulting to
+//! `~/.local/bin/agy-run` with `PATH` and standard-location fallback) with
 //! Gemini 4 Neon (`gemini-4-neon`). Subprocess runners enforce strict timeouts,
 //! `AtomicBool` cancellation, RAII temporary file cleanup, and bounded
 //! head+tail output capture so huge command outputs never blow prompt budgets.
@@ -27,7 +28,8 @@ use uuid::Uuid;
 use crate::types::{
     CliCommandOutput, CliRunner, CopilotAction, CopilotConfig, CopilotError,
     DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, ExecutionRung, LlmBackend, LlmEffort,
-    LlmTurnRequest, LlmTurnResponse, T3Runner, T3ThreadSummary,
+    LlmTurnRequest, LlmTurnResponse, T3Runner, T3ThreadSummary, resolve_default_agy_run,
+    resolve_default_board, resolve_default_t3,
 };
 
 /// Default model slug passed to `agy-run` (Gemini 4 Neon via Antigravity).
@@ -934,10 +936,11 @@ fn finalize_cli_output(raw: RawProcessOutput, max_bytes: usize) -> CliCommandOut
 }
 
 // ---------------------------------------------------------------------------
-// AgyRunBackend (Gemini 4 Neon via ~/.local/bin/agy-run)
+// AgyRunBackend (Gemini 4 Neon via agy-run)
 // ---------------------------------------------------------------------------
 
-/// Headless Gemini 4 Neon LLM adapter backed exclusively by `~/.local/bin/agy-run`.
+/// Headless Gemini 4 Neon LLM adapter backed exclusively by `agy-run`
+/// (resolved from configured path, `PATH`, or standard install locations).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyRunBackend {
     pub agy_run_path: PathBuf,
@@ -964,10 +967,11 @@ impl AgyRunBackend {
         }
     }
 
-    /// Construct a backend from [`CopilotConfig`].
+    /// Construct a backend from [`CopilotConfig`], resolving `agy-run` via `PATH`
+    /// and standard install locations when the default path is missing.
     #[must_use]
     pub fn from_config(config: &CopilotConfig) -> Self {
-        Self::new(config.agy_run_path.clone())
+        Self::new(resolve_default_agy_run(&config.agy_run_path))
     }
 
     /// Override the Gemini model slug (must remain a `gemini-*` model).
@@ -1820,8 +1824,9 @@ impl CliRunner for LocalCliRunner {
 // LocalT3Runner (Rung 4 Async T3 Code & agent-board CLI executor)
 // ---------------------------------------------------------------------------
 
-/// Local executor wrapping `~/.local/bin/t3` (`t3 thread list/start/send/show/interrupt`)
-/// and `~/.cargo/bin/board` with bounded output, timeouts, and structured parsing.
+/// Local executor wrapping `t3` (`t3 thread list/start/send/show/interrupt`)
+/// and `board` (resolved from configured paths, `PATH`, or standard install
+/// locations) with bounded output, timeouts, and structured parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalT3Runner {
     pub t3_bin: PathBuf,
@@ -1850,12 +1855,13 @@ impl LocalT3Runner {
         }
     }
 
-    /// Construct a runner from [`CopilotConfig`].
+    /// Construct a runner from [`CopilotConfig`], resolving `t3` and `board` via `PATH`
+    /// and standard install locations when the default paths are missing.
     #[must_use]
     pub fn from_config(config: &CopilotConfig) -> Self {
         Self {
-            t3_bin: config.t3_bin.clone(),
-            board_bin: config.board_bin.clone(),
+            t3_bin: resolve_default_t3(&config.t3_bin),
+            board_bin: resolve_default_board(&config.board_bin),
             timeout: config.cli_timeout(),
             max_output_bytes: config.cli_max_output_bytes,
             default_cwd: None,
@@ -3324,6 +3330,146 @@ esac
             .list_threads(None, Some("peer-mac"), &stop)
             .expect_err("remote host must fail");
         assert!(matches!(remote_err, CopilotError::T3(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_prefers_existing_configured_over_path_and_candidates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let configured_dir = dir.path().join("configured");
+        let path_dir = dir.path().join("path-bin");
+        let candidate_dir = dir.path().join("homebrew-bin");
+        fs::create_dir_all(&configured_dir).expect("create configured dir");
+        fs::create_dir_all(&path_dir).expect("create path dir");
+        fs::create_dir_all(&candidate_dir).expect("create candidate dir");
+
+        let configured_t3 = write_executable_script(&configured_dir, "t3", "#!/bin/sh\n");
+        let _path_t3 = write_executable_script(&path_dir, "t3", "#!/bin/sh\n");
+        let candidate_t3 = write_executable_script(&candidate_dir, "t3", "#!/bin/sh\n");
+
+        let path_env = std::env::join_paths([&path_dir]).expect("join PATH");
+        let resolved = crate::types::resolve_executable_with_path(
+            &configured_t3,
+            "t3",
+            Some(path_env.as_os_str()),
+            &[candidate_t3],
+        );
+        assert_eq!(resolved, configured_t3);
+
+        // Existing explicit custom override (file_name != "t3") also wins as-is.
+        let custom_override =
+            write_executable_script(&configured_dir, "my-custom-t3", "#!/bin/sh\n");
+        let resolved_custom = crate::types::resolve_executable_with_path(
+            &custom_override,
+            "t3",
+            Some(path_env.as_os_str()),
+            &[candidate_dir.join("t3")],
+        );
+        assert_eq!(resolved_custom, custom_override);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_falls_back_to_path_then_extra_candidates_for_default_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_default = dir.path().join(".local").join("bin").join("t3");
+
+        // Directory named `t3` and non-executable `t3` in earlier PATH dirs must be skipped.
+        let bad_dir = dir.path().join("bad-dir");
+        fs::create_dir_all(bad_dir.join("t3")).expect("create dir named t3");
+
+        let non_exec_dir = dir.path().join("non-exec");
+        fs::create_dir_all(&non_exec_dir).expect("create non-exec dir");
+        fs::write(non_exec_dir.join("t3"), "#!/bin/sh\n").expect("write non-exec file");
+
+        let good_path_dir = dir.path().join("path-bin");
+        fs::create_dir_all(&good_path_dir).expect("create path-bin");
+        let path_t3 = write_executable_script(&good_path_dir, "t3", "#!/bin/sh\n");
+
+        let homebrew_dir = dir.path().join("homebrew-bin");
+        let t3_home_dir = dir.path().join("t3-home");
+        fs::create_dir_all(&homebrew_dir).expect("create homebrew-bin");
+        fs::create_dir_all(&t3_home_dir).expect("create t3-home");
+        let real_t3 = write_executable_script(&t3_home_dir, "t3", "#!/bin/sh\n");
+        let symlink_t3 = homebrew_dir.join("t3");
+        std::os::unix::fs::symlink(&real_t3, &symlink_t3).expect("symlink t3");
+
+        // 1. Missing default ~/.local/bin/t3 falls back to PATH first (skipping empty segments,
+        //    relative entries, directories, and non-executable files).
+        let mut path_os = OsString::from(":.:");
+        path_os.push(
+            std::env::join_paths([&bad_dir, &non_exec_dir, &good_path_dir]).expect("join PATH"),
+        );
+        let from_path = crate::types::resolve_executable_with_path(
+            &missing_default,
+            "t3",
+            Some(path_os.as_os_str()),
+            std::slice::from_ref(&symlink_t3),
+        );
+        assert_eq!(from_path, path_t3);
+
+        // 2. When absent from PATH, falls back to extra_candidates (including symlink targets).
+        let empty_path = std::env::join_paths([&bad_dir, &non_exec_dir]).expect("join PATH");
+        let from_candidates = crate::types::resolve_executable_with_path(
+            &missing_default,
+            "t3",
+            Some(empty_path.as_os_str()),
+            &[dir.path().join("missing-candidate/t3"), symlink_t3.clone()],
+        );
+        assert_eq!(from_candidates, symlink_t3);
+
+        // 3. When nothing exists anywhere, returns configured path so spawn errors stay clear.
+        let none_found = crate::types::resolve_executable_with_path(
+            &missing_default,
+            "t3",
+            Some(empty_path.as_os_str()),
+            &[dir.path().join("also-missing/t3")],
+        );
+        assert_eq!(none_found, missing_default);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_does_not_hijack_missing_custom_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_dir = dir.path().join("bin");
+        fs::create_dir_all(&path_dir).expect("create bin dir");
+        let real_t3 = write_executable_script(&path_dir, "t3", "#!/bin/sh\n");
+        let path_env = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        let custom_missing = dir.path().join("missing-custom-bin");
+        let resolved = crate::types::resolve_executable_with_path(
+            &custom_missing,
+            "t3",
+            Some(path_env.as_os_str()),
+            std::slice::from_ref(&real_t3),
+        );
+        assert_eq!(resolved, custom_missing);
+
+        // Also verify public resolve_executable and from_config runtime safety nets never
+        // replace explicit custom missing test paths with real host binaries.
+        let mut cfg = CopilotConfig::with_memory_dir(dir.path().join("mem"));
+        cfg.agy_run_path = dir.path().join("missing-fake-agy-run");
+        cfg.t3_bin = dir.path().join("missing-fake-t3");
+        cfg.board_bin = dir.path().join("missing-fake-board");
+
+        let llm = AgyRunBackend::from_config(&cfg);
+        let t3 = LocalT3Runner::from_config(&cfg);
+        assert_eq!(llm.agy_run_path, cfg.agy_run_path);
+        assert_eq!(t3.t3_bin, cfg.t3_bin);
+        assert_eq!(t3.board_bin, cfg.board_bin);
+
+        // Public resolve_executable falls back to extra_candidates for a synthetic binary name
+        // not present in the host's PATH.
+        let synthetic_name = "agent-desktop-unit-test-only-bin";
+        let synthetic_default = dir.path().join(".local").join("bin").join(synthetic_name);
+        let synthetic_candidate = write_executable_script(&path_dir, synthetic_name, "#!/bin/sh\n");
+        let resolved_public = crate::types::resolve_executable(
+            &synthetic_default,
+            synthetic_name,
+            std::slice::from_ref(&synthetic_candidate),
+        );
+        assert_eq!(resolved_public, synthetic_candidate);
     }
 
     // -----------------------------------------------------------------------

@@ -36,7 +36,7 @@ pub use types::{
     DEFAULT_MAX_VISUAL_FRAMES, DeskState, EpisodicRecord, ExecutionRung, HudBridge, HudCommand,
     HudStatus, LlmBackend, LlmEffort, LlmTurnRequest, LlmTurnResponse, LoadedPlaybook,
     MemoryBundle, MemorySearchHit, SlidingPrompt, T3Runner, T3ThreadSummary, TokenBudgetEstimate,
-    TrackedThread, VisualFrameRef,
+    TrackedThread, VisualFrameRef, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -82,9 +82,15 @@ mod tests {
         assert!(cfg.playbooks_dir.ends_with("copilot/playbooks"));
         assert!(cfg.desk_state_path.ends_with("copilot/desk_state.json"));
         assert!(cfg.history_db_path.ends_with("copilot/history.db"));
-        assert!(cfg.agy_run_path.ends_with(".local/bin/agy-run"));
-        assert!(cfg.t3_bin.ends_with(".local/bin/t3"));
-        assert!(cfg.board_bin.ends_with(".cargo/bin/board"));
+        assert_eq!(
+            cfg.agy_run_path.file_name(),
+            Some(std::ffi::OsStr::new("agy-run"))
+        );
+        assert_eq!(cfg.t3_bin.file_name(), Some(std::ffi::OsStr::new("t3")));
+        assert_eq!(
+            cfg.board_bin.file_name(),
+            Some(std::ffi::OsStr::new("board"))
+        );
         assert_eq!(cfg.idle_reset_duration(), Duration::from_secs(600));
         assert_eq!(cfg.cli_timeout(), Duration::from_secs(30));
         cfg.validate().expect("default config must be valid");
