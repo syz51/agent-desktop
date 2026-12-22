@@ -292,7 +292,7 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum CopilotSubcommand {
-    /// Run a single Copilot turn through the official `agy` stream-json session.
+    /// Run a single Copilot turn through the official `agy acp --stdio` session.
     Ask {
         /// Natural-language instruction or question for the Copilot.
         prompt: String,

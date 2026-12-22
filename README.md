@@ -7,16 +7,20 @@ Fast, owner-first Rust computer-use daemon, CLI, and MCP server for controlling 
 Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale fleet.
 
 - **Accessibility-first, vision-ready**: inspects native UI trees (`AXUIElement` on macOS,
-  AT-SPI2 on Linux) with compact `@eN` element refs, plus in-memory Set-of-Marks screenshots
-  when visual grounding is needed.
+  AT-SPI2 on Linux) with compact `@eN` element refs, a scaled `WalkBudget` visit ceiling
+  (`max_nodes * 5`, up to `5,000` visits) for dense Chrome/Electron trees, `find`-first MCP
+  guidance, native `open_url` (`http://`/`https://` validated across macOS & Linux with
+  policy/scope enforcement), and in-memory Set-of-Marks screenshots when visual grounding is
+  needed.
 - **Live change-gated streaming**: `desktop stream` (local UDS NDJSON and authenticated
   Tailscale HTTP `POST /v1/stream`) fans out live screen frames and UI events (`window_changed`,
   `lease_changed`, `stopped_by_user`) with per-subscriber FPS caps (`1..=10`), 8×8 luma
   visual-delta gating, lazy encoding, and `SCStream` push on macOS.
 - **Live Guide Mode overlays**: `overlay` MCP tool and `desktop overlay` CLI draw transparent,
   click-through macOS vector annotations (`box`, `circle`, `arrow`, `pointer`, `callout`)
-  targeting `@eN` refs, rects, or points with TTL expiry, optional dismiss buttons, and
-  `SCContentFilter` self-exclusion from screenshots and live display streams.
+  targeting `@eN` refs, rects, or points with strict schema validation (`deny_unknown_fields`),
+  15 s default TTL (`sticky: true` opt-in), optional dismiss buttons, and `SCContentFilter`
+  self-exclusion from screenshots and live display streams.
 - **Background-capable**: `focus_mode = "auto" | "background" | "foreground"` uses
   `SCContentFilter(desktopIndependentWindow:)` and semantic actions without stealing focus
   when supported, and 100% isolated headless `Xvfb` sessions on Linux servers.
@@ -33,13 +37,17 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   constant-time 256-bit bearer auth, Tailscale WhoIs verification, and automatic lease release
   on disconnect.
 - **Tier 2 Always-On OS Collaborator (`desktop copilot`)**: layered cleanly above `desktopd`
-  on top of the official unmodified `agy` CLI (`--input-format stream-json --output-format
-  stream-json`) with zero idle token burn (lazy spawn, parked between turns), automatic
-  `GEMINI.md` / `AGENTS.md` / skills / MCP (`desktop`, `board`, `gemini-notebook`) inheritance,
-  scoped `--mode auto --settings` sandboxing by default, fast `gemini-4-hydrogen` default +
-  live `gemini-4-neon` switcher, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`,
-  `desk_state.json`, on-demand SQLite FTS5 `history.db`), zero-token background `ThreadWatcher`,
-  and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD.
+  on top of the official unmodified `agy` CLI over JSON-RPC 2.0 ACP (`agy acp --stdio`) with
+  zero idle token burn (lazy spawn, parked between turns), true in-band `session/cancel`
+  preserving warm PID & KV cache, hot `Hydrogen` / `Helium` / `Neon` and effort switching
+  without process restart, automatic `GEMINI.md` / `AGENTS.md` / skills / MCP (`desktop`,
+  `t3-code`, `board`, `gemini-notebook`) inheritance, `AGENT_BOARD_HOOKS=off`, structured
+  `session/request_permission` allowlist + interactive macOS HUD Allow/Deny approval bar,
+  lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json` with pointer
+  extraction + `active_threads`, on-demand SQLite FTS5 `history.db` persisting completed,
+  cancelled, and failed turns with passive WAL checkpointing), zero-token background
+  `ThreadWatcher`, and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space`
+  Spotlight HUD with live 1 Hz elapsed turn timer + step counter.
 
 Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 
@@ -51,8 +59,8 @@ Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 | `desktop` (`crates/desktop`) | Thin CLI + 14-tool stdio MCP server (`desktop mcp` via `rmcp`) + `desktop stream` NDJSON client + `desktop copilot` CLI & macOS HUD coordinator |
 | `desktop-proto` (`crates/desktop-proto`) | Wire types, stream/overlay/dry-run schemas, validation, coordinate mapping, macOS/X11 key tables, fleet config |
 | `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, `StreamHub`, `YieldPause`, `EscKillSwitch`, batch action + `dry_run`/confirm runner, tree search, Set-of-Marks annotator, audit log |
-| `desktop-copilot` (`crates/desktop-copilot`) | Pure-Rust (`#![forbid(unsafe_code)]`) Tier 2 Always-On OS Collaborator: warm official `agy` `stream-json` session (`AgyStreamSession`, scoped `--mode auto --settings`, real token/cache telemetry, model switching), 4-tier memory (`profile.md`, lazy playbooks, `desk_state.json`, SQLite FTS5 `history.db`), local `t3`/`board` runner, zero-token `ThreadWatcher` |
-| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and frosted-glass draggable Menu-Bar `◈` + `Option+Space` Copilot HUD) |
+| `desktop-copilot` (`crates/desktop-copilot`) | Pure-Rust (`#![forbid(unsafe_code)]`) Tier 2 Always-On OS Collaborator: warm official `agy acp --stdio` JSON-RPC 2.0 session (`AgyStreamSession`, in-band `session/cancel`, hot model/effort switching, scoped `session/request_permission` allowlist + interactive approval hook, `AGENT_BOARD_HOOKS=off`, real token/cache & phase telemetry), 4-tier memory (`profile.md`, lazy playbooks, `desk_state.json`, SQLite FTS5 `history.db` with passive WAL checkpointing), local `t3`/`board` runner, zero-token `ThreadWatcher` |
+| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and frosted-glass draggable Menu-Bar `◈` + `Option+Space` Copilot HUD with live elapsed timer/step counter & inline Allow/Deny bar) |
 | `desktop-linux` (`crates/desktop-linux`) | Pure-Rust (`#![forbid(unsafe_code)]`) Linux backend (`x11rb` X11/RandR/XTest, authenticated `Xvfb`, AT-SPI2 via `zbus`, Wayland portal/`grim`) |
 
 ## Install
@@ -132,11 +140,12 @@ desktop --host <alias> windows
 # Stream change-gated frames and UI events as NDJSON (or save frames with --out-dir)
 desktop stream --target display --fps 4 --metadata-only --max-events 10
 
-# Render a click-through Guide Mode callout (auto-excluded from screenshots & streams)
+# Render a click-through Guide Mode callout (15s default TTL, --sticky opt-in, auto-excluded from screenshots & streams)
 desktop overlay --ref @e3 --style callout --label "Click Save" --color blue --ttl-ms 8000 --dismissible
 desktop overlay --clear
 
-# Preview a multi-step action batch on screen without mutating desktop state
+# Open an http(s) URL natively or preview a multi-step action batch without mutating desktop state
+desktop act '[{"op":"open_url","url":"https://example.com"}]'
 desktop act --dry-run '[{"op":"click","ref":"@e3"},{"op":"set_text","ref":"@e2","text":"hello","confirm":true}]'
 
 # Resume a control session soft-paused by physical mouse/keyboard movement
@@ -146,18 +155,32 @@ desktop resume
 ### Tier 2 Always-On Copilot (`desktop copilot`)
 
 Runs strictly on demand (**0 idle LLM tokens**) via a warm persistent official `agy` CLI
-session (`agy --input-format stream-json --output-format stream-json`), automatically
-inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP servers (`desktop`,
-`board`, `gemini-notebook`). Launches with scoped `--mode auto --settings` so the OS terminal
-sandbox remains intact (default model `gemini-4-hydrogen` for fast turns; `--model` accepts
-`gemini-4-hydrogen`, `gemini-helium`, `gemini-4-carbon`, or `gemini-4-neon`, and the macOS HUD
-switcher cycles live through `Hydrogen`, `Helium`, and `Neon`), injects zero-vision focused-window metadata,
-maintains lean 4-tier memory under `~/.config/agent-desktop/copilot/` (`profile.md`, lazy
-`playbooks/*.md`, `desk_state.json`, and on-demand SQLite FTS5 `history.db`), and runs a
-zero-token background `ThreadWatcher` that parks at 0% idle CPU when no tracked T3 threads are
-active. On macOS, `desktop copilot hud` presents a frosted-glass draggable Spotlight HUD with
-a live spinner, ordered tool/step trace, streaming replies, real context/cached token counts,
-model switcher, **Pin**, **Copy**, and **Reset**.
+JSON-RPC 2.0 ACP session (`AGENT_BOARD_HOOKS=off agy acp --stdio --add-dir <memory_dir>`),
+automatically inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP
+servers (`desktop`, `t3-code`, `board`, `gemini-notebook`). Configures `model`, `thought_level`,
+and `mode = "auto"` over `session/set_config_option` so hot switching between `Hydrogen`
+(`gemini-4-hydrogen`), `Helium` (`gemini-helium`), and `Neon` (`gemini-4-neon`) and true
+in-band cancellation (`session/cancel`) keep the warm process and server-side KV cache alive
+without restarting `agy acp`. Enforces a scoped `session/request_permission` allowlist
+(trusted MCP servers, read-only inspection tools, and writes inside `memory_dir`) while routing
+other tool requests to an inline **Allow / Deny** approval bar in the macOS HUD (and safely
+denying headless unless `--unsafe-skip-permissions` is explicitly passed). Injects zero-vision
+focused-window metadata, maintains lean 4-tier memory under `~/.config/agent-desktop/copilot/`
+(`profile.md`, lazy `playbooks/*.md`, `desk_state.json` with pointer extraction + auto-tracked
+`active_threads`, and on-demand SQLite FTS5 `history.db` persisting completed/cancelled/failed
+turns with passive WAL checkpointing), and runs a zero-token background `ThreadWatcher` that
+parks at 0% idle CPU when no tracked T3 threads are active. On macOS, `desktop copilot hud`
+presents a frosted-glass draggable Spotlight HUD with a live spinner, 1 Hz elapsed turn timer
++ step counter (`Working · 12s · step 4`), inline permission approval strip, ordered tool/step
+trace, streaming replies, real context/cached token counts, hot model switcher, **Pin**,
+**Copy**, and **Reset**.
+
+To let Copilot query all T3 Code projects, `"No project"` threads, and linked peer Macs
+natively over MCP, register the sanctioned T3 Code MCP endpoint once:
+
+```sh
+agy mcp add t3-code "$(t3 mcp url)"
+```
 
 ```sh
 # Run one turn through official `agy` (optional: --model, --effort low|medium|high, --no-visual, --cwd, --timeout-ms)
