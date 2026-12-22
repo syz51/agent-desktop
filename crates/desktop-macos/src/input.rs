@@ -604,6 +604,77 @@ fn scroll_point_raw(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_ax_set_text_with<FSet, FConfirm, FReturn>(
+    rid: &str,
+    char_count: usize,
+    submit: bool,
+    method: TextMethod,
+    focus_mode: FocusMode,
+    is_web_engine: bool,
+    set_ax_value: FSet,
+    perform_ax_confirm: FConfirm,
+    submit_via_return: FReturn,
+) -> Result<Option<StepExecInfo>, RpcError>
+where
+    FSet: FnOnce() -> Result<(), crate::ffi::AXError>,
+    FConfirm: FnOnce() -> Result<(), crate::ffi::AXError>,
+    FReturn: FnOnce() -> Result<(), RpcError>,
+{
+    // Chromium/Electron/CEF controls (such as browser omniboxes) do not reliably submit on
+    // `AXConfirm`; fail before mutating `AXValue` when background focus mode forbids Return.
+    if submit && is_web_engine && focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            format!("submitting {rid} in a web-engine app requires foreground Return input"),
+            "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or pass submit=false.",
+        ));
+    }
+
+    if set_ax_value().is_err() {
+        if method == TextMethod::Ax {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("AXSetValue not supported on {rid}"),
+                "Retry with method=\"auto\" or \"paste\".",
+            ));
+        }
+        return Ok(None);
+    }
+
+    if !submit {
+        return Ok(Some(StepExecInfo {
+            detail: format!("set {char_count} chars on {rid} via AXSetValue (background)"),
+            used_background: true,
+        }));
+    }
+
+    if !is_web_engine && perform_ax_confirm().is_ok() {
+        return Ok(Some(StepExecInfo {
+            detail: format!(
+                "set {char_count} chars on {rid} via AXSetValue + AXConfirm (background)"
+            ),
+            used_background: true,
+        }));
+    }
+
+    if focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            format!(
+                "set {rid} via AXSetValue, but AXConfirm is unavailable and submitting requires foreground Return input"
+            ),
+            "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or pass submit=false.",
+        ));
+    }
+
+    submit_via_return()?;
+    Ok(Some(StepExecInfo {
+        detail: format!("set {char_count} chars on {rid} via AXSetValue + Return"),
+        used_background: false,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn set_text(
     refs: &AxRefStore,
     stop: &AtomicBool,
@@ -628,24 +699,45 @@ pub fn set_text(
         } else {
             format!("{current}{text}")
         };
-        if live.element.set_string_attr("AXValue", &target_val).is_ok() {
-            if submit {
-                let _ = live.element.perform_action("AXConfirm");
-            }
-            return Ok(StepExecInfo {
-                detail: format!(
-                    "set {} chars on {rid} via AXSetValue (background)",
-                    text.chars().count()
-                ),
-                used_background: true,
-            });
-        }
-        if method == TextMethod::Ax {
-            return Err(RpcError::with_next(
-                ErrorCode::BackendError,
-                format!("AXSetValue not supported on {rid}"),
-                "Retry with method=\"auto\" or \"paste\".",
-            ));
+        let is_web_engine = crate::ax::is_web_engine_app(&live.app);
+        if let Some(info) = try_ax_set_text_with(
+            rid,
+            text.chars().count(),
+            submit,
+            method,
+            focus_mode,
+            is_web_engine,
+            || live.element.set_string_attr("AXValue", &target_val),
+            || live.element.perform_action("AXConfirm"),
+            || {
+                check_stop(stop)?;
+                let _ = live.element.set_bool_true("AXFocused");
+                let _guard = FocusRestoreGuard::enter(live.app.pid.map(|p| p as i32), focus_mode);
+                let _ = live.element.set_bool_true("AXFocused");
+                if !live.element.bool_attr("AXFocused").unwrap_or(false)
+                    && let Some(bounds) = live.element.bounds()
+                {
+                    click_point_raw(
+                        stop,
+                        bounds.center(),
+                        MouseButton::Left,
+                        1,
+                        Modifiers::default(),
+                    )?;
+                    sleep_abortable(stop, Duration::from_millis(20))?;
+                }
+                sleep_abortable(stop, Duration::from_millis(15))?;
+                press_key_raw(
+                    stop,
+                    KeyCombo {
+                        key: KeyCode::Return,
+                        modifiers: Modifiers::default(),
+                    },
+                    1,
+                )
+            },
+        )? {
+            return Ok(info);
         }
     }
 
@@ -1099,5 +1191,169 @@ mod tests {
         assert!(!auto_info.used_background);
         assert!(!pid_queried);
         assert!(posted_raw);
+    }
+
+    #[test]
+    fn ax_set_text_submit_falls_back_to_return_on_web_engine_and_confirm_failure() {
+        // 1. Web-engine (Chromium/Helium) omnibox skips AXConfirm and falls back to Return in Auto/Foreground.
+        for mode in [FocusMode::Auto, FocusMode::Foreground] {
+            let mut set_called = false;
+            let mut confirm_called = false;
+            let mut return_called = false;
+            let info = try_ax_set_text_with(
+                "@e5",
+                19,
+                true,
+                TextMethod::Auto,
+                mode,
+                true,
+                || {
+                    set_called = true;
+                    Ok(())
+                },
+                || {
+                    confirm_called = true;
+                    Ok(())
+                },
+                || {
+                    return_called = true;
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .expect("should handle via Tier 1 + Return");
+            assert!(set_called);
+            assert!(
+                !confirm_called,
+                "web-engine controls must not rely on AXConfirm for submit"
+            );
+            assert!(return_called);
+            assert!(!info.used_background);
+            assert!(info.detail.contains("Return"));
+        }
+
+        // 2. Web-engine + submit + FocusMode::Background fails closed with RequiresFocus before mutating AXValue.
+        let mut set_called = false;
+        let mut return_called = false;
+        let bg_web_err = try_ax_set_text_with(
+            "@e5",
+            19,
+            true,
+            TextMethod::Auto,
+            FocusMode::Background,
+            true,
+            || {
+                set_called = true;
+                Ok(())
+            },
+            || unreachable!("AXConfirm should not run for web-engine apps"),
+            || {
+                return_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bg_web_err.code, ErrorCode::RequiresFocus);
+        assert!(!set_called);
+        assert!(!return_called);
+
+        // 3. Native app where AXConfirm fails falls back to Return in Auto mode, instead of silently succeeding.
+        let mut confirm_called = false;
+        let mut return_called = false;
+        let native_fallback = try_ax_set_text_with(
+            "@e2",
+            5,
+            true,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            false,
+            || Ok(()),
+            || {
+                confirm_called = true;
+                Err(-25206) // kAXErrorActionUnsupported
+            },
+            || {
+                return_called = true;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("should fall back to Return");
+        assert!(confirm_called);
+        assert!(return_called);
+        assert!(!native_fallback.used_background);
+
+        // 4. Native app where AXConfirm fails in FocusMode::Background returns RequiresFocus instead of Ok.
+        let mut return_called = false;
+        let bg_native_err = try_ax_set_text_with(
+            "@e2",
+            5,
+            true,
+            TextMethod::Auto,
+            FocusMode::Background,
+            false,
+            || Ok(()),
+            || Err(-25206),
+            || {
+                return_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bg_native_err.code, ErrorCode::RequiresFocus);
+        assert!(!return_called);
+
+        // 5. Native app where AXConfirm succeeds stays in background without sending Return.
+        let mut return_called = false;
+        let native_ok = try_ax_set_text_with(
+            "@e2",
+            5,
+            true,
+            TextMethod::Auto,
+            FocusMode::Background,
+            false,
+            || Ok(()),
+            || Ok(()),
+            || {
+                return_called = true;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("should succeed in background");
+        assert!(native_ok.used_background);
+        assert!(!return_called);
+        assert!(native_ok.detail.contains("AXConfirm"));
+
+        // 6. submit=false on web-engine still works completely in background via AXSetValue.
+        let no_submit = try_ax_set_text_with(
+            "@e5",
+            10,
+            false,
+            TextMethod::Auto,
+            FocusMode::Background,
+            true,
+            || Ok(()),
+            || unreachable!("AXConfirm should not run when submit=false"),
+            || unreachable!("Return should not run when submit=false"),
+        )
+        .unwrap()
+        .expect("should succeed in background");
+        assert!(no_submit.used_background);
+
+        // 7. Return error propagates cleanly.
+        let return_err = try_ax_set_text_with(
+            "@e5",
+            10,
+            true,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            true,
+            || Ok(()),
+            || Ok(()),
+            || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+        )
+        .unwrap_err();
+        assert_eq!(return_err.code, ErrorCode::StoppedByUser);
     }
 }

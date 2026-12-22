@@ -481,14 +481,16 @@ pub fn windows_with_displays(
     Ok(out)
 }
 
-/// macOS system backdrop daemons that maintain click-through full-screen or non-zero-layer
-/// overlay windows which should not intercept `app_at_point` hit-testing for normal application
-/// windows underneath them. Interactive menu-bar popovers (such as Control Center and
-/// SystemUIServer) are intentionally NOT skipped here so app-scope/deny policies still cover them.
+/// macOS system backdrop and screen-sharing daemons that maintain click-through full-screen or
+/// non-zero-layer overlay windows which should not intercept `app_at_point` hit-testing for normal
+/// application windows underneath them. Interactive menu-bar popovers (such as Control Center and
+/// SystemUIServer) and layer-0 control surfaces are intentionally NOT skipped here so
+/// app-scope/deny policies still cover them.
 const SYSTEM_OVERLAY_BUNDLES: &[&str] = &[
     "com.apple.notificationcenterui",
     "com.apple.WindowManager",
     "com.apple.wallpaper.agent",
+    "com.apple.screencaptureui",
 ];
 
 #[derive(Debug, Clone)]
@@ -770,6 +772,7 @@ mod tests {
             (11, mock_app("Dock", "com.apple.dock", 11)),
             (12, mock_app("WindowManager", "com.apple.WindowManager", 12)),
             (13, mock_app("Wallpaper", "com.apple.wallpaper.agent", 13)),
+            (14, mock_app("截屏", "com.apple.screencaptureui", 14)),
             (20, mock_app("Helium", "net.imput.helium", 20)),
         ]);
 
@@ -780,6 +783,13 @@ mod tests {
                 layer: 25,
                 alpha: 1.0,
                 pid: own_pid,
+            },
+            // ScreenCaptureKit sharing-indicator overlay ("截屏" / screencaptureui) at non-zero layer.
+            HitTestEntry {
+                rect: full,
+                layer: 1000,
+                alpha: 1.0,
+                pid: 14,
             },
             // Invisible full-screen Notification Center overlay at non-zero layer.
             HitTestEntry {
@@ -937,6 +947,33 @@ mod tests {
         assert_eq!(
             popup_hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
             Some("com.google.Chrome")
+        );
+
+        // Layer-0 screencaptureui interactive surface MUST still be detected (only non-zero-layer
+        // ScreenCaptureKit sharing-indicator overlays are skipped).
+        let mut apps_with_sc = apps;
+        apps_with_sc.insert(14, mock_app("截屏", "com.apple.screencaptureui", 14));
+        let with_sc_layer0 = vec![
+            HitTestEntry {
+                rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 14,
+            },
+            HitTestEntry {
+                rect,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+            },
+        ];
+        let sc_hit =
+            select_hit_test_app(with_sc_layer0, Point { x: 200.0, y: 200.0 }, 999, |pid| {
+                apps_with_sc.get(&pid).cloned()
+            });
+        assert_eq!(
+            sc_hit.as_ref().and_then(|a| a.bundle_id.as_deref()),
+            Some("com.apple.screencaptureui")
         );
     }
 
