@@ -204,20 +204,42 @@ impl DesktopEngine {
     pub fn subscribe_stream(&self, params: StreamParams) -> Result<StreamSubscription, RpcError> {
         params.validate()?;
         let policy = self.policy.load()?;
+        let mut needs_confirm = policy.mode == PolicyMode::Confirm;
+        let mut target_label = "the screen".to_string();
         match &params.target {
             ScreenshotTarget::App { app } => {
+                target_label = app.clone();
                 if let Some(info) = self.backend.find_app(app)? {
-                    let _ = check_app_policy(&policy, &info)?;
+                    target_label = info.name.clone();
+                    if check_app_policy(&policy, &info)? {
+                        needs_confirm = true;
+                    }
                 }
             }
             ScreenshotTarget::Window { window_id } => {
-                if let Ok(wins) = self.backend.windows(None)
-                    && let Some(win) = wins.into_iter().find(|w| w.id == *window_id)
-                {
-                    let _ = check_app_policy(&policy, &win.app)?;
+                target_label = format!("window w{window_id}");
+                let wins = self.backend.windows(None)?;
+                if let Some(win) = wins.into_iter().find(|w| w.id == *window_id) {
+                    target_label = win.app.name.clone();
+                    if check_app_policy(&policy, &win.app)? {
+                        needs_confirm = true;
+                    }
                 }
             }
             ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => {}
+        }
+        if needs_confirm {
+            let ok = self.backend.confirm_dialog(
+                "agent-desktop confirmation",
+                &format!("Allow live screen streaming of {target_label}?"),
+            )?;
+            if !ok {
+                return Err(RpcError::with_next(
+                    ErrorCode::PolicyDenied,
+                    format!("user denied live streaming of {target_label}"),
+                    "Ask the user or switch policy.toml mode to \"open\".",
+                ));
+            }
         }
         self.ensure_display_ready(true)?;
         self.stream_hub.subscribe(params)

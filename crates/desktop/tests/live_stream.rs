@@ -7,8 +7,8 @@ use desktop_core::{AuditLog, DesktopEngine, PolicyStore, RawScreenshot, SystemCl
 use desktop_daemon::remote::{bind_http, serve_http_listener};
 use desktop_daemon::server::serve_uds;
 use desktop_proto::{
-    AppInfo, ErrorCode, ImageFormat, ListenConfig, Rect, RpcMethod, ScreenState,
-    SessionStartParams, StreamEvent, StreamParams,
+    AppInfo, ErrorCode, ImageFormat, ListenConfig, PolicyConfig, PolicyMode, Rect, RpcMethod,
+    ScreenState, ScreenshotTarget, SessionStartParams, StreamEvent, StreamParams,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -321,18 +321,52 @@ async fn http_v1_stream_auth_metadata_only_fps_cap_and_disconnect_cleanup() {
         other => panic!("expected trailing settled Frame #2, got {other:?}"),
     }
 
-    // 3. Drop remote HTTP stream -> server cleans up subscriber and stops capture stream.
+    // 3. Drop remote HTTP stream while completely idle (heartbeat_ms = 0, NO frames pushed) ->
+    // server idle keepalive probe detects TCP FIN and cleans up subscriber + capture stream.
     drop(remote_stream);
-    // Push one heartbeat/event or let hyper detect TCP FIN so response body drops promptly.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         while hub.active_subscribers() > 0 || backend.state.lock().unwrap().active_live_streams > 0
         {
-            backend.push_live_frame(make_raw(250, b"poke"));
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("HTTP disconnect must release subscriber and capture stream");
+    .expect(
+        "HTTP idle disconnect must release subscriber and capture stream even with heartbeat_ms=0",
+    );
+
+    // 4. PolicyMode::Confirm & confirm_apps must be enforced on subscribe_stream.
+    let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+    policy_store
+        .save(&PolicyConfig {
+            mode: PolicyMode::Confirm,
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+    backend.state.lock().unwrap().confirm_result = false;
+    let denied = engine
+        .subscribe_stream(StreamParams::default())
+        .err()
+        .expect("confirm policy should deny when dialog returns false");
+    assert_eq!(denied.code, ErrorCode::PolicyDenied);
+
+    policy_store
+        .save(&PolicyConfig {
+            mode: PolicyMode::Open,
+            confirm_apps: vec!["Notes".into()],
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+    let app_denied = engine
+        .subscribe_stream(StreamParams {
+            target: ScreenshotTarget::App {
+                app: "Notes".into(),
+            },
+            ..StreamParams::default()
+        })
+        .err()
+        .expect("confirm_apps should deny when dialog returns false");
+    assert_eq!(app_denied.code, ErrorCode::PolicyDenied);
 
     engine.shutdown_streams();
     let _ = tx.send(true);

@@ -447,11 +447,20 @@ async fn handle_stream(
             )
         })?;
 
+    // Periodically emit an empty NDJSON keepalive line (`\n`, ignored by NDJSON clients) when
+    // completely idle so Hyper detects dropped HTTP/1.1 connections promptly even if the caller
+    // disabled JSON heartbeats (`heartbeat_ms = 0`).
+    const HTTP_IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
     let ndjson_stream = stream::unfold(sub, |mut sub| async move {
-        let event = sub.recv().await?;
-        let mut line = serde_json::to_vec(&event).unwrap_or_else(|_| b"{}".to_vec());
-        line.push(b'\n');
-        Some((Ok::<Vec<u8>, std::io::Error>(line), sub))
+        match tokio::time::timeout(HTTP_IDLE_PROBE_INTERVAL, sub.recv()).await {
+            Ok(Some(event)) => {
+                let mut line = serde_json::to_vec(&event).unwrap_or_else(|_| b"{}".to_vec());
+                line.push(b'\n');
+                Some((Ok::<Vec<u8>, std::io::Error>(line), sub))
+            }
+            Ok(None) => None,
+            Err(_) => Some((Ok::<Vec<u8>, std::io::Error>(b"\n".to_vec()), sub)),
+        }
     });
 
     Response::builder()

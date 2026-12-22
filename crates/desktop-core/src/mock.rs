@@ -193,6 +193,21 @@ impl MockBackend {
             sink.notify_error(err.clone());
         }
     }
+
+    /// Simulate an external OS stream stop (e.g. macOS `SCStream` `didStopWithError`) on all
+    /// currently attached mock push sinks.
+    pub fn close_live_streams(&self, err: RpcError) {
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in sinks {
+            sink.mark_closed(err.clone());
+        }
+    }
 }
 
 struct MockLiveStreamHandle {

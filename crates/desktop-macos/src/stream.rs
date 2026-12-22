@@ -50,7 +50,6 @@ pub struct WarmFrame {
     /// Tight BGRA8 pixel buffer (`width * height * 4` bytes).
     pub bgra: Vec<u8>,
     pub visual_sig: Option<[u8; 64]>,
-    pub arrived_at: Instant,
     pub mutation_gen: u64,
 }
 
@@ -150,25 +149,31 @@ fn fast_frame_fingerprint(frame: &WarmFrame) -> String {
     format!("{hash:016x}")
 }
 
+struct LatestFrameEntry {
+    frame: Arc<WarmFrame>,
+    /// Refreshed in place on `SCFrameStatus::Idle` without cloning the BGRA pixel buffer.
+    arrived_at: Instant,
+}
+
 struct SharedFrameSlot {
     display_bounds: Rect,
     mutation_gen: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     frame_seq: AtomicU64,
-    latest: Mutex<Option<Arc<WarmFrame>>>,
+    latest: Mutex<Option<LatestFrameEntry>>,
     frame_cv: Condvar,
     live_sinks: Mutex<HashMap<u64, LiveFrameSink>>,
 }
 
 impl SharedFrameSlot {
-    fn notify_sinks_error(&self, err: RpcError) {
+    fn mark_sinks_closed(&self, err: RpcError) {
         let sinks: Vec<LiveFrameSink> = self
             .live_sinks
             .lock()
             .map(|g| g.values().cloned().collect())
             .unwrap_or_default();
         for sink in sinks {
-            sink.notify_error(err.clone());
+            sink.mark_closed(err.clone());
         }
     }
 }
@@ -253,7 +258,7 @@ define_class!(
                 guard.remove_by_stream_id(ivars.stream_id);
             }
             let msg = error.localizedDescription().to_string();
-            ivars.slot.notify_sinks_error(RpcError::with_next(
+            ivars.slot.mark_sinks_closed(RpcError::with_next(
                 ErrorCode::BackendError,
                 format!("macOS ScreenCaptureKit stream stopped: {msg}"),
                 "Re-subscribe if the target window reopened or display reconnected.",
@@ -286,12 +291,10 @@ define_class!(
                     // warm instead of expiring and falling back to one-shot captures.
                     let cur_gen = ivars.slot.mutation_gen.load(Ordering::SeqCst);
                     if let Ok(mut guard) = ivars.slot.latest.lock()
-                        && let Some(existing) = guard.as_mut()
-                        && existing.mutation_gen == cur_gen
+                        && let Some(entry) = guard.as_mut()
+                        && entry.frame.mutation_gen == cur_gen
                     {
-                        let mut refreshed = (**existing).clone();
-                        refreshed.arrived_at = Instant::now();
-                        *existing = Arc::new(refreshed);
+                        entry.arrived_at = Instant::now();
                     }
                     return;
                 }
@@ -347,14 +350,16 @@ define_class!(
                         display_bounds: ivars.slot.display_bounds,
                         bgra,
                         visual_sig,
-                        arrived_at,
                         mutation_gen: gen_before,
                     });
                     // Keep synchronous post-mutation `latest_frame()` grabs gated on `mutation_gen`.
                     if ivars.slot.mutation_gen.load(Ordering::SeqCst) == gen_before
                         && let Ok(mut guard) = ivars.slot.latest.lock()
                     {
-                        *guard = Some(Arc::clone(&frame));
+                        *guard = Some(LatestFrameEntry {
+                            frame: Arc::clone(&frame),
+                            arrived_at,
+                        });
                         ivars.slot.frame_seq.fetch_add(1, Ordering::AcqRel);
                         ivars.slot.frame_cv.notify_all();
                     }
@@ -543,11 +548,15 @@ impl WarmCaptureStream {
         {
             return None;
         }
-        let frame = active.slot.latest.lock().ok()?.as_ref()?.clone();
-        let post_settle = frame.arrived_at >= last_mut + POST_MUTATION_SETTLE;
+        let (frame, arrived_at) = {
+            let latest = active.slot.latest.lock().ok()?;
+            let entry = latest.as_ref()?;
+            (Arc::clone(&entry.frame), entry.arrived_at)
+        };
+        let post_settle = arrived_at >= last_mut + POST_MUTATION_SETTLE;
         if frame.mutation_gen == cur_gen
             && post_settle
-            && frame.arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
+            && arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
         {
             Some((*frame).clone())
         } else {
@@ -575,13 +584,13 @@ impl WarmCaptureStream {
             return None;
         }
         let latest = active.slot.latest.lock().ok()?;
-        let frame = latest.as_ref()?;
-        let post_settle = frame.arrived_at >= last_mut + POST_MUTATION_SETTLE;
-        if frame.mutation_gen == cur_gen
+        let entry = latest.as_ref()?;
+        let post_settle = entry.arrived_at >= last_mut + POST_MUTATION_SETTLE;
+        if entry.frame.mutation_gen == cur_gen
             && post_settle
-            && frame.arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
+            && entry.arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
         {
-            frame.visual_sig
+            entry.frame.visual_sig
         } else {
             None
         }
@@ -713,7 +722,6 @@ impl WarmCaptureStream {
         sink: LiveFrameSink,
     ) -> Result<MacLiveStreamHandle, RpcError> {
         let sink_id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
-        let mut initial_frame: Option<Arc<WarmFrame>> = None;
 
         {
             let mut reg = self
@@ -728,11 +736,15 @@ impl WarmCaptureStream {
                 && rect_approx_eq(existing.slot.display_bounds, display_bounds)
                 && !existing.slot.stopped.load(Ordering::SeqCst)
             {
-                if let Ok(mut sinks) = existing.slot.live_sinks.lock() {
-                    sinks.insert(sink_id, sink.clone());
+                // Seed any already-warm frame BEFORE inserting `sink` into `live_sinks` so a
+                // concurrent ScreenCaptureKit callback can never be overwritten by an older frame.
+                if let Ok(latest) = existing.slot.latest.lock()
+                    && let Some(entry) = latest.as_ref()
+                {
+                    sink.push(Arc::new(MacPushedFrame::new(Arc::clone(&entry.frame))));
                 }
-                if let Ok(latest) = existing.slot.latest.lock() {
-                    initial_frame = latest.clone();
+                if let Ok(mut sinks) = existing.slot.live_sinks.lock() {
+                    sinks.insert(sink_id, sink);
                 }
             } else if reg.warm.as_ref().is_some_and(|warm| {
                 warm.key == key
@@ -741,24 +753,41 @@ impl WarmCaptureStream {
                     && rect_approx_eq(warm.slot.display_bounds, display_bounds)
                     && !warm.slot.stopped.load(Ordering::SeqCst)
             }) {
-                // 2. Promote matching opportunistic warm stream into `live` with zero restart!
+                // 2. Promote matching opportunistic warm stream into `live` with zero restart,
+                // migrating any existing live sinks if a resized stream previously held `key`.
                 let promoted = reg.warm.take().expect("checked above");
-                if let Ok(mut sinks) = promoted.slot.live_sinks.lock() {
-                    sinks.insert(sink_id, sink.clone());
+                if let Ok(latest) = promoted.slot.latest.lock()
+                    && let Some(entry) = latest.as_ref()
+                {
+                    sink.push(Arc::new(MacPushedFrame::new(Arc::clone(&entry.frame))));
                 }
-                if let Ok(latest) = promoted.slot.latest.lock() {
-                    initial_frame = latest.clone();
-                }
-                if let Some(prev) = reg.live.insert(key, promoted) {
+                let mut migrated = HashMap::new();
+                if let Some(prev) = reg.live.remove(&key) {
+                    if let Ok(mut prev_sinks) = prev.slot.live_sinks.lock() {
+                        migrated = std::mem::take(&mut *prev_sinks);
+                    }
                     prev.slot.stopped.store(true, Ordering::SeqCst);
                     prev.slot.frame_cv.notify_all();
                     stop_stream_async(&prev.stream.0);
                 }
+                if let Ok(mut sinks) = promoted.slot.live_sinks.lock() {
+                    sinks.extend(migrated);
+                    sinks.insert(sink_id, sink);
+                }
+                reg.live.insert(key, promoted);
             } else {
-                // 3. Start a fresh live SCStream, attaching the sink before starting capture so
-                // the very first Complete frame is delivered immediately.
+                // 3. Start a fresh live SCStream, migrating any existing sinks on `key` (e.g.
+                // after a window/display resize) so no active subscriber is ever orphaned.
                 let mut initial_sinks = HashMap::new();
-                initial_sinks.insert(sink_id, sink.clone());
+                if let Some(prev) = reg.live.remove(&key) {
+                    if let Ok(mut prev_sinks) = prev.slot.live_sinks.lock() {
+                        initial_sinks = std::mem::take(&mut *prev_sinks);
+                    }
+                    prev.slot.stopped.store(true, Ordering::SeqCst);
+                    prev.slot.frame_cv.notify_all();
+                    stop_stream_async(&prev.stream.0);
+                }
+                initial_sinks.insert(sink_id, sink);
                 let active = self.start_active_stream(
                     key,
                     display_bounds,
@@ -769,16 +798,8 @@ impl WarmCaptureStream {
                     filter,
                     initial_sinks,
                 )?;
-                if let Some(prev) = reg.live.insert(key, active) {
-                    prev.slot.stopped.store(true, Ordering::SeqCst);
-                    prev.slot.frame_cv.notify_all();
-                    stop_stream_async(&prev.stream.0);
-                }
+                reg.live.insert(key, active);
             }
-        }
-
-        if let Some(frame) = initial_frame {
-            sink.push(Arc::new(MacPushedFrame::new(frame)));
         }
 
         Ok(MacLiveStreamHandle {
@@ -927,7 +948,7 @@ impl WarmCaptureStream {
                 if let Ok(mut reg) = registry_for_cb.lock() {
                     reg.remove_by_stream_id(stream_id);
                 }
-                slot_for_cb.notify_sinks_error(RpcError::with_next(
+                slot_for_cb.mark_sinks_closed(RpcError::with_next(
                     ErrorCode::BackendError,
                     format!("SCStream failed to start: {msg}"),
                     "Ensure Screen Recording is granted and the target display/window is visible.",

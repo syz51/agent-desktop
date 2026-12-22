@@ -100,6 +100,7 @@ pub struct LiveFrameSink {
     error_tx: watch::Sender<ErrorWatchPayload>,
     frame_seq: Arc<AtomicU64>,
     error_seq: Arc<AtomicU64>,
+    dead: Arc<AtomicBool>,
 }
 
 impl LiveFrameSink {
@@ -112,6 +113,7 @@ impl LiveFrameSink {
             error_tx,
             frame_seq: Arc::new(AtomicU64::new(0)),
             error_seq: Arc::new(AtomicU64::new(0)),
+            dead: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -121,10 +123,23 @@ impl LiveFrameSink {
         let _ = self.frame_tx.send_replace((seq, Some(frame)));
     }
 
-    /// Notify subscribers of a stream capture error (e.g. external `SCStream` stop or screen lock).
+    /// Notify subscribers of a transient stream capture error (feed remains reusable).
     pub fn notify_error(&self, err: RpcError) {
         let seq = self.error_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.error_tx.send_replace(Some((seq, err)));
+    }
+
+    /// Mark this backend stream terminally stopped/failed so new subscribers will not reuse it,
+    /// and notify existing subscribers with `err`.
+    pub fn mark_closed(&self, err: RpcError) {
+        self.dead.store(true, Ordering::Release);
+        self.notify_error(err);
+    }
+
+    /// Returns `true` if the underlying backend stream terminated via [`Self::mark_closed`].
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -157,6 +172,50 @@ pub enum FrameDecision {
     DeferUntil(DateTime<Utc>),
     Skip,
     Error(RpcError),
+}
+
+/// Prepared frame that passed FPS throttling and change-gating, ready for optional off-thread
+/// image encoding before committing to [`FrameGate`].
+struct PreparedEmit {
+    now: DateTime<Utc>,
+    seq: u64,
+    frame: Arc<dyn PushedFrame>,
+    bounds: Rect,
+    visual_delta: Option<u8>,
+    fingerprint: String,
+    format: ImageFormat,
+    metadata_only: bool,
+}
+
+enum GatePlan {
+    Encode(PreparedEmit),
+    DeferUntil(DateTime<Utc>),
+    Skip,
+    Error(RpcError),
+}
+
+fn encode_prepared(prep: &PreparedEmit) -> Result<StreamFrame, RpcError> {
+    let (hash, bytes_len, data_base64) = if prep.metadata_only {
+        (prep.fingerprint.clone(), 0usize, None)
+    } else {
+        let bytes = prep.frame.encode(prep.format)?;
+        let h = short_sha256(&bytes);
+        let len = bytes.len();
+        let b64 = BASE64.encode(&bytes);
+        (h, len, Some(b64))
+    };
+    Ok(StreamFrame {
+        seq: prep.seq,
+        timestamp: prep.now,
+        width: prep.frame.width(),
+        height: prep.frame.height(),
+        display_bounds: prep.bounds,
+        mime_type: prep.format.mime_type().into(),
+        hash,
+        visual_delta: prep.visual_delta,
+        bytes_len,
+        data_base64,
+    })
 }
 
 /// Deterministic per-subscriber FPS throttle and change-gating state machine.
@@ -208,34 +267,64 @@ impl FrameGate {
         self.pending.is_some()
     }
 
-    /// Process a freshly arrived frame at timestamp `now`.
+    /// Process a freshly arrived frame at timestamp `now` synchronously (used by deterministic tests).
     pub fn on_frame(&mut self, now: DateTime<Utc>, frame: Arc<dyn PushedFrame>) -> FrameDecision {
+        match self.plan_on_frame(now, frame) {
+            GatePlan::Encode(prep) => match encode_prepared(&prep) {
+                Ok(emitted) => {
+                    self.commit_emitted(&prep);
+                    FrameDecision::Emit(emitted)
+                }
+                Err(err) => FrameDecision::Error(err),
+            },
+            GatePlan::DeferUntil(t) => FrameDecision::DeferUntil(t),
+            GatePlan::Skip => FrameDecision::Skip,
+            GatePlan::Error(err) => FrameDecision::Error(err),
+        }
+    }
+
+    /// Evaluate any pending trailing-edge frame at timestamp `now` synchronously.
+    pub fn flush_pending(&mut self, now: DateTime<Utc>) -> FrameDecision {
+        match self.plan_flush_pending(now) {
+            GatePlan::Encode(prep) => match encode_prepared(&prep) {
+                Ok(emitted) => {
+                    self.commit_emitted(&prep);
+                    FrameDecision::Emit(emitted)
+                }
+                Err(err) => FrameDecision::Error(err),
+            },
+            GatePlan::DeferUntil(t) => FrameDecision::DeferUntil(t),
+            GatePlan::Skip => FrameDecision::Skip,
+            GatePlan::Error(err) => FrameDecision::Error(err),
+        }
+    }
+
+    fn plan_on_frame(&mut self, now: DateTime<Utc>, frame: Arc<dyn PushedFrame>) -> GatePlan {
         if let Some(last_at) = self.last_emitted_at {
             let next_allowed = last_at + self.min_interval();
             if now < next_allowed {
                 self.pending = Some(frame);
-                return FrameDecision::DeferUntil(next_allowed);
+                return GatePlan::DeferUntil(next_allowed);
             }
         }
         self.pending = None;
-        self.try_emit(now, frame)
+        self.prepare_emit(now, frame)
     }
 
-    /// Evaluate any pending trailing-edge frame at timestamp `now`.
-    pub fn flush_pending(&mut self, now: DateTime<Utc>) -> FrameDecision {
+    fn plan_flush_pending(&mut self, now: DateTime<Utc>) -> GatePlan {
         if self.pending.is_none() {
-            return FrameDecision::Skip;
+            return GatePlan::Skip;
         }
         if let Some(last_at) = self.last_emitted_at {
             let next_allowed = last_at + self.min_interval();
             if now < next_allowed {
-                return FrameDecision::DeferUntil(next_allowed);
+                return GatePlan::DeferUntil(next_allowed);
             }
         }
         let Some(frame) = self.pending.take() else {
-            return FrameDecision::Skip;
+            return GatePlan::Skip;
         };
-        self.try_emit(now, frame)
+        self.prepare_emit(now, frame)
     }
 
     fn evaluate_change(&self, frame: &dyn PushedFrame) -> Option<Option<u8>> {
@@ -276,50 +365,36 @@ impl FrameGate {
         }
     }
 
-    fn try_emit(&mut self, now: DateTime<Utc>, frame: Arc<dyn PushedFrame>) -> FrameDecision {
+    fn prepare_emit(&self, now: DateTime<Utc>, frame: Arc<dyn PushedFrame>) -> GatePlan {
         let bounds = frame.display_bounds();
         if !bounds.is_finite() {
-            return FrameDecision::Error(RpcError::new(
+            return GatePlan::Error(RpcError::new(
                 ErrorCode::BackendError,
                 "live stream frame reported non-finite bounds",
             ));
         }
         let Some(visual_delta) = self.evaluate_change(frame.as_ref()) else {
-            return FrameDecision::Skip;
+            return GatePlan::Skip;
         };
-
         let fingerprint = frame.fingerprint();
-        let (hash, bytes_len, data_base64) = if self.metadata_only {
-            (fingerprint.clone(), 0usize, None)
-        } else {
-            let bytes = match frame.encode(self.format) {
-                Ok(b) => b,
-                Err(err) => return FrameDecision::Error(err),
-            };
-            let h = short_sha256(&bytes);
-            let len = bytes.len();
-            let b64 = BASE64.encode(&bytes);
-            (h, len, Some(b64))
-        };
-
-        self.seq += 1;
-        self.last_emitted_at = Some(now);
-        self.last_sig = frame.visual_sig();
-        self.last_fingerprint = Some(fingerprint);
-        self.last_dims = Some((frame.width(), frame.height(), bounds));
-
-        FrameDecision::Emit(StreamFrame {
-            seq: self.seq,
-            timestamp: now,
-            width: frame.width(),
-            height: frame.height(),
-            display_bounds: bounds,
-            mime_type: self.format.mime_type().into(),
-            hash,
+        GatePlan::Encode(PreparedEmit {
+            now,
+            seq: self.seq + 1,
+            frame,
+            bounds,
             visual_delta,
-            bytes_len,
-            data_base64,
+            fingerprint,
+            format: self.format,
+            metadata_only: self.metadata_only,
         })
+    }
+
+    fn commit_emitted(&mut self, prep: &PreparedEmit) {
+        self.seq = prep.seq;
+        self.last_emitted_at = Some(prep.now);
+        self.last_sig = prep.frame.visual_sig();
+        self.last_fingerprint = Some(prep.fingerprint.clone());
+        self.last_dims = Some((prep.frame.width(), prep.frame.height(), prep.bounds));
     }
 }
 
@@ -351,8 +426,8 @@ impl PolledFeedKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FeedSlotKey {
-    Native(FrameKey),
-    Polled(PolledFeedKey),
+    Native(FrameKey, u64),
+    Polled(PolledFeedKey, u64),
 }
 
 struct PolledHandle {
@@ -372,6 +447,7 @@ enum FeedDriver {
 }
 
 struct FeedEntry {
+    feed_id: u64,
     sink: LiveFrameSink,
     driver: FeedDriver,
     subscriber_fps: HashMap<u64, u8>,
@@ -401,6 +477,7 @@ pub struct StreamHub {
     backend: Arc<dyn PlatformBackend>,
     clock: Arc<dyn Clock>,
     next_subscriber_id: AtomicU64,
+    next_feed_id: AtomicU64,
     active_subscribers: AtomicUsize,
     ui_events_tx: broadcast::Sender<StreamEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -416,6 +493,7 @@ impl StreamHub {
             backend,
             clock,
             next_subscriber_id: AtomicU64::new(1),
+            next_feed_id: AtomicU64::new(1),
             active_subscribers: AtomicUsize::new(0),
             ui_events_tx,
             shutdown_tx,
@@ -528,23 +606,31 @@ impl StreamHub {
         let frame_key = FrameKey::from_target(&params.target);
         let polled_key = PolledFeedKey::new(frame_key.clone(), params.format, params.focus_mode);
 
-        // Fast path: reuse an already-running feed for this target without touching FFI.
+        // Fast path: reuse a live, healthy feed for this target without touching FFI.
+        // Dead native feeds (e.g. after an external SCStream stop or async start failure) are
+        // never reused so re-subscribing immediately starts a fresh stream.
         let existing = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = reg.native.get_mut(&frame_key) {
+            if let Some(entry) = reg.native.get_mut(&frame_key)
+                && !entry.sink.is_dead()
+            {
+                let fid = entry.feed_id;
                 entry.subscriber_fps.insert(subscriber_id, params.max_fps);
                 Some((
-                    FeedSlotKey::Native(frame_key.clone()),
+                    FeedSlotKey::Native(frame_key.clone(), fid),
                     entry.sink.subscribe_frames(),
                     entry.sink.subscribe_errors(),
                 ))
-            } else if let Some(entry) = reg.polled.get_mut(&polled_key) {
+            } else if let Some(entry) = reg.polled.get_mut(&polled_key)
+                && !entry.sink.is_dead()
+            {
+                let fid = entry.feed_id;
                 entry.subscriber_fps.insert(subscriber_id, params.max_fps);
                 if let FeedDriver::Polled(ref poller) = entry.driver {
                     poller.max_fps.fetch_max(params.max_fps, Ordering::Relaxed);
                 }
                 Some((
-                    FeedSlotKey::Polled(polled_key.clone()),
+                    FeedSlotKey::Polled(polled_key.clone(), fid),
                     entry.sink.subscribe_frames(),
                     entry.sink.subscribe_errors(),
                 ))
@@ -561,10 +647,11 @@ impl StreamHub {
             let native_handle =
                 self.backend
                     .start_live_stream(&params.target, params.max_fps, sink.clone())?;
+            let feed_id = self.next_feed_id.fetch_add(1, Ordering::Relaxed);
 
             let (slot_key, driver) = if let Some(handle) = native_handle {
                 (
-                    FeedSlotKey::Native(frame_key.clone()),
+                    FeedSlotKey::Native(frame_key.clone(), feed_id),
                     FeedDriver::Native { _handle: handle },
                 )
             } else {
@@ -577,21 +664,25 @@ impl StreamHub {
                     sink.clone(),
                 );
                 (
-                    FeedSlotKey::Polled(polled_key.clone()),
+                    FeedSlotKey::Polled(polled_key.clone(), feed_id),
                     FeedDriver::Polled(poller),
                 )
             };
 
             let mut unused_driver: Option<FeedDriver> = None;
+            let mut replaced_dead: Option<FeedEntry> = None;
             let result = {
                 let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                 match &slot_key {
-                    FeedSlotKey::Native(fk) => {
-                        if let Some(entry) = reg.native.get_mut(fk) {
+                    FeedSlotKey::Native(fk, _) => {
+                        if let Some(entry) = reg.native.get_mut(fk)
+                            && !entry.sink.is_dead()
+                        {
+                            let fid = entry.feed_id;
                             unused_driver = Some(driver);
                             entry.subscriber_fps.insert(subscriber_id, params.max_fps);
                             (
-                                slot_key,
+                                FeedSlotKey::Native(fk.clone(), fid),
                                 entry.sink.subscribe_frames(),
                                 entry.sink.subscribe_errors(),
                             )
@@ -600,9 +691,10 @@ impl StreamHub {
                             let erx = sink.subscribe_errors();
                             let mut fps_map = HashMap::new();
                             fps_map.insert(subscriber_id, params.max_fps);
-                            reg.native.insert(
+                            replaced_dead = reg.native.insert(
                                 fk.clone(),
                                 FeedEntry {
+                                    feed_id,
                                     sink,
                                     driver,
                                     subscriber_fps: fps_map,
@@ -611,15 +703,18 @@ impl StreamHub {
                             (slot_key, frx, erx)
                         }
                     }
-                    FeedSlotKey::Polled(pk) => {
-                        if let Some(entry) = reg.polled.get_mut(pk) {
+                    FeedSlotKey::Polled(pk, _) => {
+                        if let Some(entry) = reg.polled.get_mut(pk)
+                            && !entry.sink.is_dead()
+                        {
+                            let fid = entry.feed_id;
                             unused_driver = Some(driver);
                             entry.subscriber_fps.insert(subscriber_id, params.max_fps);
                             if let FeedDriver::Polled(ref p) = entry.driver {
                                 p.max_fps.fetch_max(params.max_fps, Ordering::Relaxed);
                             }
                             (
-                                slot_key,
+                                FeedSlotKey::Polled(pk.clone(), fid),
                                 entry.sink.subscribe_frames(),
                                 entry.sink.subscribe_errors(),
                             )
@@ -628,9 +723,10 @@ impl StreamHub {
                             let erx = sink.subscribe_errors();
                             let mut fps_map = HashMap::new();
                             fps_map.insert(subscriber_id, params.max_fps);
-                            reg.polled.insert(
+                            replaced_dead = reg.polled.insert(
                                 pk.clone(),
                                 FeedEntry {
+                                    feed_id,
                                     sink,
                                     driver,
                                     subscriber_fps: fps_map,
@@ -642,6 +738,7 @@ impl StreamHub {
                 }
             };
             drop(unused_driver);
+            drop(replaced_dead);
             result
         };
 
@@ -672,6 +769,9 @@ impl StreamHub {
         };
 
         self.active_subscribers.fetch_add(1, Ordering::AcqRel);
+        // Seed `last_seen_error_seq` from the current watch value so newly attached subscribers
+        // never replay historical transient errors from before they subscribed.
+        let initial_error_seq = error_rx.borrow().as_ref().map_or(0, |(seq, _)| *seq);
         let heartbeat_interval = params
             .effective_heartbeat_ms()
             .map(StdDuration::from_millis);
@@ -688,7 +788,7 @@ impl StreamHub {
             shutdown_rx: self.shutdown_tx.subscribe(),
             gate,
             last_seen_frame_seq: 0,
-            last_seen_error_seq: 0,
+            last_seen_error_seq: initial_error_seq,
             pending_deadline: None,
             heartbeat_interval,
             next_heartbeat: heartbeat_interval.map(|d| tokio::time::Instant::now() + d),
@@ -700,8 +800,11 @@ impl StreamHub {
         let dropped: (Option<FeedEntry>, Option<WindowWatcher>) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let removed_feed = match feed_key {
-                FeedSlotKey::Native(fk) => {
+                FeedSlotKey::Native(fk, fid) => {
                     let should_remove = reg.native.get_mut(fk).is_some_and(|entry| {
+                        if entry.feed_id != *fid {
+                            return false;
+                        }
                         entry.subscriber_fps.remove(&subscriber_id);
                         entry.subscriber_fps.is_empty()
                     });
@@ -711,8 +814,11 @@ impl StreamHub {
                         None
                     }
                 }
-                FeedSlotKey::Polled(pk) => {
+                FeedSlotKey::Polled(pk, fid) => {
                     let should_remove = reg.polled.get_mut(pk).is_some_and(|entry| {
+                        if entry.feed_id != *fid {
+                            return false;
+                        }
                         entry.subscriber_fps.remove(&subscriber_id);
                         if let FeedDriver::Polled(ref poller) = entry.driver {
                             let new_max = entry.subscriber_fps.values().copied().max().unwrap_or(1);
@@ -777,14 +883,59 @@ impl StreamSubscription {
         &self.params
     }
 
-    fn apply_frame_decision(&mut self, decision: FrameDecision) -> Option<StreamEvent> {
-        match decision {
-            FrameDecision::Emit(frame) => {
-                self.pending_deadline = None;
-                self.reset_heartbeat();
-                Some(StreamEvent::Frame(frame))
+    async fn apply_gate_plan(&mut self, plan: GatePlan) -> Option<StreamEvent> {
+        match plan {
+            GatePlan::Encode(prep) => {
+                // Offload JPEG/PNG encoding, SHA-256, and Base64 onto Tokio's blocking pool so
+                // high-FPS image encoding never stalls async RPC/stream worker threads.
+                let res = if prep.metadata_only {
+                    encode_prepared(&prep)
+                } else {
+                    let frame = Arc::clone(&prep.frame);
+                    let format = prep.format;
+                    let seq = prep.seq;
+                    let now = prep.now;
+                    let bounds = prep.bounds;
+                    let visual_delta = prep.visual_delta;
+                    let fingerprint = prep.fingerprint.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        encode_prepared(&PreparedEmit {
+                            now,
+                            seq,
+                            frame,
+                            bounds,
+                            visual_delta,
+                            fingerprint,
+                            format,
+                            metadata_only: false,
+                        })
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(join_err) => Err(RpcError::new(
+                            ErrorCode::Internal,
+                            format!("frame encode worker panicked: {join_err}"),
+                        )),
+                    }
+                };
+                match res {
+                    Ok(frame) => {
+                        self.gate.commit_emitted(&prep);
+                        self.pending_deadline = None;
+                        self.reset_heartbeat();
+                        Some(StreamEvent::Frame(frame))
+                    }
+                    Err(error) => {
+                        self.reset_heartbeat();
+                        Some(StreamEvent::Error {
+                            timestamp: self.hub.clock.now(),
+                            error,
+                        })
+                    }
+                }
             }
-            FrameDecision::DeferUntil(target_utc) => {
+            GatePlan::DeferUntil(target_utc) => {
                 let now = self.hub.clock.now();
                 let delay = (target_utc - now)
                     .to_std()
@@ -792,8 +943,8 @@ impl StreamSubscription {
                 self.pending_deadline = Some(tokio::time::Instant::now() + delay);
                 None
             }
-            FrameDecision::Skip => None,
-            FrameDecision::Error(error) => {
+            GatePlan::Skip => None,
+            GatePlan::Error(error) => {
                 self.reset_heartbeat();
                 Some(StreamEvent::Error {
                     timestamp: self.hub.clock.now(),
@@ -828,8 +979,8 @@ impl StreamSubscription {
             if let Some((seq, frame)) = unseen_frame {
                 self.last_seen_frame_seq = seq;
                 let now = self.hub.clock.now();
-                let decision = self.gate.on_frame(now, frame);
-                if let Some(ev) = self.apply_frame_decision(decision) {
+                let plan = self.gate.plan_on_frame(now, frame);
+                if let Some(ev) = self.apply_gate_plan(plan).await {
                     return Some(ev);
                 }
                 continue;
@@ -889,8 +1040,8 @@ impl StreamSubscription {
                 } => {
                     self.pending_deadline = None;
                     let now = self.hub.clock.now();
-                    let decision = self.gate.flush_pending(now);
-                    if let Some(ev) = self.apply_frame_decision(decision) {
+                    let plan = self.gate.plan_flush_pending(now);
+                    if let Some(ev) = self.apply_gate_plan(plan).await {
                         return Some(ev);
                     }
                 }
@@ -908,8 +1059,8 @@ impl StreamSubscription {
                     {
                         self.last_seen_frame_seq = seq;
                         let now = self.hub.clock.now();
-                        let decision = self.gate.on_frame(now, frame);
-                        if let Some(ev) = self.apply_frame_decision(decision) {
+                        let plan = self.gate.plan_on_frame(now, frame);
+                        if let Some(ev) = self.apply_gate_plan(plan).await {
                             return Some(ev);
                         }
                     }
@@ -1415,5 +1566,66 @@ mod tests {
             "expected WindowChanged event for Safari"
         );
         assert!(saw_heartbeat, "expected Heartbeat event");
+    }
+
+    #[tokio::test]
+    async fn dead_native_feed_is_replaced_without_replaying_stale_errors_or_clobbering_new_feed() {
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().use_push_stream = true;
+        let hub = StreamHub::new(backend.clone(), clock.clone());
+
+        let params = StreamParams {
+            max_fps: 10,
+            include_events: false,
+            heartbeat_ms: Some(0),
+            ..StreamParams::default()
+        };
+        let mut sub1 = hub.subscribe(params.clone()).unwrap();
+        assert_eq!(backend.state.lock().unwrap().live_stream_starts, 1);
+
+        // Simulate external SCStream stop on feed #1.
+        backend.close_live_streams(RpcError::new(
+            ErrorCode::BackendError,
+            "SCStream stopped externally",
+        ));
+        let err_ev = tokio::time::timeout(StdDuration::from_secs(1), sub1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(err_ev, StreamEvent::Error { .. }));
+
+        // Sub2 re-subscribes while dead sub1 is still open -> must start feed #2, NOT reuse dead feed #1!
+        let mut sub2 = hub.subscribe(params).unwrap();
+        assert_eq!(backend.state.lock().unwrap().live_stream_starts, 2);
+
+        // Dropping dead sub1 must NOT tear down sub2's fresh feed #2!
+        drop(sub1);
+        assert_eq!(hub.active_subscribers(), 1);
+        assert_eq!(hub.active_feed_count(), 1);
+        assert_eq!(backend.state.lock().unwrap().active_live_streams, 1);
+
+        // Pushing a frame reaches sub2 with zero stale error replay.
+        backend.push_live_frame(RawScreenshot {
+            width: 64,
+            height: 64,
+            display_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            mime_type: "image/jpeg".into(),
+            bytes: b"recovered".to_vec(),
+            visual_sig: Some([120u8; 64]),
+        });
+        let ev2 = tokio::time::timeout(StdDuration::from_secs(1), sub2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev2, StreamEvent::Frame(ref f) if f.seq == 1),
+            "expected recovered Frame #1 without stale error replay, got {ev2:?}"
+        );
     }
 }
