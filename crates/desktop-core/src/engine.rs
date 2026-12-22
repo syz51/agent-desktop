@@ -273,7 +273,7 @@ impl DesktopEngine {
     /// immediately (eliminating stale PID locks and stale companion HUD exclusions).
     pub fn on_client_disconnect(&self, client_id: u64) {
         let now = self.clock.now();
-        let had_excluded = {
+        {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st
                 .phase
@@ -293,27 +293,29 @@ impl DesktopEngine {
                     self.teardown_lease(&lease, "client_disconnect", None);
                 }
             }
-            st.external_excluded_windows.contains_key(&client_id)
-        };
+        }
 
-        if had_excluded {
-            let _excl_guard = self
-                .external_exclusion_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let (union, changed) = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.external_excluded_windows.remove(&client_id);
+        let _excl_guard = self
+            .external_exclusion_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let updated_union = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.external_excluded_windows.remove(&client_id).is_some() {
                 let union = compute_external_excluded_union(&st.external_excluded_windows);
-                let changed = union != st.pushed_external_excluded_windows;
-                if changed {
+                if union != st.pushed_external_excluded_windows {
                     st.pushed_external_excluded_windows = union.clone();
+                    st.frame_ring.invalidate_all(now);
+                    Some(union)
+                } else {
+                    None
                 }
-                (union, changed)
-            };
-            if changed {
-                self.backend.set_external_excluded_windows(&union);
+            } else {
+                None
             }
+        };
+        if let Some(union) = updated_union {
+            self.backend.set_external_excluded_windows(&union);
         }
     }
 
@@ -764,6 +766,13 @@ impl DesktopEngine {
         client_id: Option<u64>,
         params: ExcludeWindowsParams,
     ) -> Result<RpcResult, RpcError> {
+        let Some(key) = client_id else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "set_excluded_windows requires a persistent local client connection",
+                "Call set_excluded_windows over the local Unix domain socket.",
+            ));
+        };
         params.validate()?;
         let mut normalized: Vec<u32> = params
             .window_ids
@@ -773,7 +782,7 @@ impl DesktopEngine {
         normalized.sort_unstable();
         normalized.dedup();
 
-        let key = client_id.unwrap_or(0);
+        let now = self.clock.now();
         let _excl_guard = self
             .external_exclusion_lock
             .lock()
@@ -789,6 +798,7 @@ impl DesktopEngine {
             let changed = union != st.pushed_external_excluded_windows;
             if changed {
                 st.pushed_external_excluded_windows = union.clone();
+                st.frame_ring.invalidate_all(now);
             }
             (union, changed)
         };
@@ -6038,6 +6048,27 @@ mod tests {
             AuditLog::new(tmp.path()),
         );
 
+        // Missing client_id is rejected so stateless callers cannot leak exclusions.
+        let no_client = engine
+            .handle(
+                None,
+                None,
+                Some("stateless"),
+                RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![123],
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(no_client.code, ErrorCode::InvalidInput);
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .external_excluded_windows
+                .is_empty()
+        );
+
         // Client 10 registers excluded windows (including duplicates and invalid 0).
         let res1 = engine
             .handle(
@@ -6130,11 +6161,50 @@ mod tests {
             vec![200, 500, 700]
         );
 
-        // Disconnecting Client 10 removes 200 while preserving 500 & 700 owned by Client 20.
+        // Updating external exclusions invalidates warm display frame_ring entries so cached
+        // pre-exclusion screenshots never leak the newly excluded HUD panel.
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap();
+        let captures_before = backend.state.lock().unwrap().capture_calls.len();
+        // Second screenshot immediately after hits the 120ms frame_ring cache.
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before
+        );
+
+        // Disconnecting Client 10 changes the union ([200, 500, 700] -> [500, 700]) and must
+        // invalidate frame_ring so the next screenshot captures fresh pixels.
         engine.on_client_disconnect(10);
         assert_eq!(
             backend.state.lock().unwrap().external_excluded_windows,
             vec![500, 700]
+        );
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before + 1,
+            "changing excluded windows must invalidate warm frame_ring cache"
         );
         // Active lease owned by Client 99 remains untouched.
         assert!(engine.state.lock().unwrap().phase.is_active());

@@ -609,9 +609,13 @@ impl DesktopClient {
 
     async fn call_local(&self, method: RpcMethod) -> Result<RpcResult, RpcError> {
         let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect_uds().await?);
-        }
+        // Take the UDS connection out of `self.conn` while an RPC is in flight so cancelling
+        // or timing out `call_local` drops the socket cleanly instead of leaving an unread
+        // response frame on a reused stream.
+        let mut conn = match guard.take() {
+            Some(conn) => conn,
+            None => self.connect_uds().await?,
+        };
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let session_id = self
@@ -627,14 +631,25 @@ impl DesktopClient {
             method,
         };
 
-        let first_try = send_on(guard.as_mut().expect("connected"), &req).await;
+        let first_try = send_on(&mut conn, &req).await;
         let resp = match first_try {
-            Ok(resp) => resp,
-            Err(_) => {
-                *guard = Some(self.connect_uds().await?);
-                send_on(guard.as_mut().expect("reconnected"), &req).await?
+            Ok(resp) if resp.id == req.id => resp,
+            Ok(_) | Err(_) => {
+                conn = self.connect_uds().await?;
+                let retry = send_on(&mut conn, &req).await?;
+                if retry.id != req.id {
+                    return Err(RpcError::new(
+                        ErrorCode::Internal,
+                        format!(
+                            "mismatched UDS RPC response id (expected {}, got {})",
+                            req.id, retry.id
+                        ),
+                    ));
+                }
+                retry
             }
         };
+        *guard = Some(conn);
 
         let result = resp.into_result()?;
         self.update_session_cache("local", &result).await;
