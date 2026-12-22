@@ -588,8 +588,9 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
             return None;
         }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        // Per CGWindow.h, if `kCGWindowIsOnscreen` is absent, the window is not ordered on screen.
         let on_screen =
-            unsafe { cf_to_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")) }.unwrap_or(true);
+            unsafe { cf_to_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")) }.unwrap_or(false);
         if !on_screen {
             return None;
         }
@@ -814,7 +815,16 @@ mod tests {
                 pid: own_pid,
                 on_screen: true,
             },
-            // ScreenCaptureKit sharing-indicator overlay ("截屏" / screencaptureui) at non-zero layer.
+            // ScreenCaptureKit sharing-indicator overlays ("截屏" / screencaptureui) both inside
+            // interactive non-zero layers (layer 24, exercising `SYSTEM_OVERLAY_BUNDLES`) and at
+            // screensaver level (layer 1000).
+            HitTestEntry {
+                rect: full,
+                layer: 24,
+                alpha: 1.0,
+                pid: 14,
+                on_screen: true,
+            },
             HitTestEntry {
                 rect: full,
                 layer: 1000,

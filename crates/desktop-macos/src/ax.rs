@@ -150,12 +150,13 @@ impl AxElement {
         if err == K_AX_ERROR_SUCCESS
             && let Some(arr) = (unsafe { CfOwned::from_owned(raw_values) })
         {
-            let expected = if include_bounds { 11 } else { 9 };
+            let expected = if include_bounds { 12 } else { 9 };
             // SAFETY: `arr` is an owned CFArray returned by `AXUIElementCopyMultipleAttributeValues`.
             let count = unsafe { ffi::CFArrayGetCount(arr.as_ptr()) };
             if count >= expected {
-                // SAFETY: Indices `0..expected` are in bounds; `cf_to_*` and `unpack_ax_bounds`
-                // validate CFTypeIDs so `kAXValueAXErrorType` placeholders cleanly yield `None`.
+                // SAFETY: Indices `0..expected` are in bounds; `cf_to_*`, `unpack_ax_bounds`, and
+                // `unpack_ax_frame` validate CFTypeIDs so `kAXValueAXErrorType` placeholders
+                // cleanly yield `None`.
                 unsafe {
                     let get = |i: isize| ffi::CFArrayGetValueAtIndex(arr.as_ptr(), i);
                     let raw_role = cf_to_string(get(0)).unwrap_or_default();
@@ -169,7 +170,10 @@ impl AxElement {
                     let selected = cf_to_bool(get(7)).unwrap_or(false);
                     let enabled = cf_to_bool(get(8)).unwrap_or(true);
                     let bounds = if include_bounds {
-                        unpack_ax_bounds(get(9), get(10))
+                        resolve_bounds_once(
+                            || unpack_ax_bounds(get(9), get(10)),
+                            || unpack_ax_frame(get(11)),
+                        )
                     } else {
                         None
                     };
@@ -274,13 +278,15 @@ impl AxElement {
 
     /// Read live screen bounds for an element, falling back from `AXPosition`/`AXSize` to
     /// `AXFrame` (`kAXValueCGRectType`) and performing one bounded 15 ms retry if the element is
-    /// alive yet its geometry has not yet hydrated (common right after Electron `include_bounds=false`
-    /// snapshots).
+    /// still live (`AXRole` IPC succeeds) yet its geometry has not yet hydrated (common right
+    /// after Electron `include_bounds=false` snapshots).
     pub fn bounds(&self) -> Option<Rect> {
         resolve_bounds_with_retry(
             || self.bounds_pos_size(),
             || self.bounds_frame(),
-            || self.pid().is_some() || self.string_attr("AXRole").is_some(),
+            // Probe `AXRole` over IPC rather than `pid()`, since `AXUIElementGetPid` only reads
+            // the local struct field and still returns `Some(pid)` on destroyed/stale elements.
+            || self.string_attr("AXRole").is_some(),
             MAX_BOUNDS_RETRIES,
             || std::thread::sleep(BOUNDS_RETRY_DELAY),
         )
@@ -395,6 +401,7 @@ fn cached_snapshot_attr_keys(include_bounds: bool) -> &'static CfOwned {
                 "AXEnabled",
                 "AXPosition",
                 "AXSize",
+                "AXFrame",
             ])
         })
     } else {
@@ -886,6 +893,7 @@ pub fn take_snapshot(
             live.app,
             params.window_id.or(live.window_id),
             None,
+            None,
             params,
             redact_passwords,
             start,
@@ -985,7 +993,7 @@ pub fn take_snapshot(
         .string_attr("AXTitle")
         .filter(|s| !s.is_empty())
         .or(window_title);
-    let actual_bounds = root_el.bounds().or(target_win_bounds);
+    let actual_bounds = root_el.bounds_once().or(target_win_bounds);
 
     build_snapshot_from_root(
         store,
@@ -993,6 +1001,7 @@ pub fn take_snapshot(
         app,
         window_id,
         actual_title,
+        actual_bounds,
         params,
         redact_passwords,
         start,
@@ -1393,17 +1402,18 @@ fn build_snapshot_from_root(
     app: AppInfo,
     window_id: Option<u32>,
     window_title: Option<String>,
+    known_root_bounds: Option<Rect>,
     params: &SnapshotParams,
     redact_passwords: bool,
     start: Instant,
 ) -> Result<Snapshot, RpcError> {
     let max_depth = params.max_depth.unwrap_or(DEFAULT_MAX_DEPTH);
     let max_nodes = params.max_nodes.unwrap_or(DEFAULT_MAX_NODES);
-    // Start the tree-walk budget after any cold-start web-AX readiness wait so waiting for a
-    // Chromium/Electron renderer never starves the walk itself (`elapsed_ms` still uses `start`).
+    let root_bounds = known_root_bounds.or_else(|| root_el.bounds_once());
+    // Start the tree-walk budget after any cold-start web-AX readiness wait and root bounds lookup
+    // so waiting for a Chromium/Electron renderer never starves the walk itself (`elapsed_ms`
+    // still uses `start`).
     let deadline = Instant::now() + SNAPSHOT_BUDGET;
-
-    let root_bounds = root_el.bounds();
     let fallback_root = UiNode {
         ref_id: "@e1".into(),
         role: "window".into(),
@@ -1769,7 +1779,7 @@ fn pick_ax_window_for_info(app_el: &AxElement, win: &WindowInfo) -> Option<AxEle
             w.set_timeout(0.5);
             w.string_attr("AXTitle")
         },
-        AxElement::bounds,
+        AxElement::bounds_once,
     )
 }
 
