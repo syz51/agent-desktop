@@ -51,9 +51,31 @@ impl WalkBudget {
     }
 }
 
+/// Maximum width or height (in display points) at or below which a non-focused, non-root
+/// accessibility element is pruned as a clipped offscreen sliver (e.g., Chromium/Electron
+/// virtualized DOM elements clamped to `1px` instead of `0px`).
+pub const MAX_CLIPPED_SLIVER_DIM: f64 = 2.0;
+
+/// Returns `true` for non-root, non-focused elements whose known finite bounding box has
+/// `width <= 2.0 || height <= 2.0`.
+///
+/// Root elements (`depth == 0`), focused elements, and elements with `bounds: None` or
+/// non-finite bounds are never treated as clipped slivers.
+#[must_use]
+pub fn is_clipped_sliver(depth: usize, bounds: Option<Rect>, focused: bool) -> bool {
+    if depth == 0 || focused {
+        return false;
+    }
+    let Some(rect) = bounds else {
+        return false;
+    };
+    rect.is_finite()
+        && (rect.width <= MAX_CLIPPED_SLIVER_DIM || rect.height <= MAX_CLIPPED_SLIVER_DIM)
+}
+
 /// Returns true for anonymous structural wrappers (e.g. Chromium/Electron `<div>` `AXGroup`s
-/// and table/outline `AXCell` wrappers) that carry no semantic label/value/state and should be
-/// flattened while keeping descendants.
+/// and table/outline `AXCell` wrappers) and empty whitespace-only `text` leaves that carry no
+/// semantic label/value/state and should be flattened while keeping descendants.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn is_decorative_container(
@@ -75,6 +97,17 @@ pub fn is_decorative_container(
             ElementAction::ShowMenu | ElementAction::Press | ElementAction::Raise
         )
     });
+    if depth > 0
+        && role == "text"
+        && title.is_none_or(|s| s.trim().is_empty())
+        && label.is_none_or(|s| s.trim().is_empty())
+        && value.is_none_or(|s| s.trim().is_empty())
+        && !focused
+        && !selected
+        && (actions.is_empty() || only_generic_container_actions)
+    {
+        return true;
+    }
     depth > 0
         && matches!(
             role,
@@ -387,16 +420,18 @@ impl<H, R> SnapshotWalkBuilder<H, R> {
     ) -> RecordOutcome {
         let tier = if meta.parent_idx.is_none() {
             NodeTier::Root
-        } else if is_decorative_container(
-            meta.depth,
-            &data.role,
-            data.title.as_deref(),
-            data.label.as_deref(),
-            data.value.as_deref(),
-            data.focused,
-            data.selected,
-            &data.actions,
-        ) {
+        } else if is_clipped_sliver(meta.depth, data.bounds, data.focused)
+            || is_decorative_container(
+                meta.depth,
+                &data.role,
+                data.title.as_deref(),
+                data.label.as_deref(),
+                data.value.as_deref(),
+                data.focused,
+                data.selected,
+                &data.actions,
+            )
+        {
             NodeTier::Decorative
         } else if is_interactive_node(
             &data.role,
@@ -2770,5 +2805,170 @@ mod tests {
         assert_eq!(out.refs.get("@e10"), Some(&1));
         assert_eq!(out.refs.get("@e11"), Some(&2));
         assert_eq!(out.refs.get("@e12"), Some(&3));
+    }
+
+    #[test]
+    fn prunes_clipped_slivers_and_empty_text_without_consuming_budget_while_keeping_real_and_focused()
+     {
+        let mut next_id = 1usize;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        // 10 consecutive 1px/2px clipped offscreen Electron scroll slivers (buttons + text)
+        // plus a 0px/1px wrapper containing a real visible descendant button.
+        let mut children = Vec::new();
+        for i in 0..7 {
+            children.push(FakeAxNode {
+                id: alloc(),
+                data: make_ax(
+                    "button",
+                    Some(&format!("Clipped Row {i}")),
+                    Some(rect(896.0, 234.0, 737.0, 1.0)),
+                    vec![ElementAction::Press],
+                ),
+                children: vec![],
+            });
+        }
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "button",
+                Some("Clipped Narrow 2px"),
+                Some(rect(1552.0, 234.0, 2.0, 25.0)),
+                vec![ElementAction::Press],
+            ),
+            children: vec![],
+        });
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "text",
+                Some("Zero Height"),
+                Some(rect(100.0, 100.0, 200.0, 0.0)),
+                vec![],
+            ),
+            children: vec![],
+        });
+        // Whitespace-only static text with no focus/selection/input actions is spliced away.
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: AxNodeData {
+                role: "text".into(),
+                subrole: None,
+                title: Some("   ".into()),
+                label: None,
+                value: Some("\n\t ".into()),
+                bounds: Some(rect(10.0, 10.0, 12.0, 14.0)),
+                enabled: true,
+                focused: false,
+                selected: false,
+                actions: vec![ElementAction::ShowMenu],
+            },
+            children: vec![],
+        });
+        // 1px clipped wrapper container with a visible descendant button: wrapper spliced, child kept!
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "group",
+                Some("Sticky Anchor"),
+                Some(rect(20.0, 20.0, 400.0, 1.0)),
+                vec![],
+            ),
+            children: vec![FakeAxNode {
+                id: alloc(),
+                data: make_ax(
+                    "button",
+                    Some("Lifted Visible Button"),
+                    Some(rect(20.0, 24.0, 120.0, 32.0)),
+                    vec![ElementAction::Press],
+                ),
+                children: vec![],
+            }],
+        });
+        // Focused 1px sliver MUST be kept.
+        let mut focused_sliver = make_ax(
+            "textfield",
+            Some("Focused Sliver"),
+            Some(rect(300.0, 400.0, 200.0, 1.0)),
+            vec![ElementAction::SetValue],
+        );
+        focused_sliver.focused = true;
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: focused_sliver,
+            children: vec![],
+        });
+        // Real small controls (>= 3px and >= 8px) and bounds: None elements MUST be kept.
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "button",
+                Some("Small 8px Icon"),
+                Some(rect(40.0, 80.0, 8.0, 8.0)),
+                vec![ElementAction::Press],
+            ),
+            children: vec![],
+        });
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "button",
+                Some("Tiny 3px Edge"),
+                Some(rect(52.0, 80.0, 3.0, 3.0)),
+                vec![ElementAction::Press],
+            ),
+            children: vec![],
+        });
+        children.push(FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "button",
+                Some("No Bounds Control"),
+                None,
+                vec![ElementAction::Press],
+            ),
+            children: vec![],
+        });
+
+        // Root node itself is kept even if its bounds happen to be <= 2px.
+        let root = FakeAxNode {
+            id: alloc(),
+            data: make_ax(
+                "window",
+                Some("Tiny Root"),
+                Some(rect(0.0, 0.0, 1.0, 1.0)),
+                vec![],
+            ),
+            children,
+        };
+
+        // Tight max_nodes = 6: root + 5 kept controls = 6 exact nodes. If any of the 9 slivers
+        // consumed priority_count/max_nodes, the walk would truncate and drop real controls!
+        let out = walk_fake_tree(root, WalkBudget::new(12, 6));
+        assert!(
+            !out.truncated,
+            "slivers must not consume max_nodes or priority_count"
+        );
+        assert_eq!(out.emitted_nodes, 6);
+
+        let mut titles = Vec::new();
+        collect_titles(&out.root, &mut titles);
+        let kept_titles: Vec<&str> = titles.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert_eq!(
+            kept_titles,
+            vec![
+                "Tiny Root",
+                "Lifted Visible Button",
+                "Focused Sliver",
+                "Small 8px Icon",
+                "Tiny 3px Edge",
+                "No Bounds Control",
+            ]
+        );
+        assert_eq!(out.refs.len(), 6);
     }
 }

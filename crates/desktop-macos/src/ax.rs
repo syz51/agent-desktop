@@ -7,7 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use desktop_core::tree::{
-    AxNodeData, RecordOutcome, SnapshotWalkBuilder, WalkBudget, is_decorative_container,
+    AxNodeData, RecordOutcome, SnapshotWalkBuilder, WalkBudget, is_clipped_sliver,
+    is_decorative_container,
 };
 use desktop_core::{ResolvedRef, SnapshotRefLru};
 use desktop_proto::{
@@ -18,9 +19,9 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
 use crate::ffi::{
     self, AXError, AXObserverRef, AXUIElementRef, CFArrayRef, CFRunLoopRef, CFStringRef, CFTypeRef,
-    CGPoint, CGSize, CfOwned, K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE, K_AX_ERROR_SUCCESS,
-    K_AX_VALUE_CGPOINT_TYPE, K_AX_VALUE_CGSIZE_TYPE, K_CF_NUMBER_FLOAT64_TYPE, cf_string,
-    cf_to_bool, cf_to_f64, cf_to_string,
+    CGPoint, CGRect, CGSize, CfOwned, K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE, K_AX_ERROR_SUCCESS,
+    K_AX_VALUE_CGPOINT_TYPE, K_AX_VALUE_CGRECT_TYPE, K_AX_VALUE_CGSIZE_TYPE,
+    K_CF_NUMBER_FLOAT64_TYPE, cf_string, cf_to_bool, cf_to_f64, cf_to_string,
 };
 use crate::windows;
 
@@ -31,6 +32,10 @@ const WEB_AX_READY_MAX_WAIT: Duration = Duration::from_millis(600);
 const WEB_AX_PROBE_MAX_DEPTH: usize = 8;
 const WEB_AX_PROBE_MAX_NODES: usize = 96;
 const MAX_WEB_AX_WAIT_ATTEMPTS: u8 = 2;
+/// Bounded retry budget for live element bounds hydration (e.g., Electron elements right after
+/// an initial `include_bounds=false` snapshot while renderer geometry settles).
+const BOUNDS_RETRY_DELAY: Duration = Duration::from_millis(15);
+const MAX_BOUNDS_RETRIES: usize = 1;
 
 /// Thread-safe RAII wrapper over `AXUIElementRef`.
 #[derive(Clone)]
@@ -145,12 +150,13 @@ impl AxElement {
         if err == K_AX_ERROR_SUCCESS
             && let Some(arr) = (unsafe { CfOwned::from_owned(raw_values) })
         {
-            let expected = if include_bounds { 11 } else { 9 };
+            let expected = if include_bounds { 12 } else { 9 };
             // SAFETY: `arr` is an owned CFArray returned by `AXUIElementCopyMultipleAttributeValues`.
             let count = unsafe { ffi::CFArrayGetCount(arr.as_ptr()) };
             if count >= expected {
-                // SAFETY: Indices `0..expected` are in bounds; `cf_to_*` and `unpack_ax_bounds`
-                // validate CFTypeIDs so `kAXValueAXErrorType` placeholders cleanly yield `None`.
+                // SAFETY: Indices `0..expected` are in bounds; `cf_to_*`, `unpack_ax_bounds`, and
+                // `unpack_ax_frame` validate CFTypeIDs so `kAXValueAXErrorType` placeholders
+                // cleanly yield `None`.
                 unsafe {
                     let get = |i: isize| ffi::CFArrayGetValueAtIndex(arr.as_ptr(), i);
                     let raw_role = cf_to_string(get(0)).unwrap_or_default();
@@ -164,7 +170,10 @@ impl AxElement {
                     let selected = cf_to_bool(get(7)).unwrap_or(false);
                     let enabled = cf_to_bool(get(8)).unwrap_or(true);
                     let bounds = if include_bounds {
-                        unpack_ax_bounds(get(9), get(10))
+                        resolve_bounds_once(
+                            || unpack_ax_bounds(get(9), get(10)),
+                            || unpack_ax_frame(get(11)),
+                        )
                     } else {
                         None
                     };
@@ -195,7 +204,11 @@ impl AxElement {
         let focused = self.bool_attr("AXFocused").unwrap_or(false);
         let selected = self.bool_attr("AXSelected").unwrap_or(false);
         let enabled = self.bool_attr("AXEnabled").unwrap_or(true);
-        let bounds = if include_bounds { self.bounds() } else { None };
+        let bounds = if include_bounds {
+            self.bounds_once()
+        } else {
+            None
+        };
         BatchedNodeAttrs {
             raw_role,
             raw_subrole,
@@ -244,38 +257,39 @@ impl AxElement {
         }
     }
 
-    pub fn bounds(&self) -> Option<Rect> {
+    fn bounds_pos_size(&self) -> Option<Rect> {
         let pos_val = self.copy_attr("AXPosition").ok()?;
         let size_val = self.copy_attr("AXSize").ok()?;
-        let mut pt = CGPoint::default();
-        let mut sz = CGSize::default();
-        // SAFETY: Verify both values are AXValueRef before unpacking CGPoint/CGSize.
-        unsafe {
-            let ax_val_ty = ffi::AXValueGetTypeID();
-            if ffi::CFGetTypeID(pos_val.as_ptr()) != ax_val_ty
-                || ffi::CFGetTypeID(size_val.as_ptr()) != ax_val_ty
-            {
-                return None;
-            }
-            if !ffi::AXValueGetValue(
-                pos_val.as_ptr(),
-                K_AX_VALUE_CGPOINT_TYPE,
-                (&mut pt as *mut CGPoint).cast(),
-            ) || !ffi::AXValueGetValue(
-                size_val.as_ptr(),
-                K_AX_VALUE_CGSIZE_TYPE,
-                (&mut sz as *mut CGSize).cast(),
-            ) {
-                return None;
-            }
-        }
-        let rect = Rect {
-            x: pt.x,
-            y: pt.y,
-            width: sz.width,
-            height: sz.height,
-        };
-        rect.is_finite().then_some(rect)
+        // SAFETY: `pos_val` and `size_val` are valid retained `CFTypeRef`s.
+        unsafe { unpack_ax_bounds(pos_val.as_ptr(), size_val.as_ptr()) }
+    }
+
+    fn bounds_frame(&self) -> Option<Rect> {
+        let frame_val = self.copy_attr("AXFrame").ok()?;
+        // SAFETY: `frame_val` is a valid retained `CFTypeRef`.
+        unsafe { unpack_ax_frame(frame_val.as_ptr()) }
+    }
+
+    /// Single-attempt bounds read (`AXPosition` + `AXSize`, falling back to `AXFrame`) without
+    /// retry sleep; used during multi-element tree walks and window list scans.
+    pub fn bounds_once(&self) -> Option<Rect> {
+        resolve_bounds_once(|| self.bounds_pos_size(), || self.bounds_frame())
+    }
+
+    /// Read live screen bounds for an element, falling back from `AXPosition`/`AXSize` to
+    /// `AXFrame` (`kAXValueCGRectType`) and performing one bounded 15 ms retry if the element is
+    /// still live (`AXRole` IPC succeeds) yet its geometry has not yet hydrated (common right
+    /// after Electron `include_bounds=false` snapshots).
+    pub fn bounds(&self) -> Option<Rect> {
+        resolve_bounds_with_retry(
+            || self.bounds_pos_size(),
+            || self.bounds_frame(),
+            // Probe `AXRole` over IPC rather than `pid()`, since `AXUIElementGetPid` only reads
+            // the local struct field and still returns `Some(pid)` on destroyed/stale elements.
+            || self.string_attr("AXRole").is_some(),
+            MAX_BOUNDS_RETRIES,
+            || std::thread::sleep(BOUNDS_RETRY_DELAY),
+        )
     }
 
     pub fn action_names(&self) -> Vec<String> {
@@ -387,6 +401,7 @@ fn cached_snapshot_attr_keys(include_bounds: bool) -> &'static CfOwned {
                 "AXEnabled",
                 "AXPosition",
                 "AXSize",
+                "AXFrame",
             ])
         })
     } else {
@@ -441,6 +456,78 @@ unsafe fn unpack_ax_bounds(pos_val: CFTypeRef, size_val: CFTypeRef) -> Option<Re
         height: sz.height,
     };
     rect.is_finite().then_some(rect)
+}
+
+/// Unpack a borrowed `AXFrame` `AXValueRef` (`kAXValueCGRectType`) into a finite `Rect`.
+///
+/// # Safety
+/// `frame_val` must be null or a valid `CFTypeRef`.
+unsafe fn unpack_ax_frame(frame_val: CFTypeRef) -> Option<Rect> {
+    if frame_val.is_null() {
+        return None;
+    }
+    let mut cg_rect = CGRect::default();
+    // SAFETY: Caller guarantees `frame_val` is a valid non-null `CFTypeRef`; we check its
+    // `CFTypeID` matches `AXValueGetTypeID()` before calling `AXValueGetValue` to unpack a
+    // `CGRect` into our stack-allocated `cg_rect`.
+    unsafe {
+        if ffi::CFGetTypeID(frame_val) != ffi::AXValueGetTypeID() {
+            return None;
+        }
+        if !ffi::AXValueGetValue(
+            frame_val,
+            K_AX_VALUE_CGRECT_TYPE,
+            (&mut cg_rect as *mut CGRect).cast(),
+        ) {
+            return None;
+        }
+    }
+    let rect = Rect {
+        x: cg_rect.origin.x,
+        y: cg_rect.origin.y,
+        width: cg_rect.size.width,
+        height: cg_rect.size.height,
+    };
+    rect.is_finite().then_some(rect)
+}
+
+fn resolve_bounds_once(
+    mut read_pos_size: impl FnMut() -> Option<Rect>,
+    mut read_frame: impl FnMut() -> Option<Rect>,
+) -> Option<Rect> {
+    match read_pos_size().filter(|r| r.is_finite()) {
+        Some(rect) if !rect.is_empty() => Some(rect),
+        pos_size => read_frame()
+            .filter(|r| r.is_finite() && !r.is_empty())
+            .or(pos_size),
+    }
+}
+
+fn resolve_bounds_with_retry(
+    mut read_pos_size: impl FnMut() -> Option<Rect>,
+    mut read_frame: impl FnMut() -> Option<Rect>,
+    mut is_alive: impl FnMut() -> bool,
+    max_retries: usize,
+    mut on_retry: impl FnMut(),
+) -> Option<Rect> {
+    let mut best = resolve_bounds_once(&mut read_pos_size, &mut read_frame);
+    if best.as_ref().is_some_and(|r| !r.is_empty()) {
+        return best;
+    }
+    if max_retries == 0 || !is_alive() {
+        return best;
+    }
+    for _ in 0..max_retries {
+        on_retry();
+        let next = resolve_bounds_once(&mut read_pos_size, &mut read_frame);
+        if next.as_ref().is_some_and(|r| !r.is_empty()) {
+            return next;
+        }
+        if best.is_none() {
+            best = next;
+        }
+    }
+    best
 }
 
 /// Event-driven wait for an accessibility notification on `pid` (or the frontmost app),
@@ -806,6 +893,7 @@ pub fn take_snapshot(
             live.app,
             params.window_id.or(live.window_id),
             None,
+            None,
             params,
             redact_passwords,
             start,
@@ -905,7 +993,7 @@ pub fn take_snapshot(
         .string_attr("AXTitle")
         .filter(|s| !s.is_empty())
         .or(window_title);
-    let actual_bounds = root_el.bounds().or(target_win_bounds);
+    let actual_bounds = root_el.bounds_once().or(target_win_bounds);
 
     build_snapshot_from_root(
         store,
@@ -913,6 +1001,7 @@ pub fn take_snapshot(
         app,
         window_id,
         actual_title,
+        actual_bounds,
         params,
         redact_passwords,
         start,
@@ -953,7 +1042,7 @@ pub(crate) fn preferred_ax_window_hints(app_el: &AxElement) -> Vec<AxWindowHint>
         f.set_timeout(0.5);
         hints.push(AxWindowHint {
             title: f.string_attr("AXTitle").filter(|s| !s.is_empty()),
-            bounds: f.bounds(),
+            bounds: f.bounds_once(),
         });
     }
     if let Some(ref m) = main
@@ -962,7 +1051,7 @@ pub(crate) fn preferred_ax_window_hints(app_el: &AxElement) -> Vec<AxWindowHint>
         m.set_timeout(0.5);
         hints.push(AxWindowHint {
             title: m.string_attr("AXTitle").filter(|s| !s.is_empty()),
-            bounds: m.bounds(),
+            bounds: m.bounds_once(),
         });
     }
     hints
@@ -1236,7 +1325,7 @@ fn pick_ax_window(
         title,
         target_bounds,
         |w| w.string_attr("AXTitle"),
-        AxElement::bounds,
+        AxElement::bounds_once,
     )
 }
 
@@ -1313,17 +1402,18 @@ fn build_snapshot_from_root(
     app: AppInfo,
     window_id: Option<u32>,
     window_title: Option<String>,
+    known_root_bounds: Option<Rect>,
     params: &SnapshotParams,
     redact_passwords: bool,
     start: Instant,
 ) -> Result<Snapshot, RpcError> {
     let max_depth = params.max_depth.unwrap_or(DEFAULT_MAX_DEPTH);
     let max_nodes = params.max_nodes.unwrap_or(DEFAULT_MAX_NODES);
-    // Start the tree-walk budget after any cold-start web-AX readiness wait so waiting for a
-    // Chromium/Electron renderer never starves the walk itself (`elapsed_ms` still uses `start`).
+    let root_bounds = known_root_bounds.or_else(|| root_el.bounds_once());
+    // Start the tree-walk budget after any cold-start web-AX readiness wait and root bounds lookup
+    // so waiting for a Chromium/Electron renderer never starves the walk itself (`elapsed_ms`
+    // still uses `start`).
     let deadline = Instant::now() + SNAPSHOT_BUDGET;
-
-    let root_bounds = root_el.bounds();
     let fallback_root = UiNode {
         ref_id: "@e1".into(),
         role: "window".into(),
@@ -1367,21 +1457,30 @@ fn build_snapshot_from_root(
             attrs.value
         };
 
-        let actions = map_actions(&el.action_names(), &role);
+        let clipped_sliver = is_clipped_sliver(depth, attrs.bounds, attrs.focused);
+        let actions = if clipped_sliver {
+            Vec::new()
+        } else {
+            map_actions(&el.action_names(), &role)
+        };
 
-        let decorative = is_decorative_container(
-            depth,
-            &role,
-            attrs.title.as_deref(),
-            attrs.label.as_deref(),
-            value.as_deref(),
-            attrs.focused,
-            attrs.selected,
-            &actions,
-        );
+        let decorative = clipped_sliver
+            || is_decorative_container(
+                depth,
+                &role,
+                attrs.title.as_deref(),
+                attrs.label.as_deref(),
+                value.as_deref(),
+                attrs.focused,
+                attrs.selected,
+                &actions,
+            );
 
         let (bounds, enabled, live_ref) = if decorative {
-            (None, true, None)
+            // Preserve clipped sliver bounds so `SnapshotWalkBuilder::record_node` classifies
+            // the element identically as decorative (spliced out, never emitted).
+            let sliver_bounds = if clipped_sliver { attrs.bounds } else { None };
+            (sliver_bounds, true, None)
         } else {
             let bounds = if fetch_bounds {
                 if depth == 0 {
@@ -1680,7 +1779,7 @@ fn pick_ax_window_for_info(app_el: &AxElement, win: &WindowInfo) -> Option<AxEle
             w.set_timeout(0.5);
             w.string_attr("AXTitle")
         },
-        AxElement::bounds,
+        AxElement::bounds_once,
     )
 }
 
@@ -2774,5 +2873,139 @@ mod tests {
             |w| w.bounds,
         );
         assert_eq!(picked_stacked.unwrap().id, "docs");
+    }
+
+    #[test]
+    fn unpack_ax_frame_decodes_cgrect_and_rejects_wrong_type() {
+        let input = CGRect {
+            origin: CGPoint { x: 120.5, y: 240.0 },
+            size: CGSize {
+                width: 310.0,
+                height: 44.5,
+            },
+        };
+        // SAFETY: `AXValueCreate` returns an owned +1 `AXValueRef` encoding `input`.
+        let raw = unsafe {
+            ffi::AXValueCreate(K_AX_VALUE_CGRECT_TYPE, (&raw const input).cast::<c_void>())
+        };
+        let owned = unsafe { CfOwned::from_owned(raw) }.expect("AXValueCreate(CGRect) failed");
+        // SAFETY: `owned` holds a valid retained `AXValueRef`.
+        let decoded = unsafe { unpack_ax_frame(owned.as_ptr()) }.expect("unpack_ax_frame failed");
+        assert_eq!(
+            decoded,
+            Rect {
+                x: 120.5,
+                y: 240.0,
+                width: 310.0,
+                height: 44.5,
+            }
+        );
+
+        // Wrong AXValue type (CGPoint instead of CGRect) must cleanly return None.
+        let pt = CGPoint { x: 1.0, y: 2.0 };
+        // SAFETY: `AXValueCreate` returns an owned +1 `AXValueRef` encoding `pt`.
+        let raw_pt = unsafe {
+            ffi::AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&raw const pt).cast::<c_void>())
+        };
+        let owned_pt = unsafe { CfOwned::from_owned(raw_pt) }.expect("AXValueCreate(CGPoint)");
+        // SAFETY: `owned_pt` holds a valid retained `AXValueRef`.
+        assert!(unsafe { unpack_ax_frame(owned_pt.as_ptr()) }.is_none());
+        // Non-AXValue CFType (CFString) and null also cleanly return None.
+        let s = cf_string("not-a-rect");
+        // SAFETY: `s` holds a valid retained `CFStringRef`.
+        assert!(unsafe { unpack_ax_frame(s.as_ptr()) }.is_none());
+        // SAFETY: `unpack_ax_frame` explicitly handles null pointers.
+        assert!(unsafe { unpack_ax_frame(ptr::null()) }.is_none());
+    }
+
+    #[test]
+    fn resolve_bounds_falls_back_to_ax_frame_and_retries_once_when_alive() {
+        let valid = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 28.0,
+        };
+        let empty = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+
+        // 1. Fast path: valid AXPosition+AXSize skips AXFrame, liveness check, and retry.
+        let mut frame_calls = 0usize;
+        let mut alive_calls = 0usize;
+        let mut retries = 0usize;
+        let got = resolve_bounds_with_retry(
+            || Some(valid),
+            || {
+                frame_calls += 1;
+                Some(valid)
+            },
+            || {
+                alive_calls += 1;
+                true
+            },
+            MAX_BOUNDS_RETRIES,
+            || retries += 1,
+        );
+        assert_eq!(got, Some(valid));
+        assert_eq!(frame_calls, 0);
+        assert_eq!(alive_calls, 0);
+        assert_eq!(retries, 0);
+
+        // 2. AXPosition+AXSize missing -> falls back to AXFrame without sleeping/retrying.
+        let mut retries = 0usize;
+        let got = resolve_bounds_with_retry(
+            || None,
+            || Some(valid),
+            || true,
+            MAX_BOUNDS_RETRIES,
+            || retries += 1,
+        );
+        assert_eq!(got, Some(valid));
+        assert_eq!(retries, 0);
+
+        // 3. AXPosition+AXSize returns degenerate 0x0 -> AXFrame non-empty wins immediately.
+        let mut retries = 0usize;
+        let got = resolve_bounds_with_retry(
+            || Some(empty),
+            || Some(valid),
+            || true,
+            MAX_BOUNDS_RETRIES,
+            || retries += 1,
+        );
+        assert_eq!(got, Some(valid));
+        assert_eq!(retries, 0);
+
+        // 4. Both missing on first attempt on an alive Electron element -> retries once and hydrates.
+        let mut pos_attempts = 0usize;
+        let mut retries = 0usize;
+        let got = resolve_bounds_with_retry(
+            || {
+                pos_attempts += 1;
+                if pos_attempts == 1 { None } else { Some(valid) }
+            },
+            || None,
+            || true,
+            MAX_BOUNDS_RETRIES,
+            || retries += 1,
+        );
+        assert_eq!(got, Some(valid));
+        assert_eq!(pos_attempts, 2);
+        assert_eq!(retries, 1);
+
+        // 5. Dead/stale element (is_alive == false) must NOT retry or sleep.
+        let mut retries = 0usize;
+        let got = resolve_bounds_with_retry(
+            || None,
+            || None,
+            || false,
+            MAX_BOUNDS_RETRIES,
+            || retries += 1,
+        );
+        assert_eq!(got, None);
+        assert_eq!(retries, 0);
     }
 }
