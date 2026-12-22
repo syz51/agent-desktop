@@ -6,6 +6,7 @@ members = [
     "crates/desktop-macos",
     "crates/desktop-linux",
     "crates/desktop-daemon",
+    "crates/desktop-copilot",
     "crates/desktop",
 ]
 
@@ -22,6 +23,7 @@ desktop-core = { path = "crates/desktop-core" }
 desktop-macos = { path = "crates/desktop-macos" }
 desktop-linux = { path = "crates/desktop-linux" }
 desktop-daemon = { path = "crates/desktop-daemon" }
+desktop-copilot = { path = "crates/desktop-copilot" }
 
 anyhow = "1.0.104"
 axum = "0.8.9"
