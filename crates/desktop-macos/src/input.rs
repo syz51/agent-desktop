@@ -611,6 +611,7 @@ fn try_ax_set_text_with<FSet, FConfirm, FReturn>(
     method: TextMethod,
     focus_mode: FocusMode,
     is_web_engine: bool,
+    supports_ax_confirm: bool,
     set_ax_value: FSet,
     perform_ax_confirm: FConfirm,
     submit_via_return: FReturn,
@@ -620,14 +621,28 @@ where
     FConfirm: FnOnce() -> Result<(), crate::ffi::AXError>,
     FReturn: FnOnce() -> Result<(), RpcError>,
 {
-    // Chromium/Electron/CEF controls (such as browser omniboxes) do not reliably submit on
-    // `AXConfirm`; fail before mutating `AXValue` when background focus mode forbids Return.
-    if submit && is_web_engine && focus_mode == FocusMode::Background {
-        return Err(RpcError::with_next(
-            ErrorCode::RequiresFocus,
-            format!("submitting {rid} in a web-engine app requires foreground Return input"),
-            "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or pass submit=false.",
-        ));
+    // If submit cannot use AXConfirm (Chromium/Electron/CEF controls do not reliably submit on
+    // AXConfirm, or the control does not advertise AXConfirm), fail closed before mutating
+    // `AXValue` whenever foreground Return fallback is disallowed by `FocusMode::Background` or
+    // `TextMethod::Ax`.
+    let can_try_ax_confirm = !is_web_engine && supports_ax_confirm;
+    if submit && !can_try_ax_confirm {
+        if focus_mode == FocusMode::Background {
+            return Err(RpcError::with_next(
+                ErrorCode::RequiresFocus,
+                format!(
+                    "submitting {rid} requires foreground Return input because AXConfirm is unavailable"
+                ),
+                "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or pass submit=false.",
+            ));
+        }
+        if method == TextMethod::Ax {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("AXConfirm submit is unavailable on {rid} under method=\"ax\""),
+                "Retry with method=\"auto\" to allow Return key submission, or pass submit=false.",
+            ));
+        }
     }
 
     if set_ax_value().is_err() {
@@ -648,7 +663,7 @@ where
         }));
     }
 
-    if !is_web_engine && perform_ax_confirm().is_ok() {
+    if can_try_ax_confirm && perform_ax_confirm().is_ok() {
         return Ok(Some(StepExecInfo {
             detail: format!(
                 "set {char_count} chars on {rid} via AXSetValue + AXConfirm (background)"
@@ -661,9 +676,17 @@ where
         return Err(RpcError::with_next(
             ErrorCode::RequiresFocus,
             format!(
-                "set {rid} via AXSetValue, but AXConfirm is unavailable and submitting requires foreground Return input"
+                "set {rid} via AXSetValue, but AXConfirm failed and submitting requires foreground Return input"
             ),
             "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or pass submit=false.",
+        ));
+    }
+
+    if method == TextMethod::Ax {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!("set {rid} via AXSetValue, but AXConfirm failed under method=\"ax\""),
+            "Retry with method=\"auto\" to allow Return key submission, or pass submit=false.",
         ));
     }
 
@@ -699,7 +722,8 @@ pub fn set_text(
         } else {
             format!("{current}{text}")
         };
-        let is_web_engine = crate::ax::is_web_engine_app(&live.app);
+        let is_web_engine = submit && crate::ax::is_web_engine_app(&live.app);
+        let supports_ax_confirm = live.actions.contains(&ElementAction::Confirm);
         if let Some(info) = try_ax_set_text_with(
             rid,
             text.chars().count(),
@@ -707,6 +731,7 @@ pub fn set_text(
             method,
             focus_mode,
             is_web_engine,
+            supports_ax_confirm,
             || live.element.set_string_attr("AXValue", &target_val),
             || live.element.perform_action("AXConfirm"),
             || {
@@ -715,7 +740,7 @@ pub fn set_text(
                 let _guard = FocusRestoreGuard::enter(live.app.pid.map(|p| p as i32), focus_mode);
                 let _ = live.element.set_bool_true("AXFocused");
                 if !live.element.bool_attr("AXFocused").unwrap_or(false)
-                    && let Some(bounds) = live.element.bounds()
+                    && let Some(bounds) = live.element.bounds().filter(|r| !r.is_empty())
                 {
                     click_point_raw(
                         stop,
@@ -762,7 +787,7 @@ pub fn set_text(
 
     if let Some(rid) = ref_id
         && let Ok(live) = refs.get(rid)
-        && let Some(bounds) = live.element.bounds()
+        && let Some(bounds) = live.element.bounds().filter(|r| !r.is_empty())
         && !live.element.bool_attr("AXFocused").unwrap_or(false)
     {
         let _ = click_point_raw(
@@ -1207,6 +1232,7 @@ mod tests {
                 TextMethod::Auto,
                 mode,
                 true,
+                true,
                 || {
                     set_called = true;
                     Ok(())
@@ -1242,6 +1268,7 @@ mod tests {
             TextMethod::Auto,
             FocusMode::Background,
             true,
+            true,
             || {
                 set_called = true;
                 Ok(())
@@ -1257,7 +1284,64 @@ mod tests {
         assert!(!set_called);
         assert!(!return_called);
 
-        // 3. Native app where AXConfirm fails falls back to Return in Auto mode, instead of silently succeeding.
+        // 3. Native app without advertised AXConfirm + Background fails BEFORE mutating AXValue.
+        let mut set_called = false;
+        let bg_no_confirm_err = try_ax_set_text_with(
+            "@e2",
+            5,
+            true,
+            TextMethod::Auto,
+            FocusMode::Background,
+            false,
+            false,
+            || {
+                set_called = true;
+                Ok(())
+            },
+            || unreachable!("AXConfirm should not run when unsupported"),
+            || unreachable!("Return should not run in Background"),
+        )
+        .unwrap_err();
+        assert_eq!(bg_no_confirm_err.code, ErrorCode::RequiresFocus);
+        assert!(!set_called);
+
+        // 4. method="ax" + submit refuses HID Return fallback on web-engine and on AXConfirm failure.
+        let mut set_called = false;
+        let ax_only_web_err = try_ax_set_text_with(
+            "@e5",
+            19,
+            true,
+            TextMethod::Ax,
+            FocusMode::Auto,
+            true,
+            true,
+            || {
+                set_called = true;
+                Ok(())
+            },
+            || unreachable!("AXConfirm should not run on web-engine"),
+            || unreachable!("method=ax must not invoke HID Return"),
+        )
+        .unwrap_err();
+        assert_eq!(ax_only_web_err.code, ErrorCode::BackendError);
+        assert!(!set_called);
+
+        let ax_only_confirm_fail = try_ax_set_text_with(
+            "@e2",
+            5,
+            true,
+            TextMethod::Ax,
+            FocusMode::Auto,
+            false,
+            true,
+            || Ok(()),
+            || Err(-25206),
+            || unreachable!("method=ax must not fall back to HID Return"),
+        )
+        .unwrap_err();
+        assert_eq!(ax_only_confirm_fail.code, ErrorCode::BackendError);
+
+        // 5. Native app where AXConfirm fails falls back to Return in Auto mode, instead of silently succeeding.
         let mut confirm_called = false;
         let mut return_called = false;
         let native_fallback = try_ax_set_text_with(
@@ -1267,6 +1351,7 @@ mod tests {
             TextMethod::Auto,
             FocusMode::Auto,
             false,
+            true,
             || Ok(()),
             || {
                 confirm_called = true;
@@ -1283,7 +1368,7 @@ mod tests {
         assert!(return_called);
         assert!(!native_fallback.used_background);
 
-        // 4. Native app where AXConfirm fails in FocusMode::Background returns RequiresFocus instead of Ok.
+        // 6. Native app where advertised AXConfirm fails in FocusMode::Background returns RequiresFocus.
         let mut return_called = false;
         let bg_native_err = try_ax_set_text_with(
             "@e2",
@@ -1292,6 +1377,7 @@ mod tests {
             TextMethod::Auto,
             FocusMode::Background,
             false,
+            true,
             || Ok(()),
             || Err(-25206),
             || {
@@ -1303,7 +1389,7 @@ mod tests {
         assert_eq!(bg_native_err.code, ErrorCode::RequiresFocus);
         assert!(!return_called);
 
-        // 5. Native app where AXConfirm succeeds stays in background without sending Return.
+        // 7. Native app where AXConfirm succeeds stays in background without sending Return.
         let mut return_called = false;
         let native_ok = try_ax_set_text_with(
             "@e2",
@@ -1312,6 +1398,7 @@ mod tests {
             TextMethod::Auto,
             FocusMode::Background,
             false,
+            true,
             || Ok(()),
             || Ok(()),
             || {
@@ -1325,7 +1412,7 @@ mod tests {
         assert!(!return_called);
         assert!(native_ok.detail.contains("AXConfirm"));
 
-        // 6. submit=false on web-engine still works completely in background via AXSetValue.
+        // 8. submit=false on web-engine still works completely in background via AXSetValue.
         let no_submit = try_ax_set_text_with(
             "@e5",
             10,
@@ -1333,6 +1420,7 @@ mod tests {
             TextMethod::Auto,
             FocusMode::Background,
             true,
+            false,
             || Ok(()),
             || unreachable!("AXConfirm should not run when submit=false"),
             || unreachable!("Return should not run when submit=false"),
@@ -1341,7 +1429,7 @@ mod tests {
         .expect("should succeed in background");
         assert!(no_submit.used_background);
 
-        // 7. Return error propagates cleanly.
+        // 9. Return error propagates cleanly.
         let return_err = try_ax_set_text_with(
             "@e5",
             10,
@@ -1349,6 +1437,7 @@ mod tests {
             TextMethod::Auto,
             FocusMode::Auto,
             true,
+            false,
             || Ok(()),
             || Ok(()),
             || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),

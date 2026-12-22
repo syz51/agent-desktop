@@ -945,7 +945,7 @@ fn is_tiny_auxiliary_window(bounds: Rect) -> bool {
         || (bounds.width * bounds.height) < MIN_PRIMARY_WINDOW_AREA
 }
 
-fn preferred_ax_window_hints(app_el: &AxElement) -> Vec<AxWindowHint> {
+pub(crate) fn preferred_ax_window_hints(app_el: &AxElement) -> Vec<AxWindowHint> {
     let mut hints = Vec::with_capacity(2);
     let focused = app_el.element_attr("AXFocusedWindow");
     let main = app_el.element_attr("AXMainWindow");
@@ -1002,21 +1002,28 @@ pub(crate) fn pick_primary_window<'a>(
         None => wins.iter().collect(),
     };
 
-    let layer_pool: Vec<&WindowInfo> = {
-        let layer0: Vec<&WindowInfo> = pid_pool.iter().copied().filter(|w| w.layer == 0).collect();
-        if layer0.is_empty() { pid_pool } else { layer0 }
-    };
-
-    let real_pool: Vec<&WindowInfo> = layer_pool
+    let real_layer0: Vec<&WindowInfo> = pid_pool
         .iter()
         .copied()
-        .filter(|w| !is_tiny_auxiliary_window(w.bounds))
+        .filter(|w| w.layer == 0 && !is_tiny_auxiliary_window(w.bounds))
         .collect();
-    let has_real_windows = !real_pool.is_empty();
-    let pool = if has_real_windows {
-        real_pool
+    let real_any_layer: Vec<&WindowInfo> = if real_layer0.is_empty() {
+        pid_pool
+            .iter()
+            .copied()
+            .filter(|w| w.layer >= 0 && !is_tiny_auxiliary_window(w.bounds))
+            .collect()
     } else {
-        layer_pool
+        Vec::new()
+    };
+    let has_real_windows = !real_layer0.is_empty() || !real_any_layer.is_empty();
+    let pool = if !real_layer0.is_empty() {
+        real_layer0
+    } else if !real_any_layer.is_empty() {
+        real_any_layer
+    } else {
+        let layer0: Vec<&WindowInfo> = pid_pool.iter().copied().filter(|w| w.layer == 0).collect();
+        if layer0.is_empty() { pid_pool } else { layer0 }
     };
 
     for hint in preferred_ax {
@@ -1041,11 +1048,11 @@ pub(crate) fn pick_primary_window<'a>(
                         Some(t) if w.title == t => 0u8,
                         _ => 1u8,
                     };
-                    Some((w, dist, title_mismatch, idx))
+                    Some((w, title_mismatch, dist, idx))
                 })
                 .min_by(|a, b| {
-                    a.1.total_cmp(&b.1)
-                        .then_with(|| a.2.cmp(&b.2))
+                    a.1.cmp(&b.1)
+                        .then_with(|| a.2.total_cmp(&b.2))
                         .then_with(|| a.3.cmp(&b.3))
                 })
                 .map(|(w, _, _, _)| w)
@@ -1269,11 +1276,11 @@ fn pick_ax_window_with<W>(
                     Some(wt) if t.as_deref() == Some(wt) => 0u8,
                     _ => 1u8,
                 };
-                Some((idx, dist, title_mismatch, idx))
+                Some((idx, title_mismatch, dist, idx))
             })
             .min_by(|a, b| {
-                a.1.total_cmp(&b.1)
-                    .then_with(|| a.2.cmp(&b.2))
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
                     .then_with(|| a.3.cmp(&b.3))
             })
     {
@@ -2666,6 +2673,14 @@ mod tests {
         // 4. If an app ONLY has tiny windows, still return it rather than returning None.
         let picked_only_tiny = pick_primary_window(std::slice::from_ref(&tiny), Some(42), &[]);
         assert_eq!(picked_only_tiny.map(|w| w.id), Some(6177));
+
+        // 5. Accessory/floating-panel app with a tiny layer-0 host placeholder and a real layer-3
+        //    panel prefers the real floating panel over the tiny layer-0 placeholder.
+        let mut floating_panel = make_window(6300, 42, "Panel", second_rect, false);
+        floating_panel.layer = 3;
+        let panel_wins = [tiny, floating_panel];
+        let picked_panel = pick_primary_window(&panel_wins, Some(42), &[]);
+        assert_eq!(picked_panel.map(|w| w.id), Some(6300));
     }
 
     #[test]
@@ -2732,5 +2747,32 @@ mod tests {
             |w| w.bounds,
         );
         assert_eq!(explicit_tiny.unwrap().id, "tiny");
+
+        // 4. Stacked windows within bounds tolerance prefer exact title match over 1-2pt frame drift.
+        let stacked = vec![
+            FakeAxWin {
+                id: "private",
+                title: Some("Private"),
+                bounds: Some(main_rect),
+            },
+            FakeAxWin {
+                id: "docs",
+                title: Some("Docs"),
+                bounds: Some(Rect {
+                    x: main_rect.x + 1.0,
+                    y: main_rect.y + 1.0,
+                    width: main_rect.width,
+                    height: main_rect.height,
+                }),
+            },
+        ];
+        let picked_stacked = pick_ax_window_with(
+            stacked,
+            Some("Docs"),
+            Some(main_rect),
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+        );
+        assert_eq!(picked_stacked.unwrap().id, "docs");
     }
 }
