@@ -35,6 +35,7 @@ use objc2_app_kit::{
     NSTextField, NSTextFieldDelegate, NSTextView, NSVariableStatusItemLength, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary,
@@ -293,6 +294,16 @@ pub struct HudLiveUpdate {
     pub append_reply_delta: Option<String>,
 }
 
+/// Snapshot of the application that held focus immediately before the HUD was summoned
+/// (or when the user switched away from a pinned HUD), enabling accurate pre-HUD window
+/// context even while `AgentDesktop` holds keyboard focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudPreviousApp {
+    pub name: String,
+    pub bundle_id: Option<String>,
+    pub pid: i32,
+}
+
 /// Thread-safe handle allowing Tokio / background worker threads to safely dispatch HUD updates
 /// onto the macOS AppKit main queue without blocking.
 #[derive(Clone)]
@@ -313,6 +324,13 @@ impl HudHandle {
         Self {
             shutdown_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Return metadata for the application that was frontmost immediately before the HUD
+    /// took focus, if captured.
+    #[must_use]
+    pub fn previous_app(&self) -> Option<HudPreviousApp> {
+        last_previous_app()
     }
 
     /// Update the HUD status header, tracked-thread badge, menu-bar status item, and optional
@@ -410,6 +428,43 @@ impl HudHandle {
 
 /// Currently visible HUD panel `CGWindowID` (`0` when hidden).
 static HUD_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Last non-HUD frontmost application captured before the HUD took focus.
+static LAST_PREVIOUS_APP: OnceLock<Mutex<Option<HudPreviousApp>>> = OnceLock::new();
+
+fn set_last_previous_app(app: Option<HudPreviousApp>) {
+    let lock = LAST_PREVIOUS_APP.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = app;
+    }
+}
+
+fn last_previous_app() -> Option<HudPreviousApp> {
+    LAST_PREVIOUS_APP
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+fn capture_previous_app_metadata(running: &NSRunningApplication) -> Option<HudPreviousApp> {
+    let pid = running.processIdentifier();
+    let name = running
+        .localizedName()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let bundle_id = running
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    if name.trim().is_empty() && bundle_id.is_none() {
+        return None;
+    }
+    Some(HudPreviousApp {
+        name,
+        bundle_id,
+        pid,
+    })
+}
 
 type ExclusionRefreshHook = Arc<dyn Fn() + Send + Sync>;
 type HudWindowIdHook = Arc<dyn Fn(Option<u32>) + Send + Sync>;
@@ -1947,6 +2002,12 @@ define_class!(
 
     impl HudActionTarget {
         #[allow(non_snake_case)]
+        #[unsafe(method(onWorkspaceDidActivateApp:))]
+        fn on_workspace_did_activate_app(&self, _notification: &NSNotification) {
+            record_frontmost_non_hud_app_on_main();
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onToggleHud:))]
         fn on_toggle_hud(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -2136,6 +2197,17 @@ thread_local! {
     static HUD_STATE: RefCell<Option<HudState>> = const { RefCell::new(None) };
 }
 
+fn record_frontmost_non_hud_app_on_main() {
+    let own_pid = i32::try_from(std::process::id()).unwrap_or(-1);
+    if let Some(frontmost) = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .filter(|running| running.processIdentifier() != own_pid)
+        && let Some(meta) = capture_previous_app_metadata(&frontmost)
+    {
+        set_last_previous_app(Some(meta));
+    }
+}
+
 /// Install the Menu-Bar item, global/local hotkey monitors, and floating Spotlight/Raycast HUD
 /// onto the active macOS AppKit main thread.
 ///
@@ -2200,6 +2272,23 @@ pub fn install_hud_on_main(
     let target_obj: &AnyObject = &target;
     let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(&*target);
     panel.setDelegate(Some(window_delegate));
+
+    // Continuously track non-HUD app activations so pinned HUDs and promoted toasts always
+    // know the user's true active application.
+    record_frontmost_non_hud_app_on_main();
+    // SAFETY: `target_obj` implements `onWorkspaceDidActivateApp:`, is retained in `HudState`
+    // for the HUD's lifetime, and is explicitly removed from `notificationCenter` in
+    // `teardown_hud_on_main`.
+    unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                target_obj,
+                sel!(onWorkspaceDidActivateApp:),
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+    }
 
     let initial_vm = HudViewModel::default();
 
@@ -3009,6 +3098,11 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
     let frontmost = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
         .filter(|running| running.processIdentifier() != own_pid);
+    if let Some(ref prev) = frontmost
+        && let Some(meta) = capture_previous_app_metadata(prev)
+    {
+        set_last_previous_app(Some(meta));
+    }
 
     // Mutate state and clone retained AppKit handles before dropping `HUD_STATE`'s `RefCell`
     // borrow, because `makeKeyAndOrderFront` / `activate` can synchronously invoke
@@ -3163,6 +3257,14 @@ fn promote_toast_to_interactive_on_main() {
 }
 
 fn on_window_resigned_key_on_main(mtm: MainThreadMarker) {
+    let own_pid = i32::try_from(std::process::id()).unwrap_or(-1);
+    if let Some(frontmost) = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .filter(|running| running.processIdentifier() != own_pid)
+        && let Some(meta) = capture_previous_app_metadata(&frontmost)
+    {
+        set_last_previous_app(Some(meta));
+    }
     let should_hide = HUD_STATE.with(|slot| {
         slot.borrow().as_ref().is_some_and(|st| {
             should_auto_hide_on_resign_key(st.visible, st.toast_only_visible, st.vm.pinned)
@@ -3378,10 +3480,19 @@ fn auto_hide_toast_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
 
 fn teardown_hud_on_main(_mtm: MainThreadMarker) {
     cancel_all_hud_timers();
+    set_last_previous_app(None);
     // Take `HudState` out of the `RefCell` before calling AppKit teardown methods so any
     // synchronous delegate notification (`windowDidResignKey:` / `windowDidMove:`) sees `None`.
     let taken = HUD_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(st) = taken {
+        // SAFETY: `st._target` was registered on `NSWorkspace::notificationCenter()` in
+        // `install_hud_on_main`; removing it before dropping guarantees no dangling observer.
+        unsafe {
+            let target_obj: &AnyObject = &st._target;
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver(target_obj);
+        }
         // SAFETY: Stopping animation with `None` sender is valid per AppKit documentation.
         unsafe { st.spinner.stopAnimation(None) };
         if let Some(ref mon) = st.global_monitor {

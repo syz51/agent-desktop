@@ -46,7 +46,7 @@ use crate::memory::MemoryStore;
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
-    display_model_name, resolve_default_agy, validate_gemini_model,
+    RuntimeIdentity, display_model_name, resolve_default_agy, validate_gemini_model,
 };
 
 /// Default scoped permissions passed to official `agy` via `--settings` when
@@ -144,6 +144,10 @@ pub struct StreamTurnOptions {
     pub focused_bundle_id: Option<String>,
     /// Focused window title (used for `[desktop-context]`).
     pub focused_window: Option<String>,
+    /// Focused window numeric ID (used for `[desktop-context]` so tools can target it directly).
+    pub focused_window_id: Option<u32>,
+    /// Grounded runtime machine/fleet identity injected into the Turn 1 preamble.
+    pub runtime_identity: Option<RuntimeIdentity>,
     /// Working directory for spawning a fresh `agy` process (`None` falls back to `$HOME` then `current_dir`).
     pub cwd: Option<PathBuf>,
     /// Per-turn timeout in milliseconds (`None` uses [`DEFAULT_STREAM_TURN_TIMEOUT_MS`]).
@@ -159,6 +163,8 @@ impl fmt::Debug for StreamTurnOptions {
             .field("focused_app", &self.focused_app)
             .field("focused_bundle_id", &self.focused_bundle_id)
             .field("focused_window", &self.focused_window)
+            .field("focused_window_id", &self.focused_window_id)
+            .field("runtime_identity", &self.runtime_identity)
             .field("cwd", &self.cwd)
             .field("timeout_ms", &self.timeout_ms)
             .field("has_on_event", &self.on_event.is_some())
@@ -190,13 +196,16 @@ pub struct StreamTurnOutcome {
 ///
 /// By default (`unsafe_skip_permissions == false`), launches official `agy` with
 /// `--mode auto --disable-slash-commands --settings <DEFAULT_AGY_PERMISSIONS_SETTINGS>`
-/// so the OS terminal sandbox remains intact. Only passes
-/// `--dangerously-skip-permissions` when the caller explicitly opts in.
+/// so the OS terminal sandbox remains intact, plus `--add-dir <memory_dir>` when
+/// provided so Copilot can read/update its own memory files without bypassing the
+/// sandbox. Only passes `--dangerously-skip-permissions` when the caller explicitly
+/// opts in.
 #[must_use]
 pub fn build_agy_stream_args(
     model: &str,
     effort: LlmEffort,
     unsafe_skip_permissions: bool,
+    memory_dir: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--input-format"),
@@ -211,6 +220,12 @@ pub fn build_agy_stream_args(
         OsString::from("auto"),
         OsString::from("--disable-slash-commands"),
     ];
+    if let Some(dir) = memory_dir
+        && !dir.as_os_str().is_empty()
+    {
+        args.push(OsString::from("--add-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
     if unsafe_skip_permissions {
         args.push(OsString::from("--dangerously-skip-permissions"));
     } else {
@@ -283,6 +298,7 @@ pub(crate) fn build_desktop_context_header(
     host: &str,
     focused_app: Option<&str>,
     focused_window: Option<&str>,
+    focused_window_id: Option<u32>,
 ) -> Option<String> {
     const MAX_HOST_CHARS: usize = 64;
     const MAX_APP_CHARS: usize = 64;
@@ -294,7 +310,7 @@ pub(crate) fn build_desktop_context_header(
     let window = focused_window
         .map(|s| sanitize_text(s, MAX_WINDOW_CHARS))
         .filter(|s| !s.is_empty());
-    if app.is_none() && window.is_none() {
+    if app.is_none() && window.is_none() && focused_window_id.is_none() {
         return None;
     }
 
@@ -309,6 +325,9 @@ pub(crate) fn build_desktop_context_header(
     if let Some(app_name) = app {
         let _ = write!(out, " app={app_name}");
     }
+    if let Some(wid) = focused_window_id {
+        let _ = write!(out, " w={wid}");
+    }
     if let Some(title) = window {
         let escaped = title.replace('"', "\\\"");
         let _ = write!(out, " window=\"{escaped}\"");
@@ -316,20 +335,142 @@ pub(crate) fn build_desktop_context_header(
     Some(out)
 }
 
+fn resolve_local_hostname_fallback() -> Option<String> {
+    for key in ["HOSTNAME", "HOST", "COMPUTERNAME"] {
+        if let Some(val) = std::env::var_os(key) {
+            let s = val.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_effective_identity(
+    explicit: Option<&RuntimeIdentity>,
+    target_host: &str,
+    spawn_cwd: &Path,
+) -> RuntimeIdentity {
+    let mut id = explicit.cloned().unwrap_or_default();
+    if id
+        .local_hostname
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        id.local_hostname = resolve_local_hostname_fallback();
+    }
+    if id.platform.trim().is_empty() {
+        id.platform = std::env::consts::OS.to_string();
+    }
+    if id.username.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        id.username = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if id.home_dir.is_none() {
+        id.home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+    if id.cwd.is_none() {
+        id.cwd = Some(spawn_cwd.to_path_buf());
+    }
+    if id.target_host.trim().is_empty() {
+        id.target_host = target_host.to_string();
+    }
+    id
+}
+
 /// Build the lean Copilot behavior preamble sent once on Turn 1 of each fresh
-/// warm `agy` session, including standing `profile.md`, matching lazy
-/// `playbooks/*.md`, and non-empty `DeskState` threads / recent actions.
+/// warm `agy` session, including grounded runtime identity, materialized memory
+/// paths, standing `profile.md`, matching lazy `playbooks/*.md`, and non-empty
+/// `DeskState` threads / recent actions.
 #[must_use]
-pub(crate) fn build_turn1_preamble(memory: &MemoryBundle) -> String {
+pub(crate) fn build_turn1_preamble(
+    memory: &MemoryBundle,
+    config: &CopilotConfig,
+    identity: Option<&RuntimeIdentity>,
+) -> String {
     let mut out = String::from(
         "[copilot-session]\n\
 You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD.\n\
 - Keep replies concise, direct, and HUD-friendly.\n\
 - Avoid printing \"Open items:\" footers unless actually managing work-board tasks.\n\
-- Prefer CLI and MCP tools over stealing keyboard/mouse focus.\n\
+- Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
+- Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas before calling unfamiliar MCP tools.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
-- Delegate heavy multi-file repository coding tasks via the `t3` CLI.\n\
+- To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), or read `desk_state_path` / query `history_db_path`.\n\
+- For T3 threads, use `t3 thread list --json`, `t3 thread show <id>`, `t3 thread start`, or `t3 thread send`.\n\
 - Follow standing user profile rules and any matched playbooks below.",
+    );
+
+    out.push_str("\n\n## Runtime");
+    if let Some(id) = identity {
+        if let Some(host) = id
+            .local_hostname
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = write!(
+                out,
+                "\n- local_machine: {} ({})",
+                sanitize_single_line(host),
+                sanitize_single_line(&id.platform)
+            );
+        } else {
+            let _ = write!(out, "\n- platform: {}", sanitize_single_line(&id.platform));
+        }
+        let target = if id.target_host.trim().is_empty() {
+            "local"
+        } else {
+            id.target_host.trim()
+        };
+        let _ = write!(out, "\n- target_host: {}", sanitize_single_line(target));
+        if let Some(user) = id.username.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = write!(out, "\n- user: {}", sanitize_single_line(user));
+        }
+        if let Some(home) = &id.home_dir {
+            let _ = write!(out, "\n- home: {}", home.display());
+        }
+        if let Some(cwd) = &id.cwd {
+            let _ = write!(out, "\n- cwd: {}", cwd.display());
+        }
+        if !id.fleet_peers.is_empty() {
+            let peers: Vec<String> = id
+                .fleet_peers
+                .iter()
+                .map(|p| {
+                    let status = if p.online { "online" } else { "offline" };
+                    match p.host_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(hn) => format!(
+                            "{} ({}, {status})",
+                            sanitize_single_line(&p.name),
+                            sanitize_single_line(hn)
+                        ),
+                        None => format!("{} ({status})", sanitize_single_line(&p.name)),
+                    }
+                })
+                .collect();
+            let _ = write!(out, "\n- fleet: {}", peers.join(", "));
+        }
+    }
+    let _ = write!(
+        out,
+        "\n- memory_dir: {}\n- profile_path: {}\n- playbooks_dir: {}\n- desk_state_path: {}\n- history_db_path: {}",
+        config.memory_dir.display(),
+        config.profile_path.display(),
+        config.playbooks_dir.display(),
+        config.desk_state_path.display(),
+        config.history_db_path.display(),
     );
 
     let profile = memory.profile.trim();
@@ -389,12 +530,14 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 fn compose_turn_payload(
     is_first_turn: bool,
     memory_bundle: Option<&MemoryBundle>,
+    config: &CopilotConfig,
+    identity: Option<&RuntimeIdentity>,
     context_header: Option<&str>,
     user_prompt: &str,
 ) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(3);
     if is_first_turn && let Some(bundle) = memory_bundle {
-        parts.push(build_turn1_preamble(bundle));
+        parts.push(build_turn1_preamble(bundle, config, identity));
     }
     if let Some(header) = context_header
         && !header.trim().is_empty()
@@ -730,9 +873,10 @@ impl WarmProcess {
         model: &str,
         effort: LlmEffort,
         unsafe_skip_permissions: bool,
+        memory_dir: Option<&Path>,
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
-        let args = build_agy_stream_args(model, effort, unsafe_skip_permissions);
+        let args = build_agy_stream_args(model, effort, unsafe_skip_permissions, memory_dir);
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
             .current_dir(cwd)
@@ -1289,6 +1433,18 @@ impl AgyStreamSession {
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
         let spawn_cwd = resolve_session_cwd(opts.cwd.as_deref());
+        let effective_identity =
+            resolve_effective_identity(opts.runtime_identity.as_ref(), &target_host, &spawn_cwd);
+        let memory_dir_for_agy = match self.memory.ensure_layout() {
+            Ok(()) => Some(self.config.memory_dir.as_path()),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed materializing copilot memory layout before spawn");
+                self.config
+                    .memory_dir
+                    .is_dir()
+                    .then_some(self.config.memory_dir.as_path())
+            }
+        };
 
         let (mut guard_warm, session_restarted, mut base_usage, mut conversation_id) =
             match maybe_warm {
@@ -1309,6 +1465,7 @@ impl AgyStreamSession {
                             &validated_model,
                             effort,
                             self.config.unsafe_skip_permissions,
+                            memory_dir_for_agy,
                             &spawn_cwd,
                         )
                     }) {
@@ -1332,6 +1489,7 @@ impl AgyStreamSession {
             &target_host,
             opts.focused_app.as_deref(),
             opts.focused_window.as_deref(),
+            opts.focused_window_id,
         );
 
         let load_bundle = || -> MemoryBundle {
@@ -1357,6 +1515,8 @@ impl AgyStreamSession {
         let mut payload = compose_turn_payload(
             is_first_turn,
             memory_bundle.as_ref(),
+            &self.config,
+            Some(&effective_identity),
             context_header.as_deref(),
             trimmed_prompt,
         );
@@ -1398,6 +1558,7 @@ impl AgyStreamSession {
                                 &validated_model,
                                 effort,
                                 self.config.unsafe_skip_permissions,
+                                memory_dir_for_agy,
                                 &spawn_cwd,
                             )
                         }) {
@@ -1413,6 +1574,8 @@ impl AgyStreamSession {
                         payload = compose_turn_payload(
                             true,
                             Some(&fresh_bundle),
+                            &self.config,
+                            Some(&effective_identity),
                             context_header.as_deref(),
                             trimmed_prompt,
                         );
@@ -1783,10 +1946,19 @@ impl AgyStreamSession {
         tools_used: &[String],
         reply: &str,
     ) {
-        if focused_window.is_some() || !host.is_empty() {
-            let _ = self
-                .memory
-                .set_last_pointers(Some(host), focused_window, None, None);
+        let pointer_window = match (
+            focused_app.map(str::trim).filter(|s| !s.is_empty()),
+            focused_window.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(app), Some(title)) => Some(format!("{app}: {title}")),
+            (Some(app), None) => Some(app.to_string()),
+            (None, Some(title)) => Some(title.to_string()),
+            (None, None) => None,
+        };
+        if pointer_window.is_some() || !host.is_empty() {
+            let _ =
+                self.memory
+                    .set_last_pointers(Some(host), pointer_window.as_deref(), None, None);
         }
 
         let rung = if tools_used.is_empty() {
@@ -2252,45 +2424,83 @@ done
 
     #[test]
     fn build_agy_stream_args_uses_scoped_settings_by_default_and_opts_in_to_unsafe() {
+        let mem_dir = Path::new("/tmp/copilot-mem");
         let default_args: Vec<String> =
-            build_agy_stream_args("gemini-4-hydrogen", LlmEffort::Low, false)
+            build_agy_stream_args("gemini-4-hydrogen", LlmEffort::Low, false, Some(mem_dir))
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
         assert!(default_args.contains(&"--mode".to_string()));
         assert!(default_args.contains(&"auto".to_string()));
         assert!(default_args.contains(&"--disable-slash-commands".to_string()));
+        assert!(default_args.contains(&"--add-dir".to_string()));
+        assert!(default_args.contains(&"/tmp/copilot-mem".to_string()));
         assert!(default_args.contains(&"--settings".to_string()));
         assert!(default_args.contains(&DEFAULT_AGY_PERMISSIONS_SETTINGS.to_string()));
+        assert!(DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(t3)"));
+        assert!(!DEFAULT_AGY_PERMISSIONS_SETTINGS.contains("command(desktop)"));
         assert!(!default_args.contains(&"--dangerously-skip-permissions".to_string()));
 
         let unsafe_args: Vec<String> =
-            build_agy_stream_args("gemini-4-neon", LlmEffort::High, true)
+            build_agy_stream_args("gemini-4-neon", LlmEffort::High, true, None)
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
         assert!(unsafe_args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!unsafe_args.contains(&"--settings".to_string()));
+        assert!(!unsafe_args.contains(&"--add-dir".to_string()));
         assert!(unsafe_args.contains(&"gemini-4-neon".to_string()));
         assert!(unsafe_args.contains(&"high".to_string()));
     }
 
     #[test]
     fn desktop_context_header_and_preamble_formatting() {
-        assert_eq!(build_desktop_context_header("local", None, None), None);
         assert_eq!(
-            build_desktop_context_header("local", Some("Safari"), Some("PR #42")),
-            Some(r#"[desktop-context] host=local app=Safari window="PR #42""#.to_string())
+            build_desktop_context_header("local", None, None, None),
+            None
+        );
+        assert_eq!(
+            build_desktop_context_header("local", Some("Safari"), Some("PR #42"), Some(4210)),
+            Some(r#"[desktop-context] host=local app=Safari w=4210 window="PR #42""#.to_string())
         );
 
+        let cfg = CopilotConfig::with_memory_dir("/tmp/example-copilot");
         let bundle = MemoryBundle {
             profile: "- Prefer concise answers.".into(),
             playbooks: vec![],
             desk_state: Default::default(),
         };
-        let preamble = build_turn1_preamble(&bundle);
+        let identity = RuntimeIdentity {
+            local_hostname: Some("Workstation-Pro".into()),
+            platform: "macos".into(),
+            username: Some("alice".into()),
+            home_dir: Some(PathBuf::from("/Users/alice")),
+            cwd: Some(PathBuf::from("/Users/alice")),
+            target_host: "local".into(),
+            fleet_peers: vec![
+                crate::types::FleetPeerSummary {
+                    name: "local".into(),
+                    host_name: Some("Workstation-Pro".into()),
+                    online: true,
+                },
+                crate::types::FleetPeerSummary {
+                    name: "laptop".into(),
+                    host_name: Some("Laptop-Air".into()),
+                    online: true,
+                },
+            ],
+        };
+        let preamble = build_turn1_preamble(&bundle, &cfg, Some(&identity));
         assert!(preamble.contains("[copilot-session]"));
-        assert!(preamble.contains("Open items:"));
+        assert!(preamble.contains("## Runtime"));
+        assert!(preamble.contains("local_machine: Workstation-Pro (macos)"));
+        assert!(
+            preamble
+                .contains("fleet: local (Workstation-Pro, online), laptop (Laptop-Air, online)")
+        );
+        assert!(preamble.contains("profile_path: /tmp/example-copilot/profile.md"));
+        assert!(preamble.contains("writable inside the sandbox via `--add-dir`"));
+        assert!(preamble.contains("t3 thread list --json"));
         assert!(preamble.contains("Standing Profile"));
         assert!(preamble.contains("Prefer concise answers."));
         assert!(!preamble.contains("Matched Playbooks"));
@@ -2729,8 +2939,9 @@ done
     #[test]
     fn desktop_context_header_strips_bidi_and_caps_length() {
         let evil_title = format!("Tab \u{202E}spoofed\u{2066} {}", "x".repeat(300));
-        let header = build_desktop_context_header("local", Some("Browser"), Some(&evil_title))
-            .expect("header present");
+        let header =
+            build_desktop_context_header("local", Some("Browser"), Some(&evil_title), None)
+                .expect("header present");
         assert!(!header.contains('\u{202E}'));
         assert!(!header.contains('\u{2066}'));
         assert!(header.len() < 260);
