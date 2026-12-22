@@ -8,6 +8,7 @@
 
 pub mod context;
 pub mod memory;
+pub mod router;
 pub mod types;
 
 pub use context::{
@@ -18,6 +19,10 @@ pub use context::{
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
 pub use memory::{MemoryStore, ProfileUpdate};
+pub use router::{
+    AgyRunBackend, EffortPolicy, LocalCliRunner, LocalT3Runner, copilot_response_json_schema,
+    is_destructive_cli_command, truncate_head_tail,
+};
 pub use types::{
     ActionLogEntry, CliCommandOutput, CliRunner, CopilotAction, CopilotConfig, CopilotError,
     CopilotTurnOutcome, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_HOST,
