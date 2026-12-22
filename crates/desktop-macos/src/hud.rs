@@ -46,8 +46,12 @@ use crate::ui::is_synthetic_event;
 
 /// macOS virtual key code for Space (`kVK_Space`).
 pub const KEY_CODE_SPACE: u16 = 49;
+/// macOS virtual key code for Return (`kVK_Return`).
+const KEY_CODE_RETURN: u16 = 36;
 /// macOS virtual key code for Escape (`kVK_Escape`).
 const KEY_CODE_ESCAPE: u16 = 53;
+/// macOS virtual key code for Keypad Enter (`kVK_ANSI_KeypadEnter`).
+const KEY_CODE_KP_ENTER: u16 = 76;
 
 /// Canonical model slug for fast Gemini 4 Hydrogen turns.
 pub const MODEL_HYDROGEN_SLUG: &str = "gemini-4-hydrogen";
@@ -66,6 +70,12 @@ const COMMAND_BAR_HEIGHT: f64 = 60.0;
 const MIN_EXPANDED_HEIGHT: f64 = 164.0;
 const MAX_EXPANDED_HEIGHT: f64 = 460.0;
 const FOOTER_HEIGHT: f64 = 32.0;
+const PERMISSION_BAR_HEIGHT_SINGLE: f64 = 48.0;
+const PERMISSION_BAR_HEIGHT_WITH_DETAIL: f64 = 62.0;
+const PERMISSION_ALLOW_BTN_WIDTH: f64 = 64.0;
+const PERMISSION_DENY_BTN_WIDTH: f64 = 60.0;
+const PERMISSION_BTN_HEIGHT: f64 = 26.0;
+const PERMISSION_BTN_GAP: f64 = 6.0;
 
 const SCREEN_MARGIN: f64 = 16.0;
 /// Fraction down from the top of `visibleFrame` for the HUD panel's top edge, placing the panel
@@ -102,6 +112,8 @@ const HUD_WINDOW_LEVEL: isize = 25;
 const TOAST_AUTO_HIDE_DURATION: Duration = Duration::from_secs(5);
 /// Duration to display `"Copied"` confirmation on the footer Copy button before reverting.
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
+/// Cadence for updating the live elapsed turn timer while a Copilot turn is active.
+const WORKING_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Configurable global hotkey descriptor for toggling the Copilot HUD.
 ///
@@ -296,6 +308,15 @@ pub struct HudLiveUpdate {
     pub append_reply_delta: Option<String>,
 }
 
+/// Pending tool-approval request displayed in the HUD's inline Allow / Deny strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudPermissionRequest {
+    pub id: String,
+    pub tool_name: String,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
 /// Snapshot of the application that held focus immediately before the HUD was summoned
 /// (or when the user switched away from a pinned HUD), enabling accurate pre-HUD window
 /// context even while `AgentDesktop` holds keyboard focus.
@@ -357,6 +378,58 @@ impl HudHandle {
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 apply_live_update_on_main(mtm, update);
+            }
+        });
+    }
+
+    /// Update the live step counter displayed in the HUD status footer while a turn is active
+    /// (e.g. `"Working · 12s · step 4"`). Safe to call from any thread.
+    pub fn set_turn_step_count(&self, step_count: usize) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_turn_step_count_on_main(mtm, step_count);
+            }
+        });
+    }
+
+    /// Show an inline Allow / Deny permission prompt strip inside the floating HUD.
+    ///
+    /// Ensures the HUD panel is visible and expanded (non-disruptively if it was hidden).
+    /// `on_decision` is guaranteed to be invoked at most once (`true` = Allow, `false` = Deny);
+    /// if a newer prompt replaces this one, or if [`Self::clear_permission_prompt`] /
+    /// [`Self::shutdown`] runs before the user decides, `on_decision(false)` is invoked cleanly.
+    /// Callbacks run on the AppKit main thread (or caller thread if already shut down) and must
+    /// not block (for example, send onto an `mpsc` or `oneshot` channel).
+    pub fn show_permission_prompt<F>(&self, req: HudPermissionRequest, on_decision: F)
+    where
+        F: FnOnce(bool) + Send + 'static,
+    {
+        let cb: PermissionDecisionCallback = Box::new(on_decision);
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            cb(false);
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                show_permission_prompt_on_main(mtm, req, cb);
+            } else {
+                cb(false);
+            }
+        });
+    }
+
+    /// Dismiss any active inline permission prompt strip and resolve its pending callback with
+    /// `false` (Deny) if it has not already been decided.
+    pub fn clear_permission_prompt(&self) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                clear_permission_prompt_on_main(mtm);
             }
         });
     }
@@ -579,6 +652,20 @@ pub(crate) fn is_bare_escape_key(
     !synthetic && !is_repeat && key_code == KEY_CODE_ESCAPE && !mods.has_primary_modifiers()
 }
 
+#[must_use]
+pub(crate) fn is_bare_return_key(
+    key_code: u16,
+    mods: HudModifiers,
+    is_repeat: bool,
+    synthetic: bool,
+) -> bool {
+    !synthetic
+        && !is_repeat
+        && (key_code == KEY_CODE_RETURN || key_code == KEY_CODE_KP_ENTER)
+        && !mods.has_primary_modifiers()
+        && !mods.shift
+}
+
 /// Whether clicking outside / losing key focus should auto-hide the HUD panel.
 ///
 /// Pinned panels stay visible when switching apps; bare `Esc` still dismisses them explicitly.
@@ -589,6 +676,19 @@ pub(crate) const fn should_auto_hide_on_resign_key(
     pinned: bool,
 ) -> bool {
     visible && !toast_only_visible && !pinned
+}
+
+/// Whether clicking outside / losing key focus should auto-hide the HUD panel while taking an
+/// active inline permission prompt into account (an active approval prompt stays visible so the
+/// user can inspect another window before clicking Allow or Deny).
+#[must_use]
+pub(crate) const fn should_auto_hide_on_resign_key_with_permission(
+    visible: bool,
+    toast_only_visible: bool,
+    pinned: bool,
+    has_permission: bool,
+) -> bool {
+    should_auto_hide_on_resign_key(visible, toast_only_visible, pinned) && !has_permission
 }
 
 /// Compute the AppKit bottom-left frame for the floating HUD panel centered horizontally in the
@@ -769,19 +869,173 @@ fn rect_contains_inclusive(r: Rect, p: Point) -> bool {
     p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
 }
 
-/// Whether the HUD should expand below the 60pt single-row command bar.
+/// Sanitized display copy rendered inside the inline Allow / Deny permission strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HudPermissionDisplay {
+    pub title_line: String,
+    pub detail_line: Option<String>,
+}
+
+/// Sanitize a [`HudPermissionRequest`] into a single-line headline (`Allow "<title>"?`) and an
+/// optional muted 1-line detail string.
 #[must_use]
-pub(crate) fn should_expand_hud(
+pub(crate) fn format_permission_prompt_copy(req: &HudPermissionRequest) -> HudPermissionDisplay {
+    let clean_title = sanitize_text(req.title.trim(), 96);
+    let clean_tool = sanitize_text(req.tool_name.trim(), 64);
+    let headline_subject = if !clean_title.is_empty() {
+        clean_title
+    } else if !clean_tool.is_empty() {
+        clean_tool
+    } else {
+        "this action".to_string()
+    };
+    let detail_line = req
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_text(s, 140))
+        .filter(|s| !s.is_empty());
+
+    HudPermissionDisplay {
+        title_line: format!("Allow \"{headline_subject}\"?"),
+        detail_line,
+    }
+}
+
+type PermissionDecisionCallback = Box<dyn FnOnce(bool) + Send>;
+
+/// Single-slot owner for the pending permission decision callback, guaranteeing at-most-once
+/// resolution via [`Option::take`].
+#[derive(Default)]
+pub(crate) struct PendingPermissionSlot {
+    request: Option<HudPermissionRequest>,
+    on_decision: Option<PermissionDecisionCallback>,
+}
+
+impl PendingPermissionSlot {
+    /// Store a new permission request and callback, returning any superseded callback so the
+    /// caller can resolve it with `false` outside any `RefCell` borrow.
+    pub(crate) fn replace(
+        &mut self,
+        req: HudPermissionRequest,
+        on_decision: PermissionDecisionCallback,
+    ) -> Option<PermissionDecisionCallback> {
+        let prev = self.on_decision.take();
+        self.request = Some(req);
+        self.on_decision = Some(on_decision);
+        prev
+    }
+
+    /// Resolve and remove the active permission request, returning its callback (if any) together
+    /// with the chosen decision so the caller can invoke it outside any `RefCell` borrow.
+    pub(crate) fn resolve(&mut self, allow: bool) -> Option<(PermissionDecisionCallback, bool)> {
+        self.request = None;
+        self.on_decision.take().map(|cb| (cb, allow))
+    }
+
+    /// Clear any active permission request, returning its pending callback (if any) so the caller
+    /// can resolve it with `false` outside any `RefCell` borrow.
+    pub(crate) fn clear(&mut self) -> Option<PermissionDecisionCallback> {
+        self.request = None;
+        self.on_decision.take()
+    }
+
+    #[must_use]
+    pub(crate) fn is_active(&self) -> bool {
+        self.request.is_some()
+    }
+}
+
+impl Drop for PendingPermissionSlot {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_decision.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(false)));
+        }
+    }
+}
+
+/// Height reserved for the inline permission prompt strip (`0.0` when inactive).
+#[must_use]
+pub(crate) const fn permission_bar_height(has_permission: bool, has_detail: bool) -> f64 {
+    if !has_permission {
+        0.0
+    } else if has_detail {
+        PERMISSION_BAR_HEIGHT_WITH_DETAIL
+    } else {
+        PERMISSION_BAR_HEIGHT_SINGLE
+    }
+}
+
+/// Computed top-left flipped layout regions inside an expanded HUD card (`HudChromeView`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HudExpandedLayout {
+    pub permission_bar_top: f64,
+    pub permission_bar_height: f64,
+    pub body_top: f64,
+    pub body_height: f64,
+    pub footer_top: f64,
+}
+
+/// Compute non-overlapping vertical regions for an expanded HUD card (command bar -> optional
+/// permission strip -> scrollable body -> 32pt footer).
+#[must_use]
+pub(crate) fn compute_expanded_layout(
+    height: f64,
+    has_permission: bool,
+    has_permission_detail: bool,
+) -> HudExpandedLayout {
+    let perm_h = permission_bar_height(has_permission, has_permission_detail);
+    let permission_bar_top = COMMAND_BAR_HEIGHT + 1.0;
+    let body_top = if perm_h > 0.0 {
+        COMMAND_BAR_HEIGHT + perm_h + 1.0
+    } else {
+        COMMAND_BAR_HEIGHT + 1.0
+    };
+    let footer_top = (height - FOOTER_HEIGHT).max(body_top);
+    let body_height = (footer_top - body_top - 1.0).max(0.0);
+    HudExpandedLayout {
+        permission_bar_top,
+        permission_bar_height: perm_h,
+        body_top,
+        body_height,
+        footer_top,
+    }
+}
+
+/// Format the live working status string with elapsed seconds and optional step count
+/// (e.g. `"Working · 12s · step 4"`, `"Working · 4s"`, or `"Waiting for approval · 12s"`).
+#[must_use]
+pub fn format_working_status(elapsed_secs: u64, step_count: usize, phase: Option<&str>) -> String {
+    let base = phase
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_text(s, 40))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Working".to_string());
+    if step_count > 0 {
+        format!("{base} · {elapsed_secs}s · step {step_count}")
+    } else {
+        format!("{base} · {elapsed_secs}s")
+    }
+}
+
+/// Whether the HUD should expand below the 60pt single-row command bar, including when an inline
+/// permission prompt is active.
+#[must_use]
+pub(crate) fn should_expand_hud_with_permission(
     working: bool,
     activity_lines: &[String],
     response_text: &str,
+    has_permission: bool,
 ) -> bool {
-    working || !activity_lines.is_empty() || !response_text.trim().is_empty()
+    working || has_permission || !activity_lines.is_empty() || !response_text.trim().is_empty()
 }
 
 /// Compute adaptive HUD panel height:
 /// - `60.0pt` single-row Spotlight command bar when idle with no activity or reply
 /// - `164.0..=460.0pt` expanded view when working, showing live step trace, or showing a reply
+#[cfg(test)]
 #[must_use]
 pub(crate) fn hud_panel_height_for_state(
     working: bool,
@@ -789,7 +1043,28 @@ pub(crate) fn hud_panel_height_for_state(
     response_text: &str,
     panel_width: f64,
 ) -> f64 {
-    if !should_expand_hud(working, activity_lines, response_text) {
+    hud_panel_height_for_state_with_permission(
+        working,
+        activity_lines,
+        response_text,
+        false,
+        false,
+        panel_width,
+    )
+}
+
+/// Compute adaptive HUD panel height including an optional inline Allow / Deny permission strip,
+/// clamped cleanly to `MIN_EXPANDED_HEIGHT..=MAX_EXPANDED_HEIGHT`.
+#[must_use]
+pub(crate) fn hud_panel_height_for_state_with_permission(
+    working: bool,
+    activity_lines: &[String],
+    response_text: &str,
+    has_permission: bool,
+    has_permission_detail: bool,
+    panel_width: f64,
+) -> f64 {
+    if !should_expand_hud_with_permission(working, activity_lines, response_text, has_permission) {
         return COLLAPSED_PANEL_HEIGHT;
     }
 
@@ -825,12 +1100,18 @@ pub(crate) fn hud_panel_height_for_state(
             }
         }
         content_h += reply_visual_lines.max(1) as f64 * 20.5;
-    } else if !has_activity {
+    } else if !has_activity && working {
         // Working placeholder ("Thinking…") before the first step or token arrives.
         content_h += 24.0;
     }
 
-    let total = COMMAND_BAR_HEIGHT + BODY_TEXT_INSET_Y * 2.0 + content_h + FOOTER_HEIGHT + 8.0;
+    let perm_h = permission_bar_height(has_permission, has_permission_detail);
+    let body_padding = if content_h > 0.0 {
+        BODY_TEXT_INSET_Y * 2.0
+    } else {
+        0.0
+    };
+    let total = COMMAND_BAR_HEIGHT + perm_h + body_padding + content_h + FOOTER_HEIGHT + 8.0;
     total.clamp(MIN_EXPANDED_HEIGHT, MAX_EXPANDED_HEIGHT)
 }
 
@@ -941,6 +1222,9 @@ pub(crate) fn format_token_count(tokens: u64) -> String {
 pub(crate) struct HudViewModel {
     pub working: bool,
     pub phase_label: Option<String>,
+    pub turn_elapsed_secs: Option<u64>,
+    pub turn_step_count: usize,
+    pub pending_permission: Option<HudPermissionDisplay>,
     pub model_slug: String,
     pub model_label: String,
     pub context_tokens: u64,
@@ -956,6 +1240,9 @@ impl Default for HudViewModel {
         Self {
             working: false,
             phase_label: None,
+            turn_elapsed_secs: None,
+            turn_step_count: 0,
+            pending_permission: None,
             model_slug: MODEL_HYDROGEN_SLUG.to_string(),
             model_label: "Hydrogen".to_string(),
             context_tokens: 0,
@@ -969,8 +1256,34 @@ impl Default for HudViewModel {
 }
 
 impl HudViewModel {
+    pub(crate) fn has_pending_permission(&self) -> bool {
+        self.pending_permission.is_some()
+    }
+
+    pub(crate) fn has_pending_permission_detail(&self) -> bool {
+        self.pending_permission
+            .as_ref()
+            .is_some_and(|p| p.detail_line.is_some())
+    }
+
     pub(crate) fn is_expanded(&self) -> bool {
-        should_expand_hud(self.working, &self.activity_lines, &self.response_text)
+        should_expand_hud_with_permission(
+            self.working,
+            &self.activity_lines,
+            &self.response_text,
+            self.has_pending_permission(),
+        )
+    }
+
+    pub(crate) fn target_panel_height(&self, panel_width: f64) -> f64 {
+        hud_panel_height_for_state_with_permission(
+            self.working,
+            &self.activity_lines,
+            &self.response_text,
+            self.has_pending_permission(),
+            self.has_pending_permission_detail(),
+            panel_width,
+        )
     }
 
     pub(crate) fn apply_live_update(&mut self, update: HudLiveUpdate) {
@@ -1046,6 +1359,9 @@ impl HudViewModel {
     pub(crate) fn apply_local_reset(&mut self) {
         self.working = false;
         self.phase_label = None;
+        self.turn_elapsed_secs = None;
+        self.turn_step_count = 0;
+        self.pending_permission = None;
         self.context_tokens = 0;
         self.cached_tokens = 0;
         self.activity_lines.clear();
@@ -1096,25 +1412,45 @@ impl HudViewModel {
     }
 }
 
-/// Format the compact 11.5pt footer status string:
-/// - While working: `Thinking · Step 2 · 17.7k ctx`
-/// - While idle: `Idle · 19.9k ctx (15.6k cached) · 0 tok/s`
-/// - Appends `· N thread(s)` when `tracked_threads > 0`
-#[must_use]
-pub(crate) fn format_footer_status(vm: &HudViewModel) -> String {
-    let phase = vm
-        .phase_label
+fn format_vm_phase_prefix(vm: &HudViewModel, default_working: &str) -> String {
+    if vm.pending_permission.is_some() {
+        return match vm.turn_elapsed_secs {
+            Some(elapsed) => format_working_status(elapsed, 0, Some("Waiting for approval")),
+            None => "Waiting for approval".to_string(),
+        };
+    }
+
+    if vm.working {
+        if let Some(elapsed) = vm.turn_elapsed_secs {
+            return format_working_status(elapsed, vm.turn_step_count, vm.phase_label.as_deref());
+        }
+        if vm.turn_step_count > 0 {
+            return format_working_status(0, vm.turn_step_count, vm.phase_label.as_deref());
+        }
+    }
+
+    vm.phase_label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_text(s, 40))
         .unwrap_or_else(|| {
             if vm.working {
-                "Thinking…".to_string()
+                default_working.to_string()
             } else {
                 "Idle".to_string()
             }
-        });
+        })
+}
+
+/// Format the compact 11.5pt footer status string:
+/// - While working with live timer: `Working · 12s · step 4 · 17.7k ctx`
+/// - While waiting for approval: `Waiting for approval · 12s · 17.7k ctx`
+/// - While idle: `Idle · 19.9k ctx (15.6k cached) · 0 tok/s`
+/// - Appends `· N thread(s)` when `tracked_threads > 0`
+#[must_use]
+pub(crate) fn format_footer_status(vm: &HudViewModel) -> String {
+    let phase = format_vm_phase_prefix(vm, "Thinking…");
 
     let ctx_str = format_compact_tokens(vm.context_tokens);
     let token_part = if vm.cached_tokens > 0 {
@@ -1127,7 +1463,7 @@ pub(crate) fn format_footer_status(vm: &HudViewModel) -> String {
     };
 
     let mut out = format!("{phase} · {token_part}");
-    if !vm.working {
+    if !vm.working && vm.pending_permission.is_none() {
         out.push_str(" · 0 tok/s");
     }
     if let Some(badge) = format_tracked_threads_badge(vm.tracked_threads) {
@@ -1140,19 +1476,7 @@ pub(crate) fn format_footer_status(vm: &HudViewModel) -> String {
 /// Format the live informational status line shown inside the `NSStatusBar` dropdown menu.
 #[must_use]
 pub(crate) fn format_menu_status_from_model(vm: &HudViewModel) -> String {
-    let phase = vm
-        .phase_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_text(s, 36))
-        .unwrap_or_else(|| {
-            if vm.working {
-                "Working…".to_string()
-            } else {
-                "Idle".to_string()
-            }
-        });
+    let phase = format_vm_phase_prefix(vm, "Working…");
     let ctx = format_compact_tokens(vm.context_tokens);
     let mut out = format!("{phase} · {ctx} ctx · {}", vm.model_label);
     if let Some(badge) = format_tracked_threads_badge(vm.tracked_threads) {
@@ -1372,12 +1696,13 @@ fn classify_activity_line(line: &str) -> ActivityTone {
 }
 
 // ---------------------------------------------------------------------------
-// Single reusable background scheduler for toast auto-hide & Copy label reset
+// Single reusable background scheduler for toast auto-hide, Copy reset & 1 Hz turn timer
 // ---------------------------------------------------------------------------
 
 struct HudTimerState {
     toast_deadline: Option<(u64, Instant)>,
     copy_reset_deadline: Option<(u64, Instant)>,
+    working_tick_deadline: Option<(u64, Instant)>,
 }
 
 struct HudTimerScheduler {
@@ -1387,6 +1712,7 @@ struct HudTimerScheduler {
 
 static TOAST_GEN: AtomicU64 = AtomicU64::new(1);
 static COPY_GEN: AtomicU64 = AtomicU64::new(1);
+static WORKING_TICK_GEN: AtomicU64 = AtomicU64::new(1);
 static HUD_TIMER_SCHEDULER: OnceLock<Arc<HudTimerScheduler>> = OnceLock::new();
 
 fn hud_timer_scheduler() -> &'static Arc<HudTimerScheduler> {
@@ -1395,6 +1721,7 @@ fn hud_timer_scheduler() -> &'static Arc<HudTimerScheduler> {
             state: Mutex::new(HudTimerState {
                 toast_deadline: None,
                 copy_reset_deadline: None,
+                working_tick_deadline: None,
             }),
             cv: Condvar::new(),
         });
@@ -1432,14 +1759,34 @@ fn schedule_copy_label_reset(generation: u64, delay: Duration) {
     }
 }
 
+fn schedule_working_tick_at(generation: u64, deadline: Instant) {
+    let sched = hud_timer_scheduler();
+    if let Ok(mut guard) = sched.state.lock() {
+        guard.working_tick_deadline = Some((generation, deadline));
+        sched.cv.notify_all();
+    }
+}
+
+fn cancel_working_tick() {
+    WORKING_TICK_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(sched) = HUD_TIMER_SCHEDULER.get()
+        && let Ok(mut guard) = sched.state.lock()
+    {
+        guard.working_tick_deadline = None;
+        sched.cv.notify_all();
+    }
+}
+
 fn cancel_all_hud_timers() {
     TOAST_GEN.fetch_add(1, Ordering::AcqRel);
     COPY_GEN.fetch_add(1, Ordering::AcqRel);
+    WORKING_TICK_GEN.fetch_add(1, Ordering::AcqRel);
     if let Some(sched) = HUD_TIMER_SCHEDULER.get()
         && let Ok(mut guard) = sched.state.lock()
     {
         guard.toast_deadline = None;
         guard.copy_reset_deadline = None;
+        guard.working_tick_deadline = None;
         sched.cv.notify_all();
     }
 }
@@ -1452,6 +1799,7 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
         let now = Instant::now();
         let mut fired_toast = None;
         let mut fired_copy = None;
+        let mut fired_working_tick = None;
 
         if let Some((generation, deadline)) = guard.toast_deadline
             && now >= deadline
@@ -1465,8 +1813,14 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
             guard.copy_reset_deadline = None;
             fired_copy = Some(generation);
         }
+        if let Some((generation, deadline)) = guard.working_tick_deadline
+            && now >= deadline
+        {
+            guard.working_tick_deadline = None;
+            fired_working_tick = Some(generation);
+        }
 
-        if fired_toast.is_some() || fired_copy.is_some() {
+        if fired_toast.is_some() || fired_copy.is_some() || fired_working_tick.is_some() {
             drop(guard);
             if let Some(generation) = fired_toast {
                 DispatchQueue::main().exec_async(move || {
@@ -1482,6 +1836,13 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
                     }
                 });
             }
+            if let Some(generation) = fired_working_tick {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        on_working_tick_on_main(mtm, generation);
+                    }
+                });
+            }
             guard = match sched.state.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
@@ -1489,12 +1850,14 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
             continue;
         }
 
-        let next_deadline = match (guard.toast_deadline, guard.copy_reset_deadline) {
-            (Some((_, a)), Some((_, b))) => Some(a.min(b)),
-            (Some((_, a)), None) => Some(a),
-            (None, Some((_, b))) => Some(b),
-            (None, None) => None,
-        };
+        let next_deadline = [
+            guard.toast_deadline.map(|(_, d)| d),
+            guard.copy_reset_deadline.map(|(_, d)| d),
+            guard.working_tick_deadline.map(|(_, d)| d),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         match next_deadline {
             None => {
@@ -1588,6 +1951,7 @@ impl HudPanel {
 
 struct ChromeIvars {
     expanded: Cell<bool>,
+    permission_bar_height: Cell<f64>,
 }
 
 define_class!(
@@ -1644,6 +2008,42 @@ define_class!(
                 top_div.setLineWidth(1.0);
                 top_div.stroke();
 
+                let perm_h = self.ivars().permission_bar_height.get();
+                if perm_h > 0.0 {
+                    // Subtle warm amber-tinted approval strip right below the command bar.
+                    let strip_rect = NSRect::new(
+                        NSPoint::new(1.0, COMMAND_BAR_HEIGHT + 1.0),
+                        NSSize::new((bounds.size.width - 2.0).max(1.0), (perm_h - 1.0).max(1.0)),
+                    );
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.66, 0.18, 0.11).setFill();
+                    NSBezierPath::fillRect(strip_rect);
+
+                    // Amber status indicator dot aligned on the left of the prompt strip.
+                    let dot_size = 8.0;
+                    let dot_rect = NSRect::new(
+                        NSPoint::new(
+                            BAR_LEFT_INSET + 2.0,
+                            COMMAND_BAR_HEIGHT + 1.0 + (perm_h - dot_size) * 0.5,
+                        ),
+                        NSSize::new(dot_size, dot_size),
+                    );
+                    let dot = NSBezierPath::bezierPathWithOvalInRect(dot_rect);
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.74, 0.22, 0.96).setFill();
+                    dot.fill();
+
+                    // Warm amber hairline separating the permission bar from the activity/reply body.
+                    let perm_div = NSBezierPath::bezierPath();
+                    let perm_div_y = COMMAND_BAR_HEIGHT + perm_h + 0.5;
+                    perm_div.moveToPoint(NSPoint::new(1.0, perm_div_y));
+                    perm_div.lineToPoint(NSPoint::new(
+                        (bounds.size.width - 1.0).max(1.0),
+                        perm_div_y,
+                    ));
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.72, 0.24, 0.24).setStroke();
+                    perm_div.setLineWidth(1.0);
+                    perm_div.stroke();
+                }
+
                 // Hairline divider above the 32pt footer bar.
                 let footer_y = (bounds.size.height - FOOTER_HEIGHT).max(COMMAND_BAR_HEIGHT + 1.0);
                 let footer_div = NSBezierPath::bezierPath();
@@ -1664,14 +2064,20 @@ impl HudChromeView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ChromeIvars {
             expanded: Cell::new(false),
+            permission_bar_height: Cell::new(0.0),
         });
         // SAFETY: `initWithFrame:` is the designated `NSView` initializer on a freshly allocated
         // `HudChromeView` whose ivars have been initialized above.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn set_expanded(&self, expanded: bool) {
-        if self.ivars().expanded.replace(expanded) != expanded {
+    fn set_chrome_state(&self, expanded: bool, permission_bar_height: f64) {
+        let exp_changed = self.ivars().expanded.replace(expanded) != expanded;
+        let prev_perm = self
+            .ivars()
+            .permission_bar_height
+            .replace(permission_bar_height);
+        if exp_changed || (prev_perm - permission_bar_height).abs() > 1e-6 {
             self.setNeedsDisplay(true);
         }
     }
@@ -1728,6 +2134,15 @@ impl PillStyle {
             highlight_fill: (0.22, 0.78, 0.52, 0.28),
             border: (0.38, 0.86, 0.62, 0.32),
             radius: 6.0,
+        }
+    }
+
+    const fn allow_emerald() -> Self {
+        Self {
+            fill: (0.18, 0.76, 0.46, 0.24),
+            highlight_fill: (0.18, 0.76, 0.46, 0.38),
+            border: (0.34, 0.88, 0.58, 0.46),
+            radius: 7.0,
         }
     }
 }
@@ -2000,13 +2415,22 @@ define_class!(
         ) -> bool {
             if command_selector == sel!(insertNewline:) {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    submit_input_on_main(mtm);
+                    if has_active_permission_prompt_on_main() && is_input_field_empty_on_main() {
+                        resolve_permission_prompt_on_main(mtm, true);
+                    } else {
+                        submit_input_on_main(mtm);
+                    }
                 }
                 true
             } else if command_selector == sel!(cancelOperation:) {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    // Explicit Esc always dismisses the HUD even when pinned.
-                    hide_hud_on_main(mtm, true);
+                    if has_active_permission_prompt_on_main() {
+                        // Resolve pending approval as Deny rather than leaving the agent hung.
+                        resolve_permission_prompt_on_main(mtm, false);
+                    } else {
+                        // Explicit Esc always dismisses the HUD even when pinned.
+                        hide_hud_on_main(mtm, true);
+                    }
                 }
                 true
             } else {
@@ -2137,6 +2561,28 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onPermissionAllowClicked:))]
+        fn on_permission_allow_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                resolve_permission_prompt_on_main(mtm, true);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onPermissionDenyClicked:))]
+        fn on_permission_deny_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                resolve_permission_prompt_on_main(mtm, false);
+            }
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onQuitClicked:))]
         fn on_quit_clicked(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -2192,6 +2638,10 @@ struct HudState {
     bar_model_button: Retained<HudPillButton>,
     shortcut_hint: Retained<NSTextField>,
     stop_button: Retained<HudPillButton>,
+    permission_title_label: Retained<NSTextField>,
+    permission_detail_label: Retained<NSTextField>,
+    permission_allow_button: Retained<HudPillButton>,
+    permission_deny_button: Retained<HudPillButton>,
     body_scroll: Retained<NSScrollView>,
     body_view: Retained<NSTextView>,
     footer_status: Retained<NSTextField>,
@@ -2220,6 +2670,10 @@ struct HudState {
     active_toast_gen: u64,
     active_copy_gen: u64,
     copy_feedback_active: bool,
+    turn_started_at: Option<Instant>,
+    active_working_tick_gen: u64,
+    step_count_preset: bool,
+    permission_slot: PendingPermissionSlot,
 }
 
 thread_local! {
@@ -2408,6 +2862,57 @@ pub fn install_hud_on_main(
     );
     stop_button.setHidden(true);
 
+    // Inline amber-tinted permission approval strip (hidden unless a prompt is active).
+    let permission_title_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+    permission_title_label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
+        NSFontWeightMedium
+    })));
+    permission_title_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        1.0, 0.96, 0.88, 0.96,
+    )));
+    permission_title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    permission_title_label.setMaximumNumberOfLines(1);
+    permission_title_label.setHidden(true);
+
+    let permission_detail_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    // SAFETY: `NSFontWeightRegular` is a valid AppKit font weight constant.
+    permission_detail_label.setFont(Some(&NSFont::systemFontOfSize_weight(11.5, unsafe {
+        NSFontWeightRegular
+    })));
+    permission_detail_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.86, 0.80, 0.68, 0.80,
+    )));
+    permission_detail_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    permission_detail_label.setMaximumNumberOfLines(1);
+    permission_detail_label.setHidden(true);
+
+    let allow_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.96, 0.72, 1.0);
+    let permission_allow_button = HudPillButton::new(
+        mtm,
+        "Allow",
+        12.0,
+        &allow_color,
+        PillStyle::allow_emerald(),
+        target_obj,
+        sel!(onPermissionAllowClicked:),
+    );
+    permission_allow_button.setToolTip(Some(&NSString::from_str("Allow tool request (Return)")));
+    permission_allow_button.setHidden(true);
+
+    let deny_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.58, 0.60, 0.96);
+    let permission_deny_button = HudPillButton::new(
+        mtm,
+        "Deny",
+        12.0,
+        &deny_color,
+        PillStyle::stop_crimson(),
+        target_obj,
+        sel!(onPermissionDenyClicked:),
+    );
+    permission_deny_button.setToolTip(Some(&NSString::from_str("Deny tool request (Esc)")));
+    permission_deny_button.setHidden(true);
+
     // Expanded scrollable body (live step trace + streaming reply).
     let body_scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
@@ -2511,6 +3016,10 @@ pub fn install_hud_on_main(
     chrome.addSubview(&bar_model_button);
     chrome.addSubview(&shortcut_hint);
     chrome.addSubview(&stop_button);
+    chrome.addSubview(&permission_title_label);
+    chrome.addSubview(&permission_detail_label);
+    chrome.addSubview(&permission_allow_button);
+    chrome.addSubview(&permission_deny_button);
     chrome.addSubview(&body_scroll);
     chrome.addSubview(&footer_status);
     chrome.addSubview(&footer_model_button);
@@ -2656,8 +3165,22 @@ pub fn install_hud_on_main(
             && is_hud_visible_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
-            // Explicit Esc always dismisses the HUD even when pinned.
-            hide_hud_on_main(mtm, true);
+            if has_active_permission_prompt_on_main() {
+                // Resolve active permission prompt as Deny rather than leaving the agent hung.
+                resolve_permission_prompt_on_main(mtm, false);
+            } else {
+                // Explicit Esc always dismisses the HUD even when pinned.
+                hide_hud_on_main(mtm, true);
+            }
+            return ptr::null_mut();
+        }
+        if is_bare_return_key(ev.keyCode(), mods, repeat, synthetic)
+            && is_hud_visible_on_main()
+            && has_active_permission_prompt_on_main()
+            && is_input_field_empty_on_main()
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            resolve_permission_prompt_on_main(mtm, true);
             return ptr::null_mut();
         }
         event.as_ptr()
@@ -2681,6 +3204,10 @@ pub fn install_hud_on_main(
         bar_model_button,
         shortcut_hint,
         stop_button,
+        permission_title_label,
+        permission_detail_label,
+        permission_allow_button,
+        permission_deny_button,
         body_scroll,
         body_view,
         footer_status,
@@ -2706,6 +3233,10 @@ pub fn install_hud_on_main(
         active_toast_gen: 0,
         active_copy_gen: 0,
         copy_feedback_active: false,
+        turn_started_at: None,
+        active_working_tick_gen: 0,
+        step_count_preset: false,
+        permission_slot: PendingPermissionSlot::default(),
     };
     layout_hud_subviews(&mut state, initial_frame.width, initial_frame.height);
 
@@ -2871,11 +3402,21 @@ fn current_hud_frame_on_main(
 fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
     let expanded = st.vm.is_expanded();
     let working = st.vm.working;
+    let has_permission = st.vm.has_pending_permission();
+    let has_permission_detail = st.vm.has_pending_permission_detail();
+    let expanded_layout = compute_expanded_layout(height, has_permission, has_permission_detail);
 
     let full_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
     st.effect_view.setFrame(full_rect);
     st.chrome.setFrame(full_rect);
-    st.chrome.set_expanded(expanded);
+    st.chrome.set_chrome_state(
+        expanded,
+        if expanded {
+            expanded_layout.permission_bar_height
+        } else {
+            0.0
+        },
+    );
 
     // Command bar left slot (`x = 18`).
     st.brand_icon.setFrame(NSRect::new(
@@ -2926,8 +3467,52 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
         NSSize::new(input_w, 24.0),
     ));
 
+    // Inline permission approval strip (visible only when expanded && has_permission).
+    let show_permission_strip = expanded && has_permission;
+    st.permission_title_label.setHidden(!show_permission_strip);
+    st.permission_allow_button.setHidden(!show_permission_strip);
+    st.permission_deny_button.setHidden(!show_permission_strip);
+    st.permission_detail_label
+        .setHidden(!(show_permission_strip && has_permission_detail));
+
+    if show_permission_strip {
+        let perm_top = expanded_layout.permission_bar_top;
+        let perm_h = expanded_layout.permission_bar_height;
+        let allow_x = width - BAR_RIGHT_INSET - PERMISSION_ALLOW_BTN_WIDTH;
+        let deny_x = allow_x - PERMISSION_BTN_GAP - PERMISSION_DENY_BTN_WIDTH;
+        let btn_y = perm_top + (perm_h - PERMISSION_BTN_HEIGHT) * 0.5;
+
+        st.permission_allow_button.setFrame(NSRect::new(
+            NSPoint::new(allow_x, btn_y),
+            NSSize::new(PERMISSION_ALLOW_BTN_WIDTH, PERMISSION_BTN_HEIGHT),
+        ));
+        st.permission_deny_button.setFrame(NSRect::new(
+            NSPoint::new(deny_x, btn_y),
+            NSSize::new(PERMISSION_DENY_BTN_WIDTH, PERMISSION_BTN_HEIGHT),
+        ));
+
+        let text_x = BAR_LEFT_INSET + 18.0;
+        let text_w = (deny_x - 12.0 - text_x).max(120.0);
+        if has_permission_detail {
+            st.permission_title_label.setFrame(NSRect::new(
+                NSPoint::new(text_x, perm_top + 11.0),
+                NSSize::new(text_w, 18.0),
+            ));
+            st.permission_detail_label.setFrame(NSRect::new(
+                NSPoint::new(text_x, perm_top + 32.0),
+                NSSize::new(text_w, 16.0),
+            ));
+        } else {
+            st.permission_title_label.setFrame(NSRect::new(
+                NSPoint::new(text_x, perm_top + (perm_h - 18.0) * 0.5),
+                NSSize::new(text_w, 18.0),
+            ));
+        }
+    }
+
     // Expanded body & 32pt footer bar.
-    st.body_scroll.setHidden(!expanded);
+    let show_body = expanded && expanded_layout.body_height >= 8.0;
+    st.body_scroll.setHidden(!show_body);
     st.footer_status.setHidden(!expanded);
     st.footer_model_button.setHidden(!expanded);
     st.pin_button.setHidden(!expanded);
@@ -2935,26 +3520,28 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
     st.reset_button.setHidden(!expanded);
 
     if expanded {
-        let footer_top = (height - FOOTER_HEIGHT).max(COMMAND_BAR_HEIGHT + 1.0);
-        let scroll_w = (width - BODY_H_INSET * 2.0).max(120.0);
-        let scroll_h = (footer_top - COMMAND_BAR_HEIGHT - 2.0).max(24.0);
-        st.body_scroll.setFrame(NSRect::new(
-            NSPoint::new(BODY_H_INSET, COMMAND_BAR_HEIGHT + 1.0),
-            NSSize::new(scroll_w, scroll_h),
-        ));
-        let content_size = st.body_scroll.contentSize();
-        let content_w = content_size.width.max(100.0);
-        let content_h = content_size.height.max(24.0);
-        st.body_view.setMinSize(NSSize::new(0.0, content_h));
-        st.body_view.setMaxSize(NSSize::new(content_w, f64::MAX));
-        let doc_h = st.body_view.frame().size.height.max(content_h);
-        st.body_view.setFrameSize(NSSize::new(content_w, doc_h));
-        // SAFETY: `body_view` retains its default `NSTextContainer` for its entire lifetime.
-        if let Some(container) = unsafe { st.body_view.textContainer() } {
-            let text_w = (content_w - BODY_TEXT_INSET_X * 2.0).max(80.0);
-            container.setContainerSize(NSSize::new(text_w, f64::MAX));
+        let footer_top = expanded_layout.footer_top;
+        if show_body {
+            let scroll_w = (width - BODY_H_INSET * 2.0).max(120.0);
+            let scroll_h = expanded_layout.body_height;
+            st.body_scroll.setFrame(NSRect::new(
+                NSPoint::new(BODY_H_INSET, expanded_layout.body_top),
+                NSSize::new(scroll_w, scroll_h),
+            ));
+            let content_size = st.body_scroll.contentSize();
+            let content_w = content_size.width.max(100.0);
+            let content_h = content_size.height.max(8.0);
+            st.body_view.setMinSize(NSSize::new(0.0, content_h));
+            st.body_view.setMaxSize(NSSize::new(content_w, f64::MAX));
+            let doc_h = st.body_view.frame().size.height.max(content_h);
+            st.body_view.setFrameSize(NSSize::new(content_w, doc_h));
+            // SAFETY: `body_view` retains its default `NSTextContainer` for its entire lifetime.
+            if let Some(container) = unsafe { st.body_view.textContainer() } {
+                let text_w = (content_w - BODY_TEXT_INSET_X * 2.0).max(80.0);
+                container.setContainerSize(NSSize::new(text_w, f64::MAX));
+            }
+            st.body_view.sizeToFit();
         }
-        st.body_view.sizeToFit();
 
         let btn_y = footer_top + (FOOTER_HEIGHT - FOOTER_BTN_HEIGHT) * 0.5;
         let reset_x = width - 12.0 - FOOTER_RESET_WIDTH;
@@ -3045,15 +3632,205 @@ fn update_model_visuals(st: &HudState) {
     });
 }
 
+fn update_status_labels(st: &HudState) {
+    let menu_line = format_menu_status_from_model(&st.vm);
+    st.menu_status_item
+        .setTitle(&NSString::from_str(&menu_line));
+    let footer_text = format_footer_status(&st.vm);
+    st.footer_status
+        .setStringValue(&NSString::from_str(&footer_text));
+}
+
+fn update_permission_visuals(st: &HudState) {
+    if let Some(ref perm) = st.vm.pending_permission {
+        st.permission_title_label
+            .setStringValue(&NSString::from_str(&perm.title_line));
+        let detail_text = perm.detail_line.as_deref().unwrap_or("");
+        st.permission_detail_label
+            .setStringValue(&NSString::from_str(detail_text));
+    } else {
+        st.permission_title_label
+            .setStringValue(&NSString::from_str(""));
+        st.permission_detail_label
+            .setStringValue(&NSString::from_str(""));
+    }
+}
+
+fn start_working_timer_on_main(st: &mut HudState, reset_step_count: bool) {
+    let now = Instant::now();
+    let next_gen = WORKING_TICK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    st.turn_started_at = Some(now);
+    st.active_working_tick_gen = next_gen;
+    st.vm.turn_elapsed_secs = Some(0);
+    if reset_step_count {
+        st.vm.turn_step_count = 0;
+    }
+    st.step_count_preset = false;
+    schedule_working_tick_at(next_gen, now + WORKING_TICK_INTERVAL);
+}
+
+fn stop_working_timer_on_main(st: &mut HudState) {
+    cancel_working_tick();
+    st.turn_started_at = None;
+    st.active_working_tick_gen = 0;
+    st.vm.turn_elapsed_secs = None;
+    st.vm.turn_step_count = 0;
+    st.step_count_preset = false;
+}
+
+fn sync_working_timer_on_main(st: &mut HudState, was_working: bool, force_restart: bool) {
+    if st.vm.working {
+        if !was_working || force_restart || st.turn_started_at.is_none() {
+            let reset_steps = force_restart || !st.step_count_preset;
+            start_working_timer_on_main(st, reset_steps);
+        } else if let Some(started_at) = st.turn_started_at {
+            st.vm.turn_elapsed_secs = Some(started_at.elapsed().as_secs());
+        }
+    } else if was_working || st.turn_started_at.is_some() || st.active_working_tick_gen != 0 {
+        stop_working_timer_on_main(st);
+    }
+}
+
+fn on_working_tick_on_main(_mtm: MainThreadMarker, generation: u64) {
+    let next_schedule = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        if !st.vm.working || st.active_working_tick_gen != generation {
+            return None;
+        }
+        let started_at = st.turn_started_at?;
+        let elapsed_secs = started_at.elapsed().as_secs();
+        st.vm.turn_elapsed_secs = Some(elapsed_secs);
+        update_status_labels(st);
+        let next_second = elapsed_secs.saturating_add(1);
+        Some((generation, started_at + Duration::from_secs(next_second)))
+    });
+    if let Some((tick_gen, deadline)) = next_schedule {
+        schedule_working_tick_at(tick_gen, deadline);
+    }
+}
+
+fn set_turn_step_count_on_main(_mtm: MainThreadMarker, step_count: usize) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.vm.turn_step_count = step_count;
+        if st.vm.working {
+            if let Some(started_at) = st.turn_started_at {
+                st.vm.turn_elapsed_secs = Some(started_at.elapsed().as_secs());
+            }
+            update_status_labels(st);
+        } else {
+            st.step_count_preset = true;
+        }
+    });
+}
+
+fn has_active_permission_prompt_on_main() -> bool {
+    HUD_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.permission_slot.is_active())
+    })
+}
+
+fn is_input_field_empty_on_main() -> bool {
+    HUD_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_none_or(|st| st.input_field.stringValue().to_string().trim().is_empty())
+    })
+}
+
+fn show_permission_prompt_on_main(
+    mtm: MainThreadMarker,
+    req: HudPermissionRequest,
+    on_decision: PermissionDecisionCallback,
+) {
+    cancel_toast_auto_hide();
+    let display = format_permission_prompt_copy(&req);
+    let mut pending_cb = Some(on_decision);
+    let outcome = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        let cb = pending_cb.take()?;
+        let superseded = st.permission_slot.replace(req, cb);
+        st.vm.pending_permission = Some(display);
+        if st.vm.working
+            && let Some(started_at) = st.turn_started_at
+        {
+            st.vm.turn_elapsed_secs = Some(started_at.elapsed().as_secs());
+        }
+        let was_visible = st.visible;
+        st.visible = true;
+        st.toast_only_visible = false;
+        if !was_visible {
+            let target_w = st
+                .config
+                .panel_width
+                .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+            let target_h = st.vm.target_panel_height(target_w);
+            let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
+            set_panel_frame_programmatic(&st.panel, frame, false);
+        }
+        refresh_hud_visuals_on_main(mtm, st, false);
+        Some((st.panel.clone(), was_visible, superseded))
+    });
+
+    if let Some((panel, was_visible, superseded)) = outcome {
+        if let Some(prev_cb) = superseded {
+            prev_cb(false);
+        }
+        // Order the panel front outside `HUD_STATE`'s `RefCell` borrow so any synchronous
+        // delegate callbacks cannot re-enter `HUD_STATE`. Non-disruptively reveal if hidden.
+        let _guard = ProgrammaticMoveGuard::enter();
+        if was_visible {
+            panel.orderFront(None);
+        } else {
+            panel.orderFrontRegardless();
+        }
+        panel.invalidateShadow();
+        publish_hud_panel_window_id(&panel);
+    } else if let Some(cb) = pending_cb {
+        // HUD is not installed or already torn down; deny cleanly rather than hanging caller.
+        cb(false);
+    }
+}
+
+fn resolve_permission_prompt_on_main(mtm: MainThreadMarker, allow: bool) {
+    let resolved = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        let had_prompt = st.permission_slot.is_active() || st.vm.pending_permission.is_some();
+        let resolved = st.permission_slot.resolve(allow);
+        st.vm.pending_permission = None;
+        if had_prompt {
+            if st.vm.working
+                && let Some(started_at) = st.turn_started_at
+            {
+                st.vm.turn_elapsed_secs = Some(started_at.elapsed().as_secs());
+            }
+            refresh_hud_visuals_on_main(mtm, st, false);
+        }
+        resolved
+    });
+    if let Some((cb, decision)) = resolved {
+        cb(decision);
+    }
+}
+
+fn clear_permission_prompt_on_main(mtm: MainThreadMarker) {
+    resolve_permission_prompt_on_main(mtm, false);
+}
+
 fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_bottom: bool) {
     // Update menu bar busy glyph (`◈` vs `◈·`) and dropdown live status line.
     if let Some(button) = st.status_item.button(mtm) {
         let bar_title = format_menu_bar_title(&st.config.menu_bar_title, st.vm.working);
         button.setTitle(&NSString::from_str(&bar_title));
     }
-    let menu_line = format_menu_status_from_model(&st.vm);
-    st.menu_status_item
-        .setTitle(&NSString::from_str(&menu_line));
 
     // Toggle brand icon vs real native spinning NSProgressIndicator.
     if st.vm.working {
@@ -3071,10 +3848,8 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
     update_model_visuals(st);
     update_pin_visuals(st);
     update_copy_visuals(st);
-
-    let footer_text = format_footer_status(&st.vm);
-    st.footer_status
-        .setStringValue(&NSString::from_str(&footer_text));
+    update_permission_visuals(st);
+    update_status_labels(st);
 
     // Render live activity trace + streaming reply inside `body_view`'s `NSTextStorage`.
     let attr_body = build_body_attributed_string(&st.vm);
@@ -3092,12 +3867,7 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
         .config
         .panel_width
         .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-    let target_h = hud_panel_height_for_state(
-        st.vm.working,
-        &st.vm.activity_lines,
-        &st.vm.response_text,
-        target_w,
-    );
+    let target_h = st.vm.target_panel_height(target_w);
 
     if st.visible {
         // Keep the top edge anchored in place while expanding/collapsing smoothly downward,
@@ -3162,12 +3932,7 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
             .config
             .panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-        let target_h = hud_panel_height_for_state(
-            st.vm.working,
-            &st.vm.activity_lines,
-            &st.vm.response_text,
-            target_w,
-        );
+        let target_h = st.vm.target_panel_height(target_w);
         let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, false);
         st.visible = true;
@@ -3271,12 +4036,7 @@ fn center_window_on_main(mtm: MainThreadMarker) {
             .config
             .panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-        let target_h = hud_panel_height_for_state(
-            st.vm.working,
-            &st.vm.activity_lines,
-            &st.vm.response_text,
-            target_w,
-        );
+        let target_h = st.vm.target_panel_height(target_w);
         let frame = current_hud_frame_on_main(mtm, None, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, st.visible);
         layout_hud_subviews(st, frame.width, frame.height);
@@ -3312,7 +4072,12 @@ fn on_window_resigned_key_on_main(mtm: MainThreadMarker) {
     }
     let should_hide = HUD_STATE.with(|slot| {
         slot.borrow().as_ref().is_some_and(|st| {
-            should_auto_hide_on_resign_key(st.visible, st.toast_only_visible, st.vm.pinned)
+            should_auto_hide_on_resign_key_with_permission(
+                st.visible,
+                st.toast_only_visible,
+                st.vm.pinned,
+                st.vm.has_pending_permission(),
+            )
         })
     });
     if should_hide {
@@ -3321,24 +4086,30 @@ fn on_window_resigned_key_on_main(mtm: MainThreadMarker) {
 }
 
 fn submit_input_on_main(mtm: MainThreadMarker) {
-    HUD_STATE.with(|slot| {
+    let pending_cb = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+        let st = guard.as_mut()?;
         let raw = st.input_field.stringValue().to_string();
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
-            return;
+            return None;
         }
+        let cb = st.permission_slot.clear();
+        st.vm.pending_permission = None;
+        let was_working = st.vm.working;
         st.input_field.setStringValue(&NSString::from_str(""));
         st.vm.working = true;
         st.vm.phase_label = Some("Thinking…".to_string());
         st.vm.activity_lines.clear();
         st.vm.response_text.clear();
+        sync_working_timer_on_main(st, was_working, true);
         let _ = st.command_tx.send(HudCommand::Submit(trimmed));
         refresh_hud_visuals_on_main(mtm, st, true);
+        cb
     });
+    if let Some(cb) = pending_cb {
+        cb(false);
+    }
 }
 
 fn cycle_model_on_main(mtm: MainThreadMarker) {
@@ -3419,28 +4190,37 @@ fn reset_copy_button_if_matching_on_main(_mtm: MainThreadMarker, generation: u64
 }
 
 fn apply_local_reset_feedback_on_main(mtm: MainThreadMarker) {
-    HUD_STATE.with(|slot| {
+    let pending_cb = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+        let st = guard.as_mut()?;
+        let cb = st.permission_slot.clear();
         st.vm.apply_local_reset();
+        stop_working_timer_on_main(st);
         st.copy_feedback_active = false;
         st.input_field.setStringValue(&NSString::from_str(""));
         refresh_hud_visuals_on_main(mtm, st, false);
+        cb
     });
+    if let Some(cb) = pending_cb {
+        cb(false);
+    }
 }
 
 fn apply_local_stop_feedback_on_main(mtm: MainThreadMarker) {
-    HUD_STATE.with(|slot| {
+    let pending_cb = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+        let st = guard.as_mut()?;
+        let cb = st.permission_slot.clear();
+        st.vm.pending_permission = None;
         st.vm.working = false;
         st.vm.phase_label = Some("Stopped".to_string());
+        stop_working_timer_on_main(st);
         refresh_hud_visuals_on_main(mtm, st, false);
+        cb
     });
+    if let Some(cb) = pending_cb {
+        cb(false);
+    }
 }
 
 fn apply_status_update_on_main(mtm: MainThreadMarker, update: HudStatusUpdate) {
@@ -3449,8 +4229,10 @@ fn apply_status_update_on_main(mtm: MainThreadMarker, update: HudStatusUpdate) {
         let Some(st) = guard.as_mut() else {
             return;
         };
+        let was_working = st.vm.working;
         let scroll = update.working || update.reply_text.is_some();
         st.vm.apply_status_update(update);
+        sync_working_timer_on_main(st, was_working, false);
         refresh_hud_visuals_on_main(mtm, st, scroll);
     });
 }
@@ -3461,10 +4243,12 @@ fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
         let Some(st) = guard.as_mut() else {
             return;
         };
+        let was_working = st.vm.working;
         let scroll = update.working
             || update.append_reply_delta.is_some()
             || update.activity_lines.is_some();
         st.vm.apply_live_update(update);
+        sync_working_timer_on_main(st, was_working, false);
         refresh_hud_visuals_on_main(mtm, st, scroll);
     });
 }
@@ -3483,12 +4267,7 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
                 .config
                 .panel_width
                 .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-            let target_h = hud_panel_height_for_state(
-                st.vm.working,
-                &st.vm.activity_lines,
-                &st.vm.response_text,
-                target_w,
-            );
+            let target_h = st.vm.target_panel_height(target_w);
             let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
             set_panel_frame_programmatic(&st.panel, frame, false);
             st.visible = true;
@@ -3529,7 +4308,9 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
     // Take `HudState` out of the `RefCell` before calling AppKit teardown methods so any
     // synchronous delegate notification (`windowDidResignKey:` / `windowDidMove:`) sees `None`.
     let taken = HUD_STATE.with(|slot| slot.borrow_mut().take());
-    if let Some(st) = taken {
+    let mut pending_permission_cb = None;
+    if let Some(mut st) = taken {
+        pending_permission_cb = st.permission_slot.clear();
         // SAFETY: `st._target` was registered on `NSWorkspace::notificationCenter()` in
         // `install_hud_on_main`; removing it before dropping guarantees no dangling observer.
         unsafe {
@@ -3554,6 +4335,8 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
             st.input_field.setDelegate(None);
             st.bar_model_button.setTarget(None);
             st.stop_button.setTarget(None);
+            st.permission_allow_button.setTarget(None);
+            st.permission_deny_button.setTarget(None);
             st.footer_model_button.setTarget(None);
             st.pin_button.setTarget(None);
             st.copy_button.setTarget(None);
@@ -3569,6 +4352,9 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         NSStatusBar::systemStatusBar().removeStatusItem(&st.status_item);
     }
     clear_hud_panel_window_id();
+    if let Some(cb) = pending_permission_cb {
+        cb(false);
+    }
 }
 
 fn rect_to_ns_rect(r: Rect) -> NSRect {
@@ -4180,5 +4966,303 @@ mod tests {
         assert!(vm.apply_toast("T3 Thread Finished", "Build green."));
         assert!(vm.activity_lines.is_empty());
         assert_eq!(vm.response_text, "T3 Thread Finished\nBuild green.");
+    }
+
+    #[test]
+    fn format_working_status_handles_elapsed_steps_phases_and_approval_state() {
+        // 0s and multi-second without step count.
+        assert_eq!(format_working_status(0, 0, None), "Working · 0s");
+        assert_eq!(format_working_status(4, 0, None), "Working · 4s");
+        assert_eq!(format_working_status(89, 0, None), "Working · 89s");
+
+        // Multi-second with step count.
+        assert_eq!(format_working_status(12, 4, None), "Working · 12s · step 4");
+        assert_eq!(
+            format_working_status(89, 11, Some("Running desktop_snapshot…")),
+            "Running desktop_snapshot… · 89s · step 11"
+        );
+
+        // Approval-waiting state & whitespace/control sanitization.
+        assert_eq!(
+            format_working_status(12, 0, Some("Waiting for approval")),
+            "Waiting for approval · 12s"
+        );
+        assert_eq!(
+            format_working_status(5, 2, Some("   ")),
+            "Working · 5s · step 2"
+        );
+        let sanitized = format_working_status(7, 1, Some("Thinking\n\u{202E}hard"));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\u{202E}'));
+        assert!(sanitized.ends_with(" · 7s · step 1"));
+
+        // Footer and menu status integrate live elapsed timer, step counter, and approval state.
+        let mut vm = HudViewModel {
+            working: true,
+            phase_label: None,
+            turn_elapsed_secs: Some(12),
+            turn_step_count: 4,
+            context_tokens: 17_700,
+            tracked_threads: 1,
+            ..HudViewModel::default()
+        };
+        assert_eq!(
+            format_footer_status(&vm),
+            "Working · 12s · step 4 · 17.7k ctx · 1 thread"
+        );
+        assert_eq!(
+            format_menu_status_from_model(&vm),
+            "Working · 12s · step 4 · 17.7k ctx · Hydrogen · 1 thread"
+        );
+
+        // While permission prompt is active during a turn, footer displays Waiting for approval.
+        vm.pending_permission = Some(format_permission_prompt_copy(&HudPermissionRequest {
+            id: "perm-1".to_string(),
+            tool_name: "run_command".to_string(),
+            title: "Run git push".to_string(),
+            detail: Some("origin feat/demo".to_string()),
+        }));
+        assert_eq!(
+            format_footer_status(&vm),
+            "Waiting for approval · 12s · 17.7k ctx · 1 thread"
+        );
+
+        // When idle with a permission prompt (no running timer), footer still says Waiting for approval.
+        vm.working = false;
+        vm.turn_elapsed_secs = None;
+        assert_eq!(
+            format_footer_status(&vm),
+            "Waiting for approval · 17.7k ctx · 1 thread"
+        );
+    }
+
+    #[test]
+    fn permission_prompt_copy_layout_math_and_height_clamping_never_overlap() {
+        // Sanitized headline & detail formatting + fallbacks.
+        let full = format_permission_prompt_copy(&HudPermissionRequest {
+            id: "req-1".to_string(),
+            tool_name: "desktop_act".to_string(),
+            title: "Click \"Send\"\n\u{202E}button".to_string(),
+            detail: Some("Target: Mail compose window\t(PID 42)".to_string()),
+        });
+        assert!(!full.title_line.contains('\n'));
+        assert!(!full.title_line.contains('\u{202E}'));
+        assert!(full.title_line.starts_with("Allow \""));
+        assert!(full.title_line.ends_with("\"?"));
+        assert!(
+            full.detail_line
+                .as_deref()
+                .is_some_and(|d| d.contains("Mail compose window"))
+        );
+
+        let fallback_tool = format_permission_prompt_copy(&HudPermissionRequest {
+            id: "req-2".to_string(),
+            tool_name: "run_command".to_string(),
+            title: "   ".to_string(),
+            detail: Some("   ".to_string()),
+        });
+        assert_eq!(fallback_tool.title_line, "Allow \"run_command\"?");
+        assert_eq!(fallback_tool.detail_line, None);
+
+        let fallback_empty = format_permission_prompt_copy(&HudPermissionRequest {
+            id: "req-3".to_string(),
+            tool_name: String::new(),
+            title: String::new(),
+            detail: None,
+        });
+        assert_eq!(fallback_empty.title_line, "Allow \"this action\"?");
+
+        // Permission prompt alone forces expansion into MIN_EXPANDED_HEIGHT..=MAX_EXPANDED_HEIGHT.
+        assert!(should_expand_hud_with_permission(false, &[], "", true));
+        let perm_only_single =
+            hud_panel_height_for_state_with_permission(false, &[], "", true, false, 640.0);
+        let perm_only_detail =
+            hud_panel_height_for_state_with_permission(false, &[], "", true, true, 640.0);
+        assert!((perm_only_single - MIN_EXPANDED_HEIGHT).abs() < 1e-6);
+        assert!((perm_only_detail - MIN_EXPANDED_HEIGHT).abs() < 1e-6);
+
+        // Permission prompt plus body content grows height and clamps cleanly at MAX_EXPANDED_HEIGHT.
+        let trace = vec![
+            "✓ desktop_snapshot: Safari".to_string(),
+            "⠋ desktop_act: Click Submit".to_string(),
+        ];
+        let body_without_perm = hud_panel_height_for_state_with_permission(
+            true,
+            &trace,
+            "Short reply.",
+            false,
+            false,
+            640.0,
+        );
+        let body_with_perm_single = hud_panel_height_for_state_with_permission(
+            true,
+            &trace,
+            "Short reply.",
+            true,
+            false,
+            640.0,
+        );
+        let body_with_perm_detail = hud_panel_height_for_state_with_permission(
+            true,
+            &trace,
+            "Short reply.",
+            true,
+            true,
+            640.0,
+        );
+        assert!(body_with_perm_single > body_without_perm);
+        assert!(body_with_perm_detail > body_with_perm_single);
+        assert!(body_with_perm_detail <= MAX_EXPANDED_HEIGHT);
+
+        let huge_reply = (1..=40)
+            .map(|i| format!("Line {i}: Detailed output from step execution."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clamped_huge = hud_panel_height_for_state_with_permission(
+            true,
+            &trace,
+            &huge_reply,
+            true,
+            true,
+            640.0,
+        );
+        assert!((clamped_huge - MAX_EXPANDED_HEIGHT).abs() < 1e-6);
+
+        // Verify non-overlapping vertical layout regions at both min and max expanded heights.
+        for &(h, has_perm, has_detail) in &[
+            (MIN_EXPANDED_HEIGHT, false, false),
+            (MIN_EXPANDED_HEIGHT, true, false),
+            (MIN_EXPANDED_HEIGHT, true, true),
+            (body_with_perm_detail, true, true),
+            (MAX_EXPANDED_HEIGHT, true, true),
+        ] {
+            let layout = compute_expanded_layout(h, has_perm, has_detail);
+            assert!(layout.permission_bar_top > COMMAND_BAR_HEIGHT);
+            if has_perm {
+                assert!(layout.permission_bar_height > 0.0);
+                assert!(
+                    layout.body_top
+                        >= layout.permission_bar_top + layout.permission_bar_height - 1e-6
+                );
+            } else {
+                assert!((layout.permission_bar_height - 0.0).abs() < 1e-6);
+            }
+            assert!(layout.body_height >= 0.0);
+            assert!(layout.footer_top >= layout.body_top + layout.body_height);
+            assert!((layout.footer_top + FOOTER_HEIGHT - h).abs() < 1e-6);
+        }
+
+        // Active permission prompt blocks auto-hide on resign-key; bare Return matches cleanly.
+        assert!(!should_auto_hide_on_resign_key_with_permission(
+            true, false, false, true
+        ));
+        assert!(should_auto_hide_on_resign_key_with_permission(
+            true, false, false, false
+        ));
+        assert!(is_bare_return_key(
+            KEY_CODE_RETURN,
+            HudModifiers::default(),
+            false,
+            false
+        ));
+        assert!(is_bare_return_key(
+            KEY_CODE_KP_ENTER,
+            HudModifiers::default(),
+            false,
+            false
+        ));
+        assert!(!is_bare_return_key(
+            KEY_CODE_RETURN,
+            HudModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            false,
+            false
+        ));
+        assert!(!is_bare_return_key(
+            KEY_CODE_RETURN,
+            HudModifiers::default(),
+            true,
+            false
+        ));
+        assert!(!is_bare_return_key(
+            KEY_CODE_RETURN,
+            HudModifiers::default(),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn pending_permission_slot_guarantees_at_most_once_resolution_across_replace_clear_and_drop() {
+        let make_req = |id: &str| HudPermissionRequest {
+            id: id.to_string(),
+            tool_name: "run_command".to_string(),
+            title: format!("Run {id}"),
+            detail: None,
+        };
+
+        // 1. Resolve Allow invokes callback exactly once; subsequent clear/resolve are no-ops.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut slot = PendingPermissionSlot::default();
+        assert!(!slot.is_active());
+        let calls_a = Arc::clone(&calls);
+        let prev = slot.replace(
+            make_req("a"),
+            Box::new(move |allow| calls_a.lock().unwrap().push(("a", allow))),
+        );
+        assert!(prev.is_none());
+        assert!(slot.is_active());
+
+        let resolved = slot.resolve(true);
+        assert!(!slot.is_active());
+        let (cb, allow) = resolved.expect("active callback must resolve");
+        cb(allow);
+        assert!(slot.resolve(false).is_none());
+        assert!(slot.clear().is_none());
+        assert_eq!(*calls.lock().unwrap(), vec![("a", true)]);
+
+        // 2. Replacing an active prompt returns the prior callback so it resolves false once.
+        let calls_b = Arc::clone(&calls);
+        let calls_c = Arc::clone(&calls);
+        assert!(
+            slot.replace(
+                make_req("b"),
+                Box::new(move |allow| calls_b.lock().unwrap().push(("b", allow))),
+            )
+            .is_none()
+        );
+        let superseded = slot
+            .replace(
+                make_req("c"),
+                Box::new(move |allow| calls_c.lock().unwrap().push(("c", allow))),
+            )
+            .expect("replacing active prompt must return prior callback");
+        superseded(false);
+
+        // 3. Clearing the remaining prompt returns it once with no double-call on drop.
+        let cleared = slot
+            .clear()
+            .expect("clearing active prompt must return callback");
+        cleared(false);
+        assert!(!slot.is_active());
+        drop(slot);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("a", true), ("b", false), ("c", false)]
+        );
+
+        // 4. Dropping a slot with an unresolved callback safely resolves false once.
+        let drop_calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut dropped_slot = PendingPermissionSlot::default();
+            let drop_calls_d = Arc::clone(&drop_calls);
+            dropped_slot.replace(
+                make_req("d"),
+                Box::new(move |allow| drop_calls_d.lock().unwrap().push(allow)),
+            );
+        }
+        assert_eq!(*drop_calls.lock().unwrap(), vec![false]);
     }
 }
