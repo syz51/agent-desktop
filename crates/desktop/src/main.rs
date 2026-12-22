@@ -2,12 +2,14 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand, ValueEnum};
 use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
+use desktop_copilot::{LlmEffort, TurnOptions};
 use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
     FindParams, FocusMode, ImageFormat, ListWindowsParams, MenuParams, OverlayItem, OverlayParams,
@@ -26,8 +28,8 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Target host ("local" or configured Tailscale peer name).
-    #[arg(long, global = true, default_value = "local")]
-    host: String,
+    #[arg(long, global = true)]
+    host: Option<String>,
     /// Override local desktopd Unix socket path.
     #[arg(long, global = true, env = "DESKTOP_SOCKET")]
     socket: Option<PathBuf>,
@@ -275,6 +277,91 @@ enum Command {
         #[arg(long)]
         screenshot: bool,
     },
+    /// Tier 2 always-on OS Copilot (ask, native macOS HUD, desk state, reset, and tiered memory).
+    Copilot {
+        /// Override copilot memory root directory (`~/.config/agent-desktop/copilot`).
+        #[arg(long, global = true, env = "DESKTOP_COPILOT_DIR")]
+        memory_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: CopilotSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CopilotSubcommand {
+    /// Run a single bounded multi-step Copilot turn (zero idle token burn).
+    Ask {
+        /// Natural-language instruction or question for the Copilot.
+        prompt: String,
+        /// Initial reasoning effort tier (escalates automatically when needed).
+        #[arg(long, value_enum)]
+        effort: Option<CliEffort>,
+        /// Skip desktop window inspection and block screenshot capture (0 vision tokens).
+        #[arg(long)]
+        no_visual: bool,
+        /// Maximum router loop steps allowed for this turn (default: 8).
+        #[arg(long)]
+        max_steps: Option<usize>,
+        /// Allow destructive or confirm-gated CLI commands without interactive confirmation.
+        #[arg(long)]
+        allow_destructive: bool,
+    },
+    /// Launch the native macOS Menu-Bar + Global Hotkey Floating Copilot HUD.
+    Hud {
+        /// Global toggle hotkey combo (default on macOS: Option+Space, e.g. `option+space`, `cmd+shift+space`).
+        #[arg(long)]
+        hotkey: Option<String>,
+    },
+    /// Inspect persistent DeskState (tracked threads, recent actions, pointers, and memory paths).
+    State,
+    /// Clear ephemeral visual window and transient DeskState pointers.
+    Reset,
+    /// Inspect, update, or search Tiered Copilot Memory (`profile.md`, playbooks, SQLite FTS5 history).
+    Memory {
+        #[command(subcommand)]
+        action: CopilotMemorySubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CopilotMemorySubcommand {
+    /// Print `profile.md` and available lazy playbooks.
+    Show,
+    /// Append a standing user rule to `profile.md` and print the unified diff.
+    AddRule {
+        /// Standing preference or operating rule to append.
+        rule: String,
+    },
+    /// List available lazy playbooks in `playbooks/`.
+    Playbooks,
+    /// Search SQLite FTS5 episodic history on demand.
+    Search {
+        /// Full-text search query.
+        query: String,
+        /// Optional case-insensitive app filter.
+        #[arg(long)]
+        app: Option<String>,
+        /// Maximum number of ranked results to return.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl From<CliEffort> for LlmEffort {
+    fn from(v: CliEffort) -> Self {
+        match v {
+            CliEffort::Low => Self::Low,
+            CliEffort::Medium => Self::Medium,
+            CliEffort::High => Self::High,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -580,8 +667,7 @@ impl From<CliOverlayStyle> for OverlayStyle {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
@@ -592,25 +678,56 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     let fleet = cli.fleet.unwrap_or_else(default_fleet_path);
-    let host = Some(cli.host.as_str());
+    let explicit_host = cli.host.clone();
+    let target_host = explicit_host.as_deref().unwrap_or("local").to_string();
 
-    if matches!(cli.command, Command::Mcp) {
-        return desktop::mcp::serve_stdio(socket, fleet).await;
+    // Launch native macOS HUD directly on the process main thread (AppKit requirement),
+    // with the Tokio runtime hosted on a dedicated background thread inside `run_hud`.
+    if let Command::Copilot {
+        memory_dir,
+        action: CopilotSubcommand::Hud { hotkey },
+    } = cli.command
+    {
+        let cfg = desktop::copilot::build_copilot_config(memory_dir)?;
+        return desktop::copilot::run_hud(socket, fleet, cfg, target_host, hotkey);
     }
 
-    let client = DesktopClient::new_with_fleet(socket.clone(), fleet.clone(), "cli");
-    let result = run_cli_command(&client, cli.json, cli.command, &socket, &fleet, host).await;
-    client.disconnect_all_remotes().await;
-    result
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        if matches!(cli.command, Command::Mcp) {
+            return desktop::mcp::serve_stdio(socket, fleet).await;
+        }
+
+        let client = Arc::new(DesktopClient::new_with_fleet(
+            socket.clone(),
+            fleet.clone(),
+            "cli",
+        ));
+        let result = run_cli_command(
+            &client,
+            cli.json,
+            cli.command,
+            &socket,
+            &fleet,
+            Some(target_host.as_str()),
+            explicit_host.as_deref(),
+        )
+        .await;
+        client.disconnect_all_remotes().await;
+        result
+    })
 }
 
 async fn run_cli_command(
-    client: &DesktopClient,
+    client: &Arc<DesktopClient>,
     json_out: bool,
     command: Command,
     socket: &std::path::Path,
     fleet: &std::path::Path,
     host: Option<&str>,
+    explicit_host: Option<&str>,
 ) -> Result<()> {
     match command {
         Command::Mcp => unreachable!(),
@@ -1283,6 +1400,57 @@ async fn run_cli_command(
                 print!("{}", desktop::profile::render_report_table(&report));
             }
         }
+        Command::Copilot { memory_dir, action } => {
+            let cfg = desktop::copilot::build_copilot_config(memory_dir)?;
+            match action {
+                CopilotSubcommand::Ask {
+                    prompt,
+                    effort,
+                    no_visual,
+                    max_steps,
+                    allow_destructive,
+                } => {
+                    let opts = TurnOptions {
+                        host: explicit_host.map(ToString::to_string),
+                        effort: effort.map(Into::into),
+                        no_visual,
+                        max_steps,
+                        allow_destructive,
+                        ..TurnOptions::default()
+                    };
+                    desktop::copilot::run_ask(Arc::clone(client), cfg, prompt, opts, json_out)
+                        .await?;
+                }
+                CopilotSubcommand::Hud { .. } => unreachable!("handled on main thread"),
+                CopilotSubcommand::State => {
+                    desktop::copilot::run_state(&cfg, json_out)?;
+                }
+                CopilotSubcommand::Reset => {
+                    desktop::copilot::run_reset(&cfg, json_out)?;
+                }
+                CopilotSubcommand::Memory { action } => match action {
+                    CopilotMemorySubcommand::Show => {
+                        desktop::copilot::run_memory_show(&cfg, json_out)?;
+                    }
+                    CopilotMemorySubcommand::AddRule { rule } => {
+                        desktop::copilot::run_memory_add_rule(&cfg, &rule, json_out)?;
+                    }
+                    CopilotMemorySubcommand::Playbooks => {
+                        desktop::copilot::run_memory_playbooks(&cfg, json_out)?;
+                    }
+                    CopilotMemorySubcommand::Search { query, app, limit } => {
+                        desktop::copilot::run_memory_search(
+                            &cfg,
+                            &query,
+                            app.as_deref(),
+                            explicit_host,
+                            limit,
+                            json_out,
+                        )?;
+                    }
+                },
+            }
+        }
     }
 
     Ok(())
@@ -1598,7 +1766,7 @@ mod tests {
             "2500",
         ])
         .unwrap();
-        assert_eq!(cli.host, "pro");
+        assert_eq!(cli.host.as_deref(), Some("pro"));
         match cli.command {
             Command::Wait {
                 timeout_ms,
@@ -1711,7 +1879,7 @@ mod tests {
         let cli_rel =
             Cli::try_parse_from(["desktop", "--host", "air", "release", "--session", "sid-42"])
                 .unwrap();
-        assert_eq!(cli_rel.host, "air");
+        assert_eq!(cli_rel.host.as_deref(), Some("air"));
         assert!(matches!(
             cli_rel.command,
             Command::Release {
@@ -1728,7 +1896,7 @@ mod tests {
         let cli_resume =
             Cli::try_parse_from(["desktop", "--host", "air", "resume", "--session", "sid-99"])
                 .unwrap();
-        assert_eq!(cli_resume.host, "air");
+        assert_eq!(cli_resume.host.as_deref(), Some("air"));
         assert!(matches!(
             cli_resume.command,
             Command::Resume {
@@ -1765,7 +1933,7 @@ mod tests {
             "5",
         ])
         .unwrap();
-        assert_eq!(cli.host, "pro");
+        assert_eq!(cli.host.as_deref(), Some("pro"));
         match cli.command {
             Command::Stream {
                 target,
@@ -1874,5 +2042,162 @@ mod tests {
             with_alias.command,
             Command::Snapshot { bounds: true, .. }
         ));
+    }
+
+    #[test]
+    fn parses_copilot_cli_subcommands() {
+        let ask = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "ask",
+            "Summarize open PRs",
+            "--host",
+            "pro",
+            "--effort",
+            "high",
+            "--no-visual",
+            "--max-steps",
+            "4",
+            "--allow-destructive",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(ask.host.as_deref(), Some("pro"));
+        assert!(ask.json);
+        match ask.command {
+            Command::Copilot {
+                action:
+                    CopilotSubcommand::Ask {
+                        prompt,
+                        effort,
+                        no_visual,
+                        max_steps,
+                        allow_destructive,
+                    },
+                ..
+            } => {
+                assert_eq!(prompt, "Summarize open PRs");
+                assert_eq!(effort.map(LlmEffort::from), Some(LlmEffort::High));
+                assert!(no_visual);
+                assert_eq!(max_steps, Some(4));
+                assert!(allow_destructive);
+            }
+            other => panic!("expected Copilot Ask, got {other:?}"),
+        }
+
+        let hud = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "hud",
+            "--host",
+            "air",
+            "--hotkey",
+            "option+space",
+        ])
+        .unwrap();
+        assert_eq!(hud.host.as_deref(), Some("air"));
+        assert!(matches!(
+            hud.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Hud {
+                    hotkey: Some(ref hk)
+                },
+                ..
+            } if hk == "option+space"
+        ));
+
+        let state = Cli::try_parse_from(["desktop", "copilot", "state", "--json"]).unwrap();
+        assert!(state.json);
+        assert!(matches!(
+            state.command,
+            Command::Copilot {
+                action: CopilotSubcommand::State,
+                ..
+            }
+        ));
+
+        let reset = Cli::try_parse_from(["desktop", "copilot", "reset"]).unwrap();
+        assert!(matches!(
+            reset.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Reset,
+                ..
+            }
+        ));
+
+        let mem_show = Cli::try_parse_from(["desktop", "copilot", "memory", "show"]).unwrap();
+        assert!(matches!(
+            mem_show.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Show
+                },
+                ..
+            }
+        ));
+
+        let mem_rule = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "memory",
+            "add-rule",
+            "Prefer Guide Mode over clicking in browsers",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mem_rule.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::AddRule { ref rule }
+                },
+                ..
+            } if rule == "Prefer Guide Mode over clicking in browsers"
+        ));
+
+        let mem_playbooks =
+            Cli::try_parse_from(["desktop", "copilot", "memory", "playbooks"]).unwrap();
+        assert!(matches!(
+            mem_playbooks.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Playbooks
+                },
+                ..
+            }
+        ));
+
+        let mem_search = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "memory",
+            "search",
+            "overlay clamp",
+            "--app",
+            "Notes",
+            "--host",
+            "pro",
+            "--limit",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(mem_search.host.as_deref(), Some("pro"));
+        assert!(matches!(
+            mem_search.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Search {
+                        ref query,
+                        app: Some(ref app),
+                        limit: 3,
+                    }
+                },
+                ..
+            } if query == "overlay clamp" && app == "Notes"
+        ));
+
+        // Omitting --host on memory search keeps host None (search across all hosts).
+        let mem_search_all =
+            Cli::try_parse_from(["desktop", "copilot", "memory", "search", "ci"]).unwrap();
+        assert_eq!(mem_search_all.host, None);
     }
 }
