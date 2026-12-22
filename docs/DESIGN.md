@@ -177,22 +177,23 @@ Every `snapshot`, `screenshot`, and `act` call supports `focus_mode`:
 
 ---
 
-## 4. MCP & CLI Surface (12 Lean Tools)
+## 4. MCP & CLI Surface (13 Lean Tools)
 
 Every tool accepts an optional `host` parameter (default `"local"`).
 
 1. **`list_hosts`** — Local + configured Tailscale peers: reachability, OS, display/lock state (`unlocked` | `display_asleep` | `screen_locked`), TCC/permission health, active lease holder.
 2. **`session_start`** (or alias `request_access`) — `(host?, reason?, apps?, wait_for_lease_ms?)` — Acquires the single-writer control lease on `host` (instant in default `open` mode; auto-wakes a sleeping unlocked display if needed; shows optional non-blocking Stop indicator). `apps` is optional (omit = all apps allowed).
 3. **`session_end`** (or alias `release`) — `(host?)` — Releases the lease, drops display-wake assertion, hides Stop indicator.
-4. **`list_windows`** — `(host?, app?, include_displays?)` — Fast window & display inventory.
-5. **`snapshot`** — `(host?, app?, window_id?, root_ref?, max_depth?, max_nodes?, focus_mode?, include_bounds?)` — Compact pruned AX tree with `@eN` refs (element bounds omitted by default; pass `include_bounds: true` when needed).
-6. **`find`** — `(host?, query, role?, app?, window_id?, limit?)` — Fast server-side AX search returning matching `@eN` refs.
-7. **`screenshot`** — `(host?, target: {display | window_id | app | region}, annotate?, format?, if_changed_since?, focus_mode?)` — Fast in-memory capture with optional `@eN` Set-of-Marks overlay & unchanged short-circuit.
-8. **`act`** — `(host?, steps[], after?: "none" | "snapshot" | "screenshot" | "annotated", expect_snapshot?, focus_mode?, release_after?)` — Atomic 1–25 step action batch with optional post-action perception and early lease release.
-9. **`read_text`** — `(host?, ref? | window_id?, mode?: "value" | "selection" | "clipboard")` — Direct text/clipboard read.
-10. **`menu`** — `(host?, app, path[])` — Direct native menu-bar invocation.
-11. **`wait`** — `(host?, condition, timeout_ms?)` — Event-driven wait.
-12. **`status`** — `(host?)` — Permissions, screen lock/display state, active lease, and daemon version.
+4. **`resume`** — `(host?)` — Resumes a yield-paused control session after the user finishes using the mouse/keyboard without re-acquiring the lease.
+5. **`list_windows`** — `(host?, app?, include_displays?)` — Fast window & display inventory.
+6. **`snapshot`** — `(host?, app?, window_id?, root_ref?, max_depth?, max_nodes?, focus_mode?, include_bounds?)` — Compact pruned AX tree with `@eN` refs (element bounds omitted by default; pass `include_bounds: true` when needed).
+7. **`find`** — `(host?, query, role?, app?, window_id?, limit?)` — Fast server-side AX search returning matching `@eN` refs.
+8. **`screenshot`** — `(host?, target: {display | window_id | app | region}, annotate?, format?, if_changed_since?, focus_mode?)` — Fast in-memory capture with optional `@eN` Set-of-Marks overlay & unchanged short-circuit.
+9. **`act`** — `(host?, steps[], after?: "none" | "snapshot" | "screenshot" | "annotated", expect_snapshot?, focus_mode?, release_after?)` — Atomic 1–25 step action batch with optional post-action perception and early lease release.
+10. **`read_text`** — `(host?, ref? | window_id?, mode?: "value" | "selection" | "clipboard")` — Direct text/clipboard read.
+11. **`menu`** — `(host?, app, path[])` — Direct native menu-bar invocation.
+12. **`wait`** — `(host?, condition, timeout_ms?)` — Event-driven wait.
+13. **`status`** — `(host?)` — Permissions, screen lock/display state, active lease, and daemon version.
 
 *(Note: When an agent calls `snapshot`, `screenshot`, or `act` without calling `session_start` first in default `open` mode, the daemon can **auto-acquire** an implicit session lease bound to the MCP connection — saving yet another LLM round-trip! Explicit `session_start`/`session_end` remain available for scoped control or clean early handoff.)*
 
@@ -209,7 +210,9 @@ Per your preference, **the tool trusts the owner and never blocks you with hardc
   - `confirm_apps = []` (optional user-chosen dialog list)
   - `redact_passwords = false` (optional `AXSecureTextField` masking; default `false` or `true` — your choice, easily toggled)
   - `overlay = true` (show subtle floating status + `Double-Esc or Stop` pill with clickable Stop button while an agent is actively driving the screen; set `false` for headless/quiet runners)
-- **Physical Double-Esc / Stop kill-switch:** Even in `open` mode, pressing physical `Esc` twice within 450 ms while a control lease is active (distinguished from synthetic agent `Esc` via `MARK = 0x4453_4B54`, and ignored while idle or during standalone read-only observation) or clicking `Stop` (or running `<bin> stop`) immediately aborts the active batch/session via an in-process `AtomicBool`, releases the lease, records a short stop cooldown to block racing auto-reacquires, and returns a clear `stopped_by_user` error to that agent session so you always keep instant physical override without accidental single-Esc lockouts.
+  - `yield_on_mouse_move = true` (soft-pause active HID control without tearing down the lease when physical mouse displacement exceeds `mouse_deadband_px` or physical clicks/non-Esc keys occur; flips the macOS pill to `Paused (you have control) · Resume | Stop`)
+  - `mouse_deadband_px = 16.0` (Euclidean cursor displacement threshold in display points/px before physical mouse motion triggers yield-pause)
+- **Human-priority physical yield-pause + Double-Esc / Stop kill-switch:** While a control lease is active and `yield_on_mouse_move = true`, physical mouse movement past `mouse_deadband_px`, physical left/right mouse clicks, or physical non-Esc key presses (all ignoring synthetic agent events stamped with `MARK = 0x4453_4B54`) immediately soft-pause the active `act` batch with `paused_by_user` (`paused_early: true`, `paused_step`) while preserving the lease and flipping the macOS pill to `Paused (you have control) · Resume | Stop` until resumed via the pill's `Resume` button, `resume` MCP tool, or `desktop resume`. Pressing physical `Esc` twice within 450 ms (whether running or paused) or clicking `Stop` (or running `<bin> stop`) remains an instant hard abort that latches `stop_flag`, releases the lease, records a short stop cooldown to block racing auto-reacquires, and returns `stopped_by_user`.
 - **Connection-bound single-writer lease:** Only one agent drives a machine at a time (optional `wait_for_lease_ms` queue). If an agent crashes or disconnects, the daemon detects socket EOF and immediately frees the lease.
 - **Clean audit log:** `~/.local/state/<bin>/events.jsonl` logs session start/end, caller host/agent, step counts, and stops (never logging typed text or clipboard contents).
 

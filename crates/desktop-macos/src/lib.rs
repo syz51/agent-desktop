@@ -163,11 +163,7 @@ mod macos_backend {
         }
 
         fn resume_control(&self) -> bool {
-            let resumed = self.yield_pause.resume(input::current_cursor_point());
-            if resumed {
-                self.set_overlay_paused(false);
-            }
-            resumed
+            self.yield_pause.resume(input::current_cursor_point())
         }
 
         fn set_overlay_paused(&self, paused: bool) {

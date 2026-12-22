@@ -362,14 +362,6 @@ impl YieldPause {
         self.armed_flag.store(false, Ordering::Release);
     }
 
-    /// Re-anchor cursor position while running (e.g. after synthetic pointer motion).
-    pub fn reset_anchor(&self, anchor: Option<Point>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.state == YieldState::Running {
-            st.anchor = anchor.filter(|p| is_finite_point(*p));
-        }
-    }
-
     /// Process a mouse-moved event at `point`.
     ///
     /// Returns `true` iff this event transitioned `Running -> Paused`.

@@ -1747,15 +1747,14 @@ impl DesktopEngine {
         let mut sticky_update = PostTargetUpdate::Keep;
 
         for (index, step) in params.steps.into_iter().enumerate() {
-            if let Err(err) = self.check_session_not_stopped(active_sid) {
-                stopped_early = true;
-                released = true;
-                failed_error = Some(err);
-                break;
-            }
             if let Err(err) = self.check_session_not_paused(active_sid) {
-                paused_early = true;
-                paused_step = Some(index);
+                if err.code == ErrorCode::StoppedByUser {
+                    stopped_early = true;
+                    released = true;
+                } else {
+                    paused_early = true;
+                    paused_step = Some(index);
+                }
                 failed_error = Some(err);
                 break;
             }

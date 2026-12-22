@@ -94,15 +94,10 @@ fn apply_event_flags(ev: &CfOwned, mods: Modifiers) {
     }
 }
 
-fn post_event(
-    ev: CfOwned,
-    mods: Modifiers,
-    stop: &AtomicBool,
-    paused: &AtomicBool,
-) -> Result<(), RpcError> {
-    check_interrupt(stop, paused)?;
+fn post_event_unconditional(ev: CfOwned, mods: Modifiers) {
     apply_event_flags(&ev, mods);
-    // SAFETY: `ev` is a valid retained CGEventRef.
+    // SAFETY: `ev` is a valid retained CGEventRef; tagging `SYNTHETIC_MARK` ensures matching
+    // release events never trigger yield-pause or the kill-switch.
     unsafe {
         ffi::CGEventSetIntegerValueField(
             ev.as_mut_ptr(),
@@ -111,6 +106,16 @@ fn post_event(
         );
         ffi::CGEventPost(K_CG_HID_EVENT_TAP, ev.as_mut_ptr());
     }
+}
+
+fn post_event(
+    ev: CfOwned,
+    mods: Modifiers,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+) -> Result<(), RpcError> {
+    check_interrupt(stop, paused)?;
+    post_event_unconditional(ev, mods);
     Ok(())
 }
 
@@ -211,10 +216,14 @@ impl Drop for FocusRestoreGuard<'_> {
         }
         // Always allow a brief settle window after async CGEventPost before checking/restoring
         // focus so mouse-up/paste/Return finishes delivering to the target app and macOS finishes
-        // any implicit click-to-activate before we decide whether focus changed.
+        // any implicit click-to-activate before we decide whether focus changed. Re-check
+        // stop/paused after sleeping so we never yank focus back if the human took control.
         if let Some(pid) = self.prev_pid {
             std::thread::sleep(Duration::from_millis(20));
-            if windows::frontmost_pid() != Some(pid) {
+            if !self.stop.load(Ordering::Acquire)
+                && !self.paused.load(Ordering::Acquire)
+                && windows::frontmost_pid() != Some(pid)
+            {
                 windows::activate_pid(pid);
             }
         }
@@ -350,18 +359,25 @@ fn click_point_raw(
     sleep_abortable(stop, paused, Duration::from_millis(20))?;
 
     for click_state in 1..=count.max(1) {
-        for ty in [down_ty, up_ty] {
-            let ev = make_mouse(&src, ty, pt, btn)?;
-            // SAFETY: Sets clickState (1, 2, 3) for single/double/triple clicks.
-            unsafe {
-                ffi::CGEventSetIntegerValueField(
-                    ev.as_mut_ptr(),
-                    K_CG_MOUSE_EVENT_CLICK_STATE,
-                    i64::from(click_state),
-                );
-            }
-            post_event(ev, mods, stop, paused)?;
+        let down_ev = make_mouse(&src, down_ty, pt, btn)?;
+        let up_ev = make_mouse(&src, up_ty, pt, btn)?;
+        // SAFETY: Sets clickState (1, 2, 3) for single/double/triple clicks on valid CGEvents.
+        unsafe {
+            ffi::CGEventSetIntegerValueField(
+                down_ev.as_mut_ptr(),
+                K_CG_MOUSE_EVENT_CLICK_STATE,
+                i64::from(click_state),
+            );
+            ffi::CGEventSetIntegerValueField(
+                up_ev.as_mut_ptr(),
+                K_CG_MOUSE_EVENT_CLICK_STATE,
+                i64::from(click_state),
+            );
         }
+        post_event(down_ev, mods, stop, paused)?;
+        // Once mouse-down is posted, always post its matching mouse-up so the button is never
+        // left stuck down if stop/yield-pause fires mid-click.
+        post_event_unconditional(up_ev, mods);
         if click_state < count {
             sleep_abortable(stop, paused, Duration::from_millis(25))?;
         }
@@ -443,32 +459,42 @@ pub fn drag(
     )?;
 
     let steps = 12;
-    for step in 1..=steps {
-        let t = f64::from(step) / f64::from(steps);
-        let cur = CGPoint {
-            x: p1.x + (p2.x - p1.x) * t,
-            y: p1.y + (p2.y - p1.y) * t,
-        };
-        post_event(
-            make_mouse(
-                &src,
-                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
-                cur,
-                K_CG_MOUSE_BUTTON_LEFT,
-            )?,
-            mods,
-            stop,
-            paused,
-        )?;
-        sleep_abortable(stop, paused, Duration::from_millis(12))?;
-    }
+    let mut last_pt = p1;
+    let drag_res: Result<(), RpcError> = (|| {
+        for step in 1..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            let cur = CGPoint {
+                x: p1.x + (p2.x - p1.x) * t,
+                y: p1.y + (p2.y - p1.y) * t,
+            };
+            post_event(
+                make_mouse(
+                    &src,
+                    K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                    cur,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                )?,
+                mods,
+                stop,
+                paused,
+            )?;
+            last_pt = cur;
+            sleep_abortable(stop, paused, Duration::from_millis(12))?;
+        }
+        Ok(())
+    })();
 
-    post_event(
-        make_mouse(&src, K_CG_EVENT_LEFT_MOUSE_UP, p2, K_CG_MOUSE_BUTTON_LEFT)?,
-        mods,
-        stop,
-        paused,
-    )?;
+    // Always release the left mouse button once mouse-down has been posted so interrupting
+    // mid-drag on yield-pause or stop never leaves the button stuck pressed.
+    if let Ok(up_ev) = make_mouse(
+        &src,
+        K_CG_EVENT_LEFT_MOUSE_UP,
+        last_pt,
+        K_CG_MOUSE_BUTTON_LEFT,
+    ) {
+        post_event_unconditional(up_ev, mods);
+    }
+    drag_res?;
     Ok(StepExecInfo {
         detail: format!(
             "dragged ({:.0},{:.0}) -> ({:.0},{:.0})",
@@ -990,14 +1016,15 @@ fn type_unicode_chunks(stop: &AtomicBool, paused: &AtomicBool, text: &str) -> Re
             if buf.is_empty() {
                 return Ok(());
             }
-            for down in [true, false] {
-                let ev = make_key(&src, 0, down)?;
-                // SAFETY: `buf` is valid UTF-16 for `buf.len()` code units.
-                unsafe {
-                    ffi::CGEventKeyboardSetUnicodeString(ev.as_mut_ptr(), buf.len(), buf.as_ptr());
-                }
-                post_event(ev, Modifiers::default(), stop, paused)?;
+            let down_ev = make_key(&src, 0, true)?;
+            let up_ev = make_key(&src, 0, false)?;
+            // SAFETY: `buf` is valid UTF-16 for `buf.len()` code units.
+            unsafe {
+                ffi::CGEventKeyboardSetUnicodeString(down_ev.as_mut_ptr(), buf.len(), buf.as_ptr());
+                ffi::CGEventKeyboardSetUnicodeString(up_ev.as_mut_ptr(), buf.len(), buf.as_ptr());
             }
+            post_event(down_ev, Modifiers::default(), stop, paused)?;
+            post_event_unconditional(up_ev, Modifiers::default());
             buf.clear();
             sleep_abortable(stop, paused, Duration::from_millis(6))?;
             Ok(())
@@ -1099,10 +1126,11 @@ fn press_key_raw(
     let src = event_source()?;
     let code = combo.key.macos_keycode();
     for i in 0..repeat.max(1) {
-        for down in [true, false] {
-            let ev = make_key(&src, code, down)?;
-            post_event(ev, combo.modifiers, stop, paused)?;
-        }
+        let down_ev = make_key(&src, code, true)?;
+        let up_ev = make_key(&src, code, false)?;
+        post_event(down_ev, combo.modifiers, stop, paused)?;
+        // Always post the matching key-up once key-down succeeded so a key is never left stuck.
+        post_event_unconditional(up_ev, combo.modifiers);
         if i + 1 < repeat {
             sleep_abortable(stop, paused, Duration::from_millis(15))?;
         }

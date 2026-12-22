@@ -57,8 +57,8 @@ define_class!(
             {
                 return;
             }
-            self.ivars().yield_pause.disarm();
             self.ivars().kill_switch.trigger_stop_button();
+            self.ivars().yield_pause.disarm();
             hide_overlay();
         }
 
@@ -140,11 +140,14 @@ impl UiHandle {
         });
     }
 
-    pub fn set_overlay_paused(&self, paused: bool) {
+    pub fn set_overlay_paused(&self, _paused: bool) {
         let kill_switch = Arc::clone(&self.kill_switch);
+        let yield_pause = Arc::clone(&self.yield_pause);
         DispatchQueue::main().exec_async(move || {
+            // Re-read live pause state on the main queue so out-of-order worker dispatches
+            // never desynchronize the pill from actual Resume/Pause transitions.
             if kill_switch.is_control_active() {
-                set_overlay_paused_on_main(paused);
+                set_overlay_paused_on_main(yield_pause.is_paused());
             } else {
                 hide_overlay();
             }
@@ -168,9 +171,11 @@ impl UiHandle {
     }
 
     pub fn shutdown(&self) {
-        self.yield_pause.disarm();
-        self.kill_switch.set_control_active(false);
+        // Latch stop_flag before disarming yield_pause so a paused worker can never slip
+        // through a transient window where both flags read false.
         self.kill_switch.stop_flag().store(true, Ordering::Release);
+        self.kill_switch.set_control_active(false);
+        self.yield_pause.disarm();
         DispatchQueue::main().exec_async(|| {
             if let Some(mtm) = MainThreadMarker::new() {
                 hide_overlay();
@@ -226,7 +231,9 @@ pub fn run_main_loop(kill_switch: Arc<EscKillSwitch>, yield_pause: Arc<YieldPaus
                     }
                 }
             }
-            NSEventType::MouseMoved => {
+            NSEventType::MouseMoved
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDragged => {
                 if let Some(pt) = event_cursor_point(ev)
                     && monitor_yp.on_mouse_move(pt, synthetic)
                 {
@@ -244,6 +251,8 @@ pub fn run_main_loop(kill_switch: Arc<EscKillSwitch>, yield_pause: Arc<YieldPaus
 
     let mask = NSEventMask::KeyDown
         | NSEventMask::MouseMoved
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::RightMouseDragged
         | NSEventMask::LeftMouseDown
         | NSEventMask::RightMouseDown;
     // Keep the monitor retained for the lifetime of the daemon.
