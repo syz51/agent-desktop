@@ -42,13 +42,19 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::oneshot;
 
-use crate::engine::run_blocking_aware;
 use crate::memory::MemoryStore;
-use crate::router::terminate_child_tree;
+use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
     display_model_name, resolve_default_agy, validate_gemini_model,
 };
+
+/// Default scoped permissions passed to official `agy` via `--settings` when
+/// [`CopilotConfig::unsafe_skip_permissions`] is `false` (the default).
+///
+/// Keeps `--mode auto` and the OS terminal sandbox intact while allowing the
+/// `desktop`, `board`, and `gemini-notebook` MCP tools plus `t3` CLI calls.
+pub const DEFAULT_AGY_PERMISSIONS_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(desktop/*)","mcp(board/*)","mcp(gemini-notebook/*)","command(t3)"]}}"#;
 
 /// Default timeout for a single streaming turn (5 minutes).
 pub const DEFAULT_STREAM_TURN_TIMEOUT_MS: u64 = 300_000;
@@ -181,9 +187,18 @@ pub struct StreamTurnOutcome {
 // ---------------------------------------------------------------------------
 
 /// Build the exact CLI argument list for spawning a warm `agy` streaming process.
+///
+/// By default (`unsafe_skip_permissions == false`), launches official `agy` with
+/// `--mode auto --disable-slash-commands --settings <DEFAULT_AGY_PERMISSIONS_SETTINGS>`
+/// so the OS terminal sandbox remains intact. Only passes
+/// `--dangerously-skip-permissions` when the caller explicitly opts in.
 #[must_use]
-pub fn build_agy_stream_args(model: &str, effort: LlmEffort) -> Vec<OsString> {
-    vec![
+pub fn build_agy_stream_args(
+    model: &str,
+    effort: LlmEffort,
+    unsafe_skip_permissions: bool,
+) -> Vec<OsString> {
+    let mut args = vec![
         OsString::from("--input-format"),
         OsString::from("stream-json"),
         OsString::from("--output-format"),
@@ -194,9 +209,15 @@ pub fn build_agy_stream_args(model: &str, effort: LlmEffort) -> Vec<OsString> {
         OsString::from(effort.as_str()),
         OsString::from("--mode"),
         OsString::from("auto"),
-        OsString::from("--dangerously-skip-permissions"),
         OsString::from("--disable-slash-commands"),
-    ]
+    ];
+    if unsafe_skip_permissions {
+        args.push(OsString::from("--dangerously-skip-permissions"));
+    } else {
+        args.push(OsString::from("--settings"));
+        args.push(OsString::from(DEFAULT_AGY_PERMISSIONS_SETTINGS));
+    }
+    args
 }
 
 /// Format a crisp single-line tool activity status for HUD/CLI display.
@@ -304,9 +325,10 @@ pub(crate) fn build_turn1_preamble(memory: &MemoryBundle) -> String {
         "[copilot-session]\n\
 You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD.\n\
 - Keep replies concise, direct, and HUD-friendly.\n\
+- Avoid printing \"Open items:\" footers unless actually managing work-board tasks.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
-- Delegate long multi-file repository coding tasks via the `t3` CLI.\n\
+- Delegate heavy multi-file repository coding tasks via the `t3` CLI.\n\
 - Follow standing user profile rules and any matched playbooks below.",
     );
 
@@ -707,9 +729,10 @@ impl WarmProcess {
         agy_bin: &Path,
         model: &str,
         effort: LlmEffort,
+        unsafe_skip_permissions: bool,
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
-        let args = build_agy_stream_args(model, effort);
+        let args = build_agy_stream_args(model, effort, unsafe_skip_permissions);
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
             .current_dir(cwd)
@@ -1281,7 +1304,13 @@ impl AgyStreamSession {
                         short_model_phase_name(&validated_model)
                     )));
                     let spawned = match run_blocking_aware(|| {
-                        WarmProcess::spawn(&agy_bin, &validated_model, effort, &spawn_cwd)
+                        WarmProcess::spawn(
+                            &agy_bin,
+                            &validated_model,
+                            effort,
+                            self.config.unsafe_skip_permissions,
+                            &spawn_cwd,
+                        )
                     }) {
                         Ok(w) => w,
                         Err(err) => {
@@ -1364,7 +1393,13 @@ impl AgyStreamSession {
                             short_model_phase_name(&validated_model)
                         )));
                         let spawned = match run_blocking_aware(|| {
-                            WarmProcess::spawn(&agy_bin, &validated_model, effort, &spawn_cwd)
+                            WarmProcess::spawn(
+                                &agy_bin,
+                                &validated_model,
+                                effort,
+                                self.config.unsafe_skip_permissions,
+                                &spawn_cwd,
+                            )
                         }) {
                             Ok(w) => w,
                             Err(err) => {
@@ -2216,6 +2251,31 @@ done
     }
 
     #[test]
+    fn build_agy_stream_args_uses_scoped_settings_by_default_and_opts_in_to_unsafe() {
+        let default_args: Vec<String> =
+            build_agy_stream_args("gemini-4-hydrogen", LlmEffort::Low, false)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(default_args.contains(&"--mode".to_string()));
+        assert!(default_args.contains(&"auto".to_string()));
+        assert!(default_args.contains(&"--disable-slash-commands".to_string()));
+        assert!(default_args.contains(&"--settings".to_string()));
+        assert!(default_args.contains(&DEFAULT_AGY_PERMISSIONS_SETTINGS.to_string()));
+        assert!(!default_args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        let unsafe_args: Vec<String> =
+            build_agy_stream_args("gemini-4-neon", LlmEffort::High, true)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(unsafe_args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!unsafe_args.contains(&"--settings".to_string()));
+        assert!(unsafe_args.contains(&"gemini-4-neon".to_string()));
+        assert!(unsafe_args.contains(&"high".to_string()));
+    }
+
+    #[test]
     fn desktop_context_header_and_preamble_formatting() {
         assert_eq!(build_desktop_context_header("local", None, None), None);
         assert_eq!(
@@ -2230,6 +2290,7 @@ done
         };
         let preamble = build_turn1_preamble(&bundle);
         assert!(preamble.contains("[copilot-session]"));
+        assert!(preamble.contains("Open items:"));
         assert!(preamble.contains("Standing Profile"));
         assert!(preamble.contains("Prefer concise answers."));
         assert!(!preamble.contains("Matched Playbooks"));
@@ -2499,7 +2560,11 @@ done
             .collect();
         assert_eq!(args_lines.len(), 2);
         assert!(args_lines[0].contains("--model gemini-4-hydrogen"));
+        assert!(args_lines[0].contains("--settings"));
+        assert!(!args_lines[0].contains("--dangerously-skip-permissions"));
         assert!(args_lines[1].contains("--model gemini-4-neon"));
+        assert!(args_lines[1].contains("--settings"));
+        assert!(!args_lines[1].contains("--dangerously-skip-permissions"));
     }
 
     #[cfg(unix)]

@@ -32,13 +32,14 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   own Macs and Linux hosts (`desktop --host <alias> ...`) over `100.64.0.0/10` with
   constant-time 256-bit bearer auth, Tailscale WhoIs verification, and automatic lease release
   on disconnect.
-- **Tier 2 Always-On OS Collaborator & Router (`desktop copilot`)**: layered cleanly above
-  `desktopd` with zero idle token burn, a **4-rung execution ladder** (Rung 1 CLI/board →
-  Rung 2 background AX → Rung 3 Guide Mode overlays & `dry_run_act` previews → Rung 4 async
-  T3 coding threads), a bounded `<= 2` frame sliding visual window with a KV-cache-stable
-  static prefix, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`,
-  on-demand SQLite FTS5 `history.db`), a zero-token background `ThreadWatcher`, and a native
-  macOS Menu-Bar (`◈`) + `Option+Space` floating HUD.
+- **Tier 2 Always-On OS Collaborator (`desktop copilot`)**: layered cleanly above `desktopd`
+  on top of the official unmodified `agy` CLI (`--input-format stream-json --output-format
+  stream-json`) with zero idle token burn (lazy spawn, parked between turns), automatic
+  `GEMINI.md` / `AGENTS.md` / skills / MCP (`desktop`, `board`, `gemini-notebook`) inheritance,
+  scoped `--mode auto --settings` sandboxing by default, fast `gemini-4-hydrogen` default +
+  live `gemini-4-neon` switcher, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`,
+  `desk_state.json`, on-demand SQLite FTS5 `history.db`), zero-token background `ThreadWatcher`,
+  and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD.
 
 Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 
@@ -50,8 +51,8 @@ Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 | `desktop` (`crates/desktop`) | Thin CLI + 14-tool stdio MCP server (`desktop mcp` via `rmcp`) + `desktop stream` NDJSON client + `desktop copilot` CLI & macOS HUD coordinator |
 | `desktop-proto` (`crates/desktop-proto`) | Wire types, stream/overlay/dry-run schemas, validation, coordinate mapping, macOS/X11 key tables, fleet config |
 | `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, `StreamHub`, `YieldPause`, `EscKillSwitch`, batch action + `dry_run`/confirm runner, tree search, Set-of-Marks annotator, audit log |
-| `desktop-copilot` (`crates/desktop-copilot`) | Pure-Rust (`#![forbid(unsafe_code)]`) Tier 2 Always-On OS Collaborator: 4-rung router (`AgyRunBackend` / Gemini 4 Neon via `agy-run`), `CopilotEngine`, sliding `<= 2` frame visual window + KV-cache `PromptBuilder`, 4-tier memory (`profile.md`, lazy playbooks, `desk_state.json`, SQLite FTS5 `history.db`), zero-token `ThreadWatcher` |
-| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and Menu-Bar `◈` + `Option+Space` Copilot HUD) |
+| `desktop-copilot` (`crates/desktop-copilot`) | Pure-Rust (`#![forbid(unsafe_code)]`) Tier 2 Always-On OS Collaborator: warm official `agy` `stream-json` session (`AgyStreamSession`, scoped `--mode auto --settings`, real token/cache telemetry, model switching), 4-tier memory (`profile.md`, lazy playbooks, `desk_state.json`, SQLite FTS5 `history.db`), local `t3`/`board` runner, zero-token `ThreadWatcher` |
+| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and frosted-glass draggable Menu-Bar `◈` + `Option+Space` Copilot HUD) |
 | `desktop-linux` (`crates/desktop-linux`) | Pure-Rust (`#![forbid(unsafe_code)]`) Linux backend (`x11rb` X11/RandR/XTest, authenticated `Xvfb`, AT-SPI2 via `zbus`, Wayland portal/`grim`) |
 
 ## Install
@@ -142,25 +143,31 @@ desktop act --dry-run '[{"op":"click","ref":"@e3"},{"op":"set_text","ref":"@e2",
 desktop resume
 ```
 
-### Tier 2 Always-On Copilot & Router (`desktop copilot`)
+### Tier 2 Always-On Copilot (`desktop copilot`)
 
-Runs strictly on demand (**0 idle LLM tokens**) through `~/.local/bin/agy-run` (Gemini 4 Neon)
-using the 4-rung execution ladder (**Rung 1** CLI/`board` → **Rung 2** background AX → **Rung 3**
-Guide Mode overlays & `dry_run_act` previews → **Rung 4** async T3 threads), a sliding `<= 2`
-frame visual working window with a KV-cache-stable static prefix, lean 4-tier memory under
-`~/.config/agent-desktop/copilot/` (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`, and
-on-demand SQLite FTS5 `history.db`), and a zero-token background `ThreadWatcher` that parks at
-0% idle CPU when no tracked T3 threads are active.
+Runs strictly on demand (**0 idle LLM tokens**) via a warm persistent official `agy` CLI
+session (`agy --input-format stream-json --output-format stream-json`), automatically
+inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP servers (`desktop`,
+`board`, `gemini-notebook`). Launches with scoped `--mode auto --settings` so the OS terminal
+sandbox remains intact (default model `gemini-4-hydrogen` for fast turns, with live switching
+to `gemini-4-carbon` or `gemini-4-neon`), injects zero-vision focused-window metadata,
+maintains lean 4-tier memory under `~/.config/agent-desktop/copilot/` (`profile.md`, lazy
+`playbooks/*.md`, `desk_state.json`, and on-demand SQLite FTS5 `history.db`), and runs a
+zero-token background `ThreadWatcher` that parks at 0% idle CPU when no tracked T3 threads are
+active. On macOS, `desktop copilot hud` presents a frosted-glass draggable Spotlight HUD with
+a live spinner, ordered tool/step trace, streaming replies, real context/cached token counts,
+model switcher, **Pin**, **Copy**, and **Reset**.
 
 ```sh
-# Run one bounded turn (optional: --effort low|medium|high, --no-visual, --max-steps N, --allow-destructive)
+# Run one turn through official `agy` (optional: --model, --effort low|medium|high, --no-visual, --cwd, --timeout-ms)
 desktop copilot ask "Check git status and summarize any modified crates"
+desktop copilot ask --model gemini-4-neon --effort high "Review the latest diff for edge cases"
 
-# Launch the native macOS Menu-Bar (◈) + Option+Space floating HUD (override via --hotkey)
+# Launch the native macOS frosted-glass Menu-Bar (◈) + Option+Space Spotlight HUD
 desktop copilot hud
-desktop copilot hud --hotkey cmd+shift+space
+desktop copilot hud --model gemini-4-hydrogen --hotkey cmd+shift+space
 
-# Inspect DeskState (tracked threads, recent actions, pointers) or clear transient pointers
+# Inspect DeskState (model, resolved binaries, tracked threads, recent actions) or clear transient pointers
 desktop copilot state
 desktop copilot reset
 
@@ -174,6 +181,26 @@ desktop copilot memory search "overlay" --app Xcode --limit 5
 To auto-start the macOS Copilot HUD at login as an Aqua LaunchAgent (logs in
 `~/.local/state/agent-desktop/copilot.{out,err}.log`), pass `--copilot` to
 `./packaging/macos/build-app.sh --copilot`.
+
+## Legal, Compliance & Privacy
+
+- **Non-affiliation & trademarks:** `agent-desktop` is an independent open-source project and
+  is not affiliated with, endorsed by, or sponsored by Google LLC. `Google`, `Gemini`, and
+  `Google Antigravity` are trademarks of Google LLC.
+- **Bring-your-own official `agy` CLI & Terms:** `desktop copilot` invokes your locally
+  installed, unmodified official `agy` CLI using your own account or API credentials. You are
+  responsible for complying with the
+  [Google Antigravity Additional Terms of Service](https://antigravity.google/terms/), the
+  Google Terms of Service, and the Generative AI Prohibited Use Policy (including any opt-in
+  sandbox flags such as `--unsafe-skip-permissions`, which is disabled by default).
+- **Screen-capture telemetry & privacy:** Desktop screenshots, Accessibility trees, and window
+  titles may contain sensitive personal or confidential information. If you use a personal
+  Google Account with Antigravity, review and disable telemetry in your Antigravity settings
+  before sending sensitive screen content through `desktop copilot`.
+- **Human supervision:** Computer-use automation can take irreversible actions. Do not run
+  unattended automation for high-risk domains such as financial transactions, legal filings,
+  healthcare/clinical decisions, or monitoring/surveillance of third parties without explicit
+  human oversight.
 
 ## Development
 

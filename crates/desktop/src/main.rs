@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand, ValueEnum};
 use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
-use desktop_copilot::{LlmEffort, TurnOptions};
+use desktop_copilot::{LlmEffort, StreamTurnOptions};
 use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
     FindParams, FocusMode, ImageFormat, ListWindowsParams, MenuParams, OverlayItem, OverlayParams,
@@ -289,32 +289,58 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum CopilotSubcommand {
-    /// Run a single bounded multi-step Copilot turn (zero idle token burn).
+    /// Run a single Copilot turn through the official `agy` stream-json session.
     Ask {
         /// Natural-language instruction or question for the Copilot.
         prompt: String,
-        /// Initial reasoning effort tier (escalates automatically when needed).
+        /// Gemini 4 model slug (e.g. `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort tier (`low`, `medium`, `high`).
         #[arg(long, value_enum)]
         effort: Option<CliEffort>,
-        /// Skip desktop window inspection and block screenshot capture (0 vision tokens).
+        /// Override path to the official `agy` CLI binary.
+        #[arg(long)]
+        agy_bin: Option<PathBuf>,
+        /// Override working directory for the `agy` session.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Opt-in flag passing `--dangerously-skip-permissions` to `agy` (disables the OS
+        /// terminal sandbox; use only in sandboxed environments and never with `GEMINI_API_KEY`/BYOK).
+        #[arg(long)]
+        unsafe_skip_permissions: bool,
+        /// Per-turn timeout in milliseconds (default: 300000).
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Skip focused-window context inspection via `desktopd`.
         #[arg(long)]
         no_visual: bool,
-        /// Maximum router loop steps allowed for this turn (default: 8).
-        #[arg(long)]
-        max_steps: Option<usize>,
-        /// Allow destructive or confirm-gated CLI commands without interactive confirmation.
-        #[arg(long)]
-        allow_destructive: bool,
     },
     /// Launch the native macOS Menu-Bar + Global Hotkey Floating Copilot HUD.
     Hud {
         /// Global toggle hotkey combo (default on macOS: Option+Space, e.g. `option+space`, `cmd+shift+space`).
         #[arg(long)]
         hotkey: Option<String>,
+        /// Initial Gemini 4 model slug (e.g. `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Default reasoning effort tier (`low`, `medium`, `high`).
+        #[arg(long, value_enum)]
+        effort: Option<CliEffort>,
+        /// Override path to the official `agy` CLI binary.
+        #[arg(long)]
+        agy_bin: Option<PathBuf>,
+        /// Override working directory for the warm `agy` session.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Opt-in flag passing `--dangerously-skip-permissions` to `agy` (disables the OS
+        /// terminal sandbox; use only in sandboxed environments and never with `GEMINI_API_KEY`/BYOK).
+        #[arg(long)]
+        unsafe_skip_permissions: bool,
     },
-    /// Inspect persistent DeskState (tracked threads, recent actions, pointers, and memory paths).
+    /// Inspect persistent DeskState (tracked threads, recent actions, model, and resolved binaries).
     State,
-    /// Clear ephemeral visual window and transient DeskState pointers.
+    /// Clear ephemeral copilot context and transient DeskState pointers.
     Reset,
     /// Inspect, update, or search Tiered Copilot Memory (`profile.md`, playbooks, SQLite FTS5 history).
     Memory {
@@ -685,11 +711,26 @@ fn main() -> Result<()> {
     // with the Tokio runtime hosted on a dedicated background thread inside `run_hud`.
     if let Command::Copilot {
         memory_dir,
-        action: CopilotSubcommand::Hud { hotkey },
+        action:
+            CopilotSubcommand::Hud {
+                hotkey,
+                model,
+                effort,
+                agy_bin,
+                cwd,
+                unsafe_skip_permissions,
+            },
     } = cli.command
     {
-        let cfg = desktop::copilot::build_copilot_config(memory_dir)?;
-        return desktop::copilot::run_hud(socket, fleet, cfg, target_host, hotkey);
+        let cfg =
+            desktop::copilot::build_copilot_config(desktop::copilot::CopilotConfigOverrides {
+                memory_dir,
+                model,
+                effort: effort.map(Into::into),
+                agy_bin,
+                unsafe_skip_permissions,
+            })?;
+        return desktop::copilot::run_hud(socket, fleet, cfg, target_host, hotkey, cwd);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1400,35 +1441,69 @@ async fn run_cli_command(
                 print!("{}", desktop::profile::render_report_table(&report));
             }
         }
-        Command::Copilot { memory_dir, action } => {
-            let cfg = desktop::copilot::build_copilot_config(memory_dir)?;
-            match action {
-                CopilotSubcommand::Ask {
-                    prompt,
-                    effort,
-                    no_visual,
-                    max_steps,
-                    allow_destructive,
-                } => {
-                    let opts = TurnOptions {
-                        host: explicit_host.map(ToString::to_string),
+        Command::Copilot { memory_dir, action } => match action {
+            CopilotSubcommand::Ask {
+                prompt,
+                model,
+                effort,
+                agy_bin,
+                cwd,
+                unsafe_skip_permissions,
+                timeout_ms,
+                no_visual,
+            } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        model,
                         effort: effort.map(Into::into),
-                        no_visual,
-                        max_steps,
-                        allow_destructive,
-                        ..TurnOptions::default()
-                    };
-                    desktop::copilot::run_ask(Arc::clone(client), cfg, prompt, opts, json_out)
-                        .await?;
-                }
-                CopilotSubcommand::Hud { .. } => unreachable!("handled on main thread"),
-                CopilotSubcommand::State => {
-                    desktop::copilot::run_state(&cfg, json_out)?;
-                }
-                CopilotSubcommand::Reset => {
-                    desktop::copilot::run_reset(&cfg, json_out)?;
-                }
-                CopilotSubcommand::Memory { action } => match action {
+                        agy_bin,
+                        unsafe_skip_permissions,
+                    },
+                )?;
+                let opts = StreamTurnOptions {
+                    host: explicit_host.map(ToString::to_string),
+                    cwd,
+                    timeout_ms,
+                    ..StreamTurnOptions::default()
+                };
+                desktop::copilot::run_ask(
+                    Arc::clone(client),
+                    cfg,
+                    prompt,
+                    opts,
+                    no_visual,
+                    json_out,
+                )
+                .await?;
+            }
+            CopilotSubcommand::Hud { .. } => unreachable!("handled on main thread"),
+            CopilotSubcommand::State => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                desktop::copilot::run_state(&cfg, json_out)?;
+            }
+            CopilotSubcommand::Reset => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                desktop::copilot::run_reset(&cfg, json_out)?;
+            }
+            CopilotSubcommand::Memory { action } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                match action {
                     CopilotMemorySubcommand::Show => {
                         desktop::copilot::run_memory_show(&cfg, json_out)?;
                     }
@@ -1448,9 +1523,9 @@ async fn run_cli_command(
                             json_out,
                         )?;
                     }
-                },
+                }
             }
-        }
+        },
     }
 
     Ok(())
@@ -2053,12 +2128,18 @@ mod tests {
             "Summarize open PRs",
             "--host",
             "pro",
+            "--model",
+            "gemini-4-neon",
             "--effort",
             "high",
+            "--agy-bin",
+            "/opt/homebrew/bin/agy",
+            "--cwd",
+            "/tmp/workspace",
+            "--unsafe-skip-permissions",
+            "--timeout-ms",
+            "45000",
             "--no-visual",
-            "--max-steps",
-            "4",
-            "--allow-destructive",
             "--json",
         ])
         .unwrap();
@@ -2069,18 +2150,24 @@ mod tests {
                 action:
                     CopilotSubcommand::Ask {
                         prompt,
+                        model,
                         effort,
+                        agy_bin,
+                        cwd,
+                        unsafe_skip_permissions,
+                        timeout_ms,
                         no_visual,
-                        max_steps,
-                        allow_destructive,
                     },
                 ..
             } => {
                 assert_eq!(prompt, "Summarize open PRs");
+                assert_eq!(model.as_deref(), Some("gemini-4-neon"));
                 assert_eq!(effort.map(LlmEffort::from), Some(LlmEffort::High));
+                assert_eq!(agy_bin, Some(PathBuf::from("/opt/homebrew/bin/agy")));
+                assert_eq!(cwd, Some(PathBuf::from("/tmp/workspace")));
+                assert!(unsafe_skip_permissions);
+                assert_eq!(timeout_ms, Some(45_000));
                 assert!(no_visual);
-                assert_eq!(max_steps, Some(4));
-                assert!(allow_destructive);
             }
             other => panic!("expected Copilot Ask, got {other:?}"),
         }
@@ -2093,18 +2180,39 @@ mod tests {
             "air",
             "--hotkey",
             "option+space",
+            "--model",
+            "gemini-4-carbon",
+            "--effort",
+            "medium",
+            "--agy-bin",
+            "/usr/local/bin/agy",
+            "--cwd",
+            "/tmp/hud-cwd",
         ])
         .unwrap();
         assert_eq!(hud.host.as_deref(), Some("air"));
-        assert!(matches!(
-            hud.command,
+        match hud.command {
             Command::Copilot {
-                action: CopilotSubcommand::Hud {
-                    hotkey: Some(ref hk)
-                },
+                action:
+                    CopilotSubcommand::Hud {
+                        hotkey,
+                        model,
+                        effort,
+                        agy_bin,
+                        cwd,
+                        unsafe_skip_permissions,
+                    },
                 ..
-            } if hk == "option+space"
-        ));
+            } => {
+                assert_eq!(hotkey.as_deref(), Some("option+space"));
+                assert_eq!(model.as_deref(), Some("gemini-4-carbon"));
+                assert_eq!(effort.map(LlmEffort::from), Some(LlmEffort::Medium));
+                assert_eq!(agy_bin, Some(PathBuf::from("/usr/local/bin/agy")));
+                assert_eq!(cwd, Some(PathBuf::from("/tmp/hud-cwd")));
+                assert!(!unsafe_skip_permissions);
+            }
+            other => panic!("expected Copilot Hud, got {other:?}"),
+        }
 
         let state = Cli::try_parse_from(["desktop", "copilot", "state", "--json"]).unwrap();
         assert!(state.json);

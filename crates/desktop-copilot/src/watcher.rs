@@ -1,8 +1,8 @@
 //! Zero-LLM-token background watcher for actively tracked async T3 threads.
 //!
 //! Design guarantees:
-//! - **Zero LLM tokens:** polls only via [`T3Runner::show_thread`] — never calls
-//!   [`crate::LlmBackend`].
+//! - **Zero LLM tokens:** polls only via [`T3Runner::show_thread`] — never invokes
+//!   `agy` or any LLM session.
 //! - **Zero idle CPU:** when `DeskState.active_threads` contains no actively
 //!   running threads, the background loop parks on a [`tokio::sync::Notify`]
 //!   with no timer ticks and no polling until notified of a new tracked thread
@@ -26,9 +26,9 @@ use desktop_proto::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::engine::{DesktopTransport, run_blocking_aware};
 use crate::memory::MemoryStore;
-use crate::types::{CopilotError, T3Runner, T3ThreadSummary, TrackedThread};
+use crate::t3_runner::run_blocking_aware;
+use crate::types::{CopilotError, DesktopTransport, T3Runner, T3ThreadSummary, TrackedThread};
 
 /// Default polling interval while at least one tracked T3 thread is active.
 pub const DEFAULT_WATCHER_POLL_INTERVAL_SECS: u64 = 5;
@@ -170,11 +170,11 @@ fn overlay_color_for_status(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
         "failed" | "error" | "errored" => "red",
         "blocked" | "waiting" | "waiting_for_user" | "needs_input" | "attention" => "amber",
-        _ => "emerald",
+        _ => "green",
     }
 }
 
-/// Cloneable wakeup handle used by [`crate::CopilotEngine`] (or CLI callers) to
+/// Cloneable wakeup handle used by copilot runtimes or CLI callers to
 /// wake a parked [`ThreadWatcher`] immediately when `DeskState.active_threads`
 /// gains a newly tracked or resumed thread.
 #[derive(Clone, Default)]
@@ -245,7 +245,7 @@ impl ThreadWatcher {
         }
     }
 
-    /// Attach a shared [`WatcherNotifier`] (e.g. shared with [`crate::CopilotEngine`]).
+    /// Attach a shared [`WatcherNotifier`].
     #[must_use]
     pub fn with_notifier(mut self, notifier: WatcherNotifier) -> Self {
         self.notifier = notifier;
@@ -492,7 +492,7 @@ impl ThreadWatcherHandle {
         self.notifier.notify_threads_changed();
     }
 
-    /// Return a cloneable [`WatcherNotifier`] that can be passed to [`crate::CopilotEngine`].
+    /// Return a cloneable [`WatcherNotifier`] that wakes this watcher.
     #[must_use]
     pub fn notifier(&self) -> WatcherNotifier {
         self.notifier.clone()
@@ -531,8 +531,7 @@ mod tests {
 
     use super::*;
     use crate::MockClock;
-    use crate::engine::DesktopCallFuture;
-    use crate::types::{CliCommandOutput, CopilotConfig};
+    use crate::types::{CliCommandOutput, CopilotConfig, DesktopCallFuture};
 
     fn sample_time() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 23, 2, 15, 0)

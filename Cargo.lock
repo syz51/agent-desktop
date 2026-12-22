@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -424,10 +424,8 @@ dependencies = [
 
 [[package]]
 name = "desktop-copilot"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
- "anyhow",
- "base64",
  "chrono",
  "desktop-core",
  "desktop-proto",
@@ -439,12 +437,11 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
 name = "desktop-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "chrono",
@@ -461,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-daemon"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -484,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-linux"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "desktop-core",
  "desktop-proto",
@@ -501,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-macos"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "block2",
  "desktop-core",
@@ -520,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-proto"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "chrono",
  "serde",
