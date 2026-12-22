@@ -30,7 +30,7 @@ pub const DEFAULT_CLI_MAX_OUTPUT_BYTES: usize = 16_384;
 
 /// Configuration for the Tier 2 desktop copilot runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "CopilotConfigDef")]
 pub struct CopilotConfig {
     /// Root directory holding persistent copilot memory files.
     pub memory_dir: PathBuf,
@@ -99,18 +99,14 @@ impl CopilotConfig {
     #[must_use]
     pub fn with_memory_dir(memory_dir: impl Into<PathBuf>) -> Self {
         let memory_dir = memory_dir.into();
-        let mut cfg = Self {
+        Self {
             profile_path: memory_dir.join("profile.md"),
             playbooks_dir: memory_dir.join("playbooks"),
             desk_state_path: memory_dir.join("desk_state.json"),
             history_db_path: memory_dir.join("history.db"),
             memory_dir,
             ..Self::default()
-        };
-        if cfg.default_host.is_empty() {
-            cfg.default_host = DEFAULT_HOST.to_string();
         }
-        cfg
     }
 
     /// Idle reset timeout as a [`Duration`].
@@ -127,6 +123,15 @@ impl CopilotConfig {
 
     /// Validate configuration invariants at startup or config-load boundaries.
     pub fn validate(&self) -> Result<(), CopilotError> {
+        validate_non_empty_path("memory_dir", &self.memory_dir)?;
+        validate_non_empty_path("profile_path", &self.profile_path)?;
+        validate_non_empty_path("playbooks_dir", &self.playbooks_dir)?;
+        validate_non_empty_path("desk_state_path", &self.desk_state_path)?;
+        validate_non_empty_path("history_db_path", &self.history_db_path)?;
+        validate_non_empty_path("agy_run_path", &self.agy_run_path)?;
+        validate_non_empty_path("t3_bin", &self.t3_bin)?;
+        validate_non_empty_path("board_bin", &self.board_bin)?;
+
         if self.idle_reset_secs == 0 {
             return Err(CopilotError::Config(
                 "idle_reset_secs must be greater than 0".into(),
@@ -147,12 +152,9 @@ impl CopilotConfig {
                 "default_host must not be empty".into(),
             ));
         }
-        if let Some(hotkey) = &self.hotkey
-            && hotkey.trim().is_empty()
-        {
-            return Err(CopilotError::Config(
-                "hotkey must be None or a non-empty key combo".into(),
-            ));
+        if let Some(hotkey) = &self.hotkey {
+            desktop_proto::parse_key_combo(hotkey, cfg!(target_os = "macos"))
+                .map_err(|err| CopilotError::Config(format!("invalid hotkey {hotkey:?}: {err}")))?;
         }
         if self.cli_timeout_secs == 0 {
             return Err(CopilotError::Config(
@@ -165,6 +167,119 @@ impl CopilotConfig {
             ));
         }
         Ok(())
+    }
+}
+
+fn validate_non_empty_path(field: &str, path: &std::path::Path) -> Result<(), CopilotError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(CopilotError::Config(format!("{field} must not be empty")));
+    }
+    Ok(())
+}
+
+/// Raw deserialization representation so overriding `memory_dir` cleanly re-roots
+/// any omitted memory paths instead of falling back to the live user home dir.
+#[derive(Debug, Deserialize)]
+struct CopilotConfigDef {
+    #[serde(default)]
+    memory_dir: Option<PathBuf>,
+    #[serde(default)]
+    profile_path: Option<PathBuf>,
+    #[serde(default)]
+    playbooks_dir: Option<PathBuf>,
+    #[serde(default)]
+    desk_state_path: Option<PathBuf>,
+    #[serde(default)]
+    history_db_path: Option<PathBuf>,
+    #[serde(default)]
+    idle_reset_secs: Option<u64>,
+    #[serde(default)]
+    max_visual_frames: Option<usize>,
+    #[serde(default)]
+    max_action_log: Option<usize>,
+    #[serde(default)]
+    max_steps_per_turn: Option<usize>,
+    #[serde(default)]
+    default_effort: Option<LlmEffort>,
+    #[serde(default)]
+    default_host: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    hotkey: Option<Option<String>>,
+    #[serde(default)]
+    agy_run_path: Option<PathBuf>,
+    #[serde(default)]
+    t3_bin: Option<PathBuf>,
+    #[serde(default)]
+    board_bin: Option<PathBuf>,
+    #[serde(default)]
+    cli_timeout_secs: Option<u64>,
+    #[serde(default)]
+    cli_max_output_bytes: Option<usize>,
+}
+
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+impl From<CopilotConfigDef> for CopilotConfig {
+    fn from(raw: CopilotConfigDef) -> Self {
+        let mut cfg = match raw.memory_dir {
+            Some(dir) => Self::with_memory_dir(dir),
+            None => Self::default(),
+        };
+        if let Some(profile_path) = raw.profile_path {
+            cfg.profile_path = profile_path;
+        }
+        if let Some(playbooks_dir) = raw.playbooks_dir {
+            cfg.playbooks_dir = playbooks_dir;
+        }
+        if let Some(desk_state_path) = raw.desk_state_path {
+            cfg.desk_state_path = desk_state_path;
+        }
+        if let Some(history_db_path) = raw.history_db_path {
+            cfg.history_db_path = history_db_path;
+        }
+        if let Some(idle_reset_secs) = raw.idle_reset_secs {
+            cfg.idle_reset_secs = idle_reset_secs;
+        }
+        if let Some(max_visual_frames) = raw.max_visual_frames {
+            cfg.max_visual_frames = max_visual_frames;
+        }
+        if let Some(max_action_log) = raw.max_action_log {
+            cfg.max_action_log = max_action_log;
+        }
+        if let Some(max_steps_per_turn) = raw.max_steps_per_turn {
+            cfg.max_steps_per_turn = max_steps_per_turn;
+        }
+        if let Some(default_effort) = raw.default_effort {
+            cfg.default_effort = default_effort;
+        }
+        if let Some(default_host) = raw.default_host {
+            cfg.default_host = default_host;
+        }
+        if let Some(hotkey) = raw.hotkey {
+            cfg.hotkey = hotkey;
+        }
+        if let Some(agy_run_path) = raw.agy_run_path {
+            cfg.agy_run_path = agy_run_path;
+        }
+        if let Some(t3_bin) = raw.t3_bin {
+            cfg.t3_bin = t3_bin;
+        }
+        if let Some(board_bin) = raw.board_bin {
+            cfg.board_bin = board_bin;
+        }
+        if let Some(cli_timeout_secs) = raw.cli_timeout_secs {
+            cfg.cli_timeout_secs = cli_timeout_secs;
+        }
+        if let Some(cli_max_output_bytes) = raw.cli_max_output_bytes {
+            cfg.cli_max_output_bytes = cli_max_output_bytes;
+        }
+        cfg
     }
 }
 
@@ -420,9 +535,12 @@ pub enum CopilotAction {
         host: Option<String>,
         params: desktop_proto::OverlayParams,
     },
+    /// Non-mutating dry-run desktop action preview (`params.dry_run` is forced
+    /// to `true` on deserialization so an LLM cannot bypass preview mode).
     DryRunAct {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        #[serde(deserialize_with = "deserialize_dry_run_act_params")]
         params: desktop_proto::ActParams,
     },
     StartT3Thread {
@@ -627,8 +745,26 @@ pub enum CopilotError {
 
 impl From<desktop_proto::RpcError> for CopilotError {
     fn from(err: desktop_proto::RpcError) -> Self {
-        Self::Desktop(err.to_string())
+        match err.code {
+            desktop_proto::ErrorCode::StoppedByUser | desktop_proto::ErrorCode::PausedByUser => {
+                Self::Cancelled(err.to_string())
+            }
+            desktop_proto::ErrorCode::PolicyDenied => Self::PolicyDenied(err.to_string()),
+            desktop_proto::ErrorCode::InvalidInput => Self::InvalidInput(err.to_string()),
+            _ => Self::Desktop(err.to_string()),
+        }
     }
+}
+
+fn deserialize_dry_run_act_params<'de, D>(
+    deserializer: D,
+) -> Result<desktop_proto::ActParams, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut params = desktop_proto::ActParams::deserialize(deserializer)?;
+    params.dry_run = true;
+    Ok(params)
 }
 
 impl From<rusqlite::Error> for CopilotError {

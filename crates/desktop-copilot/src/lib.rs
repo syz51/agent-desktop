@@ -30,8 +30,8 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
     use desktop_proto::{
-        ActParams, ActionStep, OverlayItem, OverlayParams, OverlayTarget, RpcMethod,
-        SnapshotParams, Target,
+        ActParams, ActionStep, ErrorCode, OverlayItem, OverlayParams, OverlayTarget, RpcError,
+        RpcMethod, SnapshotParams, Target,
     };
 
     use super::*;
@@ -70,10 +70,28 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize default config");
         assert_eq!(parsed, cfg);
 
-        // Partial JSON fills defaults via #[serde(default)].
-        let partial: CopilotConfig =
-            serde_json::from_str(r#"{"default_host":"workstation","hotkey":null}"#)
-                .expect("deserialize partial config");
+        // Partial JSON fills defaults and re-roots memory paths when memory_dir is set.
+        let partial: CopilotConfig = serde_json::from_str(
+            r#"{"memory_dir":"/tmp/isolated-copilot","default_host":"workstation","hotkey":null}"#,
+        )
+        .expect("deserialize partial config");
+        assert_eq!(partial.memory_dir, PathBuf::from("/tmp/isolated-copilot"));
+        assert_eq!(
+            partial.profile_path,
+            PathBuf::from("/tmp/isolated-copilot/profile.md")
+        );
+        assert_eq!(
+            partial.playbooks_dir,
+            PathBuf::from("/tmp/isolated-copilot/playbooks")
+        );
+        assert_eq!(
+            partial.desk_state_path,
+            PathBuf::from("/tmp/isolated-copilot/desk_state.json")
+        );
+        assert_eq!(
+            partial.history_db_path,
+            PathBuf::from("/tmp/isolated-copilot/history.db")
+        );
         assert_eq!(partial.default_host, "workstation");
         assert_eq!(partial.hotkey, None);
         assert_eq!(partial.idle_reset_secs, DEFAULT_IDLE_RESET_SECS);
@@ -82,6 +100,20 @@ mod tests {
         )
         .expect("round-trip partial config");
         assert_eq!(partial_roundtrip, partial);
+
+        // Explicit derived-path override wins over memory_dir derivation.
+        let custom_profile: CopilotConfig = serde_json::from_str(
+            r#"{"memory_dir":"/tmp/isolated-copilot","profile_path":"/tmp/custom-profile.md"}"#,
+        )
+        .expect("deserialize custom profile override");
+        assert_eq!(
+            custom_profile.profile_path,
+            PathBuf::from("/tmp/custom-profile.md")
+        );
+        assert_eq!(
+            custom_profile.history_db_path,
+            PathBuf::from("/tmp/isolated-copilot/history.db")
+        );
     }
 
     #[test]
@@ -127,12 +159,73 @@ mod tests {
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
         let mut bad = cfg.clone();
+        bad.hotkey = Some("cmd+".into());
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.hotkey = Some("hyper+space".into());
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.history_db_path = PathBuf::new();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.agy_run_path = PathBuf::from("   ");
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
         bad.cli_timeout_secs = 0;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
         let mut bad = cfg;
         bad.cli_max_output_bytes = 0;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+    }
+
+    #[test]
+    fn dry_run_act_always_forces_dry_run_true_on_deserialization() {
+        let omitted: CopilotAction = serde_json::from_str(
+            r#"{"kind":"dry_run_act","params":{"steps":[{"op":"click","ref":"@e1"}]}}"#,
+        )
+        .expect("deserialize DryRunAct with omitted dry_run");
+        match omitted {
+            CopilotAction::DryRunAct { params, .. } => assert!(params.dry_run),
+            other => panic!("expected DryRunAct, got {other:?}"),
+        }
+
+        let explicit_false: CopilotAction = serde_json::from_str(
+            r#"{"kind":"dry_run_act","params":{"steps":[{"op":"click","ref":"@e1"}],"dry_run":false}}"#,
+        )
+        .expect("deserialize DryRunAct with dry_run=false");
+        match explicit_false {
+            CopilotAction::DryRunAct { params, .. } => assert!(params.dry_run),
+            other => panic!("expected DryRunAct, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rpc_error_conversion_preserves_stop_policy_and_input_variants() {
+        assert!(matches!(
+            CopilotError::from(RpcError::new(ErrorCode::StoppedByUser, "double esc")),
+            CopilotError::Cancelled(_)
+        ));
+        assert!(matches!(
+            CopilotError::from(RpcError::new(ErrorCode::PausedByUser, "paused")),
+            CopilotError::Cancelled(_)
+        ));
+        assert!(matches!(
+            CopilotError::from(RpcError::new(ErrorCode::PolicyDenied, "not allowed")),
+            CopilotError::PolicyDenied(_)
+        ));
+        assert!(matches!(
+            CopilotError::from(RpcError::new(ErrorCode::InvalidInput, "bad ref")),
+            CopilotError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            CopilotError::from(RpcError::new(ErrorCode::BackendError, "ax failed")),
+            CopilotError::Desktop(_)
+        ));
     }
 
     #[test]
