@@ -32,6 +32,13 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   own Macs and Linux hosts (`desktop --host <alias> ...`) over `100.64.0.0/10` with
   constant-time 256-bit bearer auth, Tailscale WhoIs verification, and automatic lease release
   on disconnect.
+- **Tier 2 Always-On OS Collaborator & Router (`desktop copilot`)**: layered cleanly above
+  `desktopd` with zero idle token burn, a **4-rung execution ladder** (Rung 1 CLI/board →
+  Rung 2 background AX → Rung 3 Guide Mode overlays & `dry_run_act` previews → Rung 4 async
+  T3 coding threads), a bounded `<= 2` frame sliding visual window with a KV-cache-stable
+  static prefix, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`,
+  on-demand SQLite FTS5 `history.db`), a zero-token background `ThreadWatcher`, and a native
+  macOS Menu-Bar (`◈`) + `Option+Space` floating HUD.
 
 Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 
@@ -40,10 +47,11 @@ Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 | Crate / Binary | Role |
 |---|---|
 | `desktopd` (`crates/desktop-daemon`) | Persistent per-machine daemon (`0600` local UDS RPC + NDJSON push streams, optional Tailscale HTTP `/v1/rpc`, `/v1/screenshot`, `/v1/stream`) |
-| `desktop` (`crates/desktop`) | Thin CLI + 14-tool stdio MCP server (`desktop mcp` via `rmcp`) + `desktop stream` NDJSON client |
+| `desktop` (`crates/desktop`) | Thin CLI + 14-tool stdio MCP server (`desktop mcp` via `rmcp`) + `desktop stream` NDJSON client + `desktop copilot` CLI & macOS HUD coordinator |
 | `desktop-proto` (`crates/desktop-proto`) | Wire types, stream/overlay/dry-run schemas, validation, coordinate mapping, macOS/X11 key tables, fleet config |
 | `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, `StreamHub`, `YieldPause`, `EscKillSwitch`, batch action + `dry_run`/confirm runner, tree search, Set-of-Marks annotator, audit log |
-| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill + Guide Mode click-through overlays) |
+| `desktop-copilot` (`crates/desktop-copilot`) | Pure-Rust (`#![forbid(unsafe_code)]`) Tier 2 Always-On OS Collaborator: 4-rung router (`AgyRunBackend` / Gemini 4 Neon via `agy-run`), `CopilotEngine`, sliding `<= 2` frame visual window + KV-cache `PromptBuilder`, 4-tier memory (`profile.md`, lazy playbooks, `desk_state.json`, SQLite FTS5 `history.db`), zero-token `ThreadWatcher` |
+| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and Menu-Bar `◈` + `Option+Space` Copilot HUD) |
 | `desktop-linux` (`crates/desktop-linux`) | Pure-Rust (`#![forbid(unsafe_code)]`) Linux backend (`x11rb` X11/RandR/XTest, authenticated `Xvfb`, AT-SPI2 via `zbus`, Wayland portal/`grim`) |
 
 ## Install
@@ -82,6 +90,10 @@ tar -xzf agent-desktop-<version>-<target>.tar.gz
 
 # 2. Build, sign, install /Applications/AgentDesktop.app, and start the LaunchAgent
 ./packaging/macos/build-app.sh
+
+#    Optional: also install & start the macOS Copilot HUD LaunchAgent
+#    (~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist, Option+Space / Menu Bar ◈)
+./packaging/macos/build-app.sh --copilot
 
 # 3. Register Accessibility & Screen Recording permissions if prompted, then verify
 desktop grant
@@ -129,6 +141,39 @@ desktop act --dry-run '[{"op":"click","ref":"@e3"},{"op":"set_text","ref":"@e2",
 # Resume a control session soft-paused by physical mouse/keyboard movement
 desktop resume
 ```
+
+### Tier 2 Always-On Copilot & Router (`desktop copilot`)
+
+Runs strictly on demand (**0 idle LLM tokens**) through `~/.local/bin/agy-run` (Gemini 4 Neon)
+using the 4-rung execution ladder (**Rung 1** CLI/`board` → **Rung 2** background AX → **Rung 3**
+Guide Mode overlays & `dry_run_act` previews → **Rung 4** async T3 threads), a sliding `<= 2`
+frame visual working window with a KV-cache-stable static prefix, lean 4-tier memory under
+`~/.config/agent-desktop/copilot/` (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`, and
+on-demand SQLite FTS5 `history.db`), and a zero-token background `ThreadWatcher` that parks at
+0% idle CPU when no tracked T3 threads are active.
+
+```sh
+# Run one bounded turn (optional: --effort low|medium|high, --no-visual, --max-steps N, --allow-destructive)
+desktop copilot ask "Check git status and summarize any modified crates"
+
+# Launch the native macOS Menu-Bar (◈) + Option+Space floating HUD (override via --hotkey)
+desktop copilot hud
+desktop copilot hud --hotkey cmd+shift+space
+
+# Inspect DeskState (tracked threads, recent actions, pointers) or reset ephemeral visual context
+desktop copilot state
+desktop copilot reset
+
+# Inspect, update, or search 4-tier memory (SQLite FTS5 history is queried only on demand)
+desktop copilot memory show
+desktop copilot memory add-rule "Prefer Guide Mode overlays over clicking in browsers"
+desktop copilot memory playbooks
+desktop copilot memory search "overlay" --app Xcode --limit 5
+```
+
+To auto-start the macOS Copilot HUD at login as an Aqua LaunchAgent (logs in
+`~/.local/state/agent-desktop/copilot.{out,err}.log`), pass `--copilot` to
+`./packaging/macos/build-app.sh --copilot`.
 
 ## Development
 
