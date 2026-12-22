@@ -1,6 +1,6 @@
 [package]
 name = "desktop-copilot"
-description = "Tier 2 always-on OS collaborator: warm agy stream-json session, 4-tier memory, and zero-token T3 watcher"
+description = "Tier 2 always-on OS collaborator: warm agy acp --stdio session, 4-tier memory, and zero-token T3 watcher"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

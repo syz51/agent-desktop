@@ -2,10 +2,10 @@
 
 //! Tier 2 always-on OS collaborator (`desktop-copilot`).
 //!
-//! This crate owns the warm official `agy --input-format stream-json --output-format stream-json`
-//! session manager (`agy_session`), 4-tier persistent memory (`memory`), local `t3`/`board`
-//! runner (`t3_runner`), zero-token background T3 thread watcher (`watcher`), and shared domain
-//! types and configuration (`types`).
+//! This crate owns the warm official `agy acp --stdio` (JSON-RPC 2.0) session
+//! manager (`agy_session`), 4-tier persistent memory (`memory`), local
+//! `t3`/`board` runner (`t3_runner`), zero-token background T3 thread watcher
+//! (`watcher`), and shared domain types and configuration (`types`).
 
 pub mod agy_session;
 pub mod memory;
@@ -15,8 +15,9 @@ pub mod watcher;
 
 pub use agy_session::{
     AgyStreamSession, DEFAULT_AGY_PERMISSIONS_SETTINGS, DEFAULT_STREAM_TURN_TIMEOUT_MS,
-    SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome,
-    build_agy_stream_args, format_tool_activity_line,
+    PermissionDecision, PermissionPromptHandler, PermissionRequest, SessionUsage,
+    StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome, build_agy_acp_args,
+    build_agy_stream_args, format_tool_activity_line, is_auto_allowed_permission,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
