@@ -24,8 +24,8 @@ mod macos_backend {
     use std::time::Duration;
 
     use desktop_core::{
-        AnnotateBox, EscKillSwitch, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef,
-        StepExecInfo, Timestamp, VisualSample, VisualSource,
+        AnnotateBox, EscKillSwitch, LiveFrameSink, LiveStreamHandle, PlatformBackend, RawFrame,
+        RawScreenshot, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
@@ -113,7 +113,7 @@ mod macos_backend {
         fn set_display_awake(&self, active: bool) {
             self.awake.set_active(active);
             if !active {
-                self.stream.stop();
+                self.stream.stop_warm();
             }
         }
 
@@ -231,6 +231,15 @@ mod macos_backend {
 
         fn wait_for_visual_frame(&self, target: &ScreenshotTarget, timeout: Duration) {
             capture::wait_for_visual_frame(&self.stream, target, timeout, &self.stop_flag);
+        }
+
+        fn start_live_stream(
+            &self,
+            target: &ScreenshotTarget,
+            max_fps: u8,
+            sink: LiveFrameSink,
+        ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+            capture::start_live_stream(&self.stream, target, max_fps, sink)
         }
 
         fn click_ref(

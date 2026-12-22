@@ -15,6 +15,8 @@ use desktop_proto::{
     WindowInfo,
 };
 
+use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
+
 /// Capture engine that produced a [`VisualSample`], kept consistent across a single
 /// `wait(visual_change)` call so renderer differences between a live stream and one-shot
 /// captures (such as macOS `SCStream` vs `SCScreenshotManager` window titlebars) never trigger
@@ -207,6 +209,18 @@ pub trait PlatformBackend: Send + Sync {
     /// falling back to a short sleep when no live stream is active.
     fn wait_for_visual_frame(&self, _target: &ScreenshotTarget, timeout: Duration) {
         std::thread::sleep(timeout.min(Duration::from_millis(40)));
+    }
+
+    /// Start a continuous backend-driven push stream (e.g. macOS `SCStream`) delivering live
+    /// frames into `sink`. Backends returning `Ok(None)` fall back cleanly to change-gated
+    /// polling inside [`crate::StreamHub`].
+    fn start_live_stream(
+        &self,
+        _target: &ScreenshotTarget,
+        _max_fps: u8,
+        _sink: LiveFrameSink,
+    ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+        Ok(None)
     }
 
     fn click_ref(
