@@ -38,6 +38,10 @@ const GEOMETRY_EPS: f64 = 1e-3;
 const MAIN_DISPATCH_TIMEOUT: Duration = Duration::from_secs(3);
 const FADE_IN_DURATION: Duration = Duration::from_millis(180);
 const FADE_OUT_DURATION: Duration = Duration::from_millis(140);
+/// Small non-zero starting alpha for newly ordered-front panels so macOS WindowServer and
+/// `SCShareableContent(..., onScreenWindowsOnly: true)` immediately see and exclude the window
+/// before the first animation tick fires.
+const FADE_IN_INITIAL_ALPHA: f64 = 0.02;
 const PULSE_PERIOD_SECS: f64 = 1.6;
 const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -313,10 +317,14 @@ pub fn set_overlay_annotations(items: &[ResolvedOverlayItem]) -> Result<(), RpcE
 }
 
 /// Public entry point called from Tokio/worker threads via `MacOsBackend::clear_overlay_annotations`.
+///
+/// Smoothly fades out visible overlay panels (preserving in-flight fade-outs and keeping fading
+/// panels excluded from ScreenCaptureKit until `orderOut` completes). Immediate shutdown / Esc
+/// kill-switch paths call [`clear_overlay_annotations_on_main`] directly.
 pub fn clear_overlay_annotations() -> Result<(), RpcError> {
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     DispatchQueue::main().exec_async(move || {
-        clear_overlay_annotations_on_main();
+        fade_out_overlay_annotations_on_main();
         let _ = tx.send(());
     });
     rx.recv_timeout(MAIN_DISPATCH_TIMEOUT).map_err(|_| {
@@ -325,6 +333,35 @@ pub fn clear_overlay_annotations() -> Result<(), RpcError> {
             "timed out clearing macOS Guide Mode overlay on main thread",
         )
     })
+}
+
+fn fade_out_overlay_annotations_on_main() {
+    let now = Instant::now();
+    let any_fading_out = GUIDE_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.items.clear();
+        st.pulse_epoch = None;
+        st.dismiss_panels.clear();
+        let mut visible_window_ids = Vec::with_capacity(st.display_panels.len());
+        let mut any_fading = false;
+        for dp in &mut st.display_panels {
+            dp.has_pulsing_items = false;
+            if dp.is_visible {
+                if !matches!(dp.fade, PanelFade::FadingOut { .. }) {
+                    dp.fade = PanelFade::FadingOut {
+                        started_at: now,
+                        from_alpha: dp.alpha,
+                    };
+                }
+                visible_window_ids.push(dp.window_id);
+                any_fading = true;
+            }
+        }
+        publish_overlay_window_ids(visible_window_ids);
+        any_fading
+    });
+    set_animation_active(any_fading_out);
+    schedule_next_expiry(None);
 }
 
 /// Clear all active Guide Mode overlay panels directly on the AppKit main thread (also called on shutdown).
@@ -595,6 +632,13 @@ fn ns_rect_to_rect(r: NSRect) -> Rect {
     }
 }
 
+/// Summary of an existing full-display overlay panel used for in-place reuse planning.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ExistingPanelSlot {
+    pub appkit_frame: Rect,
+    pub is_visible: bool,
+}
+
 /// Strategy for reconciling existing full-display overlay panels against the active display set
 /// so unchanged monitors reuse their existing `NSPanel` and `CGWindowID` in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,26 +651,25 @@ pub(crate) enum PanelReuseOp {
     CreateNew,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DisplayPanelPlan {
-    pub ops: Vec<PanelReuseOp>,
-    pub retire_existing: Vec<usize>,
-}
-
 /// Match active display AppKit frames against existing panels to maximize in-place reuse.
+///
+/// Exact frame matches are always paired first (same-index preferred, then reordered displays).
+/// Remaining displays reuse visible existing panels before hidden ones so a resolution change on
+/// an active monitor preserves its `CGWindowID` without flashing, and any unreferenced existing
+/// panels are dropped by the caller.
 #[must_use]
 pub(crate) fn plan_display_panel_reuse(
-    existing_frames: &[Rect],
+    existing: &[ExistingPanelSlot],
     target_frames: &[Rect],
-) -> DisplayPanelPlan {
-    let mut used = vec![false; existing_frames.len()];
+) -> Vec<PanelReuseOp> {
+    let mut used = vec![false; existing.len()];
     let mut ops: Vec<Option<PanelReuseOp>> = vec![None; target_frames.len()];
 
     // Pass 1a: prefer exact same-index frame matches to keep ordering completely stable.
     for (t_idx, t_frame) in target_frames.iter().enumerate() {
-        if t_idx < existing_frames.len()
+        if t_idx < existing.len()
             && !used[t_idx]
-            && rect_approx_eq(existing_frames[t_idx], *t_frame, GEOMETRY_EPS)
+            && rect_approx_eq(existing[t_idx].appkit_frame, *t_frame, GEOMETRY_EPS)
         {
             used[t_idx] = true;
             ops[t_idx] = Some(PanelReuseOp::ReuseExact {
@@ -640,11 +683,9 @@ pub(crate) fn plan_display_panel_reuse(
         if ops[t_idx].is_some() {
             continue;
         }
-        if let Some(e_idx) = existing_frames
-            .iter()
-            .enumerate()
-            .position(|(i, f)| !used[i] && rect_approx_eq(*f, *t_frame, GEOMETRY_EPS))
-        {
+        if let Some(e_idx) = existing.iter().enumerate().position(|(i, slot)| {
+            !used[i] && rect_approx_eq(slot.appkit_frame, *t_frame, GEOMETRY_EPS)
+        }) {
             used[e_idx] = true;
             ops[t_idx] = Some(PanelReuseOp::ReuseExact {
                 existing_idx: e_idx,
@@ -652,12 +693,18 @@ pub(crate) fn plan_display_panel_reuse(
         }
     }
 
-    // Pass 2: reuse any remaining existing panels with a frame update before creating new windows.
+    // Pass 2: reuse remaining existing panels with a frame update before creating new windows,
+    // preferring currently visible panels so a live display resize keeps its CGWindowID.
     for slot in &mut ops {
         if slot.is_some() {
             continue;
         }
-        if let Some(e_idx) = used.iter().position(|&u| !u) {
+        let candidate = existing
+            .iter()
+            .enumerate()
+            .position(|(i, p)| !used[i] && p.is_visible)
+            .or_else(|| used.iter().position(|&u| !u));
+        if let Some(e_idx) = candidate {
             used[e_idx] = true;
             *slot = Some(PanelReuseOp::ReuseAndResize {
                 existing_idx: e_idx,
@@ -667,19 +714,9 @@ pub(crate) fn plan_display_panel_reuse(
         }
     }
 
-    let retire_existing = used
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &u)| (!u).then_some(i))
-        .collect();
-
-    DisplayPanelPlan {
-        ops: ops
-            .into_iter()
-            .map(|o| o.unwrap_or(PanelReuseOp::CreateNew))
-            .collect(),
-        retire_existing,
-    }
+    ops.into_iter()
+        .map(|o| o.unwrap_or(PanelReuseOp::CreateNew))
+        .collect()
 }
 
 /// Assign an overlay item to a single owning display index so items near multi-display borders
@@ -1213,6 +1250,115 @@ fn ns_color(c: OverlayColor, alpha_scale: f64) -> Retained<NSColor> {
     )
 }
 
+#[must_use]
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.width > 0.0
+        && a.height > 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && a.x <= b.x + b.width
+        && a.x + a.width >= b.x
+        && a.y <= b.y + b.height
+        && a.y + a.height >= b.y
+}
+
+#[must_use]
+fn expand_rect(r: Rect, pad: f64) -> Rect {
+    Rect {
+        x: r.x - pad,
+        y: r.y - pad,
+        width: r.width + pad * 2.0,
+        height: r.height + pad * 2.0,
+    }
+}
+
+/// View-local dirty rect covering the maximum animated pulse extent of a `Circle` or `Pointer`
+/// item so 30 FPS pulse ticks invalidate only pulsing regions via `setNeedsDisplayInRect:`.
+#[must_use]
+pub(crate) fn pulse_dirty_rect_local(item: &ResolvedOverlayItem, screen_cg: Rect) -> Option<Rect> {
+    match item.style {
+        OverlayStyle::Circle => {
+            let base = target_local_rect(item.geometry, screen_cg, 48.0);
+            let pad = 7.0;
+            let w = (base.width + pad * 2.0).max(44.0);
+            let h = (base.height + pad * 2.0).max(44.0);
+            let cx = base.x + base.width * 0.5;
+            let cy = base.y + base.height * 0.5;
+            // Max halo expansion is 10pt per side + stroke width + 4pt safety margin.
+            let margin = 16.0;
+            Some(Rect {
+                x: cx - w * 0.5 - margin,
+                y: cy - h * 0.5 - margin,
+                width: w + margin * 2.0,
+                height: h + margin * 2.0,
+            })
+        }
+        OverlayStyle::Pointer => {
+            let center = cg_point_to_view_local(item.geometry.anchor_point(), screen_cg);
+            // Max ripple radius is (18 + 3) + 2 + 9 = 32pt + stroke + safety margin.
+            let r = 38.0;
+            Some(Rect {
+                x: center.x - r,
+                y: center.y - r,
+                width: r * 2.0,
+                height: r * 2.0,
+            })
+        }
+        OverlayStyle::Box | OverlayStyle::Arrow | OverlayStyle::Callout => None,
+    }
+}
+
+/// Conservative view-local bounding rect for an item's non-badge vector graphic, used to skip
+/// redrawing untouched static items during partial `drawRect:` pulse passes.
+#[must_use]
+pub(crate) fn item_graphic_bounds_local(
+    item: &ResolvedOverlayItem,
+    screen_cg: Rect,
+    visible_local: Rect,
+) -> Rect {
+    match item.style {
+        OverlayStyle::Box => expand_rect(target_local_rect(item.geometry, screen_cg, 36.0), 12.0),
+        OverlayStyle::Circle | OverlayStyle::Pointer => pulse_dirty_rect_local(item, screen_cg)
+            .unwrap_or(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            }),
+        OverlayStyle::Arrow => {
+            let (tip_x, tip_y) = arrow_tip_local(item.geometry, screen_cg);
+            let (tail_x, tail_y) = arrow_tail_local(item.geometry, screen_cg, visible_local);
+            let min_x = tip_x.min(tail_x);
+            let min_y = tip_y.min(tail_y);
+            let max_x = tip_x.max(tail_x);
+            let max_y = tip_y.max(tail_y);
+            expand_rect(
+                Rect {
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
+                },
+                24.0,
+            )
+        }
+        OverlayStyle::Callout => match item.geometry {
+            ResolvedOverlayGeometry::Rect(r) => {
+                expand_rect(cg_rect_to_view_local(r, screen_cg), 8.0)
+            }
+            ResolvedOverlayGeometry::Point(p) => {
+                let pt = cg_point_to_view_local(p, screen_cg);
+                Rect {
+                    x: pt.x - 12.0,
+                    y: pt.y - 12.0,
+                    width: 24.0,
+                    height: 24.0,
+                }
+            }
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RenderItem {
     item: ResolvedOverlayItem,
@@ -1242,19 +1388,23 @@ define_class!(
 
         #[allow(non_snake_case)]
         #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
+        fn draw_rect(&self, dirty_rect: NSRect) {
+            let dirty = ns_rect_to_rect(dirty_rect);
             let screen_cg = *self.ivars().screen_cg.borrow();
             let visible_local = *self.ivars().visible_local.borrow();
             let pulse = self.ivars().pulse_phase.get();
             let items = self.ivars().items.borrow();
             for entry in items.iter() {
-                draw_overlay_item(
-                    &entry.item,
-                    entry.badge_rect,
-                    screen_cg,
-                    visible_local,
-                    pulse,
-                );
+                let graphic_bounds =
+                    item_graphic_bounds_local(&entry.item, screen_cg, visible_local);
+                if rects_intersect(graphic_bounds, dirty) {
+                    draw_overlay_graphic(&entry.item, screen_cg, visible_local, pulse);
+                }
+                if let Some(badge) = entry.badge_rect
+                    && rects_intersect(expand_rect(badge, 3.0), dirty)
+                {
+                    draw_badge(&entry.item, badge);
+                }
             }
         }
     }
@@ -1293,7 +1443,13 @@ impl OverlayCanvasView {
 
     fn set_pulse_phase(&self, pulse_phase: f64) {
         self.ivars().pulse_phase.set(pulse_phase);
-        self.setNeedsDisplay(true);
+        let screen_cg = *self.ivars().screen_cg.borrow();
+        let items = self.ivars().items.borrow();
+        for entry in items.iter() {
+            if let Some(dirty) = pulse_dirty_rect_local(&entry.item, screen_cg) {
+                self.setNeedsDisplayInRect(rect_to_ns_rect(dirty));
+            }
+        }
     }
 
     fn clear_items(&self) {
@@ -1487,18 +1643,27 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
 
     // Reuse existing full-display NSPanels in place whenever display frames match so CGWindowIDs
     // stay stable and ScreenCaptureKit's SCContentFilter / SCShareableContent cache does not churn.
-    let existing_frames: Vec<Rect> = st.display_panels.iter().map(|p| p.appkit_frame).collect();
-    let plan = plan_display_panel_reuse(&existing_frames, &target_appkit_frames);
+    let existing_slots: Vec<ExistingPanelSlot> = st
+        .display_panels
+        .iter()
+        .map(|p| ExistingPanelSlot {
+            appkit_frame: p.appkit_frame,
+            is_visible: p.is_visible,
+        })
+        .collect();
+    let plan_ops = plan_display_panel_reuse(&existing_slots, &target_appkit_frames);
     let mut old_panels: Vec<Option<DisplayOverlayPanel>> =
         st.display_panels.drain(..).map(Some).collect();
     let mut next_panels: Vec<DisplayOverlayPanel> = Vec::with_capacity(screen_count);
-    for (op, geom) in plan.ops.into_iter().zip(screen_geoms.iter()) {
-        let panel = match op {
-            PanelReuseOp::ReuseExact { existing_idx } => {
+    let mut panel_was_resized: Vec<bool> = Vec::with_capacity(screen_count);
+    for (op, geom) in plan_ops.into_iter().zip(screen_geoms.iter()) {
+        let (panel, resized) = match op {
+            PanelReuseOp::ReuseExact { existing_idx } => (
                 old_panels[existing_idx].take().unwrap_or_else(|| {
                     create_display_panel(mtm, geom.appkit_frame, geom.screen_cg, geom.visible_local)
-                })
-            }
+                }),
+                false,
+            ),
             PanelReuseOp::ReuseAndResize { existing_idx } => {
                 if let Some(mut dp) = old_panels[existing_idx].take() {
                     let ns_frame = rect_to_ns_rect(geom.appkit_frame);
@@ -1506,16 +1671,26 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
                     dp.canvas
                         .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), ns_frame.size));
                     dp.appkit_frame = geom.appkit_frame;
-                    dp
+                    (dp, true)
                 } else {
-                    create_display_panel(mtm, geom.appkit_frame, geom.screen_cg, geom.visible_local)
+                    (
+                        create_display_panel(
+                            mtm,
+                            geom.appkit_frame,
+                            geom.screen_cg,
+                            geom.visible_local,
+                        ),
+                        false,
+                    )
                 }
             }
-            PanelReuseOp::CreateNew => {
-                create_display_panel(mtm, geom.appkit_frame, geom.screen_cg, geom.visible_local)
-            }
+            PanelReuseOp::CreateNew => (
+                create_display_panel(mtm, geom.appkit_frame, geom.screen_cg, geom.visible_local),
+                false,
+            ),
         };
         next_panels.push(panel);
+        panel_was_resized.push(resized);
     }
     // Excess panels left in `old_panels` are ordered out cleanly by `DisplayOverlayPanel::drop`.
     drop(old_panels);
@@ -1541,22 +1716,34 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
     let mut desired_dismiss: Vec<(String, Rect)> = Vec::new();
     let mut any_animating = false;
 
-    for (dp, (geom, screen_items)) in st
+    for ((dp, was_resized), (geom, screen_items)) in st
         .display_panels
         .iter_mut()
+        .zip(panel_was_resized)
         .zip(screen_geoms.into_iter().zip(per_screen_items))
     {
         if screen_items.is_empty() {
             dp.has_pulsing_items = false;
             if dp.is_visible {
-                if !matches!(dp.fade, PanelFade::FadingOut { .. }) {
-                    dp.fade = PanelFade::FadingOut {
-                        started_at: now,
-                        from_alpha: dp.alpha,
-                    };
+                if was_resized {
+                    // Panel moved onto a differently sized display frame: hide immediately rather
+                    // than fading out stale coordinates drawn for the previous display.
+                    dp.fade = PanelFade::None;
+                    dp.alpha = 0.0;
+                    dp.is_visible = false;
+                    dp.panel.setAlphaValue(0.0);
+                    dp.panel.orderOut(None);
+                    dp.canvas.clear_items();
+                } else {
+                    if !matches!(dp.fade, PanelFade::FadingOut { .. }) {
+                        dp.fade = PanelFade::FadingOut {
+                            started_at: now,
+                            from_alpha: dp.alpha,
+                        };
+                    }
+                    visible_window_ids.push(dp.window_id);
+                    any_animating = true;
                 }
-                visible_window_ids.push(dp.window_id);
-                any_animating = true;
             }
             continue;
         }
@@ -1604,12 +1791,14 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
         );
 
         if !dp.is_visible {
-            dp.alpha = 0.0;
+            // Start at a tiny non-zero alpha so ScreenCaptureKit (`onScreenWindowsOnly: true`)
+            // sees and excludes this window immediately when `refresh_display_stream_exclusions` runs.
+            dp.alpha = FADE_IN_INITIAL_ALPHA;
             dp.fade = PanelFade::FadingIn {
                 started_at: now,
-                from_alpha: 0.0,
+                from_alpha: FADE_IN_INITIAL_ALPHA,
             };
-            dp.panel.setAlphaValue(0.0);
+            dp.panel.setAlphaValue(FADE_IN_INITIAL_ALPHA);
             dp.panel.orderFrontRegardless();
             if dp.window_id == 0 {
                 dp.window_id = u32::try_from(dp.panel.windowNumber()).unwrap_or(0);
@@ -1617,9 +1806,12 @@ fn sync_panels_on_main(mtm: MainThreadMarker, st: &mut GuideOverlayState) {
             dp.is_visible = true;
             any_animating = true;
         } else if matches!(dp.fade, PanelFade::FadingOut { .. }) {
+            let resume_alpha = dp.alpha.max(FADE_IN_INITIAL_ALPHA);
+            dp.alpha = resume_alpha;
+            dp.panel.setAlphaValue(resume_alpha);
             dp.fade = PanelFade::FadingIn {
                 started_at: now,
-                from_alpha: dp.alpha,
+                from_alpha: resume_alpha,
             };
             any_animating = true;
         } else if matches!(dp.fade, PanelFade::FadingIn { .. }) {
@@ -1736,7 +1928,9 @@ fn create_dismiss_panel(
     panel.setOpaque(false);
     panel.setHasShadow(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    panel.setAlphaValue(0.0);
+    // Tiny non-zero initial alpha ensures WindowServer/ScreenCaptureKit (`onScreenWindowsOnly: true`)
+    // sees and excludes this dismiss panel immediately when ordered front.
+    panel.setAlphaValue(FADE_IN_INITIAL_ALPHA);
     // Only this tiny 20x20 corner panel receives clicks so the rest of the screen stays click-through.
     panel.setIgnoresMouseEvents(false);
     panel.setCollectionBehavior(
@@ -1780,17 +1974,16 @@ fn create_dismiss_panel(
         _target: target,
         appkit_frame: appkit_rect,
         window_id,
-        alpha: 0.0,
+        alpha: FADE_IN_INITIAL_ALPHA,
         fade: PanelFade::FadingIn {
             started_at: now,
-            from_alpha: 0.0,
+            from_alpha: FADE_IN_INITIAL_ALPHA,
         },
     }
 }
 
-fn draw_overlay_item(
+fn draw_overlay_graphic(
     item: &ResolvedOverlayItem,
-    badge_rect: Option<Rect>,
     screen_cg: Rect,
     visible_local: Rect,
     pulse: f64,
@@ -1801,10 +1994,6 @@ fn draw_overlay_item(
         OverlayStyle::Arrow => draw_arrow(item, screen_cg, visible_local),
         OverlayStyle::Pointer => draw_pointer(item, screen_cg, pulse),
         OverlayStyle::Callout => draw_callout_anchor(item, screen_cg),
-    }
-
-    if let Some(rect) = badge_rect {
-        draw_badge(item, rect);
     }
 }
 
@@ -2630,81 +2819,90 @@ mod tests {
             width: 1496.0,
             height: 967.0,
         };
+        let slot = |appkit_frame: Rect, is_visible: bool| ExistingPanelSlot {
+            appkit_frame,
+            is_visible,
+        };
 
         // 1. Unchanged displays -> exact in-place reuse, zero frame churn.
-        let stable = plan_display_panel_reuse(&[pro_main, mbp_side], &[pro_main, mbp_side]);
         assert_eq!(
-            stable,
-            DisplayPanelPlan {
-                ops: vec![
-                    PanelReuseOp::ReuseExact { existing_idx: 0 },
-                    PanelReuseOp::ReuseExact { existing_idx: 1 },
-                ],
-                retire_existing: vec![],
-            }
+            plan_display_panel_reuse(
+                &[slot(pro_main, true), slot(mbp_side, true)],
+                &[pro_main, mbp_side]
+            ),
+            vec![
+                PanelReuseOp::ReuseExact { existing_idx: 0 },
+                PanelReuseOp::ReuseExact { existing_idx: 1 },
+            ]
         );
 
         // 2. Reordered NSScreen list -> still exact in-place reuse by matching frame!
-        let reordered = plan_display_panel_reuse(&[pro_main, mbp_side], &[mbp_side, pro_main]);
         assert_eq!(
-            reordered,
-            DisplayPanelPlan {
-                ops: vec![
-                    PanelReuseOp::ReuseExact { existing_idx: 1 },
-                    PanelReuseOp::ReuseExact { existing_idx: 0 },
-                ],
-                retire_existing: vec![],
-            }
+            plan_display_panel_reuse(
+                &[slot(pro_main, true), slot(mbp_side, true)],
+                &[mbp_side, pro_main]
+            ),
+            vec![
+                PanelReuseOp::ReuseExact { existing_idx: 1 },
+                PanelReuseOp::ReuseExact { existing_idx: 0 },
+            ]
         );
 
         // 3. Secondary display changes scaled resolution -> primary exact, secondary reused & resized.
-        let resized = plan_display_panel_reuse(&[pro_main, mbp_side], &[pro_main, mbp_scaled]);
         assert_eq!(
-            resized,
-            DisplayPanelPlan {
-                ops: vec![
-                    PanelReuseOp::ReuseExact { existing_idx: 0 },
-                    PanelReuseOp::ReuseAndResize { existing_idx: 1 },
-                ],
-                retire_existing: vec![],
-            }
+            plan_display_panel_reuse(
+                &[slot(pro_main, true), slot(mbp_side, true)],
+                &[pro_main, mbp_scaled]
+            ),
+            vec![
+                PanelReuseOp::ReuseExact { existing_idx: 0 },
+                PanelReuseOp::ReuseAndResize { existing_idx: 1 },
+            ]
         );
 
-        // 4. Secondary monitor plugged in -> primary exact, new panel created for secondary.
-        let added = plan_display_panel_reuse(&[pro_main], &[pro_main, mbp_side]);
+        // 4. Hidden Monitor A unplugged while visible Monitor B resizes -> reuses visible Monitor B
+        //    (index 1) rather than stealing hidden Monitor A (index 0) and dropping Monitor B.
         assert_eq!(
-            added,
-            DisplayPanelPlan {
-                ops: vec![
-                    PanelReuseOp::ReuseExact { existing_idx: 0 },
-                    PanelReuseOp::CreateNew,
-                ],
-                retire_existing: vec![],
-            }
+            plan_display_panel_reuse(
+                &[slot(pro_main, false), slot(mbp_side, true)],
+                &[mbp_scaled]
+            ),
+            vec![PanelReuseOp::ReuseAndResize { existing_idx: 1 }]
         );
 
-        // 5. Primary monitor unplugged -> secondary exact, primary panel retired cleanly.
-        let removed = plan_display_panel_reuse(&[pro_main, mbp_side], &[mbp_side]);
+        // 5. Secondary monitor plugged in -> primary exact, new panel created for secondary.
         assert_eq!(
-            removed,
-            DisplayPanelPlan {
-                ops: vec![PanelReuseOp::ReuseExact { existing_idx: 1 }],
-                retire_existing: vec![0],
-            }
+            plan_display_panel_reuse(&[slot(pro_main, true)], &[pro_main, mbp_side]),
+            vec![
+                PanelReuseOp::ReuseExact { existing_idx: 0 },
+                PanelReuseOp::CreateNew,
+            ]
+        );
+
+        // 6. Primary monitor unplugged -> secondary exact, primary panel left unreferenced (retired).
+        assert_eq!(
+            plan_display_panel_reuse(&[slot(pro_main, true), slot(mbp_side, true)], &[mbp_side]),
+            vec![PanelReuseOp::ReuseExact { existing_idx: 1 }]
         );
     }
 
     #[test]
-    fn fade_and_pulse_animation_curves_are_smooth_and_bounded() {
-        let (a0, done0) = step_fade_in(0.0, Duration::ZERO);
-        assert_eq!(a0, 0.0);
+    fn fade_and_pulse_animation_curves_and_dirty_rects_are_smooth_and_bounded() {
+        // Non-zero initial alpha guarantees ScreenCaptureKit (`onScreenWindowsOnly: true`) sees
+        // newly ordered-front panels immediately.
+        const {
+            assert!(FADE_IN_INITIAL_ALPHA > 0.0 && FADE_IN_INITIAL_ALPHA < 0.1);
+        }
+
+        let (a0, done0) = step_fade_in(FADE_IN_INITIAL_ALPHA, Duration::ZERO);
+        assert!((a0 - FADE_IN_INITIAL_ALPHA).abs() < 1e-6);
         assert!(!done0);
 
-        let (amid, donemid) = step_fade_in(0.0, Duration::from_millis(90));
+        let (amid, donemid) = step_fade_in(FADE_IN_INITIAL_ALPHA, Duration::from_millis(90));
         assert!(amid > 0.5 && amid < 1.0);
         assert!(!donemid);
 
-        let (a1, done1) = step_fade_in(0.0, FADE_IN_DURATION);
+        let (a1, done1) = step_fade_in(FADE_IN_INITIAL_ALPHA, FADE_IN_DURATION);
         assert_eq!(a1, 1.0);
         assert!(done1);
 
@@ -2728,5 +2926,61 @@ mod tests {
         assert!(!style_pulses(OverlayStyle::Box));
         assert!(!style_pulses(OverlayStyle::Arrow));
         assert!(!style_pulses(OverlayStyle::Callout));
+
+        // Partial-invalidation dirty rects exist only for pulsing styles and tightly bound their
+        // max halo/ripple extent without invalidating the whole display.
+        let screen_cg = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1440.0,
+        };
+        let circle = make_item(
+            "c1",
+            ResolvedOverlayGeometry::Rect(Rect {
+                x: 400.0,
+                y: 300.0,
+                width: 40.0,
+                height: 40.0,
+            }),
+            OverlayStyle::Circle,
+            "Circle",
+            false,
+        );
+        let pointer = make_item(
+            "p1",
+            ResolvedOverlayGeometry::Point(Point { x: 800.0, y: 500.0 }),
+            OverlayStyle::Pointer,
+            "Pointer",
+            false,
+        );
+        let static_box = make_item(
+            "b1",
+            ResolvedOverlayGeometry::Rect(Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 80.0,
+                height: 30.0,
+            }),
+            OverlayStyle::Box,
+            "Box",
+            false,
+        );
+
+        let c_dirty = pulse_dirty_rect_local(&circle, screen_cg).expect("circle pulses");
+        assert!(c_dirty.width < 120.0 && c_dirty.height < 120.0);
+        assert_strictly_inside(
+            Rect {
+                x: 400.0,
+                y: 300.0,
+                width: 40.0,
+                height: 40.0,
+            },
+            c_dirty,
+        );
+        let p_dirty = pulse_dirty_rect_local(&pointer, screen_cg).expect("pointer pulses");
+        assert_eq!(p_dirty.width, 76.0);
+        assert_eq!(p_dirty.height, 76.0);
+        assert!(pulse_dirty_rect_local(&static_box, screen_cg).is_none());
     }
 }
