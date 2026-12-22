@@ -24,7 +24,9 @@ const INSTRUCTIONS: &str = "Fast desktop control across machines (`host`, defaul
 Prefer `snapshot`/`find` (@eN refs) over `screenshot`. Chain `act` steps to cut turns: \
 `open_app`+`wait` (`after:\"snapshot\"`), or `click`+`read_text`+`menu` (`release_after:true` or \
 trailing `session_end`). `focus_mode`: \"auto\" (default: bg AX + bg `open_app`, brief \
-focus-restore for HID), \"background\" (zero-focus), \"foreground\" (activates window).";
+focus-restore for HID), \"background\" (zero-focus), \"foreground\" (activates window). \
+Guide Mode: `overlay` takes `items:[{target:{ref|rect|point},style?,label?,color?,ttl_ms?}]` \
+or `clear:true`.";
 
 #[must_use]
 pub fn instructions() -> &'static str {
@@ -128,8 +130,35 @@ impl DesktopMcp {
     }
 }
 
+fn tool_usage_hint(name: &str) -> Option<&'static str> {
+    match name {
+        "overlay" => Some(
+            "Expected e.g. {\"items\":[{\"target\":{\"ref\":\"@e1\"}|{\"rect\":{\"x\":10,\"y\":20,\"width\":200,\"height\":80}}|{\"point\":{\"x\":100,\"y\":100}},\"style\":\"box\",\"label\":\"Look here\",\"color\":\"blue\",\"ttl_ms\":4000}]} or {\"clear\":true}",
+        ),
+        "act" => Some(
+            "Expected e.g. {\"steps\":[{\"op\":\"click\",\"ref\":\"@e1\"}],\"after\":\"snapshot\",\"dry_run\":false}",
+        ),
+        "wait" => Some(
+            "Expected e.g. {\"condition\":{\"kind\":\"exists\",\"query\":\"Save\"},\"timeout_ms\":5000,\"after\":\"snapshot\"}",
+        ),
+        "snapshot" => Some(
+            "Expected e.g. {\"app\":\"Safari\",\"window_id\":123,\"include_bounds\":false,\"max_nodes\":80}",
+        ),
+        "screenshot" => Some(
+            "Expected e.g. {\"target\":{\"kind\":\"window\",\"window_id\":123},\"format\":\"jpeg\"}",
+        ),
+        "find" => Some("Expected e.g. {\"query\":\"Submit\",\"app\":\"Safari\"}"),
+        "read_text" => Some("Expected e.g. {\"ref\":\"@e1\"} or {\"app\":\"Safari\"}"),
+        "menu" => Some("Expected e.g. {\"app\":\"Safari\",\"path\":[\"File\",\"New Tab\"]}"),
+        _ => None,
+    }
+}
+
 fn parse_args<T: serde::de::DeserializeOwned>(name: &str, args: Value) -> Result<T, String> {
-    serde_json::from_value(args).map_err(|err| format!("invalid arguments for {name}: {err}"))
+    serde_json::from_value(args).map_err(|err| match tool_usage_hint(name) {
+        Some(hint) => format!("invalid arguments for {name}: {err}. {hint}"),
+        None => format!("invalid arguments for {name}: {err}"),
+    })
 }
 
 fn format_status_line(st: &HostStatus) -> String {
@@ -1305,7 +1334,14 @@ mod tests {
         assert!(INSTRUCTIONS.contains("read_text"));
         assert!(INSTRUCTIONS.contains("menu"));
         assert!(INSTRUCTIONS.contains("release_after"));
+        assert!(INSTRUCTIONS.contains("overlay"));
         assert!(INSTRUCTIONS.len() < 550);
+
+        let bad_overlay = parse_args::<OverlayParams>("overlay", json!({"items":[{"bounds":{}}]}))
+            .expect_err("missing target must fail");
+        assert!(bad_overlay.contains("Expected e.g."));
+        assert!(bad_overlay.contains("\"target\""));
+        assert!(bad_overlay.contains("\"clear\":true"));
 
         let steps_desc = act.input_schema["properties"]["steps"]["items"]["description"]
             .as_str()

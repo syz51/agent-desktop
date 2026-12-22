@@ -32,9 +32,9 @@ pub use types::{
     DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS,
     DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS,
     DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState, DesktopCallFuture,
-    DesktopTransport, EpisodicRecord, ExecutionRung, LlmEffort, LoadedPlaybook,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit, T3Runner, T3ThreadSummary,
-    TrackedThread, display_model_name, resolve_executable,
+    DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
+    MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit, RuntimeIdentity, T3Runner,
+    T3ThreadSummary, TrackedThread, display_model_name, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -284,6 +284,7 @@ mod tests {
                 last_window: Some("Terminal".into()),
                 last_pr: Some("https://github.com/example/repo/pull/1".into()),
                 last_file: Some("Cargo.toml".into()),
+                preferred_model: Some("gemini-4-neon".into()),
                 updated_at: Some(now),
             },
         };

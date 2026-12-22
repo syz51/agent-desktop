@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{
     ActionLogEntry, CopilotConfig, CopilotError, DeskState, EpisodicRecord, ExecutionRung,
-    LoadedPlaybook, MemoryBundle, MemorySearchHit, TrackedThread,
+    LoadedPlaybook, MemoryBundle, MemorySearchHit, TrackedThread, validate_gemini_model,
 };
 
 /// Recommended maximum size of `profile.md` before returning a size warning.
@@ -140,6 +140,16 @@ impl MemoryStore {
             DEFAULT_PROFILE_TEMPLATE.as_bytes(),
         )?;
         Ok(self.config.profile_path.clone())
+    }
+
+    /// Materialize the Copilot memory directory, starter `profile.md` (without
+    /// clobbering an existing profile), and `playbooks/` directory (`0700` on Unix)
+    /// so tools and `--add-dir` always see real files on disk.
+    pub fn ensure_layout(&self) -> Result<(), CopilotError> {
+        create_dir_all_private(&self.config.memory_dir)?;
+        let _ = self.ensure_profile()?;
+        create_dir_all_private(&self.config.playbooks_dir)?;
+        Ok(())
     }
 
     /// Validate, deduplicate, and atomically append a standing rule to `profile.md`.
@@ -533,8 +543,28 @@ impl MemoryStore {
         Ok(state)
     }
 
+    /// Persist or clear the user's preferred Gemini model slug in `desk_state.json`.
+    ///
+    /// Preserved across [`Self::clear_transient_pointers`] so HUD model choices
+    /// survive context resets and LaunchAgent restarts.
+    pub fn set_preferred_model(&self, model: Option<&str>) -> Result<DeskState, CopilotError> {
+        let validated = match model {
+            Some(raw) => Some(validate_gemini_model("preferred_model", raw)?),
+            None => None,
+        };
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        state.preferred_model = validated;
+        state.updated_at = Some(self.clock.now());
+        self.save_desk_state_unlocked(&state)?;
+        Ok(state)
+    }
+
     /// Clear transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`)
-    /// while preserving `active_threads` and `recent_actions`.
+    /// while preserving `active_threads`, `recent_actions`, and `preferred_model`.
     pub fn clear_transient_pointers(&self) -> Result<DeskState, CopilotError> {
         let _guard = self
             .desk_state_lock
@@ -2453,5 +2483,44 @@ mod tests {
             .search_episodes("resume", None, None, 5)
             .expect("search ASCII");
         assert_eq!(ascii_hits.len(), 1);
+    }
+
+    #[test]
+    fn ensure_layout_and_preferred_model_persist_across_pointer_reset() {
+        let (_dir, _clock, store) = make_store();
+        assert!(!store.config().profile_path.exists());
+        assert!(!store.config().playbooks_dir.exists());
+
+        store.ensure_layout().expect("materialize layout");
+        assert!(store.config().profile_path.is_file());
+        assert!(store.config().playbooks_dir.is_dir());
+
+        // Subsequent ensure_layout must not clobber existing standing rules.
+        store
+            .append_profile_rule("Always keep replies brief.")
+            .expect("append rule");
+        store.ensure_layout().expect("idempotent ensure_layout");
+        let profile = store.load_profile().expect("reload profile");
+        assert!(profile.contains("Always keep replies brief."));
+
+        // Preferred model persists across clear_transient_pointers and validates Gemini slugs.
+        assert!(store.set_preferred_model(Some("gpt-5")).is_err());
+        let saved = store
+            .set_preferred_model(Some("gemini-4-neon"))
+            .expect("save preferred_model");
+        assert_eq!(saved.preferred_model.as_deref(), Some("gemini-4-neon"));
+
+        store
+            .set_last_pointers(Some("local"), Some("Editor: main.rs"), None, None)
+            .expect("set pointers");
+        let after_reset = store
+            .clear_transient_pointers()
+            .expect("clear transient pointers");
+        assert_eq!(after_reset.last_host, None);
+        assert_eq!(after_reset.last_window, None);
+        assert_eq!(
+            after_reset.preferred_model.as_deref(),
+            Some("gemini-4-neon")
+        );
     }
 }

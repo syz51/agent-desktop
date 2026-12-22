@@ -722,6 +722,7 @@ fn main() -> Result<()> {
             },
     } = cli.command
     {
+        let has_explicit_model = model.is_some();
         let cfg =
             desktop::copilot::build_copilot_config(desktop::copilot::CopilotConfigOverrides {
                 memory_dir,
@@ -731,7 +732,15 @@ fn main() -> Result<()> {
                 unsafe_skip_permissions,
             })?;
         let cwd = desktop::copilot::validate_explicit_cwd(cwd)?;
-        return desktop::copilot::run_hud(socket, fleet, cfg, target_host, hotkey, cwd);
+        return desktop::copilot::run_hud(
+            socket,
+            fleet,
+            cfg,
+            target_host,
+            hotkey,
+            cwd,
+            has_explicit_model,
+        );
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

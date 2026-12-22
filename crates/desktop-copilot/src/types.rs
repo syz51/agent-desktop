@@ -542,8 +542,54 @@ pub struct DeskState {
     pub last_pr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_file: Option<String>,
+    /// User-selected Gemini model slug persisted from the HUD across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Summary of one configured desktop fleet host (local or remote Tailscale peer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetPeerSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    pub online: bool,
+}
+
+/// Grounded machine, workspace, and fleet identity injected on Turn 1 of a fresh
+/// warm `agy` session so the model always knows which machine it is running on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_hostname: Option<String>,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub fleet_peers: Vec<FleetPeerSummary>,
+}
+
+impl Default for RuntimeIdentity {
+    fn default() -> Self {
+        Self {
+            local_hostname: None,
+            platform: std::env::consts::OS.to_string(),
+            username: None,
+            home_dir: None,
+            cwd: None,
+            target_host: DEFAULT_HOST.to_string(),
+            fleet_peers: Vec::new(),
+        }
+    }
 }
 
 /// Reusable markdown playbook loaded from `playbooks_dir`.
