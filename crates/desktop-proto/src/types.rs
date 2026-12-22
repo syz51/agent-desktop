@@ -1037,6 +1037,14 @@ pub enum ActionStep {
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
     },
+    Overlay {
+        #[serde(default)]
+        items: Vec<OverlayItem>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
     SessionEnd {
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
@@ -1060,6 +1068,7 @@ impl ActionStep {
             | Self::ReadText { confirm, .. }
             | Self::Wait { confirm, .. }
             | Self::Sleep { confirm, .. }
+            | Self::Overlay { confirm, .. }
             | Self::SessionEnd { confirm } => confirm,
         }
     }
@@ -1080,6 +1089,7 @@ impl ActionStep {
             | Self::ReadText { confirm, .. }
             | Self::Wait { confirm, .. }
             | Self::Sleep { confirm, .. }
+            | Self::Overlay { confirm, .. }
             | Self::SessionEnd { confirm } => *confirm = value,
         }
         self

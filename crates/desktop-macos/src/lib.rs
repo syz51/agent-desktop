@@ -128,8 +128,14 @@ mod macos_backend {
 
         fn set_display_awake(&self, active: bool) {
             self.awake.set_active(active);
-            if !active {
+            self.stream.set_lease_active(active);
+        }
+
+        fn release_warm_stream(&self, immediate: bool) {
+            if immediate {
                 self.stream.stop_warm();
+            } else {
+                self.stream.schedule_warm_idle_stop();
             }
         }
 

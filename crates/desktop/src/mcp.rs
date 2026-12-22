@@ -312,11 +312,20 @@ pub fn render_result_with_options(
             matched,
             elapsed_ms,
             detail,
+            snapshot,
+            screenshot,
         } => {
             let state = if matched { "matched" } else { "timed out" };
-            vec![ContentBlock::text(format!(
-                "wait: {state} in {elapsed_ms}ms ({detail})"
-            ))]
+            let mut summary = format!("wait: {state} in {elapsed_ms}ms ({detail})");
+            if let Some(snap) = &snapshot {
+                summary.push_str("\n\n");
+                summary.push_str(&snap.render_compact());
+            }
+            let mut blocks = vec![ContentBlock::text(summary)];
+            if let Some(shot) = &screenshot {
+                blocks.extend(render_screenshot(shot));
+            }
+            blocks
         }
         RpcResult::Overlay {
             active,
@@ -548,20 +557,11 @@ pub fn tools() -> Vec<Tool> {
         "type": "object",
         "required": ["op"],
         "description": concat!(
-            "T=ref|(x,y,display?)(last-shot|display px); ",
-            "click{T,button?,count?,modifiers?,mode?}|",
-            "hover{T}|",
-            "drag{from:T,to:T,modifiers?}|",
-            "scroll{T,direction,amount?}|",
-            "set_text{text,ref?,replace?,submit?,method?}|",
-            "key{combo,repeat?}|",
-            "open_app{app}|",
-            "focus_window{window_id}|",
-            "menu{app,path}|",
-            "read_text{mode?,ref?,window_id?}|",
-            "wait{until,timeout_ms?}|",
-            "sleep{ms<=5000}|",
-            "session_end{}(final); confirm?:bool"
+            "T=ref|(x,y,display?)(last-shot|display px);",
+            "click{T}|hover{T}|drag{from,to}|scroll{T,direction}|",
+            "set_text{text,ref?}|key{combo}|open_app{app}|focus_window{window_id}|",
+            "menu{app,path}|read_text{mode?}|wait{until}|sleep{ms<=5000}|",
+            "overlay{items?,clear?}|session_end(last);confirm?"
         ),
         "properties": {
             "op": {
@@ -579,6 +579,7 @@ pub fn tools() -> Vec<Tool> {
                     "read_text",
                     "wait",
                     "sleep",
+                    "overlay",
                     "session_end"
                 ]
             },
@@ -612,6 +613,8 @@ pub fn tools() -> Vec<Tool> {
             },
             "timeout_ms": { "type": "integer" },
             "ms": { "type": "integer" },
+            "items": { "type": "array", "items": { "type": "object" } },
+            "clear": { "type": "boolean" },
             "confirm": { "type": "boolean" }
         },
         "additionalProperties": false
@@ -630,7 +633,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "session_start",
-            "Acquire control lease (optional in open mode; wakes sleeping display).",
+            "Acquire control lease (optional in open mode; wakes display).",
             json!({
                 "type": "object",
                 "properties": {
@@ -739,7 +742,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "read_text",
-            "Read text from @eN element value, selection, or clipboard.",
+            "Read @eN element value, selection, or clipboard.",
             json!({
                 "type": "object",
                 "properties": {
@@ -753,7 +756,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "menu",
-            "Invoke native menu-bar item by path via Accessibility.",
+            "Invoke native menu-bar item via Accessibility.",
             json!({
                 "type": "object",
                 "required": ["app", "path"],
@@ -774,14 +777,15 @@ pub fn tools() -> Vec<Tool> {
                 "properties": {
                     "host": host_prop,
                     "condition": wait_condition_schema,
-                    "timeout_ms": { "type": "integer", "default": 5000 }
+                    "timeout_ms": { "type": "integer", "default": 5000 },
+                    "after": { "type": "string", "enum": ["none", "snapshot", "screenshot", "annotated"] }
                 },
                 "additionalProperties": false
             }),
         ),
         make_tool(
             "overlay",
-            "Show or clear click-through Guide Mode screen annotations (excluded from screenshots).",
+            "Show or clear click-through Guide Mode overlays (excluded from screenshots).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1023,6 +1027,64 @@ mod tests {
         assert!(end_txt.contains("No matching active session"));
         assert!(!end_txt.starts_with('{'));
 
+        // Inline overlay step inside `act` batch + `wait(after)` returning snapshot/screenshot in 1 turn.
+        let inline_ov = mcp
+            .dispatch(
+                "act",
+                json!({
+                    "steps": [
+                        {
+                            "op": "overlay",
+                            "items": [
+                                { "id": "inline-hint", "target": { "ref": "@e3" }, "style": "box", "label": "Here" }
+                            ]
+                        },
+                        { "op": "overlay", "clear": true }
+                    ],
+                    "release_after": true
+                }),
+            )
+            .await
+            .unwrap();
+        let inline_ov_txt = inline_ov[0].as_text().unwrap().text.as_str();
+        assert!(inline_ov_txt.contains("2/2 steps succeeded"));
+        assert!(inline_ov_txt.contains("inline-hint"));
+        assert!(inline_ov_txt.contains("overlay: cleared"));
+
+        let wait_snap = mcp
+            .dispatch(
+                "wait",
+                json!({
+                    "condition": { "kind": "exists", "query": "Save", "role": "button" },
+                    "timeout_ms": 500,
+                    "after": "snapshot"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_snap.len(), 1);
+        let wait_snap_txt = wait_snap[0].as_text().unwrap().text.as_str();
+        assert!(wait_snap_txt.contains("wait: matched"));
+        assert!(wait_snap_txt.contains("snapshot_id:"));
+
+        let wait_shot = mcp
+            .dispatch(
+                "wait",
+                json!({
+                    "condition": { "kind": "focused_app", "app": "Notes" },
+                    "timeout_ms": 500,
+                    "after": "screenshot"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_shot.len(),
+            3,
+            "wait(after=screenshot) should return wait text + image + screenshot metadata"
+        );
+        let _ = mcp.dispatch("session_end", json!({})).await.unwrap();
+
         // Resume works over MCP cleanly when idle and renders concise paused act summaries.
         let resume_blocks = mcp.dispatch("resume", json!({})).await.unwrap();
         let resume_txt = resume_blocks[0].as_text().unwrap().text.as_str();
@@ -1117,6 +1179,7 @@ mod tests {
             "read_text",
             "wait",
             "sleep",
+            "overlay",
             "session_end",
         ] {
             assert!(
@@ -1159,6 +1222,8 @@ mod tests {
             "until",
             "timeout_ms",
             "ms",
+            "items",
+            "clear",
             "confirm",
         ] {
             assert!(
@@ -1193,6 +1258,10 @@ mod tests {
 
         let wait = all_tools.iter().find(|t| t.name == "wait").unwrap();
         let wait_schema = Value::Object((*wait.input_schema).clone());
+        assert_eq!(
+            wait_schema["properties"]["after"]["enum"],
+            json!(["none", "snapshot", "screenshot", "annotated"])
+        );
         let cond_schema = &wait_schema["properties"]["condition"];
         let kinds: Vec<&str> = cond_schema["properties"]["kind"]["enum"]
             .as_array()

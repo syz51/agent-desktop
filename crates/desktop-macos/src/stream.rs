@@ -30,6 +30,12 @@ const MAX_STREAM_FRAME_AGE: Duration = Duration::from_millis(250);
 /// Minimum delay after a UI mutation before accepting a queued SCStream frame as post-mutation
 /// for synchronous `screenshot` grabs (live push subscribers bypass this settle stall).
 const POST_MUTATION_SETTLE: Duration = Duration::from_millis(40);
+/// Default idle grace keepalive for opportunistic warm `SCStream` captures after a normal client
+/// disconnect so back-to-back standalone grabs stay warm without leaving a lingering recording dot.
+pub const DEFAULT_WARM_IDLE_GRACE: Duration = Duration::from_secs(15);
+/// Hard upper bound for `DESKTOP_WARM_STREAM_IDLE_SECS`.
+const MAX_WARM_IDLE_GRACE_SECS: u64 = 300;
+const WARM_IDLE_GRACE_ENV: &str = "DESKTOP_WARM_STREAM_IDLE_SECS";
 
 /// Identifies which macOS display or background window an `SCStream` is tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -471,17 +477,209 @@ impl Drop for MacLiveStreamHandle {
 
 impl LiveStreamHandle for MacLiveStreamHandle {}
 
+#[derive(Debug, Default)]
+struct IdleTimerState {
+    generation: u64,
+    deadline: Option<Instant>,
+    shutdown: bool,
+}
+
+type IdleExpireFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Race-free condvar-backed idle grace timer that lazily spawns a single lightweight reaper thread
+/// when armed and joins it cleanly on drop.
+struct WarmIdleTimer {
+    grace: Duration,
+    state: Arc<(Mutex<IdleTimerState>, Condvar)>,
+    on_expire: IdleExpireFn,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl WarmIdleTimer {
+    fn new(
+        grace: Duration,
+        state: Arc<(Mutex<IdleTimerState>, Condvar)>,
+        on_expire: IdleExpireFn,
+    ) -> Self {
+        Self {
+            grace,
+            state,
+            on_expire,
+            thread: Mutex::new(None),
+        }
+    }
+
+    fn grace(&self) -> Duration {
+        self.grace
+    }
+
+    /// Arm (or reset) the idle grace timer to fire after `self.grace`.
+    /// Returns `false` when `self.grace` is zero (caller should stop immediately).
+    fn arm(&self) -> bool {
+        if self.grace.is_zero() {
+            self.cancel();
+            return false;
+        }
+        {
+            let Ok(mut guard) = self.state.0.lock() else {
+                return false;
+            };
+            if guard.shutdown {
+                return false;
+            }
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.deadline = Some(Instant::now() + self.grace);
+            self.state.1.notify_all();
+        }
+        self.ensure_thread_started();
+        true
+    }
+
+    /// Extend an already-armed grace timer on warm frame activity without arming an idle timer
+    /// while a control/observe lease is actively held.
+    fn touch_if_armed(&self) {
+        if self.grace.is_zero() {
+            return;
+        }
+        if let Ok(mut guard) = self.state.0.lock()
+            && !guard.shutdown
+            && guard.deadline.is_some()
+        {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.deadline = Some(Instant::now() + self.grace);
+            self.state.1.notify_all();
+        }
+    }
+
+    /// Abort any pending idle deadline and bump the generation so any in-flight wakeup is ignored.
+    fn cancel(&self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.deadline = None;
+            self.state.1.notify_all();
+        }
+    }
+
+    fn ensure_thread_started(&self) {
+        let Ok(mut slot) = self.thread.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let on_expire = Arc::clone(&self.on_expire);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("desktop-warm-idle".into())
+            .spawn(move || {
+                let Ok(mut guard) = state.0.lock() else {
+                    return;
+                };
+                loop {
+                    if guard.shutdown {
+                        return;
+                    }
+                    let Some(deadline) = guard.deadline else {
+                        match state.1.wait(guard) {
+                            Ok(g) => guard = g,
+                            Err(_) => return,
+                        }
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let fired_gen = guard.generation;
+                        guard.deadline = None;
+                        drop(guard);
+                        on_expire(fired_gen);
+                        match state.0.lock() {
+                            Ok(g) => guard = g,
+                            Err(_) => return,
+                        }
+                    } else {
+                        let wait_for = deadline.saturating_duration_since(now);
+                        match state.1.wait_timeout(guard, wait_for) {
+                            Ok((g, _)) => guard = g,
+                            Err(_) => return,
+                        }
+                    }
+                }
+            })
+        {
+            *slot = Some(handle);
+        }
+    }
+}
+
+impl Drop for WarmIdleTimer {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.shutdown = true;
+            guard.deadline = None;
+            guard.generation = guard.generation.wrapping_add(1);
+            self.state.1.notify_all();
+        }
+        if let Ok(mut slot) = self.thread.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn parse_idle_grace_secs(raw: Option<&str>) -> Duration {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_WARM_IDLE_GRACE;
+    };
+    match s.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs.min(MAX_WARM_IDLE_GRACE_SECS)),
+        Err(_) => DEFAULT_WARM_IDLE_GRACE,
+    }
+}
+
+fn stop_warm_if_generation(
+    registry: &Mutex<StreamRegistry>,
+    state: &(Mutex<IdleTimerState>, Condvar),
+    expected_gen: u64,
+) {
+    let prev = {
+        let Ok(mut reg) = registry.lock() else {
+            return;
+        };
+        let Ok(guard) = state.0.lock() else {
+            return;
+        };
+        if guard.generation != expected_gen || guard.deadline.is_some() {
+            return;
+        }
+        reg.warm.take()
+    };
+    if let Some(prev) = prev {
+        prev.slot.stopped.store(true, Ordering::SeqCst);
+        prev.slot.frame_cv.notify_all();
+        stop_stream_async(&prev.stream.0);
+        tracing::debug!(
+            key = ?prev.key,
+            "stopped opportunistic warm SCStream after idle grace elapsed"
+        );
+    }
+}
+
 /// Persistent 10 FPS `SCStream` capture manager supporting both opportunistic warm grabs during
 /// sessions and continuous live change-gated push streaming to `StreamHub` subscribers.
 ///
-/// Stops opportunistic warm streams when a lease ends and stops live streams immediately when
-/// the last subscriber disconnects so macOS never shows an idle recording indicator.
+/// Keeps the opportunistic warm stream alive for a short configurable idle grace window (default
+/// 15s) after normal client disconnects so back-to-back grabs stay sub-15ms, while immediately
+/// stopping on explicit `stop`, `session_end`, lease expiry, daemon shutdown, or drop so macOS
+/// never shows a lingering idle recording indicator.
 pub struct WarmCaptureStream {
     registry: Arc<Mutex<StreamRegistry>>,
     next_stream_id: AtomicU64,
     next_sink_id: AtomicU64,
     mutation_gen: Arc<AtomicU64>,
     last_mutation_at: Mutex<Instant>,
+    lease_active: AtomicBool,
+    idle_timer: WarmIdleTimer,
 }
 
 impl Default for WarmCaptureStream {
@@ -500,12 +698,61 @@ fn rect_approx_eq(a: Rect, b: Rect) -> bool {
 impl WarmCaptureStream {
     #[must_use]
     pub fn new() -> Self {
+        let env_raw = std::env::var(WARM_IDLE_GRACE_ENV).ok();
+        Self::with_idle_grace(parse_idle_grace_secs(env_raw.as_deref()))
+    }
+
+    #[must_use]
+    pub fn with_idle_grace(idle_grace: Duration) -> Self {
+        let registry = Arc::new(Mutex::new(StreamRegistry::default()));
+        let timer_state = Arc::new((Mutex::new(IdleTimerState::default()), Condvar::new()));
+        let reg_for_cb = Arc::clone(&registry);
+        let state_for_cb = Arc::clone(&timer_state);
+        let on_expire: IdleExpireFn = Arc::new(move |fired_gen| {
+            stop_warm_if_generation(&reg_for_cb, &state_for_cb, fired_gen);
+        });
         Self {
-            registry: Arc::new(Mutex::new(StreamRegistry::default())),
+            registry,
             next_stream_id: AtomicU64::new(1),
             next_sink_id: AtomicU64::new(1),
             mutation_gen: Arc::new(AtomicU64::new(1)),
             last_mutation_at: Mutex::new(Instant::now()),
+            lease_active: AtomicBool::new(false),
+            idle_timer: WarmIdleTimer::new(idle_grace, timer_state, on_expire),
+        }
+    }
+
+    /// Configured idle grace keepalive duration for opportunistic warm streams.
+    #[cfg(test)]
+    #[must_use]
+    pub fn idle_grace(&self) -> Duration {
+        self.idle_timer.grace()
+    }
+
+    /// Notify whether a session lease is currently active. Becoming active cancels any pending
+    /// idle grace teardown so the warm stream remains live for the new session.
+    pub fn set_lease_active(&self, active: bool) {
+        self.lease_active.store(active, Ordering::Release);
+        if active {
+            self.idle_timer.cancel();
+        }
+    }
+
+    /// Schedule the opportunistic warm stream to stop after `idle_grace` unless refreshed by a
+    /// subsequent grab or cancelled by a new session/explicit stop. Stops immediately when
+    /// `idle_grace` is zero.
+    pub fn schedule_warm_idle_stop(&self) {
+        let has_warm = self
+            .registry
+            .lock()
+            .ok()
+            .is_some_and(|reg| reg.warm.is_some());
+        if !has_warm {
+            self.idle_timer.cancel();
+            return;
+        }
+        if !self.idle_timer.arm() {
+            self.stop_warm();
         }
     }
 
@@ -570,6 +817,7 @@ impl WarmCaptureStream {
             && post_settle
             && arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
         {
+            self.idle_timer.touch_if_armed();
             Some((*frame).clone())
         } else {
             None
@@ -608,6 +856,7 @@ impl WarmCaptureStream {
             && post_settle
             && entry.arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
         {
+            self.idle_timer.touch_if_armed();
             entry.frame.visual_sig
         } else {
             None
@@ -953,48 +1202,67 @@ impl WarmCaptureStream {
         excluded_ids: Vec<u32>,
         filter: Retained<SCContentFilter>,
     ) {
-        let mut reg = match self.registry.lock() {
-            Ok(g) => g,
-            Err(_) => return,
+        let needs_idle_arm = {
+            let mut reg = match self.registry.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            // If a live stream already tracks this target with matching geometry and exclusions, reuse
+            // it without starting a duplicate warm stream.
+            if let Some(live) = reg.live.get(&key)
+                && live.width == w
+                && live.height == h
+                && all_excluded(&live.excluded_ids, &excluded_ids)
+                && rect_approx_eq(live.slot.display_bounds, display_bounds)
+                && !live.slot.stopped.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if let Some(existing) = reg.warm.as_ref()
+                && existing.key == key
+                && existing.width == w
+                && existing.height == h
+                && existing.excluded_ids == excluded_ids
+                && rect_approx_eq(existing.slot.display_bounds, display_bounds)
+                && !existing.slot.stopped.load(Ordering::SeqCst)
+            {
+                if self.lease_active.load(Ordering::Acquire) {
+                    self.idle_timer.cancel();
+                    false
+                } else {
+                    true
+                }
+            } else {
+                if let Some(prev) = reg.warm.take() {
+                    prev.slot.stopped.store(true, Ordering::SeqCst);
+                    prev.slot.frame_cv.notify_all();
+                    stop_stream_async(&prev.stream.0);
+                }
+                if let Ok(active) = self.start_active_stream(
+                    key,
+                    display_bounds,
+                    w,
+                    h,
+                    shows_cursor,
+                    scales_to_fit,
+                    excluded_ids,
+                    filter,
+                    HashMap::new(),
+                ) {
+                    reg.warm = Some(active);
+                    if self.lease_active.load(Ordering::Acquire) {
+                        self.idle_timer.cancel();
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
         };
-        // If a live stream already tracks this target with matching geometry and exclusions, reuse
-        // it without starting a duplicate warm stream.
-        if let Some(live) = reg.live.get(&key)
-            && live.width == w
-            && live.height == h
-            && all_excluded(&live.excluded_ids, &excluded_ids)
-            && rect_approx_eq(live.slot.display_bounds, display_bounds)
-            && !live.slot.stopped.load(Ordering::SeqCst)
-        {
-            return;
-        }
-        if let Some(existing) = reg.warm.as_ref()
-            && existing.key == key
-            && existing.width == w
-            && existing.height == h
-            && existing.excluded_ids == excluded_ids
-            && rect_approx_eq(existing.slot.display_bounds, display_bounds)
-            && !existing.slot.stopped.load(Ordering::SeqCst)
-        {
-            return;
-        }
-        if let Some(prev) = reg.warm.take() {
-            prev.slot.stopped.store(true, Ordering::SeqCst);
-            prev.slot.frame_cv.notify_all();
-            stop_stream_async(&prev.stream.0);
-        }
-        if let Ok(active) = self.start_active_stream(
-            key,
-            display_bounds,
-            w,
-            h,
-            shows_cursor,
-            scales_to_fit,
-            excluded_ids,
-            filter,
-            HashMap::new(),
-        ) {
-            reg.warm = Some(active);
+        if needs_idle_arm && !self.idle_timer.grace().is_zero() {
+            let _ = self.idle_timer.arm();
         }
     }
 
@@ -1125,14 +1393,14 @@ impl WarmCaptureStream {
         })
     }
 
-    /// Stop only the opportunistic warm `SCStream` (called when a control lease ends), while
-    /// keeping any active live stream subscriptions running until their subscribers disconnect.
+    /// Stop only the opportunistic warm `SCStream` immediately (aborting any pending idle grace
+    /// timer), while keeping any active live stream subscriptions running until their subscribers
+    /// disconnect.
     pub fn stop_warm(&self) {
-        let prev = self
-            .registry
-            .lock()
-            .ok()
-            .and_then(|mut reg| reg.warm.take());
+        let prev = self.registry.lock().ok().and_then(|mut reg| {
+            self.idle_timer.cancel();
+            reg.warm.take()
+        });
         if let Some(prev) = prev {
             prev.slot.stopped.store(true, Ordering::SeqCst);
             prev.slot.frame_cv.notify_all();
@@ -1141,12 +1409,15 @@ impl WarmCaptureStream {
         }
     }
 
-    /// Stop all active `SCStream`s (both opportunistic warm and live subscriber streams).
+    /// Stop all active `SCStream`s (both opportunistic warm and live subscriber streams)
+    /// immediately and abort any pending idle grace timer.
     pub fn stop(&self) {
         let to_stop: Vec<ActiveStream> = {
             let Ok(mut reg) = self.registry.lock() else {
+                self.idle_timer.cancel();
                 return;
             };
+            self.idle_timer.cancel();
             let mut list = Vec::new();
             if let Some(w) = reg.warm.take() {
                 list.push(w);
@@ -1191,6 +1462,8 @@ fn stop_stream_async(stream: &SCStream) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -1200,5 +1473,85 @@ mod tests {
         assert!(all_excluded(&[10, 20, 30], &[10, 30]));
         assert!(!all_excluded(&[10, 20], &[10, 20, 30]));
         assert!(!all_excluded(&[], &[42]));
+    }
+
+    #[test]
+    fn parse_idle_grace_secs_defaults_clamps_and_allows_zero() {
+        assert_eq!(parse_idle_grace_secs(None), DEFAULT_WARM_IDLE_GRACE);
+        assert_eq!(parse_idle_grace_secs(Some("")), DEFAULT_WARM_IDLE_GRACE);
+        assert_eq!(parse_idle_grace_secs(Some("bad")), DEFAULT_WARM_IDLE_GRACE);
+        assert_eq!(parse_idle_grace_secs(Some("0")), Duration::ZERO);
+        assert_eq!(parse_idle_grace_secs(Some("20")), Duration::from_secs(20));
+        assert_eq!(
+            parse_idle_grace_secs(Some("9999")),
+            Duration::from_secs(MAX_WARM_IDLE_GRACE_SECS)
+        );
+        let warm = WarmCaptureStream::with_idle_grace(Duration::from_secs(7));
+        assert_eq!(warm.idle_grace(), Duration::from_secs(7));
+    }
+
+    #[test]
+    fn warm_idle_timer_fires_resets_cancels_and_drops_cleanly() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let last_gen = Arc::new(AtomicU64::new(0));
+        let state = Arc::new((Mutex::new(IdleTimerState::default()), Condvar::new()));
+        let f_cb = Arc::clone(&fired);
+        let g_cb = Arc::clone(&last_gen);
+        let timer = WarmIdleTimer::new(
+            Duration::from_millis(60),
+            Arc::clone(&state),
+            Arc::new(move |gen_id| {
+                g_cb.store(gen_id, Ordering::SeqCst);
+                f_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // 1. Arming and refreshing via touch_if_armed defers expiry until after the refreshed grace.
+        assert!(timer.arm());
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        timer.touch_if_armed();
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "touch_if_armed should push back idle expiry"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            1,
+            "idle timer should fire once after grace elapses"
+        );
+        assert!(last_gen.load(Ordering::SeqCst) >= 2);
+
+        // 2. Cancelling before expiry aborts teardown completely (simulates stop/session_end/new lease).
+        assert!(timer.arm());
+        std::thread::sleep(Duration::from_millis(20));
+        timer.cancel();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            1,
+            "cancel must abort pending idle grace expiry"
+        );
+
+        // 3. Zero-grace timer returns false from arm() so callers stop immediately.
+        let zero_timer = WarmIdleTimer::new(
+            Duration::ZERO,
+            Arc::new((Mutex::new(IdleTimerState::default()), Condvar::new())),
+            Arc::new(|_| {}),
+        );
+        assert!(!zero_timer.arm());
+
+        // 4. Dropping an armed timer aborts and joins the worker thread immediately without firing.
+        assert!(timer.arm());
+        let drop_start = Instant::now();
+        drop(timer);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(200),
+            "dropping WarmIdleTimer must join promptly"
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 }

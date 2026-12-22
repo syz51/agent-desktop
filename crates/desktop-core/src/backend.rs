@@ -146,6 +146,14 @@ pub trait PlatformBackend: Send + Sync {
     fn wake_display(&self) -> Result<bool, RpcError>;
     /// Hold or release a `PreventUserIdleDisplaySleep` assertion during an active session.
     fn set_display_awake(&self, active: bool);
+    /// Release or stop any opportunistic warm capture stream (e.g. macOS `WarmCaptureStream`).
+    ///
+    /// When `immediate` is `false` (normal client disconnect), backends may keep the warm stream
+    /// alive for a short bounded idle grace window so back-to-back captures stay warm without cold
+    /// re-initialization. When `immediate` is `true` (explicit `stop`, `session_end`,
+    /// `stopped_by_user`, `lease_expired`, or daemon shutdown), backends must abort any idle grace
+    /// timer and stop the warm stream immediately.
+    fn release_warm_stream(&self, _immediate: bool) {}
     /// Invalidate any backend-side warm capture/window caches after a mutating UI action.
     fn invalidate_caches(&self) {}
 

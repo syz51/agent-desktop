@@ -120,6 +120,41 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["kind"], "wait");
     assert_eq!(parsed["matched"], true);
+    assert!(parsed.get("snapshot").is_none());
+
+    // 1b. Local `desktop wait --after snapshot exists Save` attaches snapshot in the same RPC.
+    let out_after = Command::new(bin)
+        .args([
+            "--socket",
+            local_sock.to_str().unwrap(),
+            "--fleet",
+            fleet_path.to_str().unwrap(),
+            "--json",
+            "wait",
+            "--after",
+            "snapshot",
+            "exists",
+            "Save",
+            "--role",
+            "button",
+            "--timeout-ms",
+            "1000",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_after.status.success(),
+        "expected local wait --after snapshot to succeed: stderr={}",
+        String::from_utf8_lossy(&out_after.stderr)
+    );
+    let parsed_after: Value = serde_json::from_slice(&out_after.stdout).unwrap();
+    assert_eq!(parsed_after["kind"], "wait");
+    assert_eq!(parsed_after["matched"], true);
+    assert!(
+        parsed_after["snapshot"]["snapshot_id"].is_string(),
+        "wait --after snapshot must attach snapshot JSON: {parsed_after}"
+    );
 
     // 2. Local `desktop wait visual-change` on static screen times out cleanly (exits non-zero,
     //    stdout still emits valid JSON with matched=false).
@@ -381,7 +416,7 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         String::from_utf8_lossy(&gone_out.stderr)
     );
 
-    // 7. Remote `desktop --host peer wait visual-change` succeeds when pixels change mid-wait.
+    // 7. Remote `desktop --host peer wait visual-change --after screenshot` succeeds and attaches screenshot.
     let rb = Arc::clone(&remote_backend);
     let mutator = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -395,8 +430,11 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
             fleet_path.to_str().unwrap(),
             "--host",
             "peer",
+            "--json",
             "wait",
             "visual-change",
+            "--after",
+            "screenshot",
             "--timeout-ms",
             "1000",
         ])
@@ -408,6 +446,12 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         vis_match.status.success(),
         "remote visual-change match failed: {}",
         String::from_utf8_lossy(&vis_match.stderr)
+    );
+    let vis_match_val: Value = serde_json::from_slice(&vis_match.stdout).unwrap();
+    assert_eq!(vis_match_val["matched"], true);
+    assert!(
+        vis_match_val["screenshot"]["hash"].is_string(),
+        "remote wait visual-change --after screenshot must return screenshot: {vis_match_val}"
     );
 
     // 8. Local `desktop resume` resumes a yield-paused session without tearing down the lease.
