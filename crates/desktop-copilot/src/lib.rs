@@ -6,11 +6,13 @@
 //! mockable trait boundaries consumed by the memory, sliding context, 4-rung
 //! router, watcher/engine, and platform HUD modules.
 
+pub mod memory;
 pub mod types;
 
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
+pub use memory::{MemoryStore, ProfileUpdate};
 pub use types::{
     ActionLogEntry, CliCommandOutput, CliRunner, CopilotAction, CopilotConfig, CopilotError,
     CopilotTurnOutcome, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_HOST,
