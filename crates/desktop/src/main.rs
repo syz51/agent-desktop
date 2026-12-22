@@ -11,6 +11,7 @@ use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, FindParams, FocusMode, ImageFormat,
     ListWindowsParams, MenuParams, PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod,
     RpcResult, ScreenshotParams, ScreenshotTarget, SnapshotParams, SnapshotRenderOptions,
+    WaitCondition, WaitParams,
 };
 use rand::RngExt as _;
 use tracing_subscriber::EnvFilter;
@@ -128,6 +129,21 @@ enum Command {
         #[arg(required = true)]
         path: Vec<String>,
     },
+    /// Wait for a UI condition (element exists/gone, focused app, window title, or visual change).
+    Wait {
+        /// Maximum time to wait in milliseconds (1..=15000).
+        #[arg(long, global = true, default_value_t = 5000)]
+        timeout_ms: u64,
+        #[command(subcommand)]
+        condition: WaitAction,
+    },
+    /// Release an active desktop control session lease without triggering a stop cooldown.
+    #[command(alias = "session-end")]
+    Release {
+        /// Optional explicit session ID to release (as shown by `desktop status`).
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Immediately stop any active desktop control session.
     Stop,
     /// Show or update opt-in policy mode.
@@ -160,6 +176,111 @@ enum Command {
         #[arg(long)]
         screenshot: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum WaitAction {
+    /// Wait until an Accessibility element matching query (and optional role/app) appears.
+    Exists {
+        query: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        app: Option<String>,
+    },
+    /// Wait until a referenced element or query match disappears.
+    Gone {
+        #[arg(long = "ref", required_unless_present = "query")]
+        ref_id: Option<String>,
+        #[arg(long, required_unless_present = "ref_id")]
+        query: Option<String>,
+        #[arg(long)]
+        app: Option<String>,
+    },
+    /// Wait until the specified app becomes frontmost/focused.
+    FocusedApp { app: String },
+    /// Wait until any window title (optionally filtered by app) contains the given text.
+    #[command(alias = "window-title-contains")]
+    WindowTitle {
+        text: String,
+        #[arg(long)]
+        app: Option<String>,
+    },
+    /// Wait until a display, window, app, or screen region visually changes.
+    VisualChange {
+        #[arg(long, conflicts_with_all = ["window", "app"])]
+        display: Option<u32>,
+        #[arg(long, conflicts_with_all = ["display", "app", "region"])]
+        window: Option<u32>,
+        #[arg(long, conflicts_with_all = ["display", "window", "region"])]
+        app: Option<String>,
+        /// Capture region as `x,y,width,height` in display points.
+        #[arg(long, value_parser = parse_region_arg, conflicts_with_all = ["window", "app"])]
+        region: Option<(f64, f64, f64, f64)>,
+    },
+}
+
+fn parse_region_arg(raw: &str) -> std::result::Result<(f64, f64, f64, f64), String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err("region must be four comma-separated numbers: x,y,width,height".into());
+    }
+    let x: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid region x {:?}", parts[0]))?;
+    let y: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid region y {:?}", parts[1]))?;
+    let width: f64 = parts[2]
+        .parse()
+        .map_err(|_| format!("invalid region width {:?}", parts[2]))?;
+    let height: f64 = parts[3]
+        .parse()
+        .map_err(|_| format!("invalid region height {:?}", parts[3]))?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return Err("region requires finite x,y and positive width,height".into());
+    }
+    Ok((x, y, width, height))
+}
+
+impl From<WaitAction> for WaitCondition {
+    fn from(action: WaitAction) -> Self {
+        match action {
+            WaitAction::Exists { query, role, app } => Self::Exists { query, role, app },
+            WaitAction::Gone { ref_id, query, app } => Self::Gone { ref_id, query, app },
+            WaitAction::FocusedApp { app } => Self::FocusedApp { app },
+            WaitAction::WindowTitle { text, app } => Self::WindowTitleContains { text, app },
+            WaitAction::VisualChange {
+                display,
+                window,
+                app,
+                region,
+            } => {
+                let target = if let Some(window_id) = window {
+                    ScreenshotTarget::Window { window_id }
+                } else if let Some(app) = app {
+                    ScreenshotTarget::App { app }
+                } else if let Some((x, y, width, height)) = region {
+                    ScreenshotTarget::Region {
+                        x,
+                        y,
+                        width,
+                        height,
+                        display,
+                    }
+                } else {
+                    ScreenshotTarget::Display { index: display }
+                };
+                Self::VisualChange { target }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -563,6 +684,54 @@ async fn run_cli_command(
                 .await?;
             if let RpcResult::Menu { detail } = res {
                 println!("{detail}");
+            }
+        }
+        Command::Wait {
+            timeout_ms,
+            condition,
+        } => {
+            let res = client
+                .call(
+                    host,
+                    RpcMethod::Wait(WaitParams {
+                        condition: condition.into(),
+                        timeout_ms,
+                    }),
+                )
+                .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let RpcResult::Wait {
+                matched,
+                elapsed_ms,
+                ref detail,
+            } = res
+            {
+                let state = if matched { "matched" } else { "timed out" };
+                println!("wait: {state} in {elapsed_ms}ms ({detail})");
+            }
+            if let RpcResult::Wait {
+                matched: false,
+                elapsed_ms,
+                detail,
+            } = res
+            {
+                anyhow::bail!("wait timed out after {elapsed_ms} ms ({detail})");
+            }
+        }
+        Command::Release { session } => {
+            if let Some(sid) = session {
+                let trimmed = sid.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("--session cannot be empty");
+                }
+                client.set_session_id(host, trimmed.to_string()).await;
+            }
+            let res = client.call(host, RpcMethod::SessionEnd).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let RpcResult::Released { message } = res {
+                println!("{message}");
             }
         }
         Command::Stop => {
@@ -1011,4 +1180,139 @@ fn init_fleet(fleet_path: &std::path::Path, port: u16, force: bool) -> Result<()
     );
     println!("  3. Run `desktop hosts` to verify connectivity.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wait_and_release_cli_subcommands() {
+        let cli = Cli::try_parse_from([
+            "desktop",
+            "--host",
+            "pro",
+            "wait",
+            "exists",
+            "Save",
+            "--role",
+            "button",
+            "--app",
+            "Notes",
+            "--timeout-ms",
+            "2500",
+        ])
+        .unwrap();
+        assert_eq!(cli.host, "pro");
+        match cli.command {
+            Command::Wait {
+                timeout_ms,
+                condition,
+            } => {
+                assert_eq!(timeout_ms, 2500);
+                assert_eq!(
+                    WaitCondition::from(condition),
+                    WaitCondition::Exists {
+                        query: "Save".into(),
+                        role: Some("button".into()),
+                        app: Some("Notes".into()),
+                    }
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // --timeout-ms works before the wait subcommand as well.
+        let cli_gone = Cli::try_parse_from([
+            "desktop",
+            "wait",
+            "--timeout-ms",
+            "1200",
+            "gone",
+            "--ref",
+            "@e3",
+        ])
+        .unwrap();
+        match cli_gone.command {
+            Command::Wait {
+                timeout_ms,
+                condition,
+            } => {
+                assert_eq!(timeout_ms, 1200);
+                assert_eq!(
+                    WaitCondition::from(condition),
+                    WaitCondition::Gone {
+                        ref_id: Some("@e3".into()),
+                        query: None,
+                        app: None,
+                    }
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // `desktop wait gone` without --ref or --query must fail parsing.
+        assert!(Cli::try_parse_from(["desktop", "wait", "gone"]).is_err());
+
+        // `visual-change` region + display parses cleanly.
+        let cli_vis = Cli::try_parse_from([
+            "desktop",
+            "wait",
+            "visual-change",
+            "--region",
+            "10,20,300,200",
+            "--display",
+            "1",
+        ])
+        .unwrap();
+        match cli_vis.command {
+            Command::Wait { condition, .. } => {
+                assert_eq!(
+                    WaitCondition::from(condition),
+                    WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Region {
+                            x: 10.0,
+                            y: 20.0,
+                            width: 300.0,
+                            height: 200.0,
+                            display: Some(1),
+                        }
+                    }
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // Conflicting visual-change target flags are rejected.
+        assert!(
+            Cli::try_parse_from([
+                "desktop",
+                "wait",
+                "visual-change",
+                "--window",
+                "101",
+                "--app",
+                "Notes"
+            ])
+            .is_err()
+        );
+
+        // `release` and `session-end` alias parse with optional --session.
+        let cli_rel =
+            Cli::try_parse_from(["desktop", "--host", "air", "release", "--session", "sid-42"])
+                .unwrap();
+        assert_eq!(cli_rel.host, "air");
+        assert!(matches!(
+            cli_rel.command,
+            Command::Release {
+                session: Some(ref s)
+            } if s == "sid-42"
+        ));
+
+        let cli_alias = Cli::try_parse_from(["desktop", "session-end"]).unwrap();
+        assert!(matches!(
+            cli_alias.command,
+            Command::Release { session: None }
+        ));
+    }
 }

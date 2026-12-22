@@ -214,6 +214,18 @@ impl DesktopClient {
         &self.fleet_path
     }
 
+    /// Pre-populate an explicit session ID for `host` (e.g. `desktop release --session <id>`).
+    pub async fn set_session_id(&self, host: Option<&str>, session_id: String) {
+        let alias = host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local");
+        self.sessions
+            .lock()
+            .await
+            .insert(alias.to_string(), Some(session_id));
+    }
+
     pub async fn call(&self, host: Option<&str>, method: RpcMethod) -> Result<RpcResult, RpcError> {
         let alias = host
             .map(str::trim)

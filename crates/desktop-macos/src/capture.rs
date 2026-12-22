@@ -4,7 +4,9 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use desktop_core::{AnnotateBox, RawScreenshot, VisualSample, visual_signature_from_pixels};
+use desktop_core::{
+    AnnotateBox, RawFrame, RawScreenshot, VisualSample, VisualSource, visual_signature_from_pixels,
+};
 use desktop_proto::{
     ErrorCode, FocusMode, ImageFormat, Rect, RpcError, ScreenshotTarget, fit_screenshot,
 };
@@ -22,7 +24,7 @@ use crate::ffi::{
     self, CGImageRef, CGRect, CfOwned, K_CF_NUMBER_FLOAT64_TYPE, K_CG_BITMAP_INFO_BGRA,
     K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST, cf_string,
 };
-use crate::stream::{StreamKey, WarmCaptureStream};
+use crate::stream::{StreamKey, WarmCaptureStream, WarmFrame};
 use crate::windows;
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -44,17 +46,69 @@ pub fn invalidate_shareable_content_cache() {
     }
 }
 
-/// Capture a display, background/foreground window, app, or region in memory via ScreenCaptureKit.
-///
-/// Uses the on-demand warm `SCStream` frame buffer for sub-15 ms display and background-window grabs
-/// when a fresh post-mutation frame is ready, and caches `SCShareableContent` briefly otherwise.
-pub fn capture(
+/// Unannotated macOS ScreenCaptureKit frame awaiting Set-of-Marks drawing and ImageIO encoding.
+pub enum MacRawFrame {
+    WarmBgra(WarmFrame),
+    CgImage {
+        image: CfOwned,
+        width: u32,
+        height: u32,
+        display_bounds: Rect,
+    },
+}
+
+impl RawFrame for MacRawFrame {
+    fn finalize(
+        self: Box<Self>,
+        format: ImageFormat,
+        annotate: &[AnnotateBox],
+    ) -> Result<RawScreenshot, RpcError> {
+        match *self {
+            Self::WarmBgra(frame) => encode_bgra_frame(
+                &frame.bgra,
+                frame.width,
+                frame.height,
+                frame.display_bounds,
+                format,
+                annotate,
+                frame.visual_sig,
+            ),
+            Self::CgImage {
+                image,
+                width,
+                height,
+                display_bounds,
+            } => {
+                let (final_image, visual_sig) = if annotate.is_empty() {
+                    let sig = compute_cg_image_signature(&image);
+                    (image, sig)
+                } else {
+                    match draw_annotations(&image, display_bounds, annotate) {
+                        Some((img, sig)) => (img, sig),
+                        None => (image, None),
+                    }
+                };
+                let bytes = encode_cg_image(&final_image, format)?;
+                Ok(RawScreenshot {
+                    width,
+                    height,
+                    display_bounds,
+                    mime_type: format.mime_type().into(),
+                    bytes,
+                    visual_sig,
+                })
+            }
+        }
+    }
+}
+
+/// Grab an unannotated, unencoded ScreenCaptureKit frame so callers can overlap pixel capture
+/// concurrently with Accessibility tree traversal before calling [`RawFrame::finalize`].
+pub fn capture_raw_frame(
     stream: &WarmCaptureStream,
     target: &ScreenshotTarget,
-    format: ImageFormat,
-    annotate: &[AnnotateBox],
     focus_mode: FocusMode,
-) -> Result<RawScreenshot, RpcError> {
+) -> Result<MacRawFrame, RpcError> {
     if !crate::power::permissions().screen_recording {
         return Err(RpcError::with_next(
             ErrorCode::PermissionDenied,
@@ -73,15 +127,7 @@ pub fn capture(
         if let Some((key, expected_bounds)) = resolved_target
             && let Some(frame) = stream.latest_frame(key, expected_bounds)
         {
-            return encode_bgra_frame(
-                &frame.bgra,
-                frame.width,
-                frame.height,
-                frame.display_bounds,
-                format,
-                annotate,
-                frame.visual_sig,
-            );
+            return Ok(MacRawFrame::WarmBgra(frame));
         }
         match resolved_target {
             Some((StreamKey::Window(wid), _)) => Some(wid),
@@ -104,32 +150,39 @@ pub fn capture(
     )?;
 
     let cg_image = capture_image(&filter, &config)?;
-    let (final_image, visual_sig) = if annotate.is_empty() {
-        let sig = compute_cg_image_signature(&cg_image);
-        (cg_image, sig)
-    } else {
-        match draw_annotations(&cg_image, display_bounds, annotate) {
-            Some((img, sig)) => (img, sig),
-            None => (cg_image, None),
-        }
-    };
-
-    let bytes = encode_cg_image(&final_image, format)?;
-    Ok(RawScreenshot {
+    Ok(MacRawFrame::CgImage {
+        image: cg_image,
         width: out_w,
         height: out_h,
         display_bounds,
-        mime_type: format.mime_type().into(),
-        bytes,
-        visual_sig,
     })
+}
+
+/// Capture a display, background/foreground window, app, or region in memory via ScreenCaptureKit.
+///
+/// Uses the on-demand warm `SCStream` frame buffer for sub-15 ms display and background-window grabs
+/// when a fresh post-mutation frame is ready, and caches `SCShareableContent` briefly otherwise.
+pub fn capture(
+    stream: &WarmCaptureStream,
+    target: &ScreenshotTarget,
+    format: ImageFormat,
+    annotate: &[AnnotateBox],
+    focus_mode: FocusMode,
+) -> Result<RawScreenshot, RpcError> {
+    let raw = capture_raw_frame(stream, target, focus_mode)?;
+    Box::new(raw).finalize(format, annotate)
 }
 
 /// Capture ONLY the 8x8 luma visual signature for `wait(visual_change)`, skipping ImageIO JPEG
 /// encoding and SHA-256 hashing whenever the target is >= 8x8 pixels.
+///
+/// Honors `preferred` so repeated polls inside one `wait(visual_change)` stay on the same capture
+/// engine as the initial baseline (`SCStream` vs `SCScreenshotManager`), avoiding false positives
+/// from subtle ScreenCaptureKit titlebar/shadow rendering differences between the two paths.
 pub fn capture_visual_signature(
     stream: &WarmCaptureStream,
     target: &ScreenshotTarget,
+    preferred: Option<VisualSource>,
 ) -> Result<VisualSample, RpcError> {
     if !crate::power::permissions().screen_recording {
         return Err(RpcError::with_next(
@@ -145,12 +198,14 @@ pub fn capture_visual_signature(
         Some((StreamKey::Window(wid), _)) => Some(wid),
         _ => None,
     };
-    if let Some((key, expected_bounds)) = resolved_target
+    if preferred != Some(VisualSource::OneShot)
+        && let Some((key, expected_bounds)) = resolved_target
         && let Some(sig) = stream.latest_visual_sig(key, expected_bounds)
     {
         return Ok(VisualSample {
             sha: None,
             visual_sig: Some(sig),
+            source: VisualSource::Stream,
         });
     }
 
@@ -173,7 +228,11 @@ pub fn capture_visual_signature(
     } else {
         None
     };
-    Ok(VisualSample { sha, visual_sig })
+    Ok(VisualSample {
+        sha,
+        visual_sig,
+        source: VisualSource::OneShot,
+    })
 }
 
 fn short_fnv_digest(bytes: &[u8]) -> String {

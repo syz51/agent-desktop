@@ -1240,58 +1240,45 @@ impl DesktopEngine {
         params: &ScreenshotParams,
         policy: &PolicyConfig,
     ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
-        let (annotate_boxes, snapshot_id) = if params.annotate {
-            let snap_params = match &params.target {
-                ScreenshotTarget::Window { window_id } => SnapshotParams {
-                    window_id: Some(*window_id),
-                    focus_mode: params.focus_mode,
-                    include_bounds: true,
-                    ..SnapshotParams::default()
-                },
-                ScreenshotTarget::App { app } => SnapshotParams {
-                    app: Some(app.clone()),
-                    focus_mode: params.focus_mode,
-                    include_bounds: true,
-                    ..SnapshotParams::default()
-                },
-                _ => SnapshotParams {
-                    focus_mode: params.focus_mode,
-                    include_bounds: true,
-                    ..SnapshotParams::default()
-                },
+        let (annotate_boxes, snapshot_id, overlapped_frame) =
+            if params.annotate && params.focus_mode != FocusMode::Foreground {
+                let snap_params = snapshot_params_for_target(&params.target, params.focus_mode);
+                // Overlap AX tree traversal and raw frame grab (e.g. cold ScreenCaptureKit / X11)
+                // safely on non-foreground annotated screenshots. Foreground mode stays sequential
+                // so focus activation completes before both AX and frame capture.
+                let (snap_res, raw_res) = std::thread::scope(|s| {
+                    let snap_handle = s.spawn(|| self.capture_snapshot(&snap_params, policy));
+                    let frame_res = self
+                        .backend
+                        .capture_raw_frame(&params.target, params.focus_mode);
+                    let snap_res = match snap_handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(RpcError::new(
+                            ErrorCode::Internal,
+                            "snapshot worker thread panicked",
+                        )),
+                    };
+                    (snap_res, frame_res)
+                });
+                let (boxes, sid) = match snap_res {
+                    Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
+                    Err(_) => (Vec::new(), None),
+                };
+                (boxes, sid, raw_res?)
+            } else if params.annotate {
+                let snap_params = snapshot_params_for_target(&params.target, params.focus_mode);
+                let (boxes, sid) = match self.capture_snapshot(&snap_params, policy) {
+                    Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
+                    Err(_) => (Vec::new(), None),
+                };
+                (boxes, sid, None)
+            } else {
+                (Vec::new(), None, None)
             };
-            match self.capture_snapshot(&snap_params, policy) {
-                Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
-                Err(_) => (Vec::new(), None),
-            }
-        } else {
-            (Vec::new(), None)
-        };
 
         let frame_key = FrameKey::from_target(&params.target);
-        let now = self.clock.now();
-        // Serve unannotated screenshots from the warm frame ring if captured within 120 ms with
-        // no intervening action/wait/sleep (bypass when caller explicitly polls `if_changed_since`).
-        let cached = if params.if_changed_since.is_none()
-            && annotate_boxes.is_empty()
-            && params.focus_mode != FocusMode::Foreground
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.frame_ring
-                .get_fresh(now, &frame_key, params.format, DEFAULT_WARM_FRAME_TTL_MS)
-        } else {
-            None
-        };
-
-        let (raw, hash) = if let Some(hit) = cached {
-            (hit.raw, hit.hash)
-        } else {
-            let raw: RawScreenshot = self.backend.capture(
-                &params.target,
-                params.format,
-                &annotate_boxes,
-                params.focus_mode,
-            )?;
+        let (raw, hash) = if let Some(raw_frame) = overlapped_frame {
+            let raw = raw_frame.finalize(params.format, &annotate_boxes)?;
             let hash = short_sha256(&raw.bytes);
             if annotate_boxes.is_empty() {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1304,6 +1291,43 @@ impl DesktopEngine {
                 );
             }
             (raw, hash)
+        } else {
+            let now = self.clock.now();
+            // Serve unannotated screenshots from the warm frame ring if captured within 120 ms
+            // with no intervening action/wait/sleep (bypass when caller polls `if_changed_since`).
+            let cached = if params.if_changed_since.is_none()
+                && annotate_boxes.is_empty()
+                && params.focus_mode != FocusMode::Foreground
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.frame_ring
+                    .get_fresh(now, &frame_key, params.format, DEFAULT_WARM_FRAME_TTL_MS)
+            } else {
+                None
+            };
+
+            if let Some(hit) = cached {
+                (hit.raw, hit.hash)
+            } else {
+                let raw: RawScreenshot = self.backend.capture(
+                    &params.target,
+                    params.format,
+                    &annotate_boxes,
+                    params.focus_mode,
+                )?;
+                let hash = short_sha256(&raw.bytes);
+                if annotate_boxes.is_empty() {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.frame_ring.record(
+                        self.clock.now(),
+                        frame_key,
+                        params.format,
+                        raw.clone(),
+                        hash.clone(),
+                    );
+                }
+                (raw, hash)
+            }
         };
 
         if !raw.display_bounds.is_finite() {
@@ -2048,8 +2072,11 @@ impl DesktopEngine {
 
         // Capture initial lightweight visual sample for VisualChange comparisons without
         // forcing JPEG encoding when the backend supports direct pixel signatures.
-        let initial_visual = if let WaitCondition::VisualChange { target } = condition {
-            Some(self.backend.capture_visual_signature(target)?)
+        let mut initial_visual = if let WaitCondition::VisualChange { target } = condition {
+            Some(
+                self.backend
+                    .capture_visual_signature_for_source(target, None)?,
+            )
         } else {
             None
         };
@@ -2136,29 +2163,39 @@ impl DesktopEngine {
                     }
                 }
                 WaitCondition::VisualChange { target } => {
-                    let sample = self.backend.capture_visual_signature(target)?;
+                    let preferred = initial_visual.as_ref().map(|b| b.source);
+                    let sample = self
+                        .backend
+                        .capture_visual_signature_for_source(target, preferred)?;
                     if let Some(base) = &initial_visual {
-                        let changed = match (&base.visual_sig, &sample.visual_sig) {
-                            (Some(a), Some(b)) => {
-                                if base.sha.is_some() && base.sha == sample.sha {
-                                    false
-                                } else {
-                                    crate::frame_ring::max_visual_delta(a, b)
-                                        >= crate::frame_ring::DEFAULT_VISUAL_DIFF_THRESHOLD
+                        if base.source != sample.source {
+                            // Never compare signatures across distinct capture engines (e.g. if a
+                            // warm stream stopped externally and fell back to one-shot); re-seed
+                            // the baseline on the new engine instead of firing a false positive.
+                            initial_visual = Some(sample);
+                        } else {
+                            let changed = match (&base.visual_sig, &sample.visual_sig) {
+                                (Some(a), Some(b)) => {
+                                    if base.sha.is_some() && base.sha == sample.sha {
+                                        false
+                                    } else {
+                                        crate::frame_ring::max_visual_delta(a, b)
+                                            >= crate::frame_ring::DEFAULT_VISUAL_DIFF_THRESHOLD
+                                    }
                                 }
+                                _ => match (base.sha.as_deref(), sample.sha.as_deref()) {
+                                    (Some(a), Some(b)) => a != b,
+                                    _ => false,
+                                },
+                            };
+                            if changed {
+                                let tag = sample.sha.as_deref().unwrap_or("sig");
+                                return Ok((
+                                    true,
+                                    start.elapsed().as_millis() as u64,
+                                    format!("visual change detected ({tag})"),
+                                ));
                             }
-                            _ => match (base.sha.as_deref(), sample.sha.as_deref()) {
-                                (Some(a), Some(b)) => a != b,
-                                _ => false,
-                            },
-                        };
-                        if changed {
-                            let tag = sample.sha.as_deref().unwrap_or("sig");
-                            return Ok((
-                                true,
-                                start.elapsed().as_millis() as u64,
-                                format!("visual change detected ({tag})"),
-                            ));
                         }
                     }
                 }
@@ -2184,6 +2221,28 @@ impl DesktopEngine {
                 }
             }
         }
+    }
+}
+
+fn snapshot_params_for_target(target: &ScreenshotTarget, focus_mode: FocusMode) -> SnapshotParams {
+    match target {
+        ScreenshotTarget::Window { window_id } => SnapshotParams {
+            window_id: Some(*window_id),
+            focus_mode,
+            include_bounds: true,
+            ..SnapshotParams::default()
+        },
+        ScreenshotTarget::App { app } => SnapshotParams {
+            app: Some(app.clone()),
+            focus_mode,
+            include_bounds: true,
+            ..SnapshotParams::default()
+        },
+        _ => SnapshotParams {
+            focus_mode,
+            include_bounds: true,
+            ..SnapshotParams::default()
+        },
     }
 }
 
