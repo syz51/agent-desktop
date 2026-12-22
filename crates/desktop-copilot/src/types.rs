@@ -1,32 +1,31 @@
 //! Shared domain types, configuration, error contracts, and mockable trait
-//! boundaries for Tier 2 `desktop-copilot` subsystems (`memory`, `context`,
-//! `router`, watcher/engine, and HUD bridges).
+//! boundaries for Tier 2 `desktop-copilot` subsystems (`agy_session`, `memory`,
+//! `t3_runner`, and `watcher`).
 
 use std::ffi::OsStr;
 use std::fmt;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use desktop_proto::{RpcError, RpcMethod, RpcResult};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default idle duration before resetting sliding visual/context state (10 minutes).
+/// Default idle duration before resetting a warm `agy` session (10 minutes).
 pub const DEFAULT_IDLE_RESET_SECS: u64 = 600;
-/// Default maximum number of recent visual frames retained in the sliding prompt.
-pub const DEFAULT_MAX_VISUAL_FRAMES: usize = 2;
 /// Default maximum number of recent action log entries retained in desk state.
 pub const DEFAULT_MAX_ACTION_LOG: usize = 10;
-/// Default maximum router loop steps executed per user turn.
-pub const DEFAULT_MAX_STEPS_PER_TURN: usize = 8;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
 /// Default global activation hotkey for the copilot HUD.
 pub const DEFAULT_HOTKEY: &str = "cmd+shift+space";
-/// Default timeout for a single CLI rung command invocation.
+/// Default timeout for a single `t3`/`board` CLI invocation.
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
-/// Default maximum combined byte capture for CLI command output.
+/// Default maximum combined byte capture for `t3`/`board` command output.
 pub const DEFAULT_CLI_MAX_OUTPUT_BYTES: usize = 16_384;
 /// Default fast/light Gemini 4 model for warm persistent copilot sessions.
 pub const DEFAULT_COPILOT_MODEL: &str = "gemini-4-hydrogen";
@@ -118,37 +117,34 @@ pub struct CopilotConfig {
     pub desk_state_path: PathBuf,
     /// SQLite database storing FTS5-indexed episodic memory records.
     pub history_db_path: PathBuf,
-    /// Seconds of inactivity after which volatile sliding context resets.
+    /// Seconds of inactivity after which a parked warm `agy` session resets.
     pub idle_reset_secs: u64,
-    /// Maximum number of recent visual frames attached to an LLM prompt.
-    pub max_visual_frames: usize,
     /// Maximum number of recent action entries kept in `DeskState`.
     pub max_action_log: usize,
-    /// Maximum number of tool/action steps allowed within a single user turn.
-    pub max_steps_per_turn: usize,
-    /// Default reasoning effort level used on the first step of a turn.
+    /// Default reasoning effort level passed to `agy --effort`.
     pub default_effort: LlmEffort,
     /// Default desktop host alias (`"local"` or a configured fleet peer).
     pub default_host: String,
     /// Optional global hotkey binding for summoning the copilot HUD.
     pub hotkey: Option<String>,
-    /// Path to the `agy` CLI binary used for warm `stream-json` sessions.
+    /// Path to the official unmodified `agy` CLI binary used for warm `stream-json` sessions.
     pub agy_bin: PathBuf,
-    /// Path to the `agy-run` headless LLM CLI binary.
-    pub agy_run_path: PathBuf,
+    /// Opt-in flag to pass `--dangerously-skip-permissions` to `agy` (disables the OS terminal
+    /// sandbox; never enabled by default).
+    pub unsafe_skip_permissions: bool,
     /// Primary Gemini 4 model slug for copilot sessions (default `"gemini-4-hydrogen"`).
     pub model: String,
     /// Smart Gemini 4 model slug for heavier reasoning (default `"gemini-4-neon"`).
     pub smart_model: String,
     /// Live context token threshold at which a warm session automatically resets.
     pub auto_reset_context_tokens: usize,
-    /// Path to the `t3` CLI binary for managing async coding threads.
+    /// Path to the `t3` CLI binary for monitoring/managing async coding threads.
     pub t3_bin: PathBuf,
     /// Path to the `board` CLI binary for work-board operations.
     pub board_bin: PathBuf,
-    /// Per-command execution timeout for the CLI rung, in seconds.
+    /// Per-command execution timeout for `t3`/`board` subprocesses, in seconds.
     pub cli_timeout_secs: u64,
-    /// Maximum byte size retained from CLI stdout/stderr before truncation.
+    /// Maximum byte size retained from `t3`/`board` stdout/stderr before truncation.
     pub cli_max_output_bytes: usize,
 }
 
@@ -157,7 +153,6 @@ impl Default for CopilotConfig {
         let home = default_home_dir();
         let memory_dir = home.join(".config").join("agent-desktop").join("copilot");
         let agy_default = home.join(".local").join("bin").join("agy");
-        let agy_run_default = home.join(".local").join("bin").join("agy-run");
         let t3_default = home.join(".local").join("bin").join("t3");
         let board_default = home.join(".cargo").join("bin").join("board");
         Self {
@@ -167,18 +162,12 @@ impl Default for CopilotConfig {
             history_db_path: memory_dir.join("history.db"),
             memory_dir,
             idle_reset_secs: DEFAULT_IDLE_RESET_SECS,
-            max_visual_frames: DEFAULT_MAX_VISUAL_FRAMES,
             max_action_log: DEFAULT_MAX_ACTION_LOG,
-            max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
             default_effort: LlmEffort::Low,
             default_host: DEFAULT_HOST.to_string(),
             hotkey: Some(DEFAULT_HOTKEY.to_string()),
             agy_bin: resolve_executable(&agy_default, "agy", &default_agy_candidates(&home)),
-            agy_run_path: resolve_executable(
-                &agy_run_default,
-                "agy-run",
-                &default_agy_run_candidates(&home),
-            ),
+            unsafe_skip_permissions: false,
             model: DEFAULT_COPILOT_MODEL.to_string(),
             smart_model: DEFAULT_SMART_COPILOT_MODEL.to_string(),
             auto_reset_context_tokens: DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
@@ -229,7 +218,6 @@ impl CopilotConfig {
         validate_non_empty_path("desk_state_path", &self.desk_state_path)?;
         validate_non_empty_path("history_db_path", &self.history_db_path)?;
         validate_non_empty_path("agy_bin", &self.agy_bin)?;
-        validate_non_empty_path("agy_run_path", &self.agy_run_path)?;
         validate_non_empty_path("t3_bin", &self.t3_bin)?;
         validate_non_empty_path("board_bin", &self.board_bin)?;
         validate_gemini_model("model", &self.model)?;
@@ -244,16 +232,6 @@ impl CopilotConfig {
         if self.idle_reset_secs == 0 {
             return Err(CopilotError::Config(
                 "idle_reset_secs must be greater than 0".into(),
-            ));
-        }
-        if self.max_visual_frames == 0 {
-            return Err(CopilotError::Config(
-                "max_visual_frames must be greater than 0".into(),
-            ));
-        }
-        if self.max_steps_per_turn == 0 {
-            return Err(CopilotError::Config(
-                "max_steps_per_turn must be greater than 0".into(),
             ));
         }
         if self.default_host.trim().is_empty() {
@@ -279,7 +257,7 @@ impl CopilotConfig {
     }
 }
 
-fn validate_non_empty_path(field: &str, path: &std::path::Path) -> Result<(), CopilotError> {
+fn validate_non_empty_path(field: &str, path: &Path) -> Result<(), CopilotError> {
     if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
         return Err(CopilotError::Config(format!("{field} must not be empty")));
     }
@@ -303,11 +281,7 @@ struct CopilotConfigDef {
     #[serde(default)]
     idle_reset_secs: Option<u64>,
     #[serde(default)]
-    max_visual_frames: Option<usize>,
-    #[serde(default)]
     max_action_log: Option<usize>,
-    #[serde(default)]
-    max_steps_per_turn: Option<usize>,
     #[serde(default)]
     default_effort: Option<LlmEffort>,
     #[serde(default)]
@@ -317,7 +291,7 @@ struct CopilotConfigDef {
     #[serde(default)]
     agy_bin: Option<PathBuf>,
     #[serde(default)]
-    agy_run_path: Option<PathBuf>,
+    unsafe_skip_permissions: Option<bool>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -363,14 +337,8 @@ impl From<CopilotConfigDef> for CopilotConfig {
         if let Some(idle_reset_secs) = raw.idle_reset_secs {
             cfg.idle_reset_secs = idle_reset_secs;
         }
-        if let Some(max_visual_frames) = raw.max_visual_frames {
-            cfg.max_visual_frames = max_visual_frames;
-        }
         if let Some(max_action_log) = raw.max_action_log {
             cfg.max_action_log = max_action_log;
-        }
-        if let Some(max_steps_per_turn) = raw.max_steps_per_turn {
-            cfg.max_steps_per_turn = max_steps_per_turn;
         }
         if let Some(default_effort) = raw.default_effort {
             cfg.default_effort = default_effort;
@@ -384,8 +352,8 @@ impl From<CopilotConfigDef> for CopilotConfig {
         if let Some(agy_bin) = raw.agy_bin {
             cfg.agy_bin = agy_bin;
         }
-        if let Some(agy_run_path) = raw.agy_run_path {
-            cfg.agy_run_path = agy_run_path;
+        if let Some(unsafe_skip_permissions) = raw.unsafe_skip_permissions {
+            cfg.unsafe_skip_permissions = unsafe_skip_permissions;
         }
         if let Some(model) = raw.model {
             cfg.model = model;
@@ -502,14 +470,6 @@ pub(crate) fn default_agy_candidates(home: &Path) -> [PathBuf; 3] {
     ]
 }
 
-pub(crate) fn default_agy_run_candidates(home: &Path) -> [PathBuf; 3] {
-    [
-        home.join(".local").join("bin").join("agy-run"),
-        PathBuf::from("/opt/homebrew/bin/agy-run"),
-        PathBuf::from("/usr/local/bin/agy-run"),
-    ]
-}
-
 pub(crate) fn default_t3_candidates(home: &Path) -> [PathBuf; 4] {
     [
         home.join(".local").join("bin").join("t3"),
@@ -531,11 +491,6 @@ pub(crate) fn default_board_candidates(home: &Path) -> [PathBuf; 4] {
 pub(crate) fn resolve_default_agy(configured: &Path) -> PathBuf {
     let home = default_home_dir();
     resolve_executable(configured, "agy", &default_agy_candidates(&home))
-}
-
-pub(crate) fn resolve_default_agy_run(configured: &Path) -> PathBuf {
-    let home = default_home_dir();
-    resolve_executable(configured, "agy-run", &default_agy_run_candidates(&home))
 }
 
 pub(crate) fn resolve_default_t3(configured: &Path) -> PathBuf {
@@ -599,7 +554,7 @@ pub struct LoadedPlaybook {
     pub content: String,
 }
 
-/// Materialized memory snapshot injected into the sliding prompt builder.
+/// Materialized memory snapshot injected into a fresh warm `agy` session preamble.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryBundle {
     #[serde(default)]
@@ -636,82 +591,24 @@ pub struct MemorySearchHit {
 }
 
 // ---------------------------------------------------------------------------
-// Sliding context types
+// Execution category & effort types
 // ---------------------------------------------------------------------------
 
-/// Reference to a captured desktop visual frame retained in the sliding window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VisualFrameRef {
-    pub id: String,
-    pub captured_at: DateTime<Utc>,
-    pub host: String,
-    pub app: String,
-    pub window_title: String,
-    pub image_path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_text: Option<String>,
-    pub estimated_vision_tokens: usize,
-}
-
-/// Estimated token usage split across cacheable prefix, dynamic text, and vision frames.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenBudgetEstimate {
-    pub prefix_tokens: usize,
-    pub dynamic_text_tokens: usize,
-    pub vision_tokens: usize,
-    pub total_tokens: usize,
-}
-
-impl TokenBudgetEstimate {
-    /// Compute an estimate from its three components using saturating addition.
-    #[must_use]
-    pub const fn from_parts(
-        prefix_tokens: usize,
-        dynamic_text_tokens: usize,
-        vision_tokens: usize,
-    ) -> Self {
-        let total_tokens = prefix_tokens
-            .saturating_add(dynamic_text_tokens)
-            .saturating_add(vision_tokens);
-        Self {
-            prefix_tokens,
-            dynamic_text_tokens,
-            vision_tokens,
-            total_tokens,
-        }
-    }
-}
-
-/// Prompt assembled by the sliding context manager for one LLM router step.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlidingPrompt {
-    pub static_prefix: String,
-    pub dynamic_suffix: String,
-    #[serde(default)]
-    pub image_paths: Vec<PathBuf>,
-    #[serde(default)]
-    pub budget: TokenBudgetEstimate,
-}
-
-// ---------------------------------------------------------------------------
-// Router & 4-rung execution ladder types
-// ---------------------------------------------------------------------------
-
-/// Execution rung chosen by the router for a step.
+/// High-level execution category recorded in `DeskState::recent_actions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionRung {
-    /// Rung 1: direct local shell/CLI or board command.
+    /// Local CLI, MCP tool, or board command execution.
     Cli,
-    /// Rung 2: background Accessibility / non-intrusive desktop RPC.
+    /// Background Accessibility / non-intrusive desktop RPC.
     BackgroundAx,
-    /// Rung 3: visual Guide Mode overlays or dry-run preview actions.
+    /// Visual Guide Mode overlays or dry-run preview actions.
     VisualGuide,
-    /// Rung 4: delegate to or inspect an async coding agent thread (T3).
+    /// Asynchronous coding agent thread (T3).
     AsyncAgent,
     /// Memory read/write operation (profile, playbooks, episodic FTS5).
     Memory,
-    /// Direct natural-language answer without further tool execution.
+    /// Direct natural-language answer without tool execution.
     DirectReply,
 }
 
@@ -736,7 +633,7 @@ impl fmt::Display for ExecutionRung {
     }
 }
 
-/// Reasoning effort budget passed to the LLM backend.
+/// Reasoning effort budget passed to `agy --effort`.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -775,138 +672,7 @@ impl fmt::Display for LlmEffort {
     }
 }
 
-/// Tagged union of all actions the copilot router can request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CopilotAction {
-    RunCli {
-        command: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        #[serde(default)]
-        confirm: bool,
-    },
-    DesktopRpc {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-        method: desktop_proto::RpcMethod,
-    },
-    GuideOverlay {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-        params: desktop_proto::OverlayParams,
-    },
-    /// Non-mutating dry-run desktop action preview (`params.dry_run` is forced
-    /// to `true` on deserialization so an LLM cannot bypass preview mode).
-    DryRunAct {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-        #[serde(deserialize_with = "deserialize_dry_run_act_params")]
-        params: desktop_proto::ActParams,
-    },
-    StartT3Thread {
-        project: String,
-        prompt: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        topic: Option<String>,
-    },
-    SendT3Thread {
-        thread_id: String,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-    },
-    CheckT3Thread {
-        thread_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-    },
-    ListT3Threads {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        project: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-    },
-    BoardCommand {
-        args: Vec<String>,
-    },
-    UpdateProfile {
-        rule: String,
-    },
-    SavePlaybook {
-        slug: String,
-        content: String,
-    },
-    MemorySearch {
-        query: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        app: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<usize>,
-    },
-    Respond {
-        message: String,
-        #[serde(default)]
-        keep_overlays: bool,
-    },
-}
-
-impl CopilotAction {
-    /// Natural execution rung corresponding to this action variant.
-    #[must_use]
-    pub const fn default_rung(&self) -> ExecutionRung {
-        match self {
-            Self::RunCli { .. } | Self::BoardCommand { .. } => ExecutionRung::Cli,
-            Self::DesktopRpc { .. } => ExecutionRung::BackgroundAx,
-            Self::GuideOverlay { .. } | Self::DryRunAct { .. } => ExecutionRung::VisualGuide,
-            Self::StartT3Thread { .. }
-            | Self::SendT3Thread { .. }
-            | Self::CheckT3Thread { .. }
-            | Self::ListT3Threads { .. } => ExecutionRung::AsyncAgent,
-            Self::UpdateProfile { .. } | Self::SavePlaybook { .. } | Self::MemorySearch { .. } => {
-                ExecutionRung::Memory
-            }
-            Self::Respond { .. } => ExecutionRung::DirectReply,
-        }
-    }
-}
-
-/// Request handed to an [`LlmBackend`] for one router decision step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmTurnRequest {
-    pub prompt: SlidingPrompt,
-    pub effort: LlmEffort,
-    pub timeout_ms: u64,
-}
-
-/// Structured decision returned by an [`LlmBackend`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LlmTurnResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thought: Option<String>,
-    pub rung: ExecutionRung,
-    #[serde(default)]
-    pub escalate_effort: bool,
-    pub action: CopilotAction,
-}
-
-/// Final summary returned after a complete copilot turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopilotTurnOutcome {
-    pub reply: String,
-    pub steps_executed: usize,
-    pub rungs_used: Vec<ExecutionRung>,
-    pub escalated: bool,
-    pub budget: TokenBudgetEstimate,
-    #[serde(default)]
-    pub tracked_threads_delta: Vec<TrackedThread>,
-}
-
-/// Captured result of running a local CLI or board command.
+/// Captured result of running a local `board` or utility CLI command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliCommandOutput {
     pub exit_code: i32,
@@ -926,55 +692,6 @@ pub struct T3ThreadSummary {
     pub last_message: Option<String>,
     #[serde(default)]
     pub raw_output: String,
-}
-
-// ---------------------------------------------------------------------------
-// HUD bridge message types
-// ---------------------------------------------------------------------------
-
-/// Command sent from a platform HUD (e.g. macOS floating panel) to the copilot runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HudCommand {
-    SubmitPrompt {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-    },
-    CancelTurn,
-    ClearOverlays,
-    ResetContext,
-    ToggleVisibility,
-    Shutdown,
-}
-
-/// Status update published from the copilot runtime to the platform HUD.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HudStatus {
-    Idle,
-    Thinking {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rung: Option<ExecutionRung>,
-        effort: LlmEffort,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    StepUpdate {
-        step: usize,
-        rung: ExecutionRung,
-        summary: String,
-    },
-    Reply {
-        message: String,
-        #[serde(default)]
-        rungs_used: Vec<ExecutionRung>,
-        #[serde(default)]
-        budget: TokenBudgetEstimate,
-    },
-    Error {
-        message: String,
-    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,8 +721,8 @@ pub enum CopilotError {
     InvalidInput(String),
 }
 
-impl From<desktop_proto::RpcError> for CopilotError {
-    fn from(err: desktop_proto::RpcError) -> Self {
+impl From<RpcError> for CopilotError {
+    fn from(err: RpcError) -> Self {
         match err.code {
             desktop_proto::ErrorCode::StoppedByUser | desktop_proto::ErrorCode::PausedByUser => {
                 Self::Cancelled(err.to_string())
@@ -1015,17 +732,6 @@ impl From<desktop_proto::RpcError> for CopilotError {
             _ => Self::Desktop(err.to_string()),
         }
     }
-}
-
-fn deserialize_dry_run_act_params<'de, D>(
-    deserializer: D,
-) -> Result<desktop_proto::ActParams, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let mut params = desktop_proto::ActParams::deserialize(deserializer)?;
-    params.dry_run = true;
-    Ok(params)
 }
 
 impl From<rusqlite::Error> for CopilotError {
@@ -1038,25 +744,15 @@ impl From<rusqlite::Error> for CopilotError {
 // Mockable trait boundaries (zero platform dependencies)
 // ---------------------------------------------------------------------------
 
-/// Backend responsible for turning a [`SlidingPrompt`] into a structured [`LlmTurnResponse`].
-pub trait LlmBackend: Send + Sync {
-    fn complete(
-        &self,
-        req: &LlmTurnRequest,
-        stop: &AtomicBool,
-    ) -> Result<LlmTurnResponse, CopilotError>;
-}
+/// Boxed future returned by [`DesktopTransport::call`].
+pub type DesktopCallFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<RpcResult, RpcError>> + Send + 'a>>;
 
-/// Runner executing bounded local shell commands for Rung 1 (`ExecutionRung::Cli`).
-pub trait CliRunner: Send + Sync {
-    fn run(
-        &self,
-        command: &str,
-        cwd: Option<&str>,
-        timeout: Duration,
-        max_bytes: usize,
-        stop: &AtomicBool,
-    ) -> Result<CliCommandOutput, CopilotError>;
+/// Transport abstraction decoupling `desktop-copilot` from `desktop::client::DesktopClient`.
+///
+/// Used by [`crate::ThreadWatcher`] for optional non-blocking Guide Mode callouts.
+pub trait DesktopTransport: Send + Sync {
+    fn call<'a>(&'a self, host: Option<&'a str>, method: RpcMethod) -> DesktopCallFuture<'a>;
 }
 
 /// Runner bridging async coding threads (`t3`) and work-board CLI commands (`board`).
@@ -1097,11 +793,4 @@ pub trait T3Runner: Send + Sync {
         args: &[String],
         stop: &AtomicBool,
     ) -> Result<CliCommandOutput, CopilotError>;
-}
-
-/// Platform-neutral bridge connecting a UI HUD to the copilot loop.
-pub trait HudBridge: Send + Sync {
-    fn publish_status(&self, status: HudStatus) -> Result<(), CopilotError>;
-
-    fn try_recv_command(&self) -> Result<Option<HudCommand>, CopilotError>;
 }

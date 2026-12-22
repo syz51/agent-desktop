@@ -93,11 +93,12 @@ agent-desktop/
 │   ├── desktop-daemon/         # `desktopd` daemon: 0600 UDS (RPC + NDJSON push streams) + optional
 │   │                           #   Tailscale HTTP (`/v1/rpc`, `/v1/screenshot`, `/v1/stream`),
 │   │                           #   peer UID / Tailscale WhoIs + constant-time bearer auth, lifecycle
-│   ├── desktop-copilot/        # Tier 2 Always-On OS Collaborator & Router (#![forbid(unsafe_code)]):
-│   │                           #   4-rung router + `AgyRunBackend` (Gemini 4 Neon via `agy-run`),
-│   │                           #   `CopilotEngine`, bounded sliding visual window + KV-cache
-│   │                           #   `PromptBuilder`, lean 4-tier memory (`profile.md`, lazy playbooks,
-│   │                           #   `desk_state.json`, SQLite FTS5 `history.db`), zero-token `ThreadWatcher`
+│   ├── desktop-copilot/        # Tier 2 Always-On OS Collaborator (#![forbid(unsafe_code)]):
+│   │                           #   warm official `agy` `stream-json` session (`AgyStreamSession`,
+│   │                           #   scoped `--mode auto --settings`, real token/cache telemetry),
+│   │                           #   lean 4-tier memory (`profile.md`, lazy playbooks,
+│   │                           #   `desk_state.json`, SQLite FTS5 `history.db`), local `t3`/`board`
+│   │                           #   runner (`t3_runner.rs`), zero-token `ThreadWatcher`
 │   └── desktop/                # Unified client binary: `desktop mcp` (14-tool rmcp stdio), CLI
 │                               #   (`stream`, `overlay`, `act --dry-run`, `resume`, `doctor`, ...),
 │                               #   and `desktop copilot` (`ask`, `hud`, `state`, `reset`, `memory`)
@@ -326,35 +327,35 @@ Behind the same `PlatformBackend` trait:
 
 ---
 
-## 10. Tier 2 Always-On OS Collaborator & Router (`desktop-copilot`)
+## 10. Tier 2 Always-On OS Collaborator (`desktop-copilot`)
 
-Layered cleanly above `desktopd` without coupling LLM or memory logic into the daemon, Tier 2 turns `desktop` into a fast, zero-idle-token OS collaborator (`crates/desktop-copilot` + `crates/desktop-macos/src/hud.rs` + `crates/desktop/src/copilot.rs`).
+Layered cleanly above `desktopd` without coupling LLM or memory logic into the daemon, Tier 2 turns `desktop` into a fast, zero-idle-token OS collaborator (`crates/desktop-copilot` + `crates/desktop-macos/src/hud.rs` + `crates/desktop/src/copilot.rs`) powered directly by the user's installed official `agy` CLI (`--input-format stream-json --output-format stream-json`).
 
 ### 10.1 Crate Boundaries & Isolation
 
-- **`desktop-copilot` (`#![forbid(unsafe_code)]`):** Owns the pure-Rust collaborator domain types (`types.rs`), 4-tier persistent memory (`memory.rs`), sliding visual working window & KV-cache prompt builder (`context.rs`), 4-rung router + headless Gemini 4 Neon `AgyRunBackend` + bounded `LocalCliRunner` / `LocalT3Runner` (`router.rs`), multi-step `CopilotEngine` (`engine.rs`), and zero-token background `ThreadWatcher` (`watcher.rs`). Decoupled from `desktopd` transport via the mockable `DesktopTransport` trait and uses the injectable `Clock` trait for deterministic testing.
-- **`desktop-macos/src/hud.rs`:** Self-contained native AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle`. Publishes its `CGWindowID` into `daemon_owned_window_ids()` for in-process `desktop-macos` ScreenCaptureKit self-exclusion and invokes `set_hud_window_id_hook` so standalone `desktop copilot hud` processes register/clear their window ID with local `desktopd` via `RpcMethod::SetExcludedWindows`.
-- **`desktop/src/copilot.rs`:** Implements `DesktopTransport` for `DesktopClient`, CLI subcommands (`desktop copilot ask|hud|state|reset|memory`), and the macOS HUD + Tokio coordinator with a dedicated out-of-band control client so `Stop` and overlay clear never block behind an in-flight RPC.
+- **`desktop-copilot` (`#![forbid(unsafe_code)]`):** Owns the pure-Rust collaborator domain types (`types.rs`), warm persistent `AgyStreamSession` (`agy_session.rs`), 4-tier persistent memory (`memory.rs`), local `t3`/`board` runner & process-group termination (`t3_runner.rs`), and zero-token background `ThreadWatcher` (`watcher.rs`). Decoupled from `desktopd` transport via the mockable `DesktopTransport` trait and uses the injectable `Clock` trait for deterministic testing.
+- **`desktop-macos/src/hud.rs`:** Self-contained frosted-glass draggable AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight/Raycast-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle` (`push_live_update` for live spinner, ordered step trace, streaming reply deltas, real context/cached tokens, model switcher chip, **Pin**, **Copy**, and **Reset**). Publishes its `CGWindowID` into `daemon_owned_window_ids()` for in-process `desktop-macos` ScreenCaptureKit self-exclusion and invokes `set_hud_window_id_hook` so standalone `desktop copilot hud` processes register/clear their window ID with local `desktopd` via `RpcMethod::SetExcludedWindows`.
+- **`desktop/src/copilot.rs`:** Implements `DesktopTransport` for `DesktopClient`, CLI subcommands (`desktop copilot ask|hud|state|reset|memory`), and the macOS HUD + Tokio coordinator hosting a warm persistent `Arc<AgyStreamSession>` alongside a dedicated out-of-band control client so `Stop` and overlay clear never block behind an in-flight RPC.
 
-### 10.2 4-Rung Execution Ladder & Effort Escalation
+### 10.2 Warm Official `agy` Stream Session & Scoped Sandboxing
 
-Every step routes through `~/.local/bin/agy-run` (`gemini-4-neon`, structured JSON schema via `--json-schema`, `--no-tools`, stdin dynamic suffix) and selects the **lowest sufficient rung**:
+Instead of an external model-proxy loop, `AgyStreamSession` drives the official unmodified `agy` CLI directly over bidirectional NDJSON (`stream-json`):
 
-| Rung | `ExecutionRung` | Actions | When Chosen |
-| --- | --- | --- | --- |
-| **Rung 1 — CLI / Board** | `cli` | `run_cli`, `board_command` | Default whenever files, `git`, `gh`, APIs, local CLIs, or `board` can answer or act directly. Enforces per-command timeout (`30 s`), bounded head+tail output capture (`16 KiB`), and confirmation gates on `confirm: true` or destructive shell patterns (`is_destructive_cli_command`). |
-| **Rung 2 — Background AX** | `background_ax` | `desktop_rpc` | Non-intrusive `desktopd` RPC (`list_windows`, `snapshot`, `find`, `read_text`, background `screenshot`) without stealing focus or hijacking the pointer. |
-| **Rung 3 — Visual / Guide** | `visual_guide` | `guide_overlay`, `dry_run_act` | Click-through Guide Mode screen highlights or non-mutating dry-run action previews (`dry_run_act` forces `dry_run = true` on deserialization) when steering the human visually or previewing GUI steps. |
-| **Rung 4 — Async Agents** | `async_agent` | `start_t3_thread`, `send_t3_thread`, `check_t3_thread`, `list_t3_threads` | Delegates multi-step coding, repo edits, or long-running work to asynchronous T3 threads (and `agent-board` via Rung 1 `board_command`), automatically tracking them in `desk_state.json`. |
-| **Memory / Reply** | `memory`, `direct_reply` | `update_profile`, `save_playbook`, `memory_search`, `respond` | Durable preference/playbook updates, on-demand episodic lookup, or final natural-language answer (with optional `keep_overlays: true`). |
+- **Scoped permissions by default (ToS & sandbox compliant):** By default (`unsafe_skip_permissions = false`), `AgyStreamSession` launches `agy` with:
+  ```text
+  agy --input-format stream-json --output-format stream-json \
+    --model <model> --effort <effort> --mode auto \
+    --disable-slash-commands \
+    --settings '{"permissions":{"allow":["mcp(desktop/*)","mcp(board/*)","mcp(gemini-notebook/*)","command(t3)"]}}'
+  ```
+  This keeps `--mode auto` and the macOS terminal sandbox intact while allowing `desktop`, `board`, `gemini-notebook` MCP tools and `t3` CLI calls cleanly. Passing `--dangerously-skip-permissions` is strictly opt-in (`--unsafe-skip-permissions`) and never enabled by default.
+- **Native setup inheritance:** Because `agy` runs without `--no-tools`, it inherits `~/.gemini/config/GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP servers natively. Turn 1 prepends a concise `[copilot-session]` preamble (standing `profile.md`, matched lazy playbooks, `DeskState`, and HUD brevity/Guide-Mode/T3 guidance); every turn prepends a 1-line sanitized `[desktop-context]` header (`host`, focused `app`, focused `window`) with zero vision tokens unless the agent chooses to inspect further.
+- **Live model switching & real telemetry:** Defaults to `gemini-4-hydrogen` (`Hydrogen (Fast)`); `--model` accepts `gemini-4-hydrogen`, `gemini-4-carbon`, or `gemini-4-neon`, and the macOS HUD switcher toggles live between `Hydrogen` (`gemini-4-hydrogen`) and `Neon` (`gemini-4-neon`). Parses `agy` `init`, `step_update`, and `result` NDJSON frames into `StreamTurnEvent`s (`Phase`, `Init`, `ToolStart`, `ToolDone`, `TextDelta`, `Usage`, `TurnDone`) reporting real `context_tokens` (`input_tokens + cache_read_tokens`) and cumulative `cache_read_tokens`.
 
-`EffortPolicy` starts every turn at `LlmEffort::Low` and automatically escalates to `LlmEffort::High` only when the model requests `escalate_effort: true`, a step hits a failure (`consecutive_failures >= 1`), or the user prompt explicitly asks for deep analysis.
+### 10.3 Zero-Idle-Token Hold & Deterministic Lifecycle
 
-### 10.3 Zero-Idle-Token Hold, Sliding Visual Window & KV-Cache Prefix
-
-- **Zero idle token burn:** `LlmBackend::complete` is invoked strictly inside `CopilotEngine::run_turn` when a user submits a prompt; while idle, the HUD holds `Idle · 0 tokens` with zero background LLM calls.
-- **Sliding `<= 2` frame visual working window (`SlidingVisualWindow`):** Keeps at most `max_visual_frames = 2` active `VisualFrameRef` images in RAM. When a 3rd frame arrives, the oldest frame is evicted into a bounded 1-line summary ring (`<= 16` entries) and its private `0600` temp file (under a per-session `0700` `$TMPDIR` dir) is deleted immediately. After `idle_reset_secs = 600` (10 min) of inactivity, an explicit HUD **Reset** (`CopilotEngine::reset()`), or `Drop`, all ephemeral frames, summaries, and scratch entries are cleared while persistent memory stays intact (the one-shot `desktop copilot reset` CLI clears persisted transient pointers in `desk_state.json`).
-- **KV-cache static prefix (`PromptBuilder`):** Splits every prompt into a deterministic, byte-identical `static_prefix` (`DEFAULT_SYSTEM_PROMPT` + `profile.md` + lexicographically sorted matched playbooks) passed via `--system-file` for provider prefix/KV-cache hits, and a compact `dynamic_suffix` (`DeskState`, evicted 1-line summaries, active frames, in-flight turn scratchpad, focused context, and user request) sent over `stdin`. Turns stay flat (~2–4k tokens) across long sessions; `--no-visual` skips window inspection and blocks screenshot capture for pure 0-vision-token turns.
+- **Lazy spawn & zero idle burn:** `AgyStreamSession::new` spawns no child process. The warm `agy` process spawns lazily on Turn 1 and parks blocked on `stdin` between turns (**0 tokens, 0% CPU**) so follow-up turns reuse server-side KV cache immediately.
+- **Automatic & explicit resets:** Resets and terminates the warm child process group automatically after `idle_reset_secs = 600` (10 min) of inactivity, when live `context_tokens >= auto_reset_context_tokens` (`120_000`), on model/effort switch, on explicit HUD **Reset** (`session.reset()`), on hard stop (`AtomicBool`), or on `Drop` / future abort (RAII `ActiveWarmGuard`).
 
 ### 10.4 Lean 4-Tier Memory (`~/.config/agent-desktop/copilot/`)
 
@@ -363,25 +364,25 @@ Constructing `MemoryStore` performs zero disk I/O and read-only lookups never cr
 1. **`profile.md`** — Concise standing user preferences & operating rules (warns past `4 KiB`, appends atomically with deduplication and unified diff output).
 2. **Lazy `playbooks/<slug>.md`** — Loaded strictly on demand when the focused bundle ID, focused app name, front-matter `triggers:`, or prompt keywords match. **0 bytes loaded** when unmatched; combined payload capped at `8 KiB`.
 3. **`desk_state.json`** — Atomic JSON snapshot holding `active_threads` (tracked T3 threads), rolling last-`10` `recent_actions`, and transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`).
-4. **Optional SQLite FTS5 `history.db`** — WAL-mode `0600` episodic archive of compact task summaries + pointers (`thread_id`, `pr_url`, `board_id`), indexed via FTS5 + `bm25` ranking. Queried **strictly on demand** via `memory_search` / `desktop copilot memory search` and never dumped into `MemoryBundle`.
+4. **Optional SQLite FTS5 `history.db`** — WAL-mode `0600` episodic archive of compact task summaries + pointers (`thread_id`, `pr_url`, `board_id`), indexed via FTS5 + `bm25` ranking. Queried **strictly on demand** via `desktop copilot memory search` and never dumped into `MemoryBundle`.
 
 ### 10.5 Zero-Token Background `ThreadWatcher`
 
-- **Zero LLM tokens & zero idle CPU:** `ThreadWatcher` polls actively running T3 threads recorded in `desk_state.json` using `T3Runner::show_thread` (default every `5 s`). When no tracked threads are actively running, the Tokio task parks on a `WatcherNotifier` (`tokio::sync::Notify`) with zero timers and zero polling until `CopilotEngine` starts or updates a thread.
-- **Non-blocking attention notifications:** When a thread transitions into a terminal or attention state (`done`, `completed`, `idle`, `failed`, `error`, `blocked`, `waiting`, `cancelled`, `interrupted`, etc.), the watcher updates `desk_state.json`, emits a `WatcherEvent`, displays a non-blocking HUD toast (`HudHandle::show_toast`) without stealing focus, and can optionally render a dismissible Guide Mode callout overlay.
+- **Zero LLM tokens & zero idle CPU:** `ThreadWatcher` polls actively running T3 threads recorded in `desk_state.json` using `T3Runner::show_thread` (default every `5 s`). When no tracked threads are actively running, the Tokio task parks on a `WatcherNotifier` (`tokio::sync::Notify`) with zero timers and zero polling until notified of a tracked thread update.
+- **Non-blocking attention notifications:** When a thread transitions into a terminal or attention state (`done`, `completed`, `idle`, `failed`, `error`, `blocked`, `waiting`, `cancelled`, `interrupted`, etc.), the watcher updates `desk_state.json`, emits a `WatcherEvent`, displays a non-blocking HUD toast (`HudHandle::show_toast`) without stealing focus (while preserving live HUD token counts), and can optionally render a dismissible Guide Mode callout overlay.
 
 ### 10.6 Quick-Start Commands & Optional macOS LaunchAgent
 
 ```sh
-# Single bounded turn (optional: --effort low|medium|high, --no-visual, --max-steps N, --allow-destructive)
+# Single turn via official `agy` (optional: --model, --effort low|medium|high, --no-visual, --cwd, --timeout-ms)
 desktop copilot ask "Check open PR checks and summarize any failures"
 
-# Native macOS Menu-Bar (◈) + Global Hotkey (Option+Space, override via --hotkey) floating HUD
+# Frosted-glass draggable macOS Menu-Bar (◈) + Global Hotkey (Option+Space, override via --hotkey) HUD
 desktop copilot hud
-desktop copilot hud --hotkey cmd+shift+space
+desktop copilot hud --model gemini-4-hydrogen --hotkey cmd+shift+space
 
-# Inspect persistent DeskState or clear transient DeskState pointers
-# (use the HUD Reset button to clear a running HUD's in-RAM visual window & overlays)
+# Inspect persistent DeskState (model, resolved agy/t3/board paths, tracked threads) or clear transient pointers
+# (use the HUD Reset button to terminate a warm HUD session & clear overlays)
 desktop copilot state
 desktop copilot reset
 
@@ -426,9 +427,9 @@ desktop copilot memory search "overlay clamp" --app Xcode --limit 5
   - Native macOS Guide Mode click-through vector overlays (`overlay` MCP/CLI) with TTL expiry, optional dismiss buttons, and `SCContentFilter` self-exclusion across screenshots and active live display streams.
   - Human-priority physical mouse/keyboard yield-pause (`yield_on_mouse_move`, `mouse_deadband_px`) with `Paused (you have control) · Resume | Stop` pill and `resume` MCP/CLI.
   - Non-mutating `act(..., dry_run: true)` / `desktop act --dry-run` numbered live on-screen previews and per-step `confirm: true` non-blocking target highlight + `Allow | Cancel | Stop` pill.
-- **Tier 2 (Shipped) — Always-On OS Collaborator & Router (`desktop-copilot`, `desktop-macos/src/hud.rs`, `desktop copilot`)**
-  - Pure-Rust `desktop-copilot` crate (`#![forbid(unsafe_code)]`) with 4-rung execution ladder (`cli` → `background_ax` → `visual_guide` → `async_agent`), Gemini 4 Neon via `agy-run` with automatic `EffortPolicy`, zero-idle-token hold, sliding `<= 2` frame visual window + KV-cache `static_prefix`, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`, on-demand SQLite FTS5 `history.db`), and zero-token/zero-idle-CPU `ThreadWatcher`.
-  - Native macOS Menu-Bar (`◈`) + `Option+Space` floating Spotlight-style Copilot HUD (`desktop copilot hud`), `desktop copilot {ask,hud,state,reset,memory}` CLI, and opt-in macOS LaunchAgent packaging (`./packaging/macos/build-app.sh --copilot`).
+- **Tier 2 (Shipped, v0.4.2) — Always-On OS Collaborator (`desktop-copilot`, `desktop-macos/src/hud.rs`, `desktop copilot`)**
+  - Pure-Rust `desktop-copilot` crate (`#![forbid(unsafe_code)]`) driving the official unmodified `agy` CLI over bidirectional `stream-json` (`AgyStreamSession`) with scoped `--mode auto --settings` sandboxing by default, automatic `GEMINI.md` / `AGENTS.md` / skills / MCP inheritance, fast `gemini-4-hydrogen` default (`--model` supports `gemini-4-hydrogen`/`gemini-4-carbon`/`gemini-4-neon`, and the HUD switcher toggles live between `Hydrogen` and `Neon`), real `context_tokens` / `cache_read_tokens` telemetry, zero-idle-token lazy spawn & auto-reset, lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`, on-demand SQLite FTS5 `history.db`), and zero-token/zero-idle-CPU `ThreadWatcher`.
+  - Frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD (`desktop copilot hud`) with live spinner, ordered step trace, streaming reply deltas, Pin/Copy/Reset, `desktop copilot {ask,hud,state,reset,memory}` CLI, and opt-in macOS LaunchAgent packaging (`./packaging/macos/build-app.sh --copilot`).
 
 ---
 

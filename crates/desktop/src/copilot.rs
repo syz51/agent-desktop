@@ -1,6 +1,6 @@
 //! Tier 2 `desktop copilot` CLI handlers, [`DesktopTransport`] adapter for
-//! [`DesktopClient`], and the native macOS HUD + zero-token [`ThreadWatcher`]
-//! runtime coordinator.
+//! [`DesktopClient`], and the native macOS HUD + warm [`AgyStreamSession`] +
+//! zero-token [`desktop_copilot::ThreadWatcher`] runtime coordinator.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use desktop_copilot::{
-    AgyRunBackend, CopilotConfig, CopilotEngine, DesktopCallFuture, DesktopTransport,
-    LocalCliRunner, LocalT3Runner, MemoryStore, SystemClock, TurnOptions,
+    AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, LlmEffort, MemoryStore,
+    StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name, format_tool_activity_line,
 };
-use desktop_proto::RpcMethod;
+use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult};
 use serde::Serialize;
 
 use crate::client::DesktopClient;
@@ -22,32 +22,300 @@ impl DesktopTransport for DesktopClient {
     }
 }
 
-/// Build and validate a [`CopilotConfig`], optionally re-rooted to `memory_dir`.
-pub fn build_copilot_config(memory_dir: Option<PathBuf>) -> Result<CopilotConfig> {
-    let cfg = match memory_dir {
+/// Optional CLI overrides applied on top of [`CopilotConfig::default`].
+#[derive(Debug, Clone, Default)]
+pub struct CopilotConfigOverrides {
+    pub memory_dir: Option<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<LlmEffort>,
+    pub agy_bin: Option<PathBuf>,
+    pub unsafe_skip_permissions: bool,
+}
+
+/// Build and validate a [`CopilotConfig`], applying optional CLI overrides.
+pub fn build_copilot_config(overrides: CopilotConfigOverrides) -> Result<CopilotConfig> {
+    let mut cfg = match overrides.memory_dir {
         Some(dir) => CopilotConfig::with_memory_dir(dir),
         None => CopilotConfig::default(),
     };
+    if let Some(model) = overrides.model {
+        cfg.model = model;
+    }
+    if let Some(effort) = overrides.effort {
+        cfg.default_effort = effort;
+    }
+    if let Some(agy_bin) = overrides.agy_bin {
+        cfg.agy_bin = agy_bin;
+    }
+    if overrides.unsafe_skip_permissions {
+        cfg.unsafe_skip_permissions = true;
+    }
     cfg.validate()?;
     Ok(cfg)
 }
 
-/// Execute a single `desktop copilot ask <PROMPT>` turn using the production
-/// `AgyRunBackend`, `LocalCliRunner`, `LocalT3Runner`, and `DesktopClient`.
+/// Validate an explicit `--cwd` CLI override at the boundary so typos fail fast
+/// instead of silently falling back to `$HOME`.
+pub fn validate_explicit_cwd(cwd: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(dir) = cwd {
+        if !dir.is_dir() {
+            anyhow::bail!(
+                "--cwd {} does not exist or is not a directory",
+                dir.display()
+            );
+        }
+        return Ok(Some(dir));
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Default, Clone)]
+struct FocusedContext {
+    app: Option<String>,
+    bundle_id: Option<String>,
+    window_title: Option<String>,
+}
+
+/// Fetch zero-vision focused-window metadata from `desktopd` with a short 2s timeout.
+/// Non-fatal if `desktopd` is unreachable or no window is focused.
+async fn fetch_focused_context(client: &DesktopClient, host: &str) -> FocusedContext {
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.call(
+            Some(host),
+            RpcMethod::ListWindows(ListWindowsParams {
+                app: None,
+                include_displays: false,
+            }),
+        ),
+    )
+    .await;
+    match res {
+        Ok(Ok(RpcResult::Windows { windows, .. })) => {
+            if let Some(w) = windows.into_iter().find(|w| w.focused) {
+                FocusedContext {
+                    app: (!w.app.name.trim().is_empty()).then_some(w.app.name),
+                    bundle_id: w.app.bundle_id.filter(|s| !s.trim().is_empty()),
+                    window_title: (!w.title.trim().is_empty()).then_some(w.title),
+                }
+            } else {
+                FocusedContext::default()
+            }
+        }
+        Ok(Ok(_)) => FocusedContext::default(),
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, host, "focused-window context lookup skipped");
+            FocusedContext::default()
+        }
+        Err(_) => {
+            tracing::debug!(host, "focused-window context lookup timed out");
+            FocusedContext::default()
+        }
+    }
+}
+
+/// Derive a compact chip label for the HUD header/footer (e.g. `"Hydrogen"`, `"Carbon"`, `"Neon"`).
+#[cfg(any(target_os = "macos", test))]
+fn hud_chip_model_label(slug: &str) -> String {
+    let display = display_model_name(slug);
+    display
+        .split(" (")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&display)
+        .to_string()
+}
+
+/// Ordered live activity-line tracker for a single streaming Copilot turn.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+struct HudActivityTracker {
+    entries: Vec<(Option<usize>, String)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl HudActivityTracker {
+    fn new_starting() -> Self {
+        Self {
+            entries: vec![(None, "⠋ Inspecting active window…".to_string())],
+        }
+    }
+
+    fn on_phase(&mut self, phase: &str) {
+        let trimmed = phase.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let line = format!("⠋ {trimmed}");
+        if let Some((None, existing)) = self.entries.last_mut()
+            && existing.starts_with("⠋ ")
+        {
+            *existing = line;
+            return;
+        }
+        self.entries.push((None, line));
+    }
+
+    fn on_init(&mut self, model: &str, tool_count: usize) {
+        let ready = format!(
+            "✓ Session ready ({}, {} tools)",
+            display_model_name(model),
+            tool_count
+        );
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(step, line)| step.is_none() && line.starts_with("⠋ "))
+        {
+            self.entries[pos] = (None, ready);
+        } else {
+            self.entries.push((None, ready));
+        }
+    }
+
+    fn on_tool_start(&mut self, step_index: usize, name: &str, detail: Option<&str>) {
+        // Clear any trailing transient non-tool phase spinner once a concrete tool starts.
+        if let Some((None, existing)) = self.entries.last()
+            && existing.starts_with("⠋ ")
+        {
+            self.entries.pop();
+        }
+        let line = format_tool_activity_line(name, detail, false, false, None);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|(idx, _)| *idx == Some(step_index))
+        {
+            entry.1 = line;
+        } else {
+            self.entries.push((Some(step_index), line));
+        }
+    }
+
+    fn on_tool_done(
+        &mut self,
+        step_index: usize,
+        name: &str,
+        detail: Option<&str>,
+        duration_secs: Option<f64>,
+        failed: bool,
+    ) {
+        let line = format_tool_activity_line(name, detail, true, failed, duration_secs);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|(idx, _)| *idx == Some(step_index))
+        {
+            entry.1 = line;
+        } else {
+            self.entries.push((Some(step_index), line));
+        }
+    }
+
+    fn on_cancelled(&mut self) {
+        self.mark_inflight_aborted();
+        self.entries.push((None, "✗ Stopped by user".to_string()));
+    }
+
+    fn finish_error_lines(&mut self) -> Vec<String> {
+        self.mark_inflight_aborted();
+        self.lines()
+    }
+
+    fn finish_lines(&mut self) -> Vec<String> {
+        self.strip_transient_spinners();
+        self.lines()
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.entries.iter().map(|(_, line)| line.clone()).collect()
+    }
+
+    fn strip_transient_spinners(&mut self) {
+        self.entries
+            .retain(|(step, line)| !(step.is_none() && line.starts_with("⠋ ")));
+    }
+
+    fn mark_inflight_aborted(&mut self) {
+        self.strip_transient_spinners();
+        for (_, line) in &mut self.entries {
+            if let Some(rest) = line.strip_prefix("⠋ ") {
+                *line = format!("✗ {rest}");
+            }
+        }
+    }
+}
+
+/// Execute a single `desktop copilot ask <PROMPT>` turn via [`AgyStreamSession`].
 pub async fn run_ask(
     client: Arc<DesktopClient>,
     cfg: CopilotConfig,
     prompt: String,
-    opts: TurnOptions,
+    mut opts: StreamTurnOptions,
+    no_visual: bool,
     json_out: bool,
 ) -> Result<()> {
     let clock = Arc::new(SystemClock);
     let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-    let llm = Arc::new(AgyRunBackend::from_config(&cfg));
-    let cli = Arc::new(LocalCliRunner::from_config(&cfg));
-    let t3 = Arc::new(LocalT3Runner::from_config(&cfg));
-    let engine = CopilotEngine::new(cfg, clock, memory, llm, cli, t3, client);
+    let target_host = opts
+        .host
+        .clone()
+        .unwrap_or_else(|| cfg.default_host.clone());
 
+    if !no_visual {
+        let focused = fetch_focused_context(&client, &target_host).await;
+        opts.focused_app = focused.app;
+        opts.focused_bundle_id = focused.bundle_id;
+        opts.focused_window = focused.window_title;
+    }
+
+    if !json_out {
+        opts.on_event = Some(Arc::new(|ev| match ev {
+            StreamTurnEvent::Phase(p) => {
+                eprintln!("  ⠋ {p}");
+            }
+            StreamTurnEvent::Init {
+                model, tool_count, ..
+            } => {
+                eprintln!(
+                    "  ✓ Session ready ({}, {} tools)",
+                    display_model_name(&model),
+                    tool_count
+                );
+            }
+            StreamTurnEvent::ToolStart { name, detail, .. } => {
+                eprintln!(
+                    "  {}",
+                    format_tool_activity_line(&name, detail.as_deref(), false, false, None)
+                );
+            }
+            StreamTurnEvent::ToolDone {
+                name,
+                detail,
+                duration_secs,
+                failed,
+                ..
+            } => {
+                eprintln!(
+                    "  {}",
+                    format_tool_activity_line(
+                        &name,
+                        detail.as_deref(),
+                        true,
+                        failed,
+                        duration_secs
+                    )
+                );
+            }
+            StreamTurnEvent::TextDelta(_)
+            | StreamTurnEvent::Usage(_)
+            | StreamTurnEvent::TurnDone { .. }
+            | StreamTurnEvent::Error(_) => {}
+        }));
+    }
+
+    let session = AgyStreamSession::new(cfg, clock, memory);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_sig = Arc::clone(&stop);
     let ctrlc_handle = tokio::spawn(async move {
@@ -56,7 +324,7 @@ pub async fn run_ask(
         }
     });
 
-    let outcome = engine.run_turn(&prompt, opts, &stop).await;
+    let outcome = session.send_turn(&prompt, opts, &stop).await;
     ctrlc_handle.abort();
     let outcome = outcome?;
 
@@ -64,17 +332,13 @@ pub async fn run_ask(
         println!("{}", serde_json::to_string_pretty(&outcome)?);
     } else {
         println!("{}", outcome.reply);
-        let rungs: Vec<&str> = outcome.rungs_used.iter().map(|r| r.as_str()).collect();
         eprintln!(
-            "[copilot: {} step(s), rungs={}, ~{} tokens{}]",
-            outcome.steps_executed,
-            if rungs.is_empty() {
-                "none".to_string()
-            } else {
-                rungs.join(",")
-            },
-            outcome.budget.total_tokens,
-            if outcome.escalated { ", escalated" } else { "" },
+            "[copilot: {}, {} tool(s), {} ctx ({} cached), {:.1}s]",
+            outcome.model,
+            outcome.tools_used.len(),
+            outcome.usage.context_tokens,
+            outcome.usage.cache_read_tokens,
+            outcome.duration_secs,
         );
     }
     Ok(())
@@ -88,7 +352,11 @@ struct CopilotStateView {
     desk_state_path: PathBuf,
     history_db_path: PathBuf,
     default_host: String,
-    agy_run_path: PathBuf,
+    model: String,
+    smart_model: String,
+    effort: LlmEffort,
+    unsafe_skip_permissions: bool,
+    agy_bin: PathBuf,
     t3_bin: PathBuf,
     board_bin: PathBuf,
     playbooks: Vec<String>,
@@ -96,7 +364,7 @@ struct CopilotStateView {
 }
 
 /// Inspect persistent `DeskState`, active tracked threads, rolling recent actions,
-/// transient pointers, and copilot memory paths.
+/// transient pointers, active model/effort, and resolved binary paths.
 pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
     let desk_state = memory.load_desk_state()?;
@@ -110,7 +378,11 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
             desk_state_path: cfg.desk_state_path.clone(),
             history_db_path: cfg.history_db_path.clone(),
             default_host: cfg.default_host.clone(),
-            agy_run_path: cfg.agy_run_path.clone(),
+            model: cfg.model.clone(),
+            smart_model: cfg.smart_model.clone(),
+            effort: cfg.default_effort,
+            unsafe_skip_permissions: cfg.unsafe_skip_permissions,
+            agy_bin: cfg.agy_bin.clone(),
             t3_bin: cfg.t3_bin.clone(),
             board_bin: cfg.board_bin.clone(),
             playbooks,
@@ -130,8 +402,14 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("desk_state: {}", cfg.desk_state_path.display());
     println!("history_db: {}", cfg.history_db_path.display());
     println!(
-        "binaries:   agy-run={} t3={} board={}",
-        cfg.agy_run_path.display(),
+        "model:      {} ({}) · effort={}",
+        cfg.model,
+        display_model_name(&cfg.model),
+        cfg.default_effort,
+    );
+    println!(
+        "binaries:   agy={} t3={} board={}",
+        cfg.agy_bin.display(),
         cfg.t3_bin.display(),
         cfg.board_bin.display(),
     );
@@ -337,8 +615,8 @@ pub fn parse_hud_hotkey(combo: &str) -> Result<desktop_macos::hud::HudHotkey> {
 }
 
 /// Launch the native macOS Menu-Bar + Floating Copilot HUD on the main thread,
-/// bridged to a background multi-thread Tokio runtime executing [`CopilotEngine`]
-/// and the zero-token [`desktop_copilot::ThreadWatcher`].
+/// bridged to a background multi-thread Tokio runtime hosting a warm persistent
+/// [`AgyStreamSession`] and the zero-token [`desktop_copilot::ThreadWatcher`].
 ///
 /// On Linux and other non-macOS platforms, prints a clear message explaining
 /// that the native HUD is macOS-only and suggests `desktop copilot ask`.
@@ -349,6 +627,7 @@ pub fn run_hud(
     cfg: CopilotConfig,
     host: String,
     hotkey_override: Option<String>,
+    cwd_override: Option<PathBuf>,
 ) -> Result<()> {
     use desktop_macos::hud::{
         HudCommand as MacHudCommand, HudConfig, HudHandle, HudHotkey, run_hud_main_loop,
@@ -362,7 +641,7 @@ pub fn run_hud(
     let ready_hint = format!("{host} ready");
     let hud_config = HudConfig {
         hotkey,
-        ready_hint: ready_hint.clone(),
+        ready_hint,
         ..HudConfig::default()
     };
 
@@ -389,7 +668,14 @@ pub fn run_hud(
                 }
             };
             rt.block_on(run_hud_coordinator(
-                socket, fleet, cfg, host, ready_hint, worker_hud, cmd_rx, wid_rx,
+                socket,
+                fleet,
+                cfg,
+                host,
+                cwd_override,
+                worker_hud,
+                cmd_rx,
+                wid_rx,
             ));
         })?;
 
@@ -403,15 +689,18 @@ async fn run_hud_coordinator(
     fleet: PathBuf,
     cfg: CopilotConfig,
     host: String,
-    ready_hint: String,
+    cwd_override: Option<PathBuf>,
     hud: desktop_macos::hud::HudHandle,
     cmd_rx: std::sync::mpsc::Receiver<desktop_macos::hud::HudCommand>,
     mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
 ) {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
     use desktop_copilot::{
-        CopilotError, ThreadWatcher, WatcherConfig, count_active_tracked_threads,
+        CopilotError, LocalT3Runner, ThreadWatcher, WatcherConfig, count_active_tracked_threads,
     };
-    use desktop_macos::hud::{HudCommand as MacHudCommand, HudStatusUpdate};
+    use desktop_macos::hud::{HudCommand as MacHudCommand, HudLiveUpdate};
 
     let client = Arc::new(DesktopClient::new_with_fleet(
         socket.clone(),
@@ -522,16 +811,15 @@ async fn run_hud_coordinator(
             .await;
         }
     });
+
     let clock = Arc::new(SystemClock);
     let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
-    let llm = Arc::new(AgyRunBackend::from_config(&cfg));
-    let cli = Arc::new(LocalCliRunner::from_config(&cfg));
     let t3 = Arc::new(LocalT3Runner::from_config(&cfg));
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
     let watcher = ThreadWatcher::new(
         memory.clone(),
-        t3.clone(),
+        t3,
         clock.clone(),
         WatcherConfig {
             show_guide_callout: false,
@@ -543,23 +831,27 @@ async fn run_hud_coordinator(
     let watcher_notifier = watcher.notifier();
     let (watcher_handle, mut watcher_events) = watcher.spawn(watcher_stop.clone());
 
-    let engine = Arc::new(
-        CopilotEngine::new(cfg, clock, memory.clone(), llm, cli, t3, client.clone())
-            .with_watcher_notifier(watcher_notifier),
-    );
+    let session = Arc::new(AgyStreamSession::new(cfg, clock, memory.clone()));
+    let last_ctx_tokens = Arc::new(AtomicU64::new(0));
+    let last_cached_tokens = Arc::new(AtomicU64::new(0));
 
-    // Publish initial `Idle · 0 tokens` status.
+    // Publish initial idle status with active model and 0 context/cached tokens.
     let initial_tracked = memory
         .load_desk_state()
         .map(|s| count_active_tracked_threads(&s.active_threads))
         .unwrap_or(0);
-    hud.set_status(HudStatusUpdate {
+    let initial_model = session.model();
+    hud.push_live_update(HudLiveUpdate {
         working: false,
         phase_label: Some("Idle".into()),
-        rung_hint: Some(ready_hint.clone()),
-        token_count: 0,
-        tracked_threads: initial_tracked,
+        model_slug: Some(initial_model.clone()),
+        model_label: Some(hud_chip_model_label(&initial_model)),
+        context_tokens: Some(0),
+        cached_tokens: Some(0),
+        tracked_threads: Some(initial_tracked),
+        activity_lines: Some(Vec::new()),
         reply_text: None,
+        append_reply_delta: None,
     });
 
     // Bridge blocking std::sync::mpsc receiver onto an async Tokio channel (zero polling).
@@ -599,7 +891,10 @@ async fn run_hud_coordinator(
                 };
                 match cmd {
                     MacHudCommand::Submit(prompt) => {
-                        if let Some(prev_stop) = active_turn_stop.take() {
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(prev_stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             prev_stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
@@ -610,87 +905,305 @@ async fn run_hud_coordinator(
                         let turn_stop = Arc::new(AtomicBool::new(false));
                         active_turn_stop = Some(turn_stop.clone());
 
+                        let active_model = session.model();
                         let tracked_now = memory
                             .load_desk_state()
                             .map(|s| count_active_tracked_threads(&s.active_threads))
                             .unwrap_or(0);
-                        hud.set_status(HudStatusUpdate {
+                        let ctx_now = last_ctx_tokens.load(Ordering::Relaxed);
+                        let cached_now = last_cached_tokens.load(Ordering::Relaxed);
+
+                        let tracker = Arc::new(Mutex::new(HudActivityTracker::new_starting()));
+                        let initial_lines = tracker
+                            .lock()
+                            .map(|t| t.lines())
+                            .unwrap_or_default();
+
+                        hud.push_live_update(HudLiveUpdate {
                             working: true,
-                            phase_label: Some("Thinking...".into()),
-                            rung_hint: Some("Gemini 4 Neon".into()),
-                            token_count: 0,
-                            tracked_threads: tracked_now,
-                            reply_text: None,
+                            phase_label: Some("Starting…".into()),
+                            model_slug: Some(active_model.clone()),
+                            model_label: Some(hud_chip_model_label(&active_model)),
+                            context_tokens: Some(ctx_now),
+                            cached_tokens: Some(cached_now),
+                            tracked_threads: Some(tracked_now),
+                            activity_lines: Some(initial_lines),
+                            reply_text: Some(String::new()),
+                            append_reply_delta: None,
                         });
 
-                        let engine_ref = Arc::clone(&engine);
+                        let session_ref = Arc::clone(&session);
                         let memory_ref = Arc::clone(&memory);
+                        let client_ref = Arc::clone(&client);
                         let hud_ref = hud.clone();
                         let host_ref = host.clone();
-                        let ready_ref = ready_hint.clone();
-                        let step_hud = hud.clone();
-                        let step_mem = Arc::clone(&memory);
-
-                        let opts = TurnOptions {
-                            host: Some(host_ref),
-                            on_step: Some(Arc::new(move |prog| {
-                                let tracked = step_mem
-                                    .load_desk_state()
-                                    .map(|s| count_active_tracked_threads(&s.active_threads))
-                                    .unwrap_or(0);
-                                step_hud.set_status(HudStatusUpdate {
-                                    working: true,
-                                    phase_label: Some(format!("Step {} · {}", prog.step, prog.rung)),
-                                    rung_hint: Some(prog.effort.as_str().to_string()),
-                                    token_count: 0,
-                                    tracked_threads: tracked,
-                                    reply_text: None,
-                                });
-                            })),
-                            ..TurnOptions::default()
-                        };
+                        let cwd_ref = cwd_override.clone();
+                        let ctx_ref = Arc::clone(&last_ctx_tokens);
+                        let cached_ref = Arc::clone(&last_cached_tokens);
+                        let notifier_ref = watcher_notifier.clone();
 
                         active_turn_task = Some(tokio::spawn(async move {
-                            let res = engine_ref.run_turn(&prompt, opts, &turn_stop).await;
+                            let focused = fetch_focused_context(&client_ref, &host_ref).await;
+
+                            let cb_hud = hud_ref.clone();
+                            let cb_tracker = Arc::clone(&tracker);
+                            let cb_ctx = Arc::clone(&ctx_ref);
+                            let cb_cached = Arc::clone(&cached_ref);
+                            let streamed_any = Arc::new(AtomicBool::new(false));
+                            let cb_streamed = Arc::clone(&streamed_any);
+
+                            let opts = StreamTurnOptions {
+                                host: Some(host_ref),
+                                focused_app: focused.app,
+                                focused_bundle_id: focused.bundle_id,
+                                focused_window: focused.window_title,
+                                cwd: cwd_ref,
+                                timeout_ms: None,
+                                on_event: Some(Arc::new(move |ev| match ev {
+                                    StreamTurnEvent::Phase(phase) => {
+                                        let lines = cb_tracker
+                                            .lock()
+                                            .map(|mut t| {
+                                                t.on_phase(&phase);
+                                                t.lines()
+                                            })
+                                            .unwrap_or_default();
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            phase_label: Some(phase),
+                                            activity_lines: Some(lines),
+                                            ..HudLiveUpdate::default()
+                                        });
+                                    }
+                                    StreamTurnEvent::Init {
+                                        model, tool_count, ..
+                                    } => {
+                                        let lines = cb_tracker
+                                            .lock()
+                                            .map(|mut t| {
+                                                t.on_init(&model, tool_count);
+                                                t.lines()
+                                            })
+                                            .unwrap_or_default();
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            model_slug: Some(model.clone()),
+                                            model_label: Some(hud_chip_model_label(&model)),
+                                            activity_lines: Some(lines),
+                                            ..HudLiveUpdate::default()
+                                        });
+                                    }
+                                    StreamTurnEvent::ToolStart {
+                                        step_index,
+                                        name,
+                                        detail,
+                                    } => {
+                                        let lines = cb_tracker
+                                            .lock()
+                                            .map(|mut t| {
+                                                t.on_tool_start(
+                                                    step_index,
+                                                    &name,
+                                                    detail.as_deref(),
+                                                );
+                                                t.lines()
+                                            })
+                                            .unwrap_or_default();
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            phase_label: Some(format!("Running {name}…")),
+                                            activity_lines: Some(lines),
+                                            ..HudLiveUpdate::default()
+                                        });
+                                    }
+                                    StreamTurnEvent::ToolDone {
+                                        step_index,
+                                        name,
+                                        detail,
+                                        duration_secs,
+                                        failed,
+                                    } => {
+                                        let lines = cb_tracker
+                                            .lock()
+                                            .map(|mut t| {
+                                                t.on_tool_done(
+                                                    step_index,
+                                                    &name,
+                                                    detail.as_deref(),
+                                                    duration_secs,
+                                                    failed,
+                                                );
+                                                t.lines()
+                                            })
+                                            .unwrap_or_default();
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            activity_lines: Some(lines),
+                                            ..HudLiveUpdate::default()
+                                        });
+                                    }
+                                    StreamTurnEvent::TextDelta(delta) => {
+                                        cb_streamed.store(true, Ordering::Relaxed);
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            phase_label: Some("Responding…".into()),
+                                            append_reply_delta: Some(delta),
+                                            ..HudLiveUpdate::default()
+                                        });
+                                    }
+                                    StreamTurnEvent::Usage(u) => {
+                                        cb_ctx.store(u.context_tokens, Ordering::Relaxed);
+                                        cb_cached.store(u.cache_read_tokens, Ordering::Relaxed);
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            context_tokens: Some(u.context_tokens),
+                                            cached_tokens: Some(u.cache_read_tokens),
+                                            ..HudLiveUpdate::default()
+                                        });
+                                    }
+                                    StreamTurnEvent::TurnDone { .. }
+                                    | StreamTurnEvent::Error(_) => {}
+                                })),
+                            };
+
+                            let res = session_ref.send_turn(&prompt, opts, &turn_stop).await;
+                            // Wake ThreadWatcher in case the turn added or updated tracked T3 threads.
+                            notifier_ref.notify_threads_changed();
                             let tracked = memory_ref
                                 .load_desk_state()
                                 .map(|s| count_active_tracked_threads(&s.active_threads))
                                 .unwrap_or(0);
+
                             match res {
                                 Ok(outcome) => {
-                                    hud_ref.set_status(HudStatusUpdate {
+                                    ctx_ref.store(outcome.usage.context_tokens, Ordering::Relaxed);
+                                    cached_ref
+                                        .store(outcome.usage.cache_read_tokens, Ordering::Relaxed);
+                                    let lines = tracker
+                                        .lock()
+                                        .map(|mut t| t.finish_lines())
+                                        .unwrap_or_default();
+                                    hud_ref.push_live_update(HudLiveUpdate {
                                         working: false,
                                         phase_label: Some("Idle".into()),
-                                        rung_hint: Some(ready_ref),
-                                        token_count: outcome.budget.total_tokens as u64,
-                                        tracked_threads: tracked,
+                                        model_slug: Some(outcome.model.clone()),
+                                        model_label: Some(hud_chip_model_label(&outcome.model)),
+                                        context_tokens: Some(outcome.usage.context_tokens),
+                                        cached_tokens: Some(outcome.usage.cache_read_tokens),
+                                        tracked_threads: Some(tracked),
+                                        activity_lines: Some(lines),
                                         reply_text: Some(outcome.reply),
+                                        append_reply_delta: None,
                                     });
                                 }
                                 Err(CopilotError::Cancelled(_)) => {
-                                    hud_ref.set_status(HudStatusUpdate {
+                                    let usage = session_ref.usage();
+                                    ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
+                                    cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
+                                    let lines = tracker
+                                        .lock()
+                                        .map(|mut t| {
+                                            t.on_cancelled();
+                                            t.lines()
+                                        })
+                                        .unwrap_or_else(|_| vec!["✗ Stopped by user".into()]);
+                                    let reply_text = if streamed_any.load(Ordering::Relaxed) {
+                                        None
+                                    } else {
+                                        Some("Stopped.".into())
+                                    };
+                                    hud_ref.push_live_update(HudLiveUpdate {
                                         working: false,
-                                        phase_label: Some("Idle".into()),
-                                        rung_hint: Some(ready_ref),
-                                        token_count: 0,
-                                        tracked_threads: tracked,
-                                        reply_text: Some("Stopped.".into()),
+                                        phase_label: Some("Stopped".into()),
+                                        context_tokens: Some(usage.context_tokens),
+                                        cached_tokens: Some(usage.cache_read_tokens),
+                                        tracked_threads: Some(tracked),
+                                        activity_lines: Some(lines),
+                                        reply_text,
+                                        ..HudLiveUpdate::default()
                                     });
                                 }
                                 Err(err) => {
-                                    hud_ref.set_status(HudStatusUpdate {
+                                    let usage = session_ref.usage();
+                                    ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
+                                    cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
+                                    let lines = tracker
+                                        .lock()
+                                        .map(|mut t| t.finish_error_lines())
+                                        .unwrap_or_default();
+                                    hud_ref.push_live_update(HudLiveUpdate {
                                         working: false,
-                                        phase_label: Some("Idle".into()),
-                                        rung_hint: Some(ready_ref),
-                                        token_count: 0,
-                                        tracked_threads: tracked,
+                                        phase_label: Some("Error".into()),
+                                        context_tokens: Some(usage.context_tokens),
+                                        cached_tokens: Some(usage.cache_read_tokens),
+                                        tracked_threads: Some(tracked),
+                                        activity_lines: Some(lines),
                                         reply_text: Some(format!("Error: {err}")),
+                                        ..HudLiveUpdate::default()
                                     });
                                 }
                             }
                         }));
                     }
-                    MacHudCommand::SelectModel(_) => {}
+                    MacHudCommand::SelectModel(slug) => {
+                        let requested = slug.trim();
+                        if requested.eq_ignore_ascii_case(&session.model()) {
+                            continue;
+                        }
+
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(prev_stop) = active_turn_stop.take()
+                            && was_running
+                        {
+                            prev_stop.store(true, Ordering::Relaxed);
+                            spawn_oob_stop(&control_client, &host);
+                        }
+                        if let Some(prev_task) = active_turn_task.take() {
+                            let _ = prev_task.await;
+                        }
+
+                        let tracked = memory
+                            .load_desk_state()
+                            .map(|s| count_active_tracked_threads(&s.active_threads))
+                            .unwrap_or(0);
+                        match session.set_model(requested) {
+                            Ok(()) => {
+                                last_ctx_tokens.store(0, Ordering::Relaxed);
+                                last_cached_tokens.store(0, Ordering::Relaxed);
+                                let pretty = display_model_name(requested);
+                                hud.push_live_update(HudLiveUpdate {
+                                    working: false,
+                                    phase_label: Some("Idle".into()),
+                                    model_slug: Some(requested.to_string()),
+                                    model_label: Some(hud_chip_model_label(requested)),
+                                    context_tokens: Some(0),
+                                    cached_tokens: Some(0),
+                                    tracked_threads: Some(tracked),
+                                    activity_lines: Some(Vec::new()),
+                                    reply_text: Some(format!("Switched model to {pretty}")),
+                                    append_reply_delta: None,
+                                });
+                            }
+                            Err(err) => {
+                                let current = session.model();
+                                let usage = session.usage();
+                                last_ctx_tokens.store(usage.context_tokens, Ordering::Relaxed);
+                                last_cached_tokens
+                                    .store(usage.cache_read_tokens, Ordering::Relaxed);
+                                hud.push_live_update(HudLiveUpdate {
+                                    working: false,
+                                    phase_label: Some("Error".into()),
+                                    model_slug: Some(current.clone()),
+                                    model_label: Some(hud_chip_model_label(&current)),
+                                    context_tokens: Some(usage.context_tokens),
+                                    cached_tokens: Some(usage.cache_read_tokens),
+                                    tracked_threads: Some(tracked),
+                                    reply_text: Some(format!("Model switch failed: {err}")),
+                                    ..HudLiveUpdate::default()
+                                });
+                            }
+                        }
+                    }
                     MacHudCommand::StopActiveTurn => {
                         if let Some(stop) = &active_turn_stop {
                             stop.store(true, Ordering::Relaxed);
@@ -698,14 +1211,17 @@ async fn run_hud_coordinator(
                         spawn_oob_stop(&control_client, &host);
                     }
                     MacHudCommand::ResetContext => {
-                        if let Some(stop) = active_turn_stop.take() {
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
                         if let Some(task) = active_turn_task.take() {
                             let _ = task.await;
                         }
-                        let _ = engine.reset();
+                        let _ = session.reset();
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             control_client.call(
@@ -717,21 +1233,31 @@ async fn run_hud_coordinator(
                             ),
                         )
                         .await;
+                        last_ctx_tokens.store(0, Ordering::Relaxed);
+                        last_cached_tokens.store(0, Ordering::Relaxed);
                         let tracked = memory
                             .load_desk_state()
                             .map(|s| count_active_tracked_threads(&s.active_threads))
                             .unwrap_or(0);
-                        hud.set_status(HudStatusUpdate {
+                        let active_model = session.model();
+                        hud.push_live_update(HudLiveUpdate {
                             working: false,
                             phase_label: Some("Idle".into()),
-                            rung_hint: Some(ready_hint.clone()),
-                            token_count: 0,
-                            tracked_threads: tracked,
+                            model_slug: Some(active_model.clone()),
+                            model_label: Some(hud_chip_model_label(&active_model)),
+                            context_tokens: Some(0),
+                            cached_tokens: Some(0),
+                            tracked_threads: Some(tracked),
+                            activity_lines: Some(Vec::new()),
                             reply_text: Some(String::new()),
+                            append_reply_delta: None,
                         });
                     }
                     MacHudCommand::Quit => {
-                        if let Some(stop) = active_turn_stop.take() {
+                        let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if let Some(stop) = active_turn_stop.take()
+                            && was_running
+                        {
                             stop.store(true, Ordering::Relaxed);
                             spawn_oob_stop(&control_client, &host);
                         }
@@ -744,22 +1270,20 @@ async fn run_hud_coordinator(
                     watcher_open = false;
                     continue;
                 };
-                // Zero LLM tokens: show non-blocking HUD toast and update tracked thread badge.
+                // Zero LLM tokens: preserve real session tokens, update tracked thread badge,
+                // and display a non-blocking HUD toast.
                 let tracked = memory
                     .load_desk_state()
                     .map(|s| count_active_tracked_threads(&s.active_threads))
                     .unwrap_or(0);
                 let is_working = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
-                if !is_working {
-                    hud.set_status(HudStatusUpdate {
-                        working: false,
-                        phase_label: Some("Idle".into()),
-                        rung_hint: Some(ready_hint.clone()),
-                        token_count: 0,
-                        tracked_threads: tracked,
-                        reply_text: None,
-                    });
-                }
+                hud.push_live_update(HudLiveUpdate {
+                    working: is_working,
+                    context_tokens: Some(last_ctx_tokens.load(Ordering::Relaxed)),
+                    cached_tokens: Some(last_cached_tokens.load(Ordering::Relaxed)),
+                    tracked_threads: Some(tracked),
+                    ..HudLiveUpdate::default()
+                });
                 hud.show_toast(&ev.title, &ev.notification);
             }
         }
@@ -780,6 +1304,9 @@ async fn run_hud_coordinator(
     if let Some(task) = active_turn_task {
         let _ = task.await;
     }
+    // Dropping `session` terminates any warm `agy` child process cleanly via Drop
+    // without wiping persisted `desk_state.json` transient pointers.
+    drop(session);
     client.disconnect_all_remotes().await;
     control_client.disconnect_all_remotes().await;
     hud.shutdown();
@@ -793,6 +1320,7 @@ pub fn run_hud(
     _cfg: CopilotConfig,
     _host: String,
     _hotkey_override: Option<String>,
+    _cwd_override: Option<PathBuf>,
 ) -> Result<()> {
     println!(
         "The native Menu-Bar + Global Hotkey Copilot HUD (`desktop copilot hud`) is macOS-only.\n\
@@ -806,30 +1334,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_copilot_config_uses_custom_memory_dir() {
-        let cfg = build_copilot_config(Some(PathBuf::from("/tmp/example-copilot-cli"))).unwrap();
-        assert_eq!(cfg.memory_dir, PathBuf::from("/tmp/example-copilot-cli"));
+    fn activity_tracker_orders_phases_init_tools_and_cancel_cleanly() {
+        let mut t = HudActivityTracker::new_starting();
+        assert_eq!(t.lines(), vec!["⠋ Inspecting active window…"]);
+
+        t.on_phase("Starting Hydrogen session…");
+        assert_eq!(t.lines(), vec!["⠋ Starting Hydrogen session…"]);
+
+        t.on_init("gemini-4-hydrogen", 24);
         assert_eq!(
-            cfg.profile_path,
-            PathBuf::from("/tmp/example-copilot-cli/profile.md")
+            t.lines(),
+            vec!["✓ Session ready (Hydrogen (Fast), 24 tools)"]
         );
+
+        t.on_phase("Thinking…");
+        assert_eq!(
+            t.lines(),
+            vec!["✓ Session ready (Hydrogen (Fast), 24 tools)", "⠋ Thinking…"]
+        );
+
+        t.on_tool_start(3, "run_command", Some("git status -sb"));
+        assert_eq!(
+            t.lines(),
+            vec![
+                "✓ Session ready (Hydrogen (Fast), 24 tools)",
+                "⠋ run_command: git status -sb"
+            ]
+        );
+
+        t.on_tool_done(3, "run_command", Some("git status -sb"), Some(0.25), false);
+        assert_eq!(
+            t.lines(),
+            vec![
+                "✓ Session ready (Hydrogen (Fast), 24 tools)",
+                "✓ run_command: git status -sb (0.2s)"
+            ]
+        );
+
+        t.on_phase("Thinking…");
+        assert_eq!(
+            t.finish_lines(),
+            vec![
+                "✓ Session ready (Hydrogen (Fast), 24 tools)",
+                "✓ run_command: git status -sb (0.2s)"
+            ]
+        );
+
+        t.on_tool_start(4, "run_command", Some("cargo test"));
+        t.on_cancelled();
+        assert_eq!(
+            t.lines(),
+            vec![
+                "✓ Session ready (Hydrogen (Fast), 24 tools)",
+                "✓ run_command: git status -sb (0.2s)",
+                "✗ run_command: cargo test",
+                "✗ Stopped by user"
+            ]
+        );
+
+        let mut err_tracker = HudActivityTracker::new_starting();
+        err_tracker.on_init("gemini-4-neon", 12);
+        err_tracker.on_tool_start(1, "run_command", Some("cargo clippy"));
+        assert_eq!(
+            err_tracker.finish_error_lines(),
+            vec![
+                "✓ Session ready (Neon (Smart), 12 tools)",
+                "✗ run_command: cargo clippy"
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_explicit_cwd_accepts_existing_dir_and_rejects_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            validate_explicit_cwd(Some(tmp.path().to_path_buf())).unwrap(),
+            Some(tmp.path().to_path_buf())
+        );
+        assert_eq!(validate_explicit_cwd(None).unwrap(), None);
+
+        let missing = tmp.path().join("definitely-does-not-exist");
+        assert!(validate_explicit_cwd(Some(missing)).is_err());
+    }
+
+    #[test]
+    fn hud_chip_model_label_strips_parenthetical_suffix() {
+        assert_eq!(hud_chip_model_label("gemini-4-hydrogen"), "Hydrogen");
+        assert_eq!(hud_chip_model_label("gemini-4-carbon"), "Carbon");
+        assert_eq!(hud_chip_model_label("gemini-4-neon"), "Neon");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn parse_hud_hotkey_maps_modifiers_and_space() {
-        let hk = parse_hud_hotkey("option+space").unwrap();
-        assert_eq!(hk.key_code, desktop_macos::hud::KEY_CODE_SPACE);
-        assert!(hk.option);
-        assert!(!hk.command);
-        assert!(!hk.control);
-        assert!(!hk.shift);
+    fn parse_hud_hotkey_accepts_option_and_cmd_shift_combos() {
+        let opt = parse_hud_hotkey("option+space").expect("option+space");
+        assert_eq!(opt.key_code, desktop_macos::hud::KEY_CODE_SPACE);
+        assert!(opt.option);
+        assert!(!opt.command);
+        assert!(!opt.shift);
+        assert!(!opt.control);
 
-        let hk2 = parse_hud_hotkey("cmd+shift+space").unwrap();
-        assert_eq!(hk2.key_code, desktop_macos::hud::KEY_CODE_SPACE);
-        assert!(hk2.command);
-        assert!(hk2.shift);
-        assert!(!hk2.option);
+        let cmd_shift = parse_hud_hotkey("cmd+shift+space").expect("cmd+shift+space");
+        assert_eq!(cmd_shift.key_code, desktop_macos::hud::KEY_CODE_SPACE);
+        assert!(cmd_shift.command);
+        assert!(cmd_shift.shift);
+        assert!(!cmd_shift.option);
 
         assert!(parse_hud_hotkey("hyper+space").is_err());
     }
