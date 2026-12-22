@@ -7,6 +7,8 @@ mod capture;
 #[cfg(target_os = "macos")]
 mod ffi;
 #[cfg(target_os = "macos")]
+pub mod hud;
+#[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
 mod overlay;
@@ -479,6 +481,11 @@ mod macos_backend {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use hud::{
+    HudCommand, HudConfig, HudHandle, HudHotkey, HudStatusUpdate, hud_panel_window_id,
+    run_hud_main_loop,
+};
 #[cfg(target_os = "macos")]
 pub use macos_backend::{MacOsBackend, UiHandle, run_main_loop};
 
