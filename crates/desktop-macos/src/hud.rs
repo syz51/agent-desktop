@@ -207,6 +207,9 @@ pub enum HudCommand {
     /// User triggered Stop (HUD button or menu bar item).
     StopActiveTurn,
     /// User triggered Quit from the menu bar.
+    ///
+    /// Receivers should shut down gracefully and call [`HudHandle::shutdown`]. If the command
+    /// receiver has already been dropped, the HUD tears itself down and terminates automatically.
     Quit,
 }
 
@@ -332,6 +335,29 @@ impl HudHandle {
 /// Currently visible HUD panel `CGWindowID` (`0` when hidden).
 static HUD_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
 
+type ExclusionRefreshHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Optional callback invoked when `HUD_PANEL_WINDOW_ID` changes so a co-hosted `MacOsBackend` can
+/// refresh live `SCStream` exclusion filters off the main thread.
+static EXCLUSION_REFRESH_HOOK: OnceLock<Mutex<Option<ExclusionRefreshHook>>> = OnceLock::new();
+
+pub(crate) fn set_exclusion_refresh_hook(hook: impl Fn() + Send + Sync + 'static) {
+    let lock = EXCLUSION_REFRESH_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(Arc::new(hook));
+    }
+}
+
+fn notify_exclusion_refresh_hook() {
+    let hook = EXCLUSION_REFRESH_HOOK
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().map(Arc::clone));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Return the macOS `CGWindowID` of the floating Copilot HUD `NSPanel`, if visible.
 ///
 /// Included automatically by [`crate::overlay::daemon_owned_window_ids`] so ScreenCaptureKit
@@ -349,12 +375,14 @@ fn publish_hud_panel_window_id(panel: &NSPanel) {
         && HUD_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid
     {
         crate::capture::invalidate_shareable_content_cache();
+        notify_exclusion_refresh_hook();
     }
 }
 
 fn clear_hud_panel_window_id() {
     if HUD_PANEL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
         crate::capture::invalidate_shareable_content_cache();
+        notify_exclusion_refresh_hook();
     }
 }
 
@@ -897,12 +925,22 @@ define_class!(
             if is_current_event_synthetic() {
                 return;
             }
-            let _ = self.ivars().command_tx.send(HudCommand::Quit);
+            let delivered = self.ivars().command_tx.send(HudCommand::Quit).is_ok();
             cancel_toast_auto_hide();
-            if let Some(mtm) = MainThreadMarker::new() {
-                teardown_hud_on_main(mtm);
-                NSApplication::sharedApplication(mtm).terminate(None);
-            }
+            // Defer state teardown/hide to the next main-queue turn so `&self` (retained by
+            // `HudState._target`) and the active `NSMenu` finish unwinding action dispatch first.
+            // When the command receiver is alive, let it shut down cleanly and call
+            // `HudHandle::shutdown()`; only terminate immediately if the receiver is already gone.
+            DispatchQueue::main().exec_async(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    if delivered {
+                        hide_hud_on_main(mtm, false);
+                    } else {
+                        teardown_hud_on_main(mtm);
+                        NSApplication::sharedApplication(mtm).terminate(None);
+                    }
+                }
+            });
         }
     }
 );
@@ -980,8 +1018,7 @@ pub fn install_hud_on_main(
     panel.setHasShadow(true);
     panel.setIgnoresMouseEvents(false);
     panel.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::MoveToActiveSpace
+        NSWindowCollectionBehavior::MoveToActiveSpace
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
     // SAFETY: `NSAppearanceNameDarkAqua` is a valid constant AppKit appearance name.
@@ -1275,11 +1312,76 @@ pub fn run_hud_main_loop(config: HudConfig, command_tx: mpsc::Sender<HudCommand>
     let mtm = MainThreadMarker::new().expect("run_hud_main_loop must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    install_edit_menu_if_missing(mtm, &app);
 
     install_hud_on_main(mtm, config, command_tx);
 
     app.run();
     std::process::exit(0);
+}
+
+/// Install a minimal main menu with a standard Edit submenu so `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, and
+/// `⇧⌘Z` route through the responder chain inside `input_field` and `response_view`.
+fn install_edit_menu_if_missing(mtm: MainThreadMarker, app: &NSApplication) {
+    if app.mainMenu().is_some() {
+        return;
+    }
+    let main_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("MainMenu"));
+
+    let app_item = make_menu_item_with_key(mtm, "", None, None, "");
+    let app_submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Copilot"));
+    app_item.setSubmenu(Some(&app_submenu));
+    main_menu.addItem(&app_item);
+
+    let edit_item = make_menu_item_with_key(mtm, "Edit", None, None, "");
+    let edit_submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Edit"));
+    edit_submenu.addItem(&make_menu_item_with_key(
+        mtm,
+        "Undo",
+        Some(sel!(undo:)),
+        None,
+        "z",
+    ));
+    edit_submenu.addItem(&make_menu_item_with_key(
+        mtm,
+        "Redo",
+        Some(sel!(redo:)),
+        None,
+        "Z",
+    ));
+    edit_submenu.addItem(&NSMenuItem::separatorItem(mtm));
+    edit_submenu.addItem(&make_menu_item_with_key(
+        mtm,
+        "Cut",
+        Some(sel!(cut:)),
+        None,
+        "x",
+    ));
+    edit_submenu.addItem(&make_menu_item_with_key(
+        mtm,
+        "Copy",
+        Some(sel!(copy:)),
+        None,
+        "c",
+    ));
+    edit_submenu.addItem(&make_menu_item_with_key(
+        mtm,
+        "Paste",
+        Some(sel!(paste:)),
+        None,
+        "v",
+    ));
+    edit_submenu.addItem(&make_menu_item_with_key(
+        mtm,
+        "Select All",
+        Some(sel!(selectAll:)),
+        None,
+        "a",
+    ));
+    edit_item.setSubmenu(Some(&edit_submenu));
+    main_menu.addItem(&edit_item);
+
+    app.setMainMenu(Some(&main_menu));
 }
 
 fn make_menu_item(
@@ -1288,16 +1390,26 @@ fn make_menu_item(
     action: Option<Sel>,
     target: Option<&AnyObject>,
 ) -> Retained<NSMenuItem> {
+    make_menu_item_with_key(mtm, title, action, target, "")
+}
+
+fn make_menu_item_with_key(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Option<Sel>,
+    target: Option<&AnyObject>,
+    key_equiv: &str,
+) -> Retained<NSMenuItem> {
     let ns_title = NSString::from_str(title);
-    let empty = NSString::from_str("");
-    // SAFETY: `action` is either `None` or a valid selector implemented by `HudActionTarget`,
-    // which is retained in `HudState` for the lifetime of the menu item.
+    let ns_key = NSString::from_str(key_equiv);
+    // SAFETY: `action` is either `None`, a standard responder-chain selector (when `target` is
+    // `None`), or a valid selector implemented by `HudActionTarget` (retained in `HudState`).
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
             &ns_title,
             action,
-            &empty,
+            &ns_key,
         )
     };
     if let Some(target_obj) = target {
@@ -1375,12 +1487,17 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
         NSPoint::new(H_PADDING, RESPONSE_TOP_Y),
         NSSize::new(scroll_w, scroll_h),
     ));
+    st.response_view.setMinSize(NSSize::new(0.0, scroll_h));
+    st.response_view.setMaxSize(NSSize::new(scroll_w, f64::MAX));
+    let current_doc_h = st.response_view.frame().size.height.max(scroll_h);
     st.response_view
-        .setFrameSize(NSSize::new(scroll_w, scroll_h));
+        .setFrameSize(NSSize::new(scroll_w, current_doc_h));
     // SAFETY: `response_view` retains its text container for its entire lifetime.
     if let Some(container) = unsafe { st.response_view.textContainer() } {
         container.setContainerSize(NSSize::new(scroll_w, f64::MAX));
     }
+    // Re-fit vertically so multi-line replies longer than `scroll_h` remain scrollable.
+    st.response_view.sizeToFit();
 }
 
 fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState) {
@@ -1458,11 +1575,12 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         .frontmostApplication()
         .filter(|running| running.processIdentifier() != own_pid);
 
-    HUD_STATE.with(|slot| {
+    // Mutate state and clone retained AppKit handles before dropping `HUD_STATE`'s `RefCell`
+    // borrow, because `makeKeyAndOrderFront` / `activate` can synchronously invoke
+    // `NSWindowDelegate` callbacks (`windowDidBecomeKey:`).
+    let handles = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+        let st = guard.as_mut()?;
         if let Some(prev) = frontmost {
             st.previous_app = Some(prev);
         }
@@ -1476,27 +1594,37 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         layout_hud_subviews(st, frame.width, frame.height);
         st.visible = true;
         st.toast_only_visible = false;
+        Some((st.panel.clone(), st.input_field.clone()))
+    });
 
+    if let Some((panel, input_field)) = handles {
         // Activate our Accessory app cleanly (no Dock icon, no menu bar takeover) so the HUD
         // input box receives keyboard input immediately from any frontmost app.
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
-        st.panel.makeKeyAndOrderFront(None);
-        st.panel.makeFirstResponder(Some(&st.input_field));
-        publish_hud_panel_window_id(&st.panel);
-    });
+        panel.makeKeyAndOrderFront(None);
+        panel.makeFirstResponder(Some(&input_field));
+        publish_hud_panel_window_id(&panel);
+    }
 }
 
 fn hide_hud_on_main(mtm: MainThreadMarker, restore_previous_app: bool) {
     cancel_toast_auto_hide();
-    let prev_app = HUD_STATE.with(|slot| {
+    // Release `HUD_STATE`'s `RefCell` borrow before calling `orderOut(None)`, because AppKit
+    // synchronously dispatches `windowDidResignKey:` while ordering out a key panel.
+    let detached = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let st = guard.as_mut()?;
         st.visible = false;
         st.toast_only_visible = false;
-        st.panel.orderOut(None);
-        st.previous_app.take()
+        Some((st.panel.clone(), st.previous_app.take()))
     });
+
+    let Some((panel, prev_app)) = detached else {
+        clear_hud_panel_window_id();
+        return;
+    };
+    panel.orderOut(None);
     clear_hud_panel_window_id();
 
     if restore_previous_app
@@ -1621,11 +1749,9 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
         return;
     }
     let next_gen = TOAST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let schedule_hide = HUD_STATE.with(|slot| {
+    let panel_to_order_front = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return false;
-        };
+        let st = guard.as_mut()?;
         st.response_text = formatted;
         let was_interactive = st.visible && !st.toast_only_visible;
         if !was_interactive {
@@ -1640,16 +1766,17 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
             st.toast_only_visible = true;
             st.active_toast_gen = next_gen;
             refresh_hud_visuals_on_main(mtm, st);
-            // Non-activating order-front so async T3 completion toasts never steal keyboard focus.
-            st.panel.orderFrontRegardless();
-            publish_hud_panel_window_id(&st.panel);
-            true
+            Some(st.panel.clone())
         } else {
             refresh_hud_visuals_on_main(mtm, st);
-            false
+            None
         }
     });
-    if schedule_hide {
+    if let Some(panel) = panel_to_order_front {
+        // Non-activating order-front outside `HUD_STATE` borrow so async T3 completion toasts
+        // never steal keyboard focus or risk re-entrant `RefCell` borrows.
+        panel.orderFrontRegardless();
+        publish_hud_panel_window_id(&panel);
         schedule_toast_auto_hide(next_gen, TOAST_AUTO_HIDE_DURATION);
     }
 }
@@ -1667,23 +1794,29 @@ fn auto_hide_toast_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
 
 fn teardown_hud_on_main(_mtm: MainThreadMarker) {
     cancel_toast_auto_hide();
-    HUD_STATE.with(|slot| {
-        if let Some(st) = slot.borrow_mut().take() {
-            if let Some(ref mon) = st.global_monitor {
-                // SAFETY: `mon` was returned by `addGlobalMonitorForEventsMatchingMask_handler`.
-                unsafe { NSEvent::removeMonitor(mon) };
-            }
-            if let Some(ref mon) = st.local_monitor {
-                // SAFETY: `mon` was returned by `addLocalMonitorForEventsMatchingMask_handler`.
-                unsafe { NSEvent::removeMonitor(mon) };
-            }
-            st.panel.setDelegate(None);
-            // SAFETY: Clearing the weak `NSTextFieldDelegate` before dropping `st._target`.
-            unsafe { st.input_field.setDelegate(None) };
-            st.panel.orderOut(None);
-            NSStatusBar::systemStatusBar().removeStatusItem(&st.status_item);
+    // Take `HudState` out of the `RefCell` before calling AppKit teardown methods so any
+    // synchronous delegate notification (`windowDidResignKey:`) sees `None` cleanly.
+    let taken = HUD_STATE.with(|slot| slot.borrow_mut().take());
+    if let Some(st) = taken {
+        if let Some(ref mon) = st.global_monitor {
+            // SAFETY: `mon` was returned by `addGlobalMonitorForEventsMatchingMask_handler`.
+            unsafe { NSEvent::removeMonitor(mon) };
         }
-    });
+        if let Some(ref mon) = st.local_monitor {
+            // SAFETY: `mon` was returned by `addLocalMonitorForEventsMatchingMask_handler`.
+            unsafe { NSEvent::removeMonitor(mon) };
+        }
+        st.panel.setDelegate(None);
+        // SAFETY: Clearing weak/unretained delegate and control targets before dropping `_target`.
+        unsafe {
+            st.input_field.setDelegate(None);
+            st.reset_button.setTarget(None);
+            st.stop_button.setTarget(None);
+        }
+        st.status_item.setMenu(None);
+        st.panel.orderOut(None);
+        NSStatusBar::systemStatusBar().removeStatusItem(&st.status_item);
+    }
     clear_hud_panel_window_id();
 }
 
@@ -1960,12 +2093,24 @@ mod tests {
 
     #[test]
     fn hud_window_id_registers_into_daemon_owned_window_ids() {
+        let hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_hits_clone = Arc::clone(&hook_hits);
+        set_exclusion_refresh_hook(move || {
+            hook_hits_clone.fetch_add(1, Ordering::Relaxed);
+        });
+
         assert_eq!(hud_panel_window_id(), None);
         HUD_PANEL_WINDOW_ID.store(98_765, Ordering::Release);
         assert_eq!(hud_panel_window_id(), Some(98_765));
         assert!(crate::overlay::daemon_owned_window_ids().contains(&98_765));
+
         clear_hud_panel_window_id();
         assert_eq!(hud_panel_window_id(), None);
         assert!(!crate::overlay::daemon_owned_window_ids().contains(&98_765));
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
+
+        // Clearing an already-cleared ID is a no-op and does not fire the hook again.
+        clear_hud_panel_window_id();
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
     }
 }
