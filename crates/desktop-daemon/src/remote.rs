@@ -12,9 +12,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use desktop_core::DesktopEngine;
 use desktop_proto::{
-    ErrorCode, ListenConfig, RpcError, RpcRequest, RpcResponse, ScreenshotParams, resolve_token,
-    validate_bind_ip,
+    ErrorCode, ListenConfig, RpcError, RpcRequest, RpcResponse, ScreenshotParams, StreamParams,
+    resolve_token, validate_bind_ip,
 };
+use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,6 +96,7 @@ pub async fn bind_http(
         .route("/v1/health", get(handle_health))
         .route("/v1/rpc", post(handle_rpc))
         .route("/v1/screenshot", post(handle_screenshot_binary))
+        .route("/v1/stream", post(handle_stream))
         .route("/v1/disconnect", post(handle_disconnect))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state);
@@ -419,6 +421,51 @@ async fn handle_screenshot_binary(
             Json(json!({ "error": format!("build binary screenshot response: {e}") })),
         )
     })
+}
+
+async fn handle_stream(
+    State(state): State<Arc<RemoteState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(params): Json<StreamParams>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    verify_auth(&state, peer, &headers).await?;
+    let engine = Arc::clone(&state.engine);
+    let sub = tokio::task::spawn_blocking(move || engine.subscribe_stream(params))
+        .await
+        .map_err(|join_err| {
+            let err = RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}"));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::to_value(err).unwrap_or_else(|_| json!({"error": "panic"}))),
+            )
+        })?
+        .map_err(|err| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::to_value(err).unwrap_or_else(|_| json!({"error": "rpc error"}))),
+            )
+        })?;
+
+    let ndjson_stream = stream::unfold(sub, |mut sub| async move {
+        let event = sub.recv().await?;
+        let mut line = serde_json::to_vec(&event).unwrap_or_else(|_| b"{}".to_vec());
+        line.push(b'\n');
+        Some((Ok::<Vec<u8>, std::io::Error>(line), sub))
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(HeaderName::from_static("x-accel-buffering"), "no")
+        .body(Body::from_stream(ndjson_stream))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("build stream response: {e}") })),
+            )
+        })
 }
 
 async fn handle_disconnect(

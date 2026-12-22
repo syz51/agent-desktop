@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use desktop_core::visual_signature_from_pixels;
-use desktop_proto::{DisplayInfo, Rect, fit_screenshot};
+use desktop_core::{LiveFrameSink, LiveStreamHandle, PushedFrame, visual_signature_from_pixels};
+use desktop_proto::{DisplayInfo, ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -26,17 +27,18 @@ use objc2_screen_capture_kit::{
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 /// Maximum age of a warm streamed frame before falling back to one-shot `SCScreenshotManager`.
 const MAX_STREAM_FRAME_AGE: Duration = Duration::from_millis(250);
-/// Minimum delay after a UI mutation before accepting a queued SCStream frame as post-mutation.
+/// Minimum delay after a UI mutation before accepting a queued SCStream frame as post-mutation
+/// for synchronous `screenshot` grabs (live push subscribers bypass this settle stall).
 const POST_MUTATION_SETTLE: Duration = Duration::from_millis(40);
 
-/// Identifies which macOS display or background window a warm `SCStream` is tracking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Identifies which macOS display or background window an `SCStream` is tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamKey {
     Display(u32),
     Window(u32),
 }
 
-/// Latest complete frame pushed by macOS ScreenCaptureKit's persistent low-FPS `SCStream`.
+/// Latest complete frame pushed by macOS ScreenCaptureKit's `SCStream`.
 ///
 /// Keeps pixels in ScreenCaptureKit's native `32BGRA` format so arrival callbacks perform zero
 /// per-pixel RGBA swizzling when frames are unused or encoded directly via CoreGraphics BGRA.
@@ -52,18 +54,156 @@ pub struct WarmFrame {
     pub mutation_gen: u64,
 }
 
+/// Lazy-encoding [`PushedFrame`] backed by a shared [`WarmFrame`].
+///
+/// Multiple subscribers watching the same target share one `Arc<MacPushedFrame>` and cache
+/// ImageIO encoding per [`ImageFormat`], paying zero encoding cost for unchanged or
+/// `metadata_only` frames.
+struct MacPushedFrame {
+    frame: Arc<WarmFrame>,
+    jpeg: OnceLock<Result<Vec<u8>, RpcError>>,
+    png: OnceLock<Result<Vec<u8>, RpcError>>,
+    fingerprint: OnceLock<String>,
+}
+
+impl MacPushedFrame {
+    fn new(frame: Arc<WarmFrame>) -> Self {
+        Self {
+            frame,
+            jpeg: OnceLock::new(),
+            png: OnceLock::new(),
+            fingerprint: OnceLock::new(),
+        }
+    }
+}
+
+impl PushedFrame for MacPushedFrame {
+    fn width(&self) -> u32 {
+        self.frame.width
+    }
+
+    fn height(&self) -> u32 {
+        self.frame.height
+    }
+
+    fn display_bounds(&self) -> Rect {
+        self.frame.display_bounds
+    }
+
+    fn visual_sig(&self) -> Option<[u8; 64]> {
+        self.frame.visual_sig
+    }
+
+    fn fingerprint(&self) -> String {
+        self.fingerprint
+            .get_or_init(|| fast_frame_fingerprint(&self.frame))
+            .clone()
+    }
+
+    fn encode(&self, format: ImageFormat) -> Result<Vec<u8>, RpcError> {
+        let slot = match format {
+            ImageFormat::Jpeg => &self.jpeg,
+            ImageFormat::Png => &self.png,
+        };
+        slot.get_or_init(|| {
+            crate::capture::encode_bgra_frame(
+                &self.frame.bgra,
+                self.frame.width,
+                self.frame.height,
+                self.frame.display_bounds,
+                format,
+                &[],
+                self.frame.visual_sig,
+            )
+            .map(|shot| shot.bytes)
+        })
+        .clone()
+    }
+}
+
+fn fast_frame_fingerprint(frame: &WarmFrame) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, &frame.width.to_le_bytes());
+    mix(&mut hash, &frame.height.to_le_bytes());
+    if let Some(sig) = &frame.visual_sig {
+        mix(&mut hash, sig);
+        // Mix 64 evenly-spaced BGRA pixels as well so `metadata_only` hashes reflect fine details.
+        let total_px = frame.bgra.len() / 4;
+        if total_px > 0 {
+            let step = (total_px / 64).max(1);
+            let mut idx = 0usize;
+            while idx < total_px {
+                let off = idx * 4;
+                mix(&mut hash, &frame.bgra[off..off + 4]);
+                idx += step;
+            }
+        }
+    } else {
+        mix(&mut hash, &frame.bgra);
+    }
+    format!("{hash:016x}")
+}
+
 struct SharedFrameSlot {
     display_bounds: Rect,
     mutation_gen: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     frame_seq: AtomicU64,
-    latest: Mutex<Option<WarmFrame>>,
+    latest: Mutex<Option<Arc<WarmFrame>>>,
     frame_cv: Condvar,
+    live_sinks: Mutex<HashMap<u64, LiveFrameSink>>,
+}
+
+impl SharedFrameSlot {
+    fn notify_sinks_error(&self, err: RpcError) {
+        let sinks: Vec<LiveFrameSink> = self
+            .live_sinks
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for sink in sinks {
+            sink.notify_error(err.clone());
+        }
+    }
+}
+
+#[derive(Default)]
+struct StreamRegistry {
+    /// Single opportunistic warm `SCStream` used by synchronous `screenshot` / `wait` during a lease.
+    warm: Option<ActiveStream>,
+    /// Active `SCStream`s driven by live stream subscribers, keyed by display or window ID.
+    live: HashMap<StreamKey, ActiveStream>,
+}
+
+impl StreamRegistry {
+    fn remove_by_stream_id(&mut self, stream_id: u64) {
+        if self.warm.as_ref().is_some_and(|a| a.stream_id == stream_id) {
+            self.warm = None;
+        }
+        self.live.retain(|_, a| a.stream_id != stream_id);
+    }
+
+    fn find_active(&self, key: StreamKey) -> Option<&ActiveStream> {
+        if let Some(live) = self.live.get(&key)
+            && !live.slot.stopped.load(Ordering::SeqCst)
+        {
+            return Some(live);
+        }
+        self.warm
+            .as_ref()
+            .filter(|a| a.key == key && !a.slot.stopped.load(Ordering::SeqCst))
+    }
 }
 
 struct OutputIvars {
     slot: Arc<SharedFrameSlot>,
-    active_ref: Arc<Mutex<Option<ActiveStream>>>,
+    registry: Arc<Mutex<StreamRegistry>>,
     stream_id: u64,
 }
 
@@ -109,14 +249,15 @@ define_class!(
             let ivars = self.ivars();
             ivars.slot.stopped.store(true, Ordering::SeqCst);
             ivars.slot.frame_cv.notify_all();
-            if let Ok(mut guard) = ivars.active_ref.lock()
-                && guard
-                    .as_ref()
-                    .is_some_and(|a| a.stream_id == ivars.stream_id)
-            {
-                *guard = None;
+            if let Ok(mut guard) = ivars.registry.lock() {
+                guard.remove_by_stream_id(ivars.stream_id);
             }
             let msg = error.localizedDescription().to_string();
+            ivars.slot.notify_sinks_error(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("macOS ScreenCaptureKit stream stopped: {msg}"),
+                "Re-subscribe if the target window reopened or display reconnected.",
+            ));
             tracing::debug!(%msg, "warm SCStream stopped externally; cleared active handle");
         }
     }
@@ -145,10 +286,12 @@ define_class!(
                     // warm instead of expiring and falling back to one-shot captures.
                     let cur_gen = ivars.slot.mutation_gen.load(Ordering::SeqCst);
                     if let Ok(mut guard) = ivars.slot.latest.lock()
-                        && let Some(frame) = guard.as_mut()
-                        && frame.mutation_gen == cur_gen
+                        && let Some(existing) = guard.as_mut()
+                        && existing.mutation_gen == cur_gen
                     {
-                        frame.arrived_at = Instant::now();
+                        let mut refreshed = (**existing).clone();
+                        refreshed.arrived_at = Instant::now();
+                        *existing = Arc::new(refreshed);
                     }
                     return;
                 }
@@ -156,7 +299,8 @@ define_class!(
             }
 
             // Stamp arrival time and mutation generation BEFORE pixel copy so an in-flight
-            // pre-mutation callback can never slip past a concurrent `mark_mutation()`.
+            // pre-mutation callback can never slip past a concurrent `mark_mutation()` for
+            // synchronous `screenshot` grabs.
             let arrived_at = Instant::now();
             let gen_before = ivars.slot.mutation_gen.load(Ordering::SeqCst);
 
@@ -179,6 +323,7 @@ define_class!(
             let bpr = CVPixelBufferGetBytesPerRow(pixel_buf);
             let base = CVPixelBufferGetBaseAddress(pixel_buf);
 
+            let mut frame_for_sinks: Option<Arc<WarmFrame>> = None;
             if !base.is_null() && w > 0 && h > 0 && bpr >= w * 4 {
                 // SAFETY: Base address is locked read-only and holds `h * bpr` BGRA8 bytes.
                 let src = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), h * bpr) };
@@ -194,11 +339,9 @@ define_class!(
                     }
                     buf
                 };
-                // Drop frame if a mutation or stop occurred while copying pixels.
-                if !ivars.slot.stopped.load(Ordering::SeqCst)
-                    && ivars.slot.mutation_gen.load(Ordering::SeqCst) == gen_before
-                {
-                    let frame = WarmFrame {
+
+                if !ivars.slot.stopped.load(Ordering::SeqCst) {
+                    let frame = Arc::new(WarmFrame {
                         width: w as u32,
                         height: h as u32,
                         display_bounds: ivars.slot.display_bounds,
@@ -206,18 +349,39 @@ define_class!(
                         visual_sig,
                         arrived_at,
                         mutation_gen: gen_before,
-                    };
-                    if let Ok(mut guard) = ivars.slot.latest.lock() {
-                        *guard = Some(frame);
+                    });
+                    // Keep synchronous post-mutation `latest_frame()` grabs gated on `mutation_gen`.
+                    if ivars.slot.mutation_gen.load(Ordering::SeqCst) == gen_before
+                        && let Ok(mut guard) = ivars.slot.latest.lock()
+                    {
+                        *guard = Some(Arc::clone(&frame));
                         ivars.slot.frame_seq.fetch_add(1, Ordering::AcqRel);
                         ivars.slot.frame_cv.notify_all();
                     }
+                    // Live push subscribers always receive complete frames immediately without
+                    // post-mutation settle stalls.
+                    frame_for_sinks = Some(frame);
                 }
             }
 
             // SAFETY: Matches the successful `CVPixelBufferLockBaseAddress` above.
             unsafe {
                 CVPixelBufferUnlockBaseAddress(pixel_buf, CVPixelBufferLockFlags::ReadOnly);
+            }
+
+            if let Some(frame) = frame_for_sinks {
+                let sinks: Vec<LiveFrameSink> = ivars
+                    .slot
+                    .live_sinks
+                    .lock()
+                    .map(|g| g.values().cloned().collect())
+                    .unwrap_or_default();
+                if !sinks.is_empty() {
+                    let pushed: Arc<dyn PushedFrame> = Arc::new(MacPushedFrame::new(frame));
+                    for sink in sinks {
+                        sink.push(Arc::clone(&pushed));
+                    }
+                }
             }
         }
     }
@@ -226,12 +390,12 @@ define_class!(
 impl StreamOutputHandler {
     fn new(
         slot: Arc<SharedFrameSlot>,
-        active_ref: Arc<Mutex<Option<ActiveStream>>>,
+        registry: Arc<Mutex<StreamRegistry>>,
         stream_id: u64,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             slot,
-            active_ref,
+            registry,
             stream_id,
         });
         // SAFETY: Standard NSObject `init` on freshly allocated class.
@@ -261,14 +425,55 @@ struct ActiveStream {
 // ScreenCaptureKit start/stop methods are thread-safe ObjC calls.
 unsafe impl Send for ActiveStream {}
 
-/// On-demand persistent 10 FPS `SCStream` capture buffer supporting both full displays and
-/// background `desktopIndependentWindow` targets.
+/// RAII handle returned by [`WarmCaptureStream::attach_live_display`] /
+/// [`WarmCaptureStream::attach_live_window`]. Dropping it detaches the subscriber's sink and
+/// stops the underlying `SCStream` immediately if no other live subscribers remain on that target.
+pub struct MacLiveStreamHandle {
+    registry: Arc<Mutex<StreamRegistry>>,
+    key: StreamKey,
+    sink_id: u64,
+}
+
+impl Drop for MacLiveStreamHandle {
+    fn drop(&mut self) {
+        let stopped_stream = {
+            let Ok(mut reg) = self.registry.lock() else {
+                return;
+            };
+            let should_stop = reg.live.get(&self.key).is_some_and(|active| {
+                if let Ok(mut sinks) = active.slot.live_sinks.lock() {
+                    sinks.remove(&self.sink_id);
+                    sinks.is_empty()
+                } else {
+                    false
+                }
+            });
+            if should_stop {
+                reg.live.remove(&self.key)
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = stopped_stream {
+            prev.slot.stopped.store(true, Ordering::SeqCst);
+            prev.slot.frame_cv.notify_all();
+            stop_stream_async(&prev.stream.0);
+            tracing::debug!(key = ?prev.key, "stopped live SCStream after last subscriber disconnected");
+        }
+    }
+}
+
+impl LiveStreamHandle for MacLiveStreamHandle {}
+
+/// Persistent 10 FPS `SCStream` capture manager supporting both opportunistic warm grabs during
+/// sessions and continuous live change-gated push streaming to `StreamHub` subscribers.
 ///
-/// Lazily starts when captures run during an active session and automatically stops when the
-/// session/lease ends so macOS shows no idle recording indicator.
+/// Stops opportunistic warm streams when a lease ends and stops live streams immediately when
+/// the last subscriber disconnects so macOS never shows an idle recording indicator.
 pub struct WarmCaptureStream {
-    active: Arc<Mutex<Option<ActiveStream>>>,
+    registry: Arc<Mutex<StreamRegistry>>,
     next_stream_id: AtomicU64,
+    next_sink_id: AtomicU64,
     mutation_gen: Arc<AtomicU64>,
     last_mutation_at: Mutex<Instant>,
 }
@@ -290,31 +495,40 @@ impl WarmCaptureStream {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            active: Arc::new(Mutex::new(None)),
+            registry: Arc::new(Mutex::new(StreamRegistry::default())),
             next_stream_id: AtomicU64::new(1),
+            next_sink_id: AtomicU64::new(1),
             mutation_gen: Arc::new(AtomicU64::new(1)),
             last_mutation_at: Mutex::new(Instant::now()),
         }
     }
 
-    /// Record a UI mutation so pre-mutation buffered frames are not served for post-action grabs.
+    /// Record a UI mutation so pre-mutation buffered frames are not served for post-action
+    /// synchronous `screenshot` grabs (live stream subscribers continue receiving frames without
+    /// settle stalls).
     pub fn mark_mutation(&self) {
         self.mutation_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.last_mutation_at.lock() {
             *guard = Instant::now();
         }
-        if let Ok(guard) = self.active.lock()
-            && let Some(active) = guard.as_ref()
-            && let Ok(mut latest) = active.slot.latest.lock()
-        {
-            *latest = None;
+        if let Ok(guard) = self.registry.lock() {
+            if let Some(active) = guard.warm.as_ref()
+                && let Ok(mut latest) = active.slot.latest.lock()
+            {
+                *latest = None;
+            }
+            for active in guard.live.values() {
+                if let Ok(mut latest) = active.slot.latest.lock() {
+                    *latest = None;
+                }
+            }
         }
     }
 
     /// Return a fresh complete frame for `key` captured safely after the last mutation.
     ///
-    /// When `expected_bounds` is provided (e.g. live window bounds), rejects frames whose
-    /// geometry no longer matches (after a window move or resize).
+    /// Serves directly from an active live stream on `key` when present, or the opportunistic
+    /// warm stream otherwise. Rejects frames whose geometry no longer matches `expected_bounds`.
     pub fn latest_frame(&self, key: StreamKey, expected_bounds: Option<Rect>) -> Option<WarmFrame> {
         let cur_gen = self.mutation_gen.load(Ordering::SeqCst);
         let last_mut = self
@@ -322,23 +536,20 @@ impl WarmCaptureStream {
             .lock()
             .map(|g| *g)
             .unwrap_or_else(|_| Instant::now());
-        let guard = self.active.lock().ok()?;
-        let active = guard.as_ref()?;
-        if active.key != key || active.slot.stopped.load(Ordering::SeqCst) {
-            return None;
-        }
+        let guard = self.registry.lock().ok()?;
+        let active = guard.find_active(key)?;
         if let Some(exp) = expected_bounds
             && !rect_approx_eq(active.slot.display_bounds, exp)
         {
             return None;
         }
-        let frame = active.slot.latest.lock().ok()?.clone()?;
+        let frame = active.slot.latest.lock().ok()?.as_ref()?.clone();
         let post_settle = frame.arrived_at >= last_mut + POST_MUTATION_SETTLE;
         if frame.mutation_gen == cur_gen
             && post_settle
             && frame.arrived_at.elapsed() <= MAX_STREAM_FRAME_AGE
         {
-            Some(frame)
+            Some((*frame).clone())
         } else {
             None
         }
@@ -356,11 +567,8 @@ impl WarmCaptureStream {
             .lock()
             .map(|g| *g)
             .unwrap_or_else(|_| Instant::now());
-        let guard = self.active.lock().ok()?;
-        let active = guard.as_ref()?;
-        if active.key != key || active.slot.stopped.load(Ordering::SeqCst) {
-            return None;
-        }
+        let guard = self.registry.lock().ok()?;
+        let active = guard.find_active(key)?;
         if let Some(exp) = expected_bounds
             && !rect_approx_eq(active.slot.display_bounds, exp)
         {
@@ -383,14 +591,11 @@ impl WarmCaptureStream {
     /// brief sleep if no matching stream is running). Returns `true` if a new frame arrived.
     pub fn wait_for_frame(&self, key: StreamKey, timeout: Duration, stop: &AtomicBool) -> bool {
         let slot = {
-            let Ok(guard) = self.active.lock() else {
+            let Ok(guard) = self.registry.lock() else {
                 std::thread::sleep(timeout.min(Duration::from_millis(40)));
                 return false;
             };
-            guard
-                .as_ref()
-                .filter(|a| a.key == key && !a.slot.stopped.load(Ordering::SeqCst))
-                .map(|a| Arc::clone(&a.slot))
+            guard.find_active(key).map(|a| Arc::clone(&a.slot))
         };
         let Some(slot) = slot else {
             std::thread::sleep(timeout.min(Duration::from_millis(40)));
@@ -421,7 +626,7 @@ impl WarmCaptureStream {
         false
     }
 
-    /// Lazily start (or switch target for) the low-FPS warm `SCStream` on a display.
+    /// Lazily start (or switch target for) the opportunistic warm `SCStream` on a display.
     pub fn ensure_started_display(&self, disp_info: &DisplayInfo, sc_display: &SCDisplay) {
         let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
         let key = StreamKey::Display(disp_info.id);
@@ -434,7 +639,7 @@ impl WarmCaptureStream {
                 &empty_windows,
             )
         };
-        self.ensure_started_with_filter(key, disp_info.bounds, w, h, true, false, filter);
+        self.ensure_warm_with_filter(key, disp_info.bounds, w, h, true, false, filter);
     }
 
     /// Lazily start (or switch target for) a background `desktopIndependentWindow` warm `SCStream`.
@@ -451,11 +656,140 @@ impl WarmCaptureStream {
         let filter = unsafe {
             SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), sc_win)
         };
-        self.ensure_started_with_filter(key, bounds, w, h, false, true, filter);
+        self.ensure_warm_with_filter(key, bounds, w, h, false, true, filter);
+    }
+
+    /// Attach a live push-stream subscriber to a display, reusing an already-running `SCStream`
+    /// if present or starting one immediately.
+    pub fn attach_live_display(
+        &self,
+        disp_info: &DisplayInfo,
+        sc_display: &SCDisplay,
+        sink: LiveFrameSink,
+    ) -> Result<MacLiveStreamHandle, RpcError> {
+        let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
+        let key = StreamKey::Display(disp_info.id);
+        let empty_windows = NSArray::new();
+        // SAFETY: `sc_display` and `empty_windows` are valid ScreenCaptureKit/Foundation objects.
+        let filter = unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                sc_display,
+                &empty_windows,
+            )
+        };
+        self.attach_live_with_filter(key, disp_info.bounds, w, h, true, false, filter, sink)
+    }
+
+    /// Attach a live push-stream subscriber to a `desktopIndependentWindow`, reusing an
+    /// already-running `SCStream` if present or starting one immediately.
+    pub fn attach_live_window(
+        &self,
+        window_id: u32,
+        bounds: Rect,
+        w: u32,
+        h: u32,
+        sc_win: &SCWindow,
+        sink: LiveFrameSink,
+    ) -> Result<MacLiveStreamHandle, RpcError> {
+        let key = StreamKey::Window(window_id);
+        // SAFETY: `sc_win` is a valid retained SCWindow from SCShareableContent.
+        let filter = unsafe {
+            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), sc_win)
+        };
+        self.attach_live_with_filter(key, bounds, w, h, false, true, filter, sink)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ensure_started_with_filter(
+    fn attach_live_with_filter(
+        &self,
+        key: StreamKey,
+        display_bounds: Rect,
+        w: u32,
+        h: u32,
+        shows_cursor: bool,
+        scales_to_fit: bool,
+        filter: Retained<SCContentFilter>,
+        sink: LiveFrameSink,
+    ) -> Result<MacLiveStreamHandle, RpcError> {
+        let sink_id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
+        let mut initial_frame: Option<Arc<WarmFrame>> = None;
+
+        {
+            let mut reg = self
+                .registry
+                .lock()
+                .map_err(|_| RpcError::new(ErrorCode::Internal, "stream registry lock poisoned"))?;
+
+            // 1. Reuse an already-running live stream on this key if geometry matches.
+            if let Some(existing) = reg.live.get(&key)
+                && existing.width == w
+                && existing.height == h
+                && rect_approx_eq(existing.slot.display_bounds, display_bounds)
+                && !existing.slot.stopped.load(Ordering::SeqCst)
+            {
+                if let Ok(mut sinks) = existing.slot.live_sinks.lock() {
+                    sinks.insert(sink_id, sink.clone());
+                }
+                if let Ok(latest) = existing.slot.latest.lock() {
+                    initial_frame = latest.clone();
+                }
+            } else if reg.warm.as_ref().is_some_and(|warm| {
+                warm.key == key
+                    && warm.width == w
+                    && warm.height == h
+                    && rect_approx_eq(warm.slot.display_bounds, display_bounds)
+                    && !warm.slot.stopped.load(Ordering::SeqCst)
+            }) {
+                // 2. Promote matching opportunistic warm stream into `live` with zero restart!
+                let promoted = reg.warm.take().expect("checked above");
+                if let Ok(mut sinks) = promoted.slot.live_sinks.lock() {
+                    sinks.insert(sink_id, sink.clone());
+                }
+                if let Ok(latest) = promoted.slot.latest.lock() {
+                    initial_frame = latest.clone();
+                }
+                if let Some(prev) = reg.live.insert(key, promoted) {
+                    prev.slot.stopped.store(true, Ordering::SeqCst);
+                    prev.slot.frame_cv.notify_all();
+                    stop_stream_async(&prev.stream.0);
+                }
+            } else {
+                // 3. Start a fresh live SCStream, attaching the sink before starting capture so
+                // the very first Complete frame is delivered immediately.
+                let mut initial_sinks = HashMap::new();
+                initial_sinks.insert(sink_id, sink.clone());
+                let active = self.start_active_stream(
+                    key,
+                    display_bounds,
+                    w,
+                    h,
+                    shows_cursor,
+                    scales_to_fit,
+                    filter,
+                    initial_sinks,
+                )?;
+                if let Some(prev) = reg.live.insert(key, active) {
+                    prev.slot.stopped.store(true, Ordering::SeqCst);
+                    prev.slot.frame_cv.notify_all();
+                    stop_stream_async(&prev.stream.0);
+                }
+            }
+        }
+
+        if let Some(frame) = initial_frame {
+            sink.push(Arc::new(MacPushedFrame::new(frame)));
+        }
+
+        Ok(MacLiveStreamHandle {
+            registry: Arc::clone(&self.registry),
+            key,
+            sink_id,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_warm_with_filter(
         &self,
         key: StreamKey,
         display_bounds: Rect,
@@ -465,11 +799,21 @@ impl WarmCaptureStream {
         scales_to_fit: bool,
         filter: Retained<SCContentFilter>,
     ) {
-        let mut guard = match self.active.lock() {
+        let mut reg = match self.registry.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        if let Some(existing) = guard.as_ref()
+        // If a live stream already tracks this target with matching geometry, reuse it without
+        // starting a duplicate warm stream.
+        if let Some(live) = reg.live.get(&key)
+            && live.width == w
+            && live.height == h
+            && rect_approx_eq(live.slot.display_bounds, display_bounds)
+            && !live.slot.stopped.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Some(existing) = reg.warm.as_ref()
             && existing.key == key
             && existing.width == w
             && existing.height == h
@@ -478,12 +822,37 @@ impl WarmCaptureStream {
         {
             return;
         }
-        if let Some(prev) = guard.take() {
+        if let Some(prev) = reg.warm.take() {
             prev.slot.stopped.store(true, Ordering::SeqCst);
             prev.slot.frame_cv.notify_all();
             stop_stream_async(&prev.stream.0);
         }
+        if let Ok(active) = self.start_active_stream(
+            key,
+            display_bounds,
+            w,
+            h,
+            shows_cursor,
+            scales_to_fit,
+            filter,
+            HashMap::new(),
+        ) {
+            reg.warm = Some(active);
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn start_active_stream(
+        &self,
+        key: StreamKey,
+        display_bounds: Rect,
+        w: u32,
+        h: u32,
+        shows_cursor: bool,
+        scales_to_fit: bool,
+        filter: Retained<SCContentFilter>,
+        initial_sinks: HashMap<u64, LiveFrameSink>,
+    ) -> Result<ActiveStream, RpcError> {
         // SAFETY: Allocates a default `SCStreamConfiguration` instance.
         let cfg = unsafe { SCStreamConfiguration::new() };
         // SAFETY: Configures standard width/height/cursor/pixel-format/frame-interval properties.
@@ -508,9 +877,10 @@ impl WarmCaptureStream {
             frame_seq: AtomicU64::new(0),
             latest: Mutex::new(None),
             frame_cv: Condvar::new(),
+            live_sinks: Mutex::new(initial_sinks),
         });
         let output =
-            StreamOutputHandler::new(Arc::clone(&slot), Arc::clone(&self.active), stream_id);
+            StreamOutputHandler::new(Arc::clone(&slot), Arc::clone(&self.registry), stream_id);
         let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> =
             ProtocolObject::from_ref(&*output);
         // SAFETY: `filter`, `cfg`, and `delegate_proto` are valid retained Objective-C objects.
@@ -538,23 +908,30 @@ impl WarmCaptureStream {
                 ?err,
                 "could not attach SCStreamOutput; staying on one-shot capture"
             );
-            return;
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("could not attach SCStreamOutput: {err:?}"),
+            ));
         }
 
-        let active_for_cb = Arc::clone(&self.active);
+        let registry_for_cb = Arc::clone(&self.registry);
         let stopped_for_cb = Arc::clone(&stopped);
+        let slot_for_cb = Arc::clone(&slot);
         let stream_for_cb = Arc::clone(&stream);
         let start_block = RcBlock::new(move |err: *mut NSError| {
             if !err.is_null() {
                 // SAFETY: `err` is a valid NSError passed by ScreenCaptureKit.
                 let msg = unsafe { (&*err).localizedDescription().to_string() };
-                tracing::debug!(%msg, "warm SCStream start returned error; clearing active handle");
+                tracing::debug!(%msg, "SCStream start returned error; clearing active handle");
                 stopped_for_cb.store(true, Ordering::SeqCst);
-                if let Ok(mut g) = active_for_cb.lock()
-                    && g.as_ref().is_some_and(|a| a.stream_id == stream_id)
-                {
-                    *g = None;
+                if let Ok(mut reg) = registry_for_cb.lock() {
+                    reg.remove_by_stream_id(stream_id);
                 }
+                slot_for_cb.notify_sinks_error(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!("SCStream failed to start: {msg}"),
+                    "Ensure Screen Recording is granted and the target display/window is visible.",
+                ));
                 return;
             }
             // If `stop()` ran while `startCapture` was still in flight, stop immediately now so
@@ -570,8 +947,8 @@ impl WarmCaptureStream {
                 .startCaptureWithCompletionHandler(Some(&start_block));
         }
 
-        tracing::debug!(?key, w, h, "started on-demand warm SCStream (10 fps)");
-        *guard = Some(ActiveStream {
+        tracing::debug!(?key, w, h, "started ScreenCaptureKit SCStream (10 fps)");
+        Ok(ActiveStream {
             stream_id,
             key,
             width: w,
@@ -580,18 +957,43 @@ impl WarmCaptureStream {
             _output: output,
             _queue: queue,
             slot,
-        });
+        })
     }
 
-    /// Stop any active warm `SCStream` immediately (called when lease ends / daemon idles).
-    pub fn stop(&self) {
-        if let Ok(mut guard) = self.active.lock()
-            && let Some(prev) = guard.take()
-        {
+    /// Stop only the opportunistic warm `SCStream` (called when a control lease ends), while
+    /// keeping any active live stream subscriptions running until their subscribers disconnect.
+    pub fn stop_warm(&self) {
+        let prev = self
+            .registry
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.warm.take());
+        if let Some(prev) = prev {
             prev.slot.stopped.store(true, Ordering::SeqCst);
             prev.slot.frame_cv.notify_all();
             stop_stream_async(&prev.stream.0);
-            tracing::debug!(key = ?prev.key, "stopped on-demand warm SCStream");
+            tracing::debug!(key = ?prev.key, "stopped opportunistic warm SCStream");
+        }
+    }
+
+    /// Stop all active `SCStream`s (both opportunistic warm and live subscriber streams).
+    pub fn stop(&self) {
+        let to_stop: Vec<ActiveStream> = {
+            let Ok(mut reg) = self.registry.lock() else {
+                return;
+            };
+            let mut list = Vec::new();
+            if let Some(w) = reg.warm.take() {
+                list.push(w);
+            }
+            list.extend(reg.live.drain().map(|(_, v)| v));
+            list
+        };
+        for prev in to_stop {
+            prev.slot.stopped.store(true, Ordering::SeqCst);
+            prev.slot.frame_cv.notify_all();
+            stop_stream_async(&prev.stream.0);
+            tracing::debug!(key = ?prev.key, "stopped SCStream");
         }
     }
 }

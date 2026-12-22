@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::stream::StreamParams;
 use crate::types::{
     ActResult, ActionStep, DisplayInfo, FindMatch, FocusMode, HostStatus, ImageFormat, LeaseInfo,
     PolicyConfig, PostAction, ReadTextMode, ReadTextResult, ScreenshotResult, ScreenshotTarget,
@@ -141,6 +142,7 @@ pub enum RpcMethod {
     Stop,
     PolicyGet,
     PolicySet(PolicyConfig),
+    Stream(StreamParams),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +485,13 @@ pub enum RpcResult {
         had_active_session: bool,
     },
     Policy(PolicyConfig),
+    StreamStarted {
+        subscriber_id: u64,
+        target: ScreenshotTarget,
+        max_fps: u8,
+        format: ImageFormat,
+        metadata_only: bool,
+    },
 }
 
 fn default_true() -> bool {

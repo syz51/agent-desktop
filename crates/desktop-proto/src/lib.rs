@@ -3,6 +3,7 @@
 pub mod fleet;
 pub mod keys;
 pub mod rpc;
+pub mod stream;
 pub mod types;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -19,6 +20,11 @@ pub use rpc::{
     ActParams, ErrorCode, FindParams, ListWindowsParams, MAX_READ_TEXT_CHARS, MenuParams,
     ReadTextParams, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, ScreenshotParams,
     SessionStartParams, SnapshotParams, WaitParams,
+};
+pub use stream::{
+    DEFAULT_STREAM_FPS, DEFAULT_STREAM_HEARTBEAT_MS, DEFAULT_STREAM_MIN_DELTA, MAX_STREAM_FPS,
+    MAX_STREAM_HEARTBEAT_MS, MIN_STREAM_FPS, MIN_STREAM_HEARTBEAT_MS, StreamEvent, StreamFrame,
+    StreamParams,
 };
 pub use types::{
     ActResult, ActionStep, AppInfo, AppMatchRank, ClickMode, DisplayInfo, ElementAction, FindMatch,

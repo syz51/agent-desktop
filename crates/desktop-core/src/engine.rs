@@ -11,7 +11,7 @@ use desktop_proto::{
     ListWindowsParams, MAX_READ_TEXT_CHARS, Point, PolicyConfig, PolicyMode, PostAction,
     ReadTextMode, Rect, RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams,
     ScreenshotResult, ScreenshotTarget, SessionStartParams, Snapshot, SnapshotParams, StepOutcome,
-    Target, WaitCondition, parse_key_combo, parse_modifiers, screenshot_to_global,
+    StreamParams, Target, WaitCondition, parse_key_combo, parse_modifiers, screenshot_to_global,
     truncate_read_text,
 };
 use sha2::{Digest, Sha256};
@@ -22,6 +22,7 @@ use crate::backend::{PlatformBackend, RawScreenshot};
 use crate::clock::{Clock, default_lease_ttl};
 use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
 use crate::policy::{PolicyStore, check_app_policy};
+use crate::stream_hub::{StreamHub, StreamSubscription};
 use crate::tree::{collect_annotate_boxes, find_in_snapshot};
 
 /// Threshold above which non-`act` RPCs (`snapshot`, `find`, `screenshot`, `read_text`, `menu`,
@@ -164,6 +165,7 @@ pub struct DesktopEngine {
     clock: Arc<dyn Clock>,
     policy: PolicyStore,
     audit: AuditLog,
+    stream_hub: Arc<StreamHub>,
     state: Mutex<EngineState>,
 }
 
@@ -175,13 +177,50 @@ impl DesktopEngine {
         policy: PolicyStore,
         audit: AuditLog,
     ) -> Self {
+        let stream_hub = StreamHub::new(Arc::clone(&backend), Arc::clone(&clock));
         Self {
             backend,
             clock,
             policy,
             audit,
+            stream_hub,
             state: Mutex::new(EngineState::default()),
         }
+    }
+
+    /// Access the live change-gated screen and UI-event stream broadcast hub.
+    #[must_use]
+    pub fn stream_hub(&self) -> Arc<StreamHub> {
+        Arc::clone(&self.stream_hub)
+    }
+
+    /// Close all active live stream subscriptions and stop their underlying capture feeds.
+    pub fn shutdown_streams(&self) {
+        self.stream_hub.shutdown();
+    }
+
+    /// Validate policy, screen lock, and Screen Recording permission, then open a live
+    /// change-gated frame + UI-event subscription without taking the single-writer control lease.
+    pub fn subscribe_stream(&self, params: StreamParams) -> Result<StreamSubscription, RpcError> {
+        params.validate()?;
+        let policy = self.policy.load()?;
+        match &params.target {
+            ScreenshotTarget::App { app } => {
+                if let Some(info) = self.backend.find_app(app)? {
+                    let _ = check_app_policy(&policy, &info)?;
+                }
+            }
+            ScreenshotTarget::Window { window_id } => {
+                if let Ok(wins) = self.backend.windows(None)
+                    && let Some(win) = wins.into_iter().find(|w| w.id == *window_id)
+                {
+                    let _ = check_app_policy(&policy, &win.app)?;
+                }
+            }
+            ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => {}
+        }
+        self.ensure_display_ready(true)?;
+        self.stream_hub.subscribe(params)
     }
 
     /// Release any lease held by a disconnected client immediately (eliminating stale PID locks).
@@ -336,6 +375,11 @@ impl DesktopEngine {
                 let had_active_session = self.trigger_stop(caller);
                 Ok(RpcResult::Stopped { had_active_session })
             }
+            RpcMethod::Stream(_) => Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "stream requires a streaming transport connection",
+                "Subscribe over UDS with RpcMethod::Stream or over HTTP POST /v1/stream.",
+            )),
             RpcMethod::SessionStart(params) => self.handle_session_start(client_id, caller, params),
             RpcMethod::SessionEnd => self.handle_session_end(client_id, session_id, caller),
             RpcMethod::Snapshot(params) => {
@@ -743,6 +787,8 @@ impl DesktopEngine {
             ));
         };
 
+        self.stream_hub
+            .emit_lease_changed(self.clock.now(), Some(lease.clone()), "acquired");
         self.audit.record(AuditEvent {
             caller,
             session_id: Some(&lease.session_id),
@@ -847,6 +893,13 @@ impl DesktopEngine {
                             self.backend
                                 .set_overlay(Some(&format!("{owner} controls: {scope}")));
                         }
+                        let upgraded_info = existing.info.clone();
+                        drop(st);
+                        self.stream_hub.emit_lease_changed(
+                            now,
+                            Some(upgraded_info),
+                            "upgraded_control",
+                        );
                     }
                     return Ok(sid);
                 }
@@ -884,6 +937,7 @@ impl DesktopEngine {
                 apps: None,
             };
             let sid = info.session_id.clone();
+            let info_for_event = info.clone();
             let control_armed = access == SessionAccess::Control;
             st.phase = SessionPhase::Active {
                 lease: ActiveLease {
@@ -907,6 +961,8 @@ impl DesktopEngine {
                 }
             }
             drop(st);
+            self.stream_hub
+                .emit_lease_changed(now, Some(info_for_event), "auto_acquired");
             self.audit.record(AuditEvent {
                 caller,
                 session_id: Some(&sid),
@@ -1022,13 +1078,19 @@ impl DesktopEngine {
     }
 
     fn teardown_lease(&self, lease: &ActiveLease, reason: &str, caller_override: Option<&str>) {
+        let now = self.clock.now();
         self.backend.set_control_active(false);
         self.backend.set_overlay(None);
         self.backend.set_display_awake(false);
+        self.stream_hub.emit_lease_changed(now, None, reason);
+        if reason == "stopped_by_user" {
+            self.stream_hub
+                .emit_stopped_by_user(now, Some(lease.info.session_id.clone()), reason);
+        }
         self.audit.record(AuditEvent {
             caller: caller_override.or(Some(&lease.info.owner)),
             session_id: Some(&lease.info.session_id),
-            ..AuditEvent::new(self.clock.now(), reason)
+            ..AuditEvent::new(now, reason)
         });
     }
 
@@ -2409,6 +2471,7 @@ fn rpc_method_name(method: &RpcMethod) -> &'static str {
         RpcMethod::ReadText(_) => "read_text",
         RpcMethod::Menu(_) => "menu",
         RpcMethod::Wait(_) => "wait",
+        RpcMethod::Stream(_) => "stream",
     }
 }
 
