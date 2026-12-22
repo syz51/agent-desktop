@@ -27,8 +27,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,9 +40,11 @@ use desktop_proto::sanitize_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::oneshot;
 
 use crate::engine::run_blocking_aware;
 use crate::memory::MemoryStore;
+use crate::router::terminate_child_tree;
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
     display_model_name, resolve_default_agy, validate_gemini_model,
@@ -260,17 +263,21 @@ pub(crate) fn build_desktop_context_header(
     focused_app: Option<&str>,
     focused_window: Option<&str>,
 ) -> Option<String> {
+    const MAX_HOST_CHARS: usize = 64;
+    const MAX_APP_CHARS: usize = 64;
+    const MAX_WINDOW_CHARS: usize = 160;
+
     let app = focused_app
-        .map(sanitize_single_line)
+        .map(|s| sanitize_text(s, MAX_APP_CHARS))
         .filter(|s| !s.is_empty());
     let window = focused_window
-        .map(sanitize_single_line)
+        .map(|s| sanitize_text(s, MAX_WINDOW_CHARS))
         .filter(|s| !s.is_empty());
     if app.is_none() && window.is_none() {
         return None;
     }
 
-    let clean_host = sanitize_single_line(host);
+    let clean_host = sanitize_text(host, MAX_HOST_CHARS);
     let host_part = if clean_host.is_empty() {
         "local"
     } else {
@@ -682,10 +689,12 @@ enum StdoutMsg {
     ReadErr(String),
 }
 
+type StdinRequest = (String, oneshot::Sender<Result<(), String>>);
+
 struct WarmProcess {
     child: Child,
     pid: u32,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<std_mpsc::SyncSender<StdinRequest>>,
     stdout_rx: UnboundedReceiver<StdoutMsg>,
     stderr_tail: Arc<Mutex<String>>,
     model: String,
@@ -722,7 +731,7 @@ impl WarmProcess {
         })?;
 
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
             terminate_child_tree(&mut child);
             CopilotError::Llm("failed to attach stdin pipe to agy process".into())
         })?;
@@ -731,6 +740,25 @@ impl WarmProcess {
             CopilotError::Llm("failed to attach stdout pipe to agy process".into())
         })?;
         let stderr = child.stderr.take();
+
+        // Dedicated stdin writer thread so large payloads never block a Tokio
+        // worker and remain cancellable via `stop` / `timeout_ms`.
+        let (stdin_tx, stdin_rx) = std_mpsc::sync_channel::<StdinRequest>(1);
+        let _ = thread::Builder::new()
+            .name(format!("agy-stdin-{pid}"))
+            .spawn(move || {
+                while let Ok((line, ack_tx)) = stdin_rx.recv() {
+                    let res = stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|()| stdin.flush())
+                        .map_err(|err| format!("failed writing turn to agy stdin: {err}"));
+                    let failed = res.is_err();
+                    let _ = ack_tx.send(res);
+                    if failed {
+                        break;
+                    }
+                }
+            });
 
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel();
         let _ = thread::Builder::new()
@@ -794,7 +822,7 @@ impl WarmProcess {
         Ok(Self {
             child,
             pid,
-            stdin: Some(stdin),
+            stdin_tx: Some(stdin_tx),
             stdout_rx,
             stderr_tail,
             model: model.to_string(),
@@ -807,8 +835,11 @@ impl WarmProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn write_user_message(&mut self, content: &str) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
+    fn start_write_user_message(
+        &self,
+        content: &str,
+    ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
             return Err("agy stdin pipe is closed".to_string());
         };
         let payload = json!({
@@ -821,10 +852,11 @@ impl WarmProcess {
         let mut line = serde_json::to_string(&payload)
             .map_err(|err| format!("failed to encode agy user message: {err}"))?;
         line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(|err| format!("failed writing turn to agy stdin: {err}"))
+        let (ack_tx, ack_rx) = oneshot::channel();
+        stdin_tx
+            .try_send((line, ack_tx))
+            .map_err(|err| format!("failed queueing turn to agy stdin: {err}"))?;
+        Ok(ack_rx)
     }
 
     fn stderr_snippet(&self) -> String {
@@ -835,21 +867,29 @@ impl WarmProcess {
     }
 
     fn terminate(mut self) {
-        // Close stdin first to signal clean EOF before signaling the process group.
-        drop(self.stdin.take());
+        // Drop stdin channel first so the writer thread closes stdin cleanly
+        // before signaling the process group.
+        drop(self.stdin_tx.take());
         terminate_child_tree(&mut self.child);
     }
 }
 
-/// RAII guard ensuring an in-flight [`WarmProcess`] is always terminated and
-/// reaped if `send_turn` returns early, panics, or its future is aborted/dropped.
-struct ActiveWarmGuard {
+/// RAII guard ensuring an in-flight [`WarmProcess`] is always terminated,
+/// reaped, and its dead session metadata cleared if `send_turn` returns early,
+/// panics, or its future is aborted/dropped.
+struct ActiveWarmGuard<'a> {
+    session: &'a AgyStreamSession,
+    generation: u64,
     warm: Option<WarmProcess>,
 }
 
-impl ActiveWarmGuard {
-    fn new(warm: WarmProcess) -> Self {
-        Self { warm: Some(warm) }
+impl<'a> ActiveWarmGuard<'a> {
+    fn new(session: &'a AgyStreamSession, generation: u64, warm: WarmProcess) -> Self {
+        Self {
+            session,
+            generation,
+            warm: Some(warm),
+        }
     }
 
     fn as_mut(&mut self) -> &mut WarmProcess {
@@ -865,46 +905,14 @@ impl ActiveWarmGuard {
     }
 }
 
-impl Drop for ActiveWarmGuard {
+impl Drop for ActiveWarmGuard<'_> {
     fn drop(&mut self) {
         if let Some(warm) = self.warm.take() {
             run_blocking_aware(move || warm.terminate());
+            self.session
+                .clear_session_state_if_generation(self.generation);
         }
     }
-}
-
-fn terminate_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pgid = child.id();
-        if pgid > 0 {
-            let target = format!("-{pgid}");
-            let _ = Command::new("kill")
-                .args(["-s", "TERM", "--", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let grace_deadline = Instant::now() + Duration::from_millis(120);
-            loop {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                if Instant::now() >= grace_deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            let _ = Command::new("kill")
-                .args(["-s", "KILL", "--", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -975,7 +983,7 @@ impl Drop for AgyStreamSession {
             guard.warm.take()
         };
         if let Some(warm) = warm {
-            warm.terminate();
+            run_blocking_aware(move || warm.terminate());
         }
     }
 }
@@ -987,7 +995,7 @@ impl AgyStreamSession {
     /// (zero idle token burn, zero idle CPU).
     #[must_use]
     pub fn new(config: CopilotConfig, clock: Arc<dyn Clock>, memory: Arc<MemoryStore>) -> Self {
-        let model = config.model.clone();
+        let model = config.model.trim().to_string();
         let effort = config.default_effort;
         Self {
             config,
@@ -1060,19 +1068,27 @@ impl AgyStreamSession {
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
-        guard.warm.as_mut().is_some_and(WarmProcess::is_alive)
+        if guard.warm.as_mut().is_some_and(WarmProcess::is_alive) {
+            true
+        } else {
+            // Drop any already-reaped child immediately so its PID is never
+            // retained after OS recycling.
+            guard.warm = None;
+            false
+        }
     }
 
     /// OS process ID of the currently parked warm `agy` child, if running.
     #[must_use]
     pub fn child_pid(&self) -> Option<u32> {
         let mut guard = self.state.lock().ok()?;
-        let warm = guard.warm.as_mut()?;
-        if warm.is_alive() {
-            Some(warm.pid)
-        } else {
-            None
+        if let Some(warm) = guard.warm.as_mut() {
+            if warm.is_alive() {
+                return Some(warm.pid);
+            }
+            guard.warm = None;
         }
+        None
     }
 
     /// Validate and switch the active Gemini model slug.
@@ -1253,17 +1269,29 @@ impl AgyStreamSession {
 
         let (mut guard_warm, session_restarted, mut base_usage, mut conversation_id) =
             match maybe_warm {
-                Some(warm) => (ActiveWarmGuard::new(warm), false, base_usage, known_conv_id),
+                Some(warm) => (
+                    ActiveWarmGuard::new(self, turn_generation, warm),
+                    false,
+                    base_usage,
+                    known_conv_id,
+                ),
                 None => {
                     emit(StreamTurnEvent::Phase(format!(
                         "Starting {} session…",
                         short_model_phase_name(&validated_model)
                     )));
-                    let spawned = run_blocking_aware(|| {
+                    let spawned = match run_blocking_aware(|| {
                         WarmProcess::spawn(&agy_bin, &validated_model, effort, &spawn_cwd)
-                    })?;
+                    }) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            self.clear_session_state_if_generation(turn_generation);
+                            emit(StreamTurnEvent::Error(err.to_string()));
+                            return Err(err);
+                        }
+                    };
                     (
-                        ActiveWarmGuard::new(spawned),
+                        ActiveWarmGuard::new(self, turn_generation, spawned),
                         true,
                         SessionUsage::default(),
                         None,
@@ -1277,22 +1305,26 @@ impl AgyStreamSession {
             opts.focused_window.as_deref(),
         );
 
-        let load_bundle = || -> Option<MemoryBundle> {
+        let load_bundle = || -> MemoryBundle {
             match self.memory.load_bundle(
                 opts.focused_app.as_deref(),
                 opts.focused_bundle_id.as_deref(),
                 trimmed_prompt,
             ) {
-                Ok(bundle) => Some(bundle),
+                Ok(bundle) => bundle,
                 Err(err) => {
                     tracing::warn!(error = %err, "failed loading memory bundle for turn 1 preamble");
-                    None
+                    MemoryBundle::default()
                 }
             }
         };
 
         let is_first_turn = guard_warm.as_mut().turns_completed == 0;
-        let memory_bundle = if is_first_turn { load_bundle() } else { None };
+        let memory_bundle = if is_first_turn {
+            Some(load_bundle())
+        } else {
+            None
+        };
         let mut payload = compose_turn_payload(
             is_first_turn,
             memory_bundle.as_ref(),
@@ -1300,41 +1332,81 @@ impl AgyStreamSession {
             trimmed_prompt,
         );
 
-        // Write turn to stdin; if a previously parked warm child died between
-        // liveness check and write, transparently respawn once before reading.
+        // Write turn to stdin via the dedicated writer thread with stop/timeout
+        // monitoring; if a previously parked warm child died between liveness
+        // check and write, transparently respawn once before reading.
         let mut session_restarted = session_restarted;
-        if let Err(first_err) = guard_warm.as_mut().write_user_message(&payload) {
-            if !session_restarted {
-                tracing::debug!(error = %first_err, "warm agy pipe closed; respawning fresh session");
-                drop(guard_warm);
-                session_restarted = true;
-                base_usage = SessionUsage::default();
-                conversation_id = None;
-
-                emit(StreamTurnEvent::Phase(format!(
-                    "Starting {} session…",
-                    short_model_phase_name(&validated_model)
-                )));
-                let spawned = run_blocking_aware(|| {
-                    WarmProcess::spawn(&agy_bin, &validated_model, effort, &spawn_cwd)
-                })?;
-                guard_warm = ActiveWarmGuard::new(spawned);
-                let fresh_bundle = load_bundle();
-                payload = compose_turn_payload(
-                    true,
-                    fresh_bundle.as_ref(),
-                    context_header.as_deref(),
-                    trimmed_prompt,
-                );
-                if let Err(second_err) = guard_warm.as_mut().write_user_message(&payload) {
-                    emit(StreamTurnEvent::Error(second_err.clone()));
-                    self.clear_session_state_if_generation(turn_generation);
-                    return Err(CopilotError::Llm(second_err));
+        if let Err(first_err) =
+            write_turn_with_cancel(guard_warm.as_mut(), &payload, stop, deadline, timeout).await
+        {
+            match first_err {
+                WriteTurnError::Cancelled => {
+                    drop(guard_warm);
+                    return Err(CopilotError::Cancelled(
+                        "turn cancelled by stop flag".into(),
+                    ));
                 }
-            } else {
-                emit(StreamTurnEvent::Error(first_err.clone()));
-                self.clear_session_state_if_generation(turn_generation);
-                return Err(CopilotError::Llm(first_err));
+                WriteTurnError::TimedOut(msg) => {
+                    drop(guard_warm);
+                    emit(StreamTurnEvent::Error(msg.clone()));
+                    return Err(CopilotError::Llm(msg));
+                }
+                WriteTurnError::Io(err_msg) => {
+                    if !session_restarted {
+                        tracing::debug!(error = %err_msg, "warm agy pipe closed; respawning fresh session");
+                        drop(guard_warm);
+                        session_restarted = true;
+                        base_usage = SessionUsage::default();
+                        conversation_id = None;
+
+                        emit(StreamTurnEvent::Phase(format!(
+                            "Starting {} session…",
+                            short_model_phase_name(&validated_model)
+                        )));
+                        let spawned = match run_blocking_aware(|| {
+                            WarmProcess::spawn(&agy_bin, &validated_model, effort, &spawn_cwd)
+                        }) {
+                            Ok(w) => w,
+                            Err(err) => {
+                                self.clear_session_state_if_generation(turn_generation);
+                                emit(StreamTurnEvent::Error(err.to_string()));
+                                return Err(err);
+                            }
+                        };
+                        guard_warm = ActiveWarmGuard::new(self, turn_generation, spawned);
+                        let fresh_bundle = load_bundle();
+                        payload = compose_turn_payload(
+                            true,
+                            Some(&fresh_bundle),
+                            context_header.as_deref(),
+                            trimmed_prompt,
+                        );
+                        if let Err(second_err) = write_turn_with_cancel(
+                            guard_warm.as_mut(),
+                            &payload,
+                            stop,
+                            deadline,
+                            timeout,
+                        )
+                        .await
+                        {
+                            drop(guard_warm);
+                            return match second_err {
+                                WriteTurnError::Cancelled => Err(CopilotError::Cancelled(
+                                    "turn cancelled by stop flag".into(),
+                                )),
+                                WriteTurnError::TimedOut(msg) | WriteTurnError::Io(msg) => {
+                                    emit(StreamTurnEvent::Error(msg.clone()));
+                                    Err(CopilotError::Llm(msg))
+                                }
+                            };
+                        }
+                    } else {
+                        drop(guard_warm);
+                        emit(StreamTurnEvent::Error(err_msg.clone()));
+                        return Err(CopilotError::Llm(err_msg));
+                    }
+                }
             }
         }
 
@@ -1454,6 +1526,7 @@ impl AgyStreamSession {
                             if let Some(delta) = text_delta
                                 && !delta.is_empty()
                             {
+                                last_phase.clear();
                                 streamed_reply.push_str(&delta);
                                 emit(StreamTurnEvent::TextDelta(delta));
                             }
@@ -1492,6 +1565,7 @@ impl AgyStreamSession {
                                     (resolved_name.clone(), detail_to_store.clone()),
                                 );
                                 if should_emit {
+                                    last_phase.clear();
                                     emit(StreamTurnEvent::ToolStart {
                                         step_index,
                                         name: resolved_name,
@@ -1510,6 +1584,7 @@ impl AgyStreamSession {
                                 if !tools_used.contains(&resolved_name) {
                                     tools_used.push(resolved_name.clone());
                                 }
+                                last_phase.clear();
                                 emit(StreamTurnEvent::ToolDone {
                                     step_index,
                                     name: resolved_name,
@@ -1525,12 +1600,15 @@ impl AgyStreamSession {
                     if let Some(step_usage) = usage
                         && step_usage.is_non_zero()
                     {
-                        latest_step_context_tokens = Some(step_usage.context_tokens());
+                        let step_ctx = step_usage.context_tokens();
+                        if step_ctx > 0 {
+                            latest_step_context_tokens = Some(step_ctx);
+                        }
                         step_usages.insert(step_index, step_usage);
                         live_usage = compute_live_usage(
                             &base_usage,
                             &step_usages,
-                            latest_step_context_tokens.unwrap_or(0),
+                            latest_step_context_tokens.unwrap_or(base_usage.context_tokens),
                         );
                         emit(StreamTurnEvent::Usage(live_usage.clone()));
                     }
@@ -1720,6 +1798,51 @@ impl AgyStreamSession {
         };
         if let Err(err) = self.memory.record_episode(&record) {
             tracing::warn!(error = %err, "failed recording stream turn episode in history.db");
+        }
+    }
+}
+
+enum WriteTurnError {
+    Cancelled,
+    TimedOut(String),
+    Io(String),
+}
+
+async fn write_turn_with_cancel(
+    warm: &WarmProcess,
+    payload: &str,
+    stop: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(), WriteTurnError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(WriteTurnError::Cancelled);
+    }
+    let mut ack_rx = warm
+        .start_write_user_message(payload)
+        .map_err(WriteTurnError::Io)?;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(WriteTurnError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(WriteTurnError::TimedOut(format!(
+                "agy stream turn timed out after {}ms while writing stdin",
+                timeout.as_millis()
+            )));
+        }
+        let sleep_for = STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            res = &mut ack_rx => {
+                return match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(WriteTurnError::Io(err)),
+                    Err(_) => Err(WriteTurnError::Io("agy stdin writer exited unexpectedly".into())),
+                };
+            }
+            () = tokio::time::sleep(sleep_for) => {}
         }
     }
 }
@@ -2536,5 +2659,115 @@ done
 
         // After Drop, the warm child process must be gone (no orphan process).
         assert!(!process_is_running(pid));
+    }
+
+    #[test]
+    fn desktop_context_header_strips_bidi_and_caps_length() {
+        let evil_title = format!("Tab \u{202E}spoofed\u{2066} {}", "x".repeat(300));
+        let header = build_desktop_context_header("local", Some("Browser"), Some(&evil_title))
+            .expect("header present");
+        assert!(!header.contains('\u{202E}'));
+        assert!(!header.contains('\u{2066}'));
+        assert!(header.len() < 260);
+    }
+
+    #[test]
+    fn finalize_usage_preserves_nonzero_step_context_across_output_only_step() {
+        let base = SessionUsage::default();
+        let live = SessionUsage {
+            input_tokens: 130_000,
+            output_tokens: 45,
+            thinking_tokens: 10,
+            cache_read_tokens: 0,
+            total_tokens: 130_045,
+            context_tokens: 130_000,
+            turn_count: 0,
+        };
+        let result_usage = WireUsage {
+            input_tokens: 130_000,
+            output_tokens: 45,
+            thinking_tokens: 10,
+            cache_read_tokens: 0,
+            total_tokens: 130_045,
+        };
+        // Non-zero step context tokens win over cumulative result usage, while
+        // an output-only step (input=0, cache_read=0) never overwrites it with 0.
+        let finalized = finalize_turn_usage(&base, &live, Some(&result_usage), Some(130_000), 1);
+        assert_eq!(finalized.context_tokens, 130_000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trimmed_config_model_reuses_warm_child_and_resets_state_on_abort() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy.sh",
+            &fake_agy_script(&args_log, &stdin_log, &pid_log),
+        );
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        cfg.model = " gemini-4-hydrogen ".to_string();
+        cfg.validate().expect("trimmed model passes validation");
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = Arc::new(AgyStreamSession::new(cfg, clock, memory));
+        let stop = AtomicBool::new(false);
+
+        let out1 = session
+            .send_turn(
+                "Turn 1",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 1");
+        let pid1 = session.child_pid().expect("warm child parked after turn 1");
+        assert_eq!(out1.model, "gemini-4-hydrogen");
+
+        let out2 = session
+            .send_turn(
+                "Turn 2",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 2");
+        assert!(!out2.session_restarted);
+        assert_eq!(session.child_pid(), Some(pid1));
+
+        // Dropping an in-flight turn future (e.g. via tokio::time::timeout)
+        // must both kill the child and clear stale usage/conversation_id.
+        let timed = tokio::time::timeout(
+            Duration::from_millis(120),
+            session.send_turn(
+                "SLEEP_LONG abort test",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(15_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            ),
+        )
+        .await;
+        assert!(timed.is_err(), "outer timeout should abort send_turn");
+        assert!(!session.is_warm());
+        assert_eq!(session.usage(), SessionUsage::default());
+        assert_eq!(session.conversation_id(), None);
+        assert!(!process_is_running(pid1));
     }
 }
