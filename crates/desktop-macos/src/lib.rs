@@ -24,8 +24,8 @@ mod macos_backend {
     use std::time::Duration;
 
     use desktop_core::{
-        AnnotateBox, EscKillSwitch, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef,
-        StepExecInfo, Timestamp, VisualSample, VisualSource,
+        AnnotateBox, EscKillSwitch, PauseReason, PlatformBackend, RawFrame, RawScreenshot,
+        ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource, YieldPause,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
@@ -40,7 +40,9 @@ mod macos_backend {
     /// Native macOS implementation of [`PlatformBackend`].
     pub struct MacOsBackend {
         kill_switch: Arc<EscKillSwitch>,
+        yield_pause: Arc<YieldPause>,
         stop_flag: Arc<AtomicBool>,
+        pause_flag: Arc<AtomicBool>,
         refs: ax::AxRefStore,
         awake: power::DisplayAwakeGuard,
         stream: stream::WarmCaptureStream,
@@ -50,11 +52,18 @@ mod macos_backend {
     impl MacOsBackend {
         /// Create a backend wired to a running AppKit main-thread UI handle (daemon mode).
         #[must_use]
-        pub fn with_ui(kill_switch: Arc<EscKillSwitch>, ui: UiHandle) -> Self {
+        pub fn with_ui(
+            kill_switch: Arc<EscKillSwitch>,
+            yield_pause: Arc<YieldPause>,
+            ui: UiHandle,
+        ) -> Self {
             let stop_flag = kill_switch.stop_flag();
+            let pause_flag = yield_pause.paused_flag();
             Self {
                 kill_switch,
+                yield_pause,
                 stop_flag,
+                pause_flag,
                 refs: ax::AxRefStore::new(),
                 awake: power::DisplayAwakeGuard::new(),
                 stream: stream::WarmCaptureStream::new(),
@@ -66,13 +75,17 @@ mod macos_backend {
         #[must_use]
         pub fn headless() -> Self {
             let stop_flag = Arc::new(AtomicBool::new(false));
+            let pause_flag = Arc::new(AtomicBool::new(false));
             let kill_switch = Arc::new(EscKillSwitch::new(
                 Arc::clone(&stop_flag),
                 Arc::new(AtomicBool::new(false)),
             ));
+            let yield_pause = Arc::new(YieldPause::new(Arc::clone(&pause_flag)));
             Self {
                 kill_switch,
+                yield_pause,
                 stop_flag,
+                pause_flag,
                 refs: ax::AxRefStore::new(),
                 awake: power::DisplayAwakeGuard::new(),
                 stream: stream::WarmCaptureStream::new(),
@@ -130,6 +143,37 @@ mod macos_backend {
 
         fn set_control_active(&self, active: bool) {
             self.kill_switch.set_control_active(active);
+            if active {
+                self.yield_pause.arm(input::current_cursor_point());
+            } else {
+                self.yield_pause.disarm();
+            }
+        }
+
+        fn configure_yield_pause(&self, enabled: bool, deadband_px: f64) {
+            self.yield_pause.configure(enabled, deadband_px);
+        }
+
+        fn is_paused(&self) -> bool {
+            self.yield_pause.is_paused()
+        }
+
+        fn pause_reason(&self) -> Option<PauseReason> {
+            self.yield_pause.pause_reason()
+        }
+
+        fn resume_control(&self) -> bool {
+            let resumed = self.yield_pause.resume(input::current_cursor_point());
+            if resumed {
+                self.set_overlay_paused(false);
+            }
+            resumed
+        }
+
+        fn set_overlay_paused(&self, paused: bool) {
+            if let Some(ui) = &self.ui {
+                ui.set_overlay_paused(paused);
+            }
         }
 
         fn confirm_dialog(&self, title: &str, message: &str) -> Result<bool, RpcError> {
@@ -245,6 +289,7 @@ mod macos_backend {
             input::click_ref(
                 &self.refs,
                 &self.stop_flag,
+                &self.pause_flag,
                 ref_id,
                 button,
                 count,
@@ -262,7 +307,15 @@ mod macos_backend {
             mods: Modifiers,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::click_point(&self.stop_flag, point, button, count, mods, focus_mode)
+            input::click_point(
+                &self.stop_flag,
+                &self.pause_flag,
+                point,
+                button,
+                count,
+                mods,
+                focus_mode,
+            )
         }
 
         fn hover_point(
@@ -270,7 +323,7 @@ mod macos_backend {
             point: Point,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::hover_point(&self.stop_flag, point, focus_mode)
+            input::hover_point(&self.stop_flag, &self.pause_flag, point, focus_mode)
         }
 
         fn drag(
@@ -280,7 +333,14 @@ mod macos_backend {
             mods: Modifiers,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::drag(&self.stop_flag, from, to, mods, focus_mode)
+            input::drag(
+                &self.stop_flag,
+                &self.pause_flag,
+                from,
+                to,
+                mods,
+                focus_mode,
+            )
         }
 
         fn scroll(
@@ -290,7 +350,14 @@ mod macos_backend {
             amount: u32,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::scroll(&self.stop_flag, point, direction, amount, focus_mode)
+            input::scroll(
+                &self.stop_flag,
+                &self.pause_flag,
+                point,
+                direction,
+                amount,
+                focus_mode,
+            )
         }
 
         fn scroll_ref(
@@ -303,6 +370,7 @@ mod macos_backend {
             input::scroll_ref(
                 &self.refs,
                 &self.stop_flag,
+                &self.pause_flag,
                 ref_id,
                 direction,
                 amount,
@@ -322,6 +390,7 @@ mod macos_backend {
             input::set_text(
                 &self.refs,
                 &self.stop_flag,
+                &self.pause_flag,
                 ref_id,
                 text,
                 replace,
@@ -337,7 +406,7 @@ mod macos_backend {
             repeat: u8,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::press_key_combo(&self.stop_flag, combo, repeat, focus_mode)
+            input::press_key_combo(&self.stop_flag, &self.pause_flag, combo, repeat, focus_mode)
         }
 
         fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {

@@ -112,6 +112,24 @@ pub trait PlatformBackend: Send + Sync {
     /// arm the kill-switch while `active` is `true`, so normal user Esc presses when idle or
     /// during read-only observation never latch `stop_flag`.
     fn set_control_active(&self, _active: bool) {}
+    /// Update human-priority physical yield-pause policy settings (`yield_on_mouse_move` and
+    /// `mouse_deadband_px`) on the backend.
+    fn configure_yield_pause(&self, _enabled: bool, _deadband_px: f64) {}
+    /// Returns `true` when active HID control has yielded to physical mouse/keyboard input.
+    fn is_paused(&self) -> bool {
+        false
+    }
+    /// Returns the physical input trigger that paused active control, if currently paused.
+    fn pause_reason(&self) -> Option<crate::kill_switch::PauseReason> {
+        None
+    }
+    /// Resume a yield-paused control session without releasing the lease.
+    /// Returns `true` if control transitioned from paused back to running.
+    fn resume_control(&self) -> bool {
+        false
+    }
+    /// Flip the floating status pill between normal running mode and paused Resume/Stop mode.
+    fn set_overlay_paused(&self, _paused: bool) {}
     /// Show a native Allow/Deny confirmation dialog (only used if user opts into Confirm policy).
     fn confirm_dialog(&self, title: &str, message: &str) -> Result<bool, RpcError>;
     /// Shared in-process kill switch set immediately by physical double-Esc, Stop button, or `desktop stop`.

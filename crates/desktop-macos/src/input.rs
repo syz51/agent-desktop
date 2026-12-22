@@ -52,12 +52,19 @@ fn modifier_flags(mods: Modifiers) -> u64 {
     f
 }
 
-fn check_stop(stop: &AtomicBool) -> Result<(), RpcError> {
+fn check_interrupt(stop: &AtomicBool, paused: &AtomicBool) -> Result<(), RpcError> {
     if stop.load(Ordering::Acquire) {
         return Err(RpcError::with_next(
             ErrorCode::StoppedByUser,
             "stopped by the user during action",
             "Pause and check with the user before resuming.",
+        ));
+    }
+    if paused.load(Ordering::Acquire) {
+        return Err(RpcError::with_next(
+            ErrorCode::PausedByUser,
+            "paused by the user during action; session lease is preserved",
+            "Wait for the user to finish or click Resume on the pill, then call resume (or retry act after Resume).",
         ));
     }
     Ok(())
@@ -66,10 +73,10 @@ fn check_stop(stop: &AtomicBool) -> Result<(), RpcError> {
 const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(150);
 const STOP_POLL_SLICE: Duration = Duration::from_millis(20);
 
-fn sleep_abortable(stop: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
+fn sleep_abortable(stop: &AtomicBool, paused: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
     let deadline = std::time::Instant::now() + dur;
     loop {
-        check_stop(stop)?;
+        check_interrupt(stop, paused)?;
         let now = std::time::Instant::now();
         if now >= deadline {
             return Ok(());
@@ -87,8 +94,13 @@ fn apply_event_flags(ev: &CfOwned, mods: Modifiers) {
     }
 }
 
-fn post_event(ev: CfOwned, mods: Modifiers, stop: &AtomicBool) -> Result<(), RpcError> {
-    check_stop(stop)?;
+fn post_event(
+    ev: CfOwned,
+    mods: Modifiers,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+) -> Result<(), RpcError> {
+    check_interrupt(stop, paused)?;
     apply_event_flags(&ev, mods);
     // SAFETY: `ev` is a valid retained CGEventRef.
     unsafe {
@@ -105,19 +117,32 @@ fn post_event(ev: CfOwned, mods: Modifiers, stop: &AtomicBool) -> Result<(), Rpc
 fn current_cursor_location() -> Option<CGPoint> {
     // SAFETY: `CGEventCreate(NULL)` captures the current mouse location.
     let ev = unsafe { CfOwned::from_owned(ffi::CGEventCreate(std::ptr::null_mut()).cast_const()) }?;
+    // SAFETY: `ev` is a valid retained CGEventRef.
     Some(unsafe { ffi::CGEventGetLocation(ev.as_mut_ptr()) })
 }
 
+pub(crate) fn current_cursor_point() -> Option<Point> {
+    current_cursor_location().map(|pt| Point { x: pt.x, y: pt.y })
+}
+
 /// Temporarily save previous frontmost app + cursor position when `FocusMode::Auto` must
-/// briefly borrow focus or pointer, then restore both on drop if they changed.
-struct FocusRestoreGuard {
+/// briefly borrow focus or pointer, then restore both on drop if they changed (unless stopped or
+/// yield-paused by the user, in which case human control wins immediately).
+struct FocusRestoreGuard<'a> {
     prev_pid: Option<i32>,
     prev_cursor: Option<CGPoint>,
+    stop: &'a AtomicBool,
+    paused: &'a AtomicBool,
     active: bool,
 }
 
-impl FocusRestoreGuard {
-    fn enter(target_pid: Option<i32>, focus_mode: FocusMode) -> Self {
+impl<'a> FocusRestoreGuard<'a> {
+    fn enter(
+        target_pid: Option<i32>,
+        focus_mode: FocusMode,
+        stop: &'a AtomicBool,
+        paused: &'a AtomicBool,
+    ) -> Self {
         if focus_mode != FocusMode::Auto {
             if focus_mode == FocusMode::Foreground
                 && let Some(pid) = target_pid
@@ -128,6 +153,8 @@ impl FocusRestoreGuard {
             return Self {
                 prev_pid: None,
                 prev_cursor: None,
+                stop,
+                paused,
                 active: false,
             };
         }
@@ -141,14 +168,17 @@ impl FocusRestoreGuard {
         Self {
             prev_pid,
             prev_cursor,
+            stop,
+            paused,
             active: true,
         }
     }
 }
 
-impl Drop for FocusRestoreGuard {
+impl Drop for FocusRestoreGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        if !self.active || self.stop.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire)
+        {
             return;
         }
         if let Some(pt) = self.prev_cursor
@@ -195,6 +225,7 @@ impl Drop for FocusRestoreGuard {
 pub fn click_ref(
     refs: &AxRefStore,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     ref_id: &str,
     button: MouseButton,
     count: u8,
@@ -203,7 +234,7 @@ pub fn click_ref(
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
     require_accessibility()?;
-    check_stop(stop)?;
+    check_interrupt(stop, paused)?;
     let live = refs.get(ref_id)?;
 
     // Tier 1: Zero-focus semantic AXPress (fastest, zero cursor warp, works in background).
@@ -250,8 +281,8 @@ pub fn click_ref(
             "Take a fresh snapshot.",
         )
     })?;
-    let _guard = FocusRestoreGuard::enter(live.app.pid.map(|p| p as i32), focus_mode);
-    let info = click_point_raw(stop, bounds.center(), button, count, mods)?;
+    let _guard = FocusRestoreGuard::enter(live.app.pid.map(|p| p as i32), focus_mode, stop, paused);
+    let info = click_point_raw(stop, paused, bounds.center(), button, count, mods)?;
     Ok(StepExecInfo {
         detail: format!("clicked {ref_id} in {} ({})", live.app.name, info.detail),
         used_background: false,
@@ -260,6 +291,7 @@ pub fn click_ref(
 
 pub fn click_point(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     point: Point,
     button: MouseButton,
     count: u8,
@@ -275,15 +307,16 @@ pub fn click_point(
         ));
     }
     let _guard = if focus_mode == FocusMode::Auto {
-        FocusRestoreGuard::enter(None, FocusMode::Auto)
+        FocusRestoreGuard::enter(None, FocusMode::Auto, stop, paused)
     } else {
-        FocusRestoreGuard::enter(None, FocusMode::Foreground)
+        FocusRestoreGuard::enter(None, FocusMode::Foreground, stop, paused)
     };
-    click_point_raw(stop, point, button, count, mods)
+    click_point_raw(stop, paused, point, button, count, mods)
 }
 
 fn click_point_raw(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     point: Point,
     button: MouseButton,
     count: u8,
@@ -313,8 +346,8 @@ fn click_point_raw(
     };
 
     let mv = make_mouse(&src, K_CG_EVENT_MOUSE_MOVED, pt, btn)?;
-    post_event(mv, Modifiers::default(), stop)?;
-    std::thread::sleep(Duration::from_millis(20));
+    post_event(mv, Modifiers::default(), stop, paused)?;
+    sleep_abortable(stop, paused, Duration::from_millis(20))?;
 
     for click_state in 1..=count.max(1) {
         for ty in [down_ty, up_ty] {
@@ -327,10 +360,10 @@ fn click_point_raw(
                     i64::from(click_state),
                 );
             }
-            post_event(ev, mods, stop)?;
+            post_event(ev, mods, stop, paused)?;
         }
         if click_state < count {
-            std::thread::sleep(Duration::from_millis(25));
+            sleep_abortable(stop, paused, Duration::from_millis(25))?;
         }
     }
 
@@ -342,6 +375,7 @@ fn click_point_raw(
 
 pub fn hover_point(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     point: Point,
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
@@ -363,7 +397,7 @@ pub fn hover_point(
         },
         K_CG_MOUSE_BUTTON_LEFT,
     )?;
-    post_event(ev, Modifiers::default(), stop)?;
+    post_event(ev, Modifiers::default(), stop, paused)?;
     Ok(StepExecInfo {
         detail: format!("hovered ({:.0}, {:.0})", point.x, point.y),
         used_background: false,
@@ -372,6 +406,7 @@ pub fn hover_point(
 
 pub fn drag(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     from: Point,
     to: Point,
     mods: Modifiers,
@@ -385,7 +420,7 @@ pub fn drag(
             "Use focus_mode=\"auto\" or \"foreground\".",
         ));
     }
-    let _guard = FocusRestoreGuard::enter(None, focus_mode);
+    let _guard = FocusRestoreGuard::enter(None, focus_mode, stop, paused);
     let src = event_source()?;
     let p1 = CGPoint {
         x: from.x,
@@ -397,12 +432,14 @@ pub fn drag(
         make_mouse(&src, K_CG_EVENT_MOUSE_MOVED, p1, K_CG_MOUSE_BUTTON_LEFT)?,
         Modifiers::default(),
         stop,
+        paused,
     )?;
-    std::thread::sleep(Duration::from_millis(25));
+    sleep_abortable(stop, paused, Duration::from_millis(25))?;
     post_event(
         make_mouse(&src, K_CG_EVENT_LEFT_MOUSE_DOWN, p1, K_CG_MOUSE_BUTTON_LEFT)?,
         mods,
         stop,
+        paused,
     )?;
 
     let steps = 12;
@@ -421,14 +458,16 @@ pub fn drag(
             )?,
             mods,
             stop,
+            paused,
         )?;
-        std::thread::sleep(Duration::from_millis(12));
+        sleep_abortable(stop, paused, Duration::from_millis(12))?;
     }
 
     post_event(
         make_mouse(&src, K_CG_EVENT_LEFT_MOUSE_UP, p2, K_CG_MOUSE_BUTTON_LEFT)?,
         mods,
         stop,
+        paused,
     )?;
     Ok(StepExecInfo {
         detail: format!(
@@ -442,13 +481,14 @@ pub fn drag(
 pub fn scroll_ref(
     refs: &AxRefStore,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     ref_id: &str,
     direction: ScrollDirection,
     amount: u32,
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
     require_accessibility()?;
-    check_stop(stop)?;
+    check_interrupt(stop, paused)?;
     let live = refs.get(ref_id)?;
 
     // Tier 1: Zero-focus, zero-cursor background AX scroll via ancestor AXScrollArea scrollbar.
@@ -492,8 +532,8 @@ pub fn scroll_ref(
     } else {
         None
     };
-    let _guard = FocusRestoreGuard::enter(target_pid, focus_mode);
-    scroll_point_raw(stop, center, direction, amount)
+    let _guard = FocusRestoreGuard::enter(target_pid, focus_mode, stop, paused);
+    scroll_point_raw(stop, paused, center, direction, amount)
 }
 
 /// Try adjusting an element's own or nearest ancestor `AXScrollArea`'s `AXVerticalScrollBar` /
@@ -540,6 +580,7 @@ fn try_ax_scroll(el: &crate::ax::AxElement, direction: ScrollDirection, amount: 
 
 pub fn scroll(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     point: Point,
     direction: ScrollDirection,
     amount: u32,
@@ -553,12 +594,13 @@ pub fn scroll(
             "Target an @eN ref for background AX scrolling, or use focus_mode=\"auto\".",
         ));
     }
-    let _guard = FocusRestoreGuard::enter(None, focus_mode);
-    scroll_point_raw(stop, point, direction, amount)
+    let _guard = FocusRestoreGuard::enter(None, focus_mode, stop, paused);
+    scroll_point_raw(stop, paused, point, direction, amount)
 }
 
 fn scroll_point_raw(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     point: Point,
     direction: ScrollDirection,
     amount: u32,
@@ -572,8 +614,9 @@ fn scroll_point_raw(
         make_mouse(&src, K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT)?,
         Modifiers::default(),
         stop,
+        paused,
     )?;
-    std::thread::sleep(Duration::from_millis(15));
+    sleep_abortable(stop, paused, Duration::from_millis(15))?;
     let amt = amount as i32;
     let (dx, dy) = match direction {
         ScrollDirection::Up => (0, amt),
@@ -596,7 +639,7 @@ fn scroll_point_raw(
         )
     }
     .ok_or_else(|| RpcError::new(ErrorCode::BackendError, "scroll event creation failed"))?;
-    post_event(ev, Modifiers::default(), stop)?;
+    post_event(ev, Modifiers::default(), stop, paused)?;
     Ok(StepExecInfo {
         detail: format!("scrolled {direction:?} by {amount}"),
         used_background: false,
@@ -701,6 +744,7 @@ where
 pub fn set_text(
     refs: &AxRefStore,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     ref_id: Option<&str>,
     text: &str,
     replace: bool,
@@ -709,7 +753,7 @@ pub fn set_text(
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
     require_accessibility()?;
-    check_stop(stop)?;
+    check_interrupt(stop, paused)?;
 
     // Tier 1: Direct zero-focus AXSetValue (<5 ms, works in background).
     if matches!(method, TextMethod::Auto | TextMethod::Ax)
@@ -735,25 +779,32 @@ pub fn set_text(
             || live.element.set_string_attr("AXValue", &target_val),
             || live.element.perform_action("AXConfirm"),
             || {
-                check_stop(stop)?;
+                check_interrupt(stop, paused)?;
                 let _ = live.element.set_bool_true("AXFocused");
-                let _guard = FocusRestoreGuard::enter(live.app.pid.map(|p| p as i32), focus_mode);
+                let _guard = FocusRestoreGuard::enter(
+                    live.app.pid.map(|p| p as i32),
+                    focus_mode,
+                    stop,
+                    paused,
+                );
                 let _ = live.element.set_bool_true("AXFocused");
                 if !live.element.bool_attr("AXFocused").unwrap_or(false)
                     && let Some(bounds) = live.element.bounds().filter(|r| !r.is_empty())
                 {
                     click_point_raw(
                         stop,
+                        paused,
                         bounds.center(),
                         MouseButton::Left,
                         1,
                         Modifiers::default(),
                     )?;
-                    sleep_abortable(stop, Duration::from_millis(20))?;
+                    sleep_abortable(stop, paused, Duration::from_millis(20))?;
                 }
-                sleep_abortable(stop, Duration::from_millis(15))?;
+                sleep_abortable(stop, paused, Duration::from_millis(15))?;
                 press_key_raw(
                     stop,
+                    paused,
                     KeyCombo {
                         key: KeyCode::Return,
                         modifiers: Modifiers::default(),
@@ -783,7 +834,7 @@ pub fn set_text(
         None
     };
 
-    let _guard = FocusRestoreGuard::enter(target_pid, focus_mode);
+    let _guard = FocusRestoreGuard::enter(target_pid, focus_mode, stop, paused);
 
     if let Some(rid) = ref_id
         && let Ok(live) = refs.get(rid)
@@ -792,17 +843,19 @@ pub fn set_text(
     {
         let _ = click_point_raw(
             stop,
+            paused,
             bounds.center(),
             MouseButton::Left,
             1,
             Modifiers::default(),
         );
-        std::thread::sleep(Duration::from_millis(20));
+        sleep_abortable(stop, paused, Duration::from_millis(20))?;
     }
 
     if replace {
         press_key_raw(
             stop,
+            paused,
             KeyCombo {
                 key: KeyCode::A,
                 modifiers: Modifiers {
@@ -812,7 +865,7 @@ pub fn set_text(
             },
             1,
         )?;
-        std::thread::sleep(Duration::from_millis(15));
+        sleep_abortable(stop, paused, Duration::from_millis(15))?;
     }
 
     let is_short_ascii =
@@ -820,28 +873,29 @@ pub fn set_text(
 
     let used_method = match method {
         TextMethod::Type => {
-            type_unicode_chunks(stop, text)?;
+            type_unicode_chunks(stop, paused, text)?;
             "type"
         }
         TextMethod::Paste => {
-            paste_with_clipboard_restore(stop, text)?;
+            paste_with_clipboard_restore(stop, paused, text)?;
             "paste"
         }
         TextMethod::Auto | TextMethod::Ax => {
             if is_short_ascii {
-                type_unicode_chunks(stop, text)?;
+                type_unicode_chunks(stop, paused, text)?;
                 "type"
             } else {
-                paste_with_clipboard_restore(stop, text)?;
+                paste_with_clipboard_restore(stop, paused, text)?;
                 "paste"
             }
         }
     };
 
     if submit {
-        std::thread::sleep(Duration::from_millis(15));
+        sleep_abortable(stop, paused, Duration::from_millis(15))?;
         press_key_raw(
             stop,
+            paused,
             KeyCombo {
                 key: KeyCode::Return,
                 modifiers: Modifiers::default(),
@@ -857,7 +911,11 @@ pub fn set_text(
 }
 
 /// Fastest bulk text entry: save current NSPasteboard string, paste via Cmd+V, restore original.
-fn paste_with_clipboard_restore(stop: &AtomicBool, text: &str) -> Result<(), RpcError> {
+fn paste_with_clipboard_restore(
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    text: &str,
+) -> Result<(), RpcError> {
     let pb = NSPasteboard::generalPasteboard();
     // SAFETY: `NSPasteboardTypeString` is a static AppKit constant.
     let saved = unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string());
@@ -873,12 +931,13 @@ fn paste_with_clipboard_restore(stop: &AtomicBool, text: &str) -> Result<(), Rpc
                 let _ = pb.setString_forType(&ns_prev, NSPasteboardTypeString);
             }
         }
-        return type_unicode_chunks(stop, text);
+        return type_unicode_chunks(stop, paused, text);
     }
     let after_write_count = pb.changeCount();
 
     let paste_res = press_key_raw(
         stop,
+        paused,
         KeyCombo {
             key: KeyCode::V,
             modifiers: Modifiers {
@@ -889,9 +948,9 @@ fn paste_with_clipboard_restore(stop: &AtomicBool, text: &str) -> Result<(), Rpc
         1,
     );
     // Chromium/Electron browsers read NSPasteboard asynchronously after Cmd+V; wait in short
-    // stop-aware slices so the target consumes the pasted text before we restore the clipboard.
+    // stop/pause-aware slices so the target consumes the pasted text before we restore the clipboard.
     let settle_res = if paste_res.is_ok() {
-        sleep_abortable(stop, PASTE_SETTLE_DELAY)
+        sleep_abortable(stop, paused, PASTE_SETTLE_DELAY)
     } else {
         Ok(())
     };
@@ -910,12 +969,13 @@ fn paste_with_clipboard_restore(stop: &AtomicBool, text: &str) -> Result<(), Rpc
     paste_res.and(settle_res)
 }
 
-fn type_unicode_chunks(stop: &AtomicBool, text: &str) -> Result<(), RpcError> {
+fn type_unicode_chunks(stop: &AtomicBool, paused: &AtomicBool, text: &str) -> Result<(), RpcError> {
     let src = event_source()?;
     for (line_idx, line) in text.split('\n').enumerate() {
         if line_idx > 0 {
             press_key_raw(
                 stop,
+                paused,
                 KeyCombo {
                     key: KeyCode::Return,
                     modifiers: Modifiers::default(),
@@ -936,10 +996,10 @@ fn type_unicode_chunks(stop: &AtomicBool, text: &str) -> Result<(), RpcError> {
                 unsafe {
                     ffi::CGEventKeyboardSetUnicodeString(ev.as_mut_ptr(), buf.len(), buf.as_ptr());
                 }
-                post_event(ev, Modifiers::default(), stop)?;
+                post_event(ev, Modifiers::default(), stop, paused)?;
             }
             buf.clear();
-            std::thread::sleep(Duration::from_millis(6));
+            sleep_abortable(stop, paused, Duration::from_millis(6))?;
             Ok(())
         };
 
@@ -958,6 +1018,7 @@ fn type_unicode_chunks(stop: &AtomicBool, text: &str) -> Result<(), RpcError> {
 
 pub fn press_key_combo(
     stop: &AtomicBool,
+    paused: &AtomicBool,
     combo: KeyCombo,
     repeat: u8,
     focus_mode: FocusMode,
@@ -972,7 +1033,7 @@ pub fn press_key_combo(
             let src = event_source()?;
             let code = combo.key.macos_keycode();
             for _ in 0..repeat.max(1) {
-                check_stop(stop)?;
+                check_interrupt(stop, paused)?;
                 for down in [true, false] {
                     let ev = make_key(&src, code, down)?;
                     apply_event_flags(&ev, combo.modifiers);
@@ -989,7 +1050,7 @@ pub fn press_key_combo(
             }
             Ok(())
         },
-        || press_key_raw(stop, combo, repeat),
+        || press_key_raw(stop, paused, combo, repeat),
     )
 }
 
@@ -1029,16 +1090,21 @@ where
     })
 }
 
-fn press_key_raw(stop: &AtomicBool, combo: KeyCombo, repeat: u8) -> Result<(), RpcError> {
+fn press_key_raw(
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    combo: KeyCombo,
+    repeat: u8,
+) -> Result<(), RpcError> {
     let src = event_source()?;
     let code = combo.key.macos_keycode();
     for i in 0..repeat.max(1) {
         for down in [true, false] {
             let ev = make_key(&src, code, down)?;
-            post_event(ev, combo.modifiers, stop)?;
+            post_event(ev, combo.modifiers, stop, paused)?;
         }
         if i + 1 < repeat {
-            std::thread::sleep(Duration::from_millis(15));
+            sleep_abortable(stop, paused, Duration::from_millis(15))?;
         }
     }
     Ok(())
@@ -1079,16 +1145,24 @@ mod tests {
     #[test]
     fn background_hover_and_raw_scroll_refuse_pointer_movement() {
         let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
         let pt = Point { x: 100.0, y: 100.0 };
 
-        let hover_err = hover_point(&stop, pt, FocusMode::Background).unwrap_err();
+        let hover_err = hover_point(&stop, &paused, pt, FocusMode::Background).unwrap_err();
         assert!(matches!(
             hover_err.code,
             ErrorCode::RequiresFocus | ErrorCode::PermissionDenied
         ));
 
-        let scroll_err =
-            scroll(&stop, pt, ScrollDirection::Down, 3, FocusMode::Background).unwrap_err();
+        let scroll_err = scroll(
+            &stop,
+            &paused,
+            pt,
+            ScrollDirection::Down,
+            3,
+            FocusMode::Background,
+        )
+        .unwrap_err();
         assert!(matches!(
             scroll_err.code,
             ErrorCode::RequiresFocus | ErrorCode::PermissionDenied
@@ -1131,14 +1205,24 @@ mod tests {
     }
 
     #[test]
-    fn sleep_abortable_returns_stopped_immediately_when_stop_latched() {
+    fn sleep_abortable_returns_stopped_or_paused_with_stop_precedence() {
         let stop = AtomicBool::new(true);
+        let paused = AtomicBool::new(true);
         let start = std::time::Instant::now();
-        let err = sleep_abortable(&stop, PASTE_SETTLE_DELAY).unwrap_err();
+        let err = sleep_abortable(&stop, &paused, PASTE_SETTLE_DELAY).unwrap_err();
         assert_eq!(err.code, ErrorCode::StoppedByUser);
         assert!(
             start.elapsed() < Duration::from_millis(50),
             "abortable paste settle must exit immediately when stop is latched"
+        );
+
+        stop.store(false, Ordering::Release);
+        let start = std::time::Instant::now();
+        let err = sleep_abortable(&stop, &paused, PASTE_SETTLE_DELAY).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PausedByUser);
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "abortable paste settle must exit immediately when yield-paused"
         );
     }
 

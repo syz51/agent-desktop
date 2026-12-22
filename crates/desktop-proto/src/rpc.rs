@@ -27,6 +27,7 @@ pub enum ErrorCode {
     ScreenLocked,
     LeaseBusy,
     StoppedByUser,
+    PausedByUser,
     RequiresFocus,
     PolicyDenied,
     Timeout,
@@ -139,6 +140,7 @@ pub enum RpcMethod {
     Menu(MenuParams),
     Wait(WaitParams),
     Stop,
+    Resume,
     PolicyGet,
     PolicySet(PolicyConfig),
 }
@@ -482,6 +484,10 @@ pub enum RpcResult {
     Stopped {
         had_active_session: bool,
     },
+    Resumed {
+        was_paused: bool,
+        message: String,
+    },
     Policy(PolicyConfig),
 }
 
@@ -621,5 +627,81 @@ mod tests {
             serde_json::to_value(&with_bounds).unwrap()["include_bounds"],
             serde_json::Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn yield_pause_policy_and_resume_rpc_roundtrip() {
+        // Default PolicyConfig enables yield_on_mouse_move with 16.0 px deadband.
+        let def = PolicyConfig::default();
+        assert!(def.yield_on_mouse_move);
+        assert!((def.mouse_deadband_px - crate::DEFAULT_MOUSE_DEADBAND_PX).abs() < f64::EPSILON);
+        assert!(def.validate().is_ok());
+
+        // Legacy policy TOML/JSON without yield fields defaults cleanly.
+        let legacy_policy: PolicyConfig = serde_json::from_str(r#"{"mode":"open"}"#).unwrap();
+        assert!(legacy_policy.yield_on_mouse_move);
+        assert!((legacy_policy.mouse_deadband_px - 16.0).abs() < f64::EPSILON);
+
+        // Custom policy config round-trips cleanly.
+        let custom = PolicyConfig {
+            yield_on_mouse_move: false,
+            mouse_deadband_px: 24.5,
+            ..PolicyConfig::default()
+        };
+        assert!(custom.validate().is_ok());
+        let roundtrip: PolicyConfig =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom);
+
+        // Invalid deadband values fail validation.
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let invalid = PolicyConfig {
+                mouse_deadband_px: bad,
+                ..PolicyConfig::default()
+            };
+            assert_eq!(
+                invalid.validate().unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+        }
+
+        // ErrorCode::PausedByUser, RpcMethod::Resume, RpcResult::Resumed, and paused ActResult.
+        let err_json = serde_json::to_string(&ErrorCode::PausedByUser).unwrap();
+        assert_eq!(err_json, "\"paused_by_user\"");
+
+        let req_method: RpcMethod =
+            serde_json::from_str(&serde_json::to_string(&RpcMethod::Resume).unwrap()).unwrap();
+        assert_eq!(req_method, RpcMethod::Resume);
+
+        let resumed = RpcResult::Resumed {
+            was_paused: true,
+            message: "Resumed paused desktop session.".into(),
+        };
+        let resumed_rt: RpcResult =
+            serde_json::from_str(&serde_json::to_string(&resumed).unwrap()).unwrap();
+        assert_eq!(resumed_rt, resumed);
+
+        let paused_act = ActResult {
+            completed: 1,
+            total: 3,
+            stopped_early: false,
+            paused_early: true,
+            paused_step: Some(1),
+            error: Some(RpcError::with_next(
+                ErrorCode::PausedByUser,
+                "paused by user",
+                "Call resume when ready.",
+            )),
+            duration_ms: 42,
+            steps: vec![],
+            snapshot: None,
+            screenshot: None,
+            released: false,
+        };
+        let paused_val = serde_json::to_value(&paused_act).unwrap();
+        assert_eq!(paused_val["paused_early"], serde_json::Value::Bool(true));
+        assert_eq!(paused_val["paused_step"], serde_json::json!(1));
+        let paused_rt: ActResult = serde_json::from_value(paused_val).unwrap();
+        assert_eq!(paused_rt, paused_act);
     }
 }

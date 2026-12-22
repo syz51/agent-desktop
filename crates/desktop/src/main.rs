@@ -41,7 +41,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the thin stdio MCP server (12 lean tools).
+    /// Run the thin stdio MCP server (13 lean tools).
     Mcp,
     /// List local and configured Tailscale fleet hosts with live status and latency.
     Hosts,
@@ -146,6 +146,12 @@ enum Command {
     },
     /// Immediately stop any active desktop control session.
     Stop,
+    /// Resume a yield-paused desktop control session without re-acquiring the lease.
+    Resume {
+        /// Optional explicit session ID to resume (as shown by `desktop status`).
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Show or update opt-in policy mode.
     Policy {
         #[command(subcommand)]
@@ -762,6 +768,27 @@ async fn run_cli_command(
                 );
             }
         }
+        Command::Resume { session } => {
+            if let Some(sid) = session {
+                let trimmed = sid.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("--session cannot be empty");
+                }
+                client.set_session_id(host, trimmed.to_string()).await;
+            } else if let RpcResult::Status(st) = client.call(host, RpcMethod::Status).await?
+                && let Some(lease) = st.active_lease
+            {
+                // A fresh CLI process has a new client_id, so look up the currently active lease
+                // ID before calling Resume when `--session` is omitted.
+                client.set_session_id(host, lease.session_id).await;
+            }
+            let res = client.call(host, RpcMethod::Resume).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let RpcResult::Resumed { message, .. } = res {
+                println!("{message}");
+            }
+        }
         Command::Policy { action } => match action.unwrap_or(PolicyAction::Show) {
             PolicyAction::Show => {
                 let res = client.call(host, RpcMethod::PolicyGet).await?;
@@ -1337,6 +1364,23 @@ mod tests {
         assert!(matches!(
             cli_alias.command,
             Command::Release { session: None }
+        ));
+
+        let cli_resume =
+            Cli::try_parse_from(["desktop", "--host", "air", "resume", "--session", "sid-99"])
+                .unwrap();
+        assert_eq!(cli_resume.host, "air");
+        assert!(matches!(
+            cli_resume.command,
+            Command::Resume {
+                session: Some(ref s)
+            } if s == "sid-99"
+        ));
+
+        let cli_resume_default = Cli::try_parse_from(["desktop", "resume"]).unwrap();
+        assert!(matches!(
+            cli_resume_default.command,
+            Command::Resume { session: None }
         ));
     }
 }

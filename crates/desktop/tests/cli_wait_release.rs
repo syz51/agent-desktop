@@ -410,6 +410,55 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         String::from_utf8_lossy(&vis_match.stderr)
     );
 
+    // 8. Local `desktop resume` resumes a yield-paused session without tearing down the lease.
+    let paused_holder =
+        DesktopClient::new_with_fleet(local_sock.clone(), fleet_path.clone(), "paused-holder");
+    let _ = paused_holder
+        .call(
+            Some("local"),
+            RpcMethod::SessionStart(SessionStartParams::default()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        local_backend
+            .yield_pause
+            .on_mouse_move(desktop_proto::Point { x: 200.0, y: 200.0 }, false)
+    );
+    assert!(local_backend.yield_pause.is_paused());
+
+    let resume_out = Command::new(bin)
+        .args([
+            "--socket",
+            local_sock.to_str().unwrap(),
+            "--fleet",
+            fleet_path.to_str().unwrap(),
+            "--json",
+            "resume",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        resume_out.status.success(),
+        "local desktop resume failed: {}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    let resume_val: Value = serde_json::from_slice(&resume_out.stdout).unwrap();
+    assert_eq!(resume_val["kind"], "resumed");
+    assert_eq!(resume_val["was_paused"], true);
+    assert!(!local_backend.yield_pause.is_paused());
+
+    // Lease is still held by paused-holder after resume.
+    let RpcResult::Status(st_after_resume) = paused_holder
+        .call(Some("local"), RpcMethod::Status)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert!(st_after_resume.active_lease.is_some());
+
     let _ = tx.send(true);
     let _ = uds_task.await;
     let _ = http_task.await;

@@ -75,12 +75,15 @@ fn main() -> Result<()> {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::new(AtomicBool::new(false));
         let control_active = Arc::new(AtomicBool::new(false));
         let kill_switch = Arc::new(desktop_core::EscKillSwitch::new(stop_flag, control_active));
-        let ui = desktop_macos::UiHandle::new(Arc::clone(&kill_switch));
+        let yield_pause = Arc::new(desktop_core::YieldPause::new(pause_flag));
+        let ui = desktop_macos::UiHandle::new(Arc::clone(&kill_switch), Arc::clone(&yield_pause));
         let ui_shutdown = ui.clone();
         let backend = Arc::new(desktop_macos::MacOsBackend::with_ui(
             Arc::clone(&kill_switch),
+            Arc::clone(&yield_pause),
             ui,
         ));
         let engine = Arc::new(DesktopEngine::new(
@@ -106,7 +109,7 @@ fn main() -> Result<()> {
             })?;
 
         // AppKit runloop owns the process main thread on macOS.
-        desktop_macos::run_main_loop(kill_switch);
+        desktop_macos::run_main_loop(kill_switch, yield_pause);
     }
 
     #[cfg(target_os = "linux")]

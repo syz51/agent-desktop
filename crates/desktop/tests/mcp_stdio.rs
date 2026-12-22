@@ -87,7 +87,7 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     stdin.write_all(&notif).await.unwrap();
     stdin.flush().await.unwrap();
 
-    // 3. tools/list returns all 12 tools with rich schemas for act and wait.
+    // 3. tools/list returns all 13 tools with rich schemas for act and wait.
     let list = rpc_roundtrip(
         &mut stdin,
         &mut stdout,
@@ -95,7 +95,8 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
+    assert!(tools.iter().any(|t| t["name"] == "resume"));
 
     let act_tool = tools.iter().find(|t| t["name"] == "act").unwrap();
     let act_ops: Vec<&str> = act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]

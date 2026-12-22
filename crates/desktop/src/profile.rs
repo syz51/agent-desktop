@@ -277,6 +277,8 @@ pub fn sample_act_result() -> ActResult {
         completed: 6,
         total: 6,
         stopped_early: false,
+        paused_early: false,
+        paused_step: None,
         error: None,
         duration_ms: 116,
         steps: vec![

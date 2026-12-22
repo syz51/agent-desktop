@@ -21,12 +21,12 @@ pub use rpc::{
     SessionStartParams, SnapshotParams, WaitParams,
 };
 pub use types::{
-    ActResult, ActionStep, AppInfo, AppMatchRank, ClickMode, DisplayInfo, ElementAction, FindMatch,
-    FocusMode, HostStatus, ImageFormat, LeaseInfo, MouseButton, PermissionsStatus, Point,
-    PolicyConfig, PolicyMode, PostAction, ReadTextMode, ReadTextResult, Rect, ScreenState,
-    ScreenshotResult, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotRenderOptions,
-    StepOutcome, Target, TextMethod, UiNode, WaitCondition, WindowInfo, best_matching_window,
-    filter_render_actions, filter_windows_by_app, fit_screenshot, is_input_value_role,
-    rendered_display_name, sanitize_text, screenshot_to_global, truncate_read_text,
-    write_visible_actions,
+    ActResult, ActionStep, AppInfo, AppMatchRank, ClickMode, DEFAULT_MOUSE_DEADBAND_PX,
+    DisplayInfo, ElementAction, FindMatch, FocusMode, HostStatus, ImageFormat, LeaseInfo,
+    MouseButton, PermissionsStatus, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode,
+    ReadTextResult, Rect, ScreenState, ScreenshotResult, ScreenshotTarget, ScrollDirection,
+    Snapshot, SnapshotRenderOptions, StepOutcome, Target, TextMethod, UiNode, WaitCondition,
+    WindowInfo, best_matching_window, filter_render_actions, filter_windows_by_app, fit_screenshot,
+    is_input_value_role, rendered_display_name, sanitize_text, screenshot_to_global,
+    truncate_read_text, write_visible_actions,
 };
