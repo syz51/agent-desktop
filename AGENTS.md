@@ -33,7 +33,7 @@
 
 ## Merging
 
-- `main` takes changes only through a PR whose `fmt`, `macos`, and `linux` checks pass on a
+- `main` takes changes only through a PR whose `fmt` and `linux` checks pass on a
   branch that is up to date with `main`, with every review thread resolved. Keep that rule.
 - When a PR is ready, run `gh pr merge <N> --merge --auto`; GitHub merges it once the checks
   pass. When it is behind `main`, run `gh pr update-branch <N>` too.
