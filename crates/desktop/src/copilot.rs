@@ -356,6 +356,10 @@ pub fn run_hud(
 
     let hud_handle = HudHandle::new();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<MacHudCommand>();
+    let (wid_tx, wid_rx) = tokio::sync::mpsc::unbounded_channel::<Option<u32>>();
+    desktop_macos::hud::set_hud_window_id_hook(move |wid| {
+        let _ = wid_tx.send(wid);
+    });
 
     let worker_hud = hud_handle.clone();
     std::thread::Builder::new()
@@ -373,7 +377,7 @@ pub fn run_hud(
                 }
             };
             rt.block_on(run_hud_coordinator(
-                socket, fleet, cfg, host, ready_hint, worker_hud, cmd_rx,
+                socket, fleet, cfg, host, ready_hint, worker_hud, cmd_rx, wid_rx,
             ));
         })?;
 
@@ -381,6 +385,7 @@ pub fn run_hud(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 async fn run_hud_coordinator(
     socket: PathBuf,
     fleet: PathBuf,
@@ -389,6 +394,7 @@ async fn run_hud_coordinator(
     ready_hint: String,
     hud: desktop_macos::hud::HudHandle,
     cmd_rx: std::sync::mpsc::Receiver<desktop_macos::hud::HudCommand>,
+    mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
 ) {
     use desktop_copilot::{
         CopilotError, ThreadWatcher, WatcherConfig, count_active_tracked_threads,
@@ -403,10 +409,107 @@ async fn run_hud_coordinator(
     // Dedicated out-of-band control client so Stop / overlay clear never block behind
     // an in-flight local UDS RPC holding `client`'s connection mutex.
     let control_client = Arc::new(DesktopClient::new_with_fleet(
-        socket,
-        fleet,
+        socket.clone(),
+        fleet.clone(),
         "copilot-hud-ctrl",
     ));
+    // Dedicated persistent local UDS client strictly for HUD window capture-exclusion sync so
+    // exclusion refreshes never contend with emergency `Stop` RPCs on `control_client`, and
+    // transient startup/restart failures retry with bounded backoff while the HUD is visible.
+    let exclusion_client = DesktopClient::new_with_fleet(socket, fleet, "copilot-hud-excl");
+    let excl_task = tokio::spawn(async move {
+        let mut desired: Option<u32> = None;
+        let mut pending_sync = false;
+        let mut retry_delay = std::time::Duration::from_millis(250);
+        loop {
+            if !pending_sync {
+                let Some(mut latest) = wid_rx.recv().await else {
+                    break;
+                };
+                while let Ok(next) = wid_rx.try_recv() {
+                    latest = next;
+                }
+                desired = latest;
+                pending_sync = true;
+                retry_delay = std::time::Duration::from_millis(250);
+            }
+
+            let window_ids: Vec<u32> = desired.into_iter().collect();
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                exclusion_client.call(
+                    Some("local"),
+                    RpcMethod::SetExcludedWindows(desktop_proto::ExcludeWindowsParams {
+                        window_ids,
+                    }),
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => {
+                    pending_sync = false;
+                    retry_delay = std::time::Duration::from_millis(250);
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        error = %err,
+                        "best-effort HUD capture exclusion update failed"
+                    );
+                    if desired.is_none() {
+                        pending_sync = false;
+                    } else {
+                        tokio::select! {
+                            maybe_next = wid_rx.recv() => {
+                                let Some(mut latest) = maybe_next else {
+                                    break;
+                                };
+                                while let Ok(next) = wid_rx.try_recv() {
+                                    latest = next;
+                                }
+                                desired = latest;
+                                retry_delay = std::time::Duration::from_millis(250);
+                            }
+                            () = tokio::time::sleep(retry_delay) => {
+                                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(2));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!("best-effort HUD capture exclusion update timed out");
+                    if desired.is_none() {
+                        pending_sync = false;
+                    } else {
+                        tokio::select! {
+                            maybe_next = wid_rx.recv() => {
+                                let Some(mut latest) = maybe_next else {
+                                    break;
+                                };
+                                while let Ok(next) = wid_rx.try_recv() {
+                                    latest = next;
+                                }
+                                desired = latest;
+                                retry_delay = std::time::Duration::from_millis(250);
+                            }
+                            () = tokio::time::sleep(retry_delay) => {
+                                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(2));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if desired.is_some() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                exclusion_client.call(
+                    Some("local"),
+                    RpcMethod::SetExcludedWindows(desktop_proto::ExcludeWindowsParams::default()),
+                ),
+            )
+            .await;
+        }
+    });
     let clock = Arc::new(SystemClock);
     let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
     let llm = Arc::new(AgyRunBackend::from_config(&cfg));
@@ -649,6 +752,16 @@ async fn run_hud_coordinator(
         }
     }
 
+    desktop_macos::hud::clear_hud_window_id_hook();
+    // Dropping `wid_tx` lets `excl_task` send a best-effort clear and drop its UDS socket
+    // cleanly; cap the wait so a stalled local daemon never delays HUD Quit.
+    let mut excl_task = excl_task;
+    if tokio::time::timeout(std::time::Duration::from_millis(500), &mut excl_task)
+        .await
+        .is_err()
+    {
+        excl_task.abort();
+    }
     watcher_stop.store(true, Ordering::Relaxed);
     watcher_handle.shutdown().await;
     if let Some(task) = active_turn_task {

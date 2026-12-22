@@ -12,8 +12,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use desktop_core::DesktopEngine;
 use desktop_proto::{
-    ErrorCode, ListenConfig, RpcError, RpcRequest, RpcResponse, ScreenshotParams, StreamParams,
-    resolve_token, validate_bind_ip,
+    ErrorCode, ListenConfig, RpcError, RpcMethod, RpcRequest, RpcResponse, ScreenshotParams,
+    StreamParams, resolve_token, validate_bind_ip,
 };
 use futures_util::stream;
 use serde::Deserialize;
@@ -328,6 +328,16 @@ async fn handle_rpc(
     Json(req): Json<RpcRequest>,
 ) -> Result<Json<RpcResponse>, (StatusCode, Json<Value>)> {
     verify_auth(&state, peer, &headers).await?;
+    if matches!(req.method, RpcMethod::SetExcludedWindows(_)) {
+        return Ok(Json(RpcResponse::err(
+            req.id,
+            RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "set_excluded_windows is only supported over the local Unix domain socket",
+                "Register local companion HUD window IDs over the local desktopd Unix socket.",
+            ),
+        )));
+    }
     let client_id = parse_client_id(&headers);
     let id = req.id;
     let engine = Arc::clone(&state.engine);
@@ -789,5 +799,64 @@ mod tests {
         )
         .await
         .expect("permanent invalid bind IP must fail fast instead of retrying forever");
+    }
+
+    #[tokio::test]
+    async fn remote_http_rpc_rejects_set_excluded_windows() {
+        use desktop_proto::ExcludeWindowsParams;
+
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            backend.clone(),
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(&tmp.path().join("state")),
+        ));
+        let token = "test-remote-token";
+        let state = Arc::new(RemoteState {
+            engine,
+            token_hash: Sha256::digest(token.as_bytes()).into(),
+            require_tailscale: false,
+            whois: TailscaleWhoisCache::new(),
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers.insert(
+            HeaderName::from_static(CLIENT_ID_HEADER),
+            HeaderValue::from_static("42"),
+        );
+
+        let resp = handle_rpc(
+            State(state),
+            ConnectInfo("127.0.0.1:50000".parse().unwrap()),
+            headers,
+            Json(RpcRequest {
+                id: 7,
+                session_id: None,
+                caller: Some("remote-client".into()),
+                method: RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![999],
+                }),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let err = resp.into_result().unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .external_excluded_windows
+                .is_empty()
+        );
     }
 }

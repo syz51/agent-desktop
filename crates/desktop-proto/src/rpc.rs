@@ -22,6 +22,7 @@ pub const MAX_OVERLAY_LABEL_CHARS: usize = 200;
 pub const MAX_OVERLAY_ID_CHARS: usize = 64;
 pub const MAX_OVERLAY_TTL_MS: u64 = 300_000;
 pub const DEFAULT_DRY_RUN_OVERLAY_TTL_MS: u64 = 5_000;
+pub const MAX_EXCLUDED_WINDOWS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,6 +152,26 @@ pub enum RpcMethod {
     PolicyGet,
     PolicySet(PolicyConfig),
     Stream(StreamParams),
+    SetExcludedWindows(ExcludeWindowsParams),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludeWindowsParams {
+    #[serde(default)]
+    pub window_ids: Vec<u32>,
+}
+
+impl ExcludeWindowsParams {
+    pub fn validate(&self) -> Result<(), RpcError> {
+        if self.window_ids.len() > MAX_EXCLUDED_WINDOWS {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("window_ids accepts at most {MAX_EXCLUDED_WINDOWS} entries"),
+                "Pass only currently visible companion HUD/overlay window IDs.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,6 +656,9 @@ pub enum RpcResult {
         max_fps: u8,
         format: ImageFormat,
         metadata_only: bool,
+    },
+    ExcludedWindows {
+        count: usize,
     },
 }
 
@@ -1157,5 +1181,38 @@ mod tests {
         let err = bad_overlay.validate(true).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("step 0:"));
+    }
+
+    #[test]
+    fn validates_and_roundtrips_set_excluded_windows_rpc() {
+        let empty = ExcludeWindowsParams::default();
+        assert!(empty.validate().is_ok());
+
+        let max_valid = ExcludeWindowsParams {
+            window_ids: (1..=(MAX_EXCLUDED_WINDOWS as u32)).collect(),
+        };
+        assert!(max_valid.validate().is_ok());
+
+        let too_many = ExcludeWindowsParams {
+            window_ids: (1..=((MAX_EXCLUDED_WINDOWS + 1) as u32)).collect(),
+        };
+        assert_eq!(
+            too_many.validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let method = RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+            window_ids: vec![42, 99],
+        });
+        let encoded = serde_json::to_string(&method).unwrap();
+        assert!(encoded.contains("\"set_excluded_windows\""));
+        let decoded: RpcMethod = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, method);
+
+        let result = RpcResult::ExcludedWindows { count: 2 };
+        let res_json = serde_json::to_string(&result).unwrap();
+        assert!(res_json.contains("\"excluded_windows\""));
+        let res_rt: RpcResult = serde_json::from_str(&res_json).unwrap();
+        assert_eq!(res_rt, result);
     }
 }

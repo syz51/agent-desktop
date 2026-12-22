@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use desktop_proto::{
     ActParams, ActResult, ActionStep, AppInfo, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, ErrorCode,
-    FocusMode, HostStatus, LeaseInfo, ListWindowsParams, MAX_OVERLAY_ITEMS,
+    ExcludeWindowsParams, FocusMode, HostStatus, LeaseInfo, ListWindowsParams, MAX_OVERLAY_ITEMS,
     MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS, MouseButton, OverlayColor, OverlayParams,
     OverlayStyle, OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
     RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams, ScreenshotResult,
@@ -170,6 +170,8 @@ struct EngineState {
     frame_ring: FrameRing,
     active_overlays: Vec<ActiveOverlay>,
     next_overlay_seq: u64,
+    external_excluded_windows: HashMap<u64, Vec<u32>>,
+    pushed_external_excluded_windows: Vec<u32>,
 }
 
 /// Core stateful engine shared by `desktopd` and unit/integration tests.
@@ -183,6 +185,9 @@ pub struct DesktopEngine {
     /// Serializes overlay state updates with backend rendering/clearing so concurrent
     /// `overlay`, `reap_expired_lease`, and `trigger_stop` calls never reorder or leak overlays.
     overlay_op_lock: Mutex<()>,
+    /// Serializes external window exclusion updates (`SetExcludedWindows` and client disconnects)
+    /// so backend updates always match the latest computed union without holding `state` during I/O.
+    external_exclusion_lock: Mutex<()>,
 }
 
 impl DesktopEngine {
@@ -202,6 +207,7 @@ impl DesktopEngine {
             stream_hub,
             state: Mutex::new(EngineState::default()),
             overlay_op_lock: Mutex::new(()),
+            external_exclusion_lock: Mutex::new(()),
         }
     }
 
@@ -263,27 +269,53 @@ impl DesktopEngine {
         self.stream_hub.subscribe(params)
     }
 
-    /// Release any lease held by a disconnected client immediately (eliminating stale PID locks).
+    /// Release any lease and external excluded window registrations held by a disconnected client
+    /// immediately (eliminating stale PID locks and stale companion HUD exclusions).
     pub fn on_client_disconnect(&self, client_id: u64) {
         let now = self.clock.now();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st
-            .phase
-            .active_lease()
-            .is_some_and(|l| l.client_id == Some(client_id))
         {
-            let lease = st.phase.take_active().expect("checked above");
-            let was_stopped =
-                lease.is_control_armed() && self.backend.stop_flag().load(Ordering::Acquire);
-            if was_stopped {
-                let stop_time = self.backend.take_stop_triggered_at().unwrap_or(now);
-                st.phase
-                    .enter_cooldown(stop_time, lease.info.session_id.clone());
-                self.backend.stop_flag().store(false, Ordering::Release);
-                self.teardown_lease(&lease, "stopped_by_user", None);
-            } else {
-                self.teardown_lease(&lease, "client_disconnect", None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .phase
+                .active_lease()
+                .is_some_and(|l| l.client_id == Some(client_id))
+            {
+                let lease = st.phase.take_active().expect("checked above");
+                let was_stopped =
+                    lease.is_control_armed() && self.backend.stop_flag().load(Ordering::Acquire);
+                if was_stopped {
+                    let stop_time = self.backend.take_stop_triggered_at().unwrap_or(now);
+                    st.phase
+                        .enter_cooldown(stop_time, lease.info.session_id.clone());
+                    self.backend.stop_flag().store(false, Ordering::Release);
+                    self.teardown_lease(&lease, "stopped_by_user", None);
+                } else {
+                    self.teardown_lease(&lease, "client_disconnect", None);
+                }
             }
+        }
+
+        let _excl_guard = self
+            .external_exclusion_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let updated_union = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.external_excluded_windows.remove(&client_id).is_some() {
+                let union = compute_external_excluded_union(&st.external_excluded_windows);
+                if union != st.pushed_external_excluded_windows {
+                    st.pushed_external_excluded_windows = union.clone();
+                    st.frame_ring.invalidate_all(now);
+                    Some(union)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(union) = updated_union {
+            self.backend.set_external_excluded_windows(&union);
         }
     }
 
@@ -723,7 +755,57 @@ impl DesktopEngine {
                 })
             }
             RpcMethod::Overlay(params) => self.handle_overlay(params, caller, rpc_start),
+            RpcMethod::SetExcludedWindows(params) => {
+                self.handle_set_excluded_windows(client_id, params)
+            }
         }
+    }
+
+    fn handle_set_excluded_windows(
+        &self,
+        client_id: Option<u64>,
+        params: ExcludeWindowsParams,
+    ) -> Result<RpcResult, RpcError> {
+        let Some(key) = client_id else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "set_excluded_windows requires a persistent local client connection",
+                "Call set_excluded_windows over the local Unix domain socket.",
+            ));
+        };
+        params.validate()?;
+        let mut normalized: Vec<u32> = params
+            .window_ids
+            .into_iter()
+            .filter(|&id| id != 0)
+            .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+
+        let now = self.clock.now();
+        let _excl_guard = self
+            .external_exclusion_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (union, changed) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if normalized.is_empty() {
+                st.external_excluded_windows.remove(&key);
+            } else {
+                st.external_excluded_windows.insert(key, normalized);
+            }
+            let union = compute_external_excluded_union(&st.external_excluded_windows);
+            let changed = union != st.pushed_external_excluded_windows;
+            if changed {
+                st.pushed_external_excluded_windows = union.clone();
+                st.frame_ring.invalidate_all(now);
+            }
+            (union, changed)
+        };
+        if changed {
+            self.backend.set_external_excluded_windows(&union);
+        }
+        Ok(RpcResult::ExcludedWindows { count: union.len() })
     }
 
     fn resolve_overlay_items(
@@ -4169,7 +4251,19 @@ fn rpc_method_name(method: &RpcMethod) -> &'static str {
         RpcMethod::Wait(_) => "wait",
         RpcMethod::Overlay(_) => "overlay",
         RpcMethod::Stream(_) => "stream",
+        RpcMethod::SetExcludedWindows(_) => "set_excluded_windows",
     }
+}
+
+fn compute_external_excluded_union(per_client: &HashMap<u64, Vec<u32>>) -> Vec<u32> {
+    let mut union: Vec<u32> = per_client
+        .values()
+        .flat_map(|ids| ids.iter().copied())
+        .filter(|&id| id != 0)
+        .collect();
+    union.sort_unstable();
+    union.dedup();
+    union
 }
 
 fn snapshot_active_overlays(
@@ -5937,6 +6031,193 @@ mod tests {
         assert!(
             !engine.state.lock().unwrap().phase.is_active(),
             "failing wait before display ready must not leave a lease behind"
+        );
+    }
+
+    #[test]
+    fn set_excluded_windows_tracks_per_client_union_cleans_up_on_disconnect_without_lease() {
+        use desktop_proto::{ExcludeWindowsParams, MAX_EXCLUDED_WINDOWS};
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // Missing client_id is rejected so stateless callers cannot leak exclusions.
+        let no_client = engine
+            .handle(
+                None,
+                None,
+                Some("stateless"),
+                RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![123],
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(no_client.code, ErrorCode::InvalidInput);
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .external_excluded_windows
+                .is_empty()
+        );
+
+        // Client 10 registers excluded windows (including duplicates and invalid 0).
+        let res1 = engine
+            .handle(
+                Some(10),
+                None,
+                Some("copilot-hud"),
+                RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![500, 0, 200, 500],
+                }),
+            )
+            .unwrap();
+        assert_eq!(res1, RpcResult::ExcludedWindows { count: 2 });
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![200, 500]
+        );
+        // Must NOT acquire a control or observe lease.
+        assert!(
+            !engine.state.lock().unwrap().phase.is_active(),
+            "SetExcludedWindows must never acquire a session lease"
+        );
+
+        // Even while Client 99 holds an active control lease, Client 20 can register excluded windows.
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        let res2 = engine
+            .handle(
+                Some(20),
+                None,
+                Some("helper-hud"),
+                RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![500, 700],
+                }),
+            )
+            .unwrap();
+        assert_eq!(res2, RpcResult::ExcludedWindows { count: 3 });
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![200, 500, 700]
+        );
+
+        // Re-sending the exact same window IDs does not trigger a redundant backend push.
+        let history_before = backend
+            .state
+            .lock()
+            .unwrap()
+            .external_excluded_windows_history
+            .len();
+        let res_noop = engine
+            .handle(
+                Some(20),
+                None,
+                Some("helper-hud"),
+                RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![700, 500],
+                }),
+            )
+            .unwrap();
+        assert_eq!(res_noop, RpcResult::ExcludedWindows { count: 3 });
+        assert_eq!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .external_excluded_windows_history
+                .len(),
+            history_before
+        );
+
+        // Over-limit request fails validation cleanly without mutating existing exclusions.
+        let err = engine
+            .handle(
+                Some(10),
+                None,
+                Some("copilot-hud"),
+                RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: (1..=((MAX_EXCLUDED_WINDOWS + 1) as u32)).collect(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![200, 500, 700]
+        );
+
+        // Updating external exclusions invalidates warm display frame_ring entries so cached
+        // pre-exclusion screenshots never leak the newly excluded HUD panel.
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap();
+        let captures_before = backend.state.lock().unwrap().capture_calls.len();
+        // Second screenshot immediately after hits the 120ms frame_ring cache.
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before
+        );
+
+        // Disconnecting Client 10 changes the union ([200, 500, 700] -> [500, 700]) and must
+        // invalidate frame_ring so the next screenshot captures fresh pixels.
+        engine.on_client_disconnect(10);
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![500, 700]
+        );
+        engine
+            .handle(
+                Some(99),
+                None,
+                Some("actor"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before + 1,
+            "changing excluded windows must invalidate warm frame_ring cache"
+        );
+        // Active lease owned by Client 99 remains untouched.
+        assert!(engine.state.lock().unwrap().phase.is_active());
+
+        // Disconnecting Client 20 clears all remaining external exclusions.
+        engine.on_client_disconnect(20);
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .external_excluded_windows
+                .is_empty()
         );
     }
 }

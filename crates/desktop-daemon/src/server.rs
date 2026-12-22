@@ -350,4 +350,135 @@ mod tests {
         let _ = tx.send(true);
         let _ = server_task.await;
     }
+
+    #[tokio::test]
+    async fn uds_set_excluded_windows_merges_and_cleans_up_on_disconnect() {
+        use desktop_proto::ExcludeWindowsParams;
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("desktopd.sock");
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            backend.clone(),
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let (tx, rx) = watch::channel(false);
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { serve_uds(server_sock, engine, rx).await });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Companion HUD client 1 registers window 4242 (no lease acquired).
+        let mut hud1 = UnixStream::connect(&sock).await.unwrap();
+        let r1 = send_rpc(
+            &mut hud1,
+            &RpcRequest {
+                id: 1,
+                session_id: None,
+                caller: Some("copilot-hud".into()),
+                method: RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![4242],
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            r1.into_result().unwrap(),
+            RpcResult::ExcludedWindows { count: 1 }
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![4242]
+        );
+
+        // Another client can still acquire a snapshot lease normally while HUD 1 is connected.
+        let mut agent = UnixStream::connect(&sock).await.unwrap();
+        let r_snap = send_rpc(
+            &mut agent,
+            &RpcRequest {
+                id: 2,
+                session_id: None,
+                caller: Some("agent".into()),
+                method: RpcMethod::Snapshot(SnapshotParams::default()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            r_snap.into_result().unwrap(),
+            RpcResult::Snapshot(_)
+        ));
+
+        // Companion HUD client 2 registers window 5151 -> union is [4242, 5151].
+        let mut hud2 = UnixStream::connect(&sock).await.unwrap();
+        let r2 = send_rpc(
+            &mut hud2,
+            &RpcRequest {
+                id: 3,
+                session_id: None,
+                caller: Some("copilot-hud-2".into()),
+                method: RpcMethod::SetExcludedWindows(ExcludeWindowsParams {
+                    window_ids: vec![5151],
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            r2.into_result().unwrap(),
+            RpcResult::ExcludedWindows { count: 2 }
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![4242, 5151]
+        );
+
+        // Dropping HUD 1 triggers UDS EOF -> on_client_disconnect removes 4242 automatically.
+        drop(hud1);
+        for _ in 0..50 {
+            if backend.state.lock().unwrap().external_excluded_windows == vec![5151] {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().external_excluded_windows,
+            vec![5151]
+        );
+
+        // Explicit clear on HUD 2 empties the exclusion list immediately.
+        let r_clear = send_rpc(
+            &mut hud2,
+            &RpcRequest {
+                id: 4,
+                session_id: None,
+                caller: Some("copilot-hud-2".into()),
+                method: RpcMethod::SetExcludedWindows(ExcludeWindowsParams::default()),
+            },
+        )
+        .await;
+        assert_eq!(
+            r_clear.into_result().unwrap(),
+            RpcResult::ExcludedWindows { count: 0 }
+        );
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .external_excluded_windows
+                .is_empty()
+        );
+
+        drop(hud2);
+        drop(agent);
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
 }

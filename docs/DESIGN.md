@@ -333,7 +333,7 @@ Layered cleanly above `desktopd` without coupling LLM or memory logic into the d
 ### 10.1 Crate Boundaries & Isolation
 
 - **`desktop-copilot` (`#![forbid(unsafe_code)]`):** Owns the pure-Rust collaborator domain types (`types.rs`), 4-tier persistent memory (`memory.rs`), sliding visual working window & KV-cache prompt builder (`context.rs`), 4-rung router + headless Gemini 4 Neon `AgyRunBackend` + bounded `LocalCliRunner` / `LocalT3Runner` (`router.rs`), multi-step `CopilotEngine` (`engine.rs`), and zero-token background `ThreadWatcher` (`watcher.rs`). Decoupled from `desktopd` transport via the mockable `DesktopTransport` trait and uses the injectable `Clock` trait for deterministic testing.
-- **`desktop-macos/src/hud.rs`:** Self-contained native AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle`. Publishes its `CGWindowID` into `daemon_owned_window_ids()` for in-process `desktop-macos` ScreenCaptureKit self-exclusion when co-hosted with capture.
+- **`desktop-macos/src/hud.rs`:** Self-contained native AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle`. Publishes its `CGWindowID` into `daemon_owned_window_ids()` for in-process `desktop-macos` ScreenCaptureKit self-exclusion and invokes `set_hud_window_id_hook` so standalone `desktop copilot hud` processes register/clear their window ID with local `desktopd` via `RpcMethod::SetExcludedWindows`.
 - **`desktop/src/copilot.rs`:** Implements `DesktopTransport` for `DesktopClient`, CLI subcommands (`desktop copilot ask|hud|state|reset|memory`), and the macOS HUD + Tokio coordinator with a dedicated out-of-band control client so `Stop` and overlay clear never block behind an in-flight RPC.
 
 ### 10.2 4-Rung Execution Ladder & Effort Escalation
@@ -392,7 +392,7 @@ desktop copilot memory playbooks
 desktop copilot memory search "overlay clamp" --app Xcode --limit 5
 
 # Optional: install & bootstrap ~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist
-# (LimitLoadToSessionType=Aqua, KeepAlive=true, logs in ~/.local/state/agent-desktop/copilot.{out,err}.log)
+# (LimitLoadToSessionType=Aqua, KeepAlive.SuccessfulExit=false, logs in ~/.local/state/agent-desktop/copilot.{out,err}.log)
 ./packaging/macos/build-app.sh --copilot
 ```
 
