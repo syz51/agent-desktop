@@ -185,6 +185,12 @@ mod macos_backend {
             overlay::take_dismissed_overlay_ids()
         }
 
+        fn set_external_excluded_windows(&self, window_ids: &[u32]) {
+            if overlay::set_external_excluded_windows(window_ids) {
+                capture::refresh_display_stream_exclusions(&self.stream);
+            }
+        }
+
         fn set_control_active(&self, active: bool) {
             self.kill_switch.set_control_active(active);
             if active {
@@ -496,8 +502,8 @@ mod macos_backend {
 
 #[cfg(target_os = "macos")]
 pub use hud::{
-    HudCommand, HudConfig, HudHandle, HudHotkey, HudStatusUpdate, hud_panel_window_id,
-    run_hud_main_loop,
+    HudCommand, HudConfig, HudHandle, HudHotkey, HudStatusUpdate, clear_hud_window_id_hook,
+    hud_panel_window_id, run_hud_main_loop, set_hud_window_id_hook,
 };
 #[cfg(target_os = "macos")]
 pub use macos_backend::{MacOsBackend, UiHandle, run_main_loop};

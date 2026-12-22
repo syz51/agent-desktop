@@ -978,7 +978,8 @@ fn method_may_acquire_lease(method: &RpcMethod) -> bool {
         | RpcMethod::Resume
         | RpcMethod::PolicyGet
         | RpcMethod::PolicySet(_)
-        | RpcMethod::Stream(_) => false,
+        | RpcMethod::Stream(_)
+        | RpcMethod::SetExcludedWindows(_) => false,
     }
 }
 
@@ -1131,7 +1132,8 @@ mod tests {
     #[test]
     fn remote_lease_classification_excludes_read_only_and_released_calls() {
         use desktop_proto::{
-            ActParams, ActResult, ListWindowsParams, OverlayParams, PolicyConfig, SnapshotParams,
+            ActParams, ActResult, ExcludeWindowsParams, ListWindowsParams, OverlayParams,
+            PolicyConfig, SnapshotParams,
         };
 
         assert!(!method_may_acquire_lease(&RpcMethod::Status));
@@ -1140,6 +1142,9 @@ mod tests {
         )));
         assert!(!method_may_acquire_lease(&RpcMethod::Overlay(
             OverlayParams::default()
+        )));
+        assert!(!method_may_acquire_lease(&RpcMethod::SetExcludedWindows(
+            ExcludeWindowsParams::default()
         )));
         assert!(!method_may_acquire_lease(&RpcMethod::PolicyGet));
         assert!(!method_may_acquire_lease(&RpcMethod::PolicySet(

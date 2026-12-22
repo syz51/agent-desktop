@@ -174,6 +174,10 @@ pub trait PlatformBackend: Send + Sync {
     fn take_dismissed_overlay_ids(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Update the sorted, deduplicated set of external companion window IDs (e.g. a standalone
+    /// `desktop copilot hud` panel) excluded from screen captures and live display streams.
+    /// Defaults to a no-op on platforms/backends without external window exclusion.
+    fn set_external_excluded_windows(&self, _window_ids: &[u32]) {}
     /// Notify the backend whether an active mutating/control lease is currently held.
     ///
     /// Backends with global physical kill-switches (e.g. macOS double-Esc monitor) must only

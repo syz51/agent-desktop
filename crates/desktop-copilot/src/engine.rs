@@ -1484,6 +1484,9 @@ impl CopilotEngine {
             RpcResult::StreamStarted { subscriber_id, .. } => {
                 Ok((format!("stream_started id={subscriber_id}"), None))
             }
+            RpcResult::ExcludedWindows { count } => {
+                Ok((format!("excluded_windows count={count}"), None))
+            }
         }
     }
 
@@ -1742,6 +1745,7 @@ fn rpc_method_name(method: &RpcMethod) -> &'static str {
         RpcMethod::PolicyGet => "policy_get",
         RpcMethod::PolicySet(_) => "policy_set",
         RpcMethod::Stream(_) => "stream",
+        RpcMethod::SetExcludedWindows(_) => "set_excluded_windows",
     }
 }
 

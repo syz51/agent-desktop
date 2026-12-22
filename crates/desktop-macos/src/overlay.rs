@@ -49,6 +49,10 @@ const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// panels (both full-display drawing panels and tiny dismiss-button panels).
 static OVERLAY_WINDOW_IDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
 
+/// Shared registry of external companion `CGWindowID`s (e.g. a standalone `desktop copilot hud`
+/// process) registered with `desktopd` via `RpcMethod::SetExcludedWindows`.
+static EXTERNAL_EXCLUDED_WINDOW_IDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+
 /// Overlay IDs dismissed directly by the user via a dismissible close button, drained by
 /// `DesktopEngine` so subsequent overlay RPCs or periodic reaps do not resurrect them.
 static DISMISSED_OVERLAY_IDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -72,8 +76,8 @@ fn record_dismissed_overlay_id(item_id: &str) {
 }
 
 /// Collect every daemon-owned macOS window ID (Stop pill + Guide Mode overlay panels + Copilot
-/// HUD panel), sorted and deduplicated, for `SCContentFilter(display:excludingWindows:)`
-/// self-exclusion.
+/// HUD panel + externally registered companion windows), sorted and deduplicated, for
+/// `SCContentFilter(display:excludingWindows:)` self-exclusion.
 #[must_use]
 pub fn daemon_owned_window_ids() -> Vec<u32> {
     let mut ids = overlay_window_ids();
@@ -83,9 +87,41 @@ pub fn daemon_owned_window_ids() -> Vec<u32> {
     if let Some(hud_id) = crate::hud::hud_panel_window_id() {
         ids.push(hud_id);
     }
+    ids.extend(external_excluded_window_ids());
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Return all currently registered external companion `CGWindowID`s (sorted, deduplicated).
+#[must_use]
+pub fn external_excluded_window_ids() -> Vec<u32> {
+    let lock = EXTERNAL_EXCLUDED_WINDOW_IDS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Replace the set of external companion `CGWindowID`s excluded from ScreenCaptureKit captures
+/// and live streams. Invalidates the `SCShareableContent` cache and returns `true` when the
+/// normalized set changed.
+pub fn set_external_excluded_windows(window_ids: &[u32]) -> bool {
+    let mut ids: Vec<u32> = window_ids.iter().copied().filter(|&id| id != 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let lock = EXTERNAL_EXCLUDED_WINDOW_IDS.get_or_init(|| Mutex::new(Vec::new()));
+    let changed = if let Ok(mut guard) = lock.lock() {
+        if *guard != ids {
+            *guard = ids;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        crate::capture::invalidate_shareable_content_cache();
+    }
+    changed
 }
 
 /// Return all currently active Guide Mode overlay `CGWindowID`s (sorted, deduplicated).
@@ -2986,5 +3022,30 @@ mod tests {
         assert_eq!(p_dirty.width, 76.0);
         assert_eq!(p_dirty.height, 76.0);
         assert!(pulse_dirty_rect_local(&static_box, screen_cg).is_none());
+    }
+
+    #[test]
+    fn external_excluded_windows_merge_into_daemon_owned_window_ids_and_clear() {
+        let _ = set_external_excluded_windows(&[]);
+        assert!(external_excluded_window_ids().is_empty());
+
+        // Setting non-empty IDs filters zeros, sorts/dedups, merges into daemon_owned_window_ids.
+        assert!(set_external_excluded_windows(&[77_002, 0, 77_001, 77_002]));
+        assert_eq!(external_excluded_window_ids(), vec![77_001, 77_002]);
+        let owned = daemon_owned_window_ids();
+        assert!(owned.contains(&77_001));
+        assert!(owned.contains(&77_002));
+        assert!(!owned.contains(&0));
+
+        // Identical normalized input is a no-op.
+        assert!(!set_external_excluded_windows(&[77_001, 77_002]));
+
+        // Clearing removes them cleanly.
+        assert!(set_external_excluded_windows(&[]));
+        assert!(external_excluded_window_ids().is_empty());
+        let owned_after = daemon_owned_window_ids();
+        assert!(!owned_after.contains(&77_001));
+        assert!(!owned_after.contains(&77_002));
+        assert!(!set_external_excluded_windows(&[]));
     }
 }

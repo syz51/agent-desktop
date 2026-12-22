@@ -91,6 +91,8 @@ pub struct MockState {
     pub overlay_annotation_history: Vec<Vec<ResolvedOverlayItem>>,
     pub overlay_clear_count: usize,
     pub dismissed_overlay_ids: Vec<String>,
+    pub external_excluded_windows: Vec<u32>,
+    pub external_excluded_windows_history: Vec<Vec<u32>>,
     pub fail_overlay: bool,
     pub control_active: bool,
     pub control_active_history: Vec<bool>,
@@ -532,6 +534,13 @@ impl PlatformBackend for MockBackend {
 
     fn take_dismissed_overlay_ids(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().unwrap().dismissed_overlay_ids)
+    }
+
+    fn set_external_excluded_windows(&self, window_ids: &[u32]) {
+        let mut st = self.state.lock().unwrap();
+        st.external_excluded_windows = window_ids.to_vec();
+        st.external_excluded_windows_history
+            .push(window_ids.to_vec());
     }
 
     fn set_control_active(&self, active: bool) {

@@ -356,6 +356,10 @@ pub fn run_hud(
 
     let hud_handle = HudHandle::new();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<MacHudCommand>();
+    let (wid_tx, wid_rx) = tokio::sync::mpsc::unbounded_channel::<Option<u32>>();
+    desktop_macos::hud::set_hud_window_id_hook(move |wid| {
+        let _ = wid_tx.send(wid);
+    });
 
     let worker_hud = hud_handle.clone();
     std::thread::Builder::new()
@@ -373,7 +377,7 @@ pub fn run_hud(
                 }
             };
             rt.block_on(run_hud_coordinator(
-                socket, fleet, cfg, host, ready_hint, worker_hud, cmd_rx,
+                socket, fleet, cfg, host, ready_hint, worker_hud, cmd_rx, wid_rx,
             ));
         })?;
 
@@ -381,6 +385,7 @@ pub fn run_hud(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 async fn run_hud_coordinator(
     socket: PathBuf,
     fleet: PathBuf,
@@ -389,6 +394,7 @@ async fn run_hud_coordinator(
     ready_hint: String,
     hud: desktop_macos::hud::HudHandle,
     cmd_rx: std::sync::mpsc::Receiver<desktop_macos::hud::HudCommand>,
+    mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
 ) {
     use desktop_copilot::{
         CopilotError, ThreadWatcher, WatcherConfig, count_active_tracked_threads,
@@ -400,13 +406,38 @@ async fn run_hud_coordinator(
         fleet.clone(),
         "copilot-hud",
     ));
-    // Dedicated out-of-band control client so Stop / overlay clear never block behind
-    // an in-flight local UDS RPC holding `client`'s connection mutex.
+    // Dedicated out-of-band control client so Stop / overlay clear / HUD window exclusion
+    // never block behind an in-flight local UDS RPC holding `client`'s connection mutex.
     let control_client = Arc::new(DesktopClient::new_with_fleet(
         socket,
         fleet,
         "copilot-hud-ctrl",
     ));
+    // Synchronize the standalone HUD panel's CGWindowID with local `desktopd` over the
+    // persistent control UDS connection so ScreenCaptureKit excludes the HUD across processes
+    // (and UDS disconnect cleans up automatically on crash or quit).
+    let excl_client = Arc::clone(&control_client);
+    let excl_task = tokio::spawn(async move {
+        while let Some(mut latest) = wid_rx.recv().await {
+            while let Ok(next) = wid_rx.try_recv() {
+                latest = next;
+            }
+            let window_ids: Vec<u32> = latest.into_iter().collect();
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                excl_client.call(
+                    Some("local"),
+                    RpcMethod::SetExcludedWindows(desktop_proto::ExcludeWindowsParams {
+                        window_ids,
+                    }),
+                ),
+            )
+            .await;
+            if let Ok(Err(err)) = res {
+                tracing::debug!(error = %err, "best-effort HUD capture exclusion update failed");
+            }
+        }
+    });
     let clock = Arc::new(SystemClock);
     let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
     let llm = Arc::new(AgyRunBackend::from_config(&cfg));
@@ -649,6 +680,16 @@ async fn run_hud_coordinator(
         }
     }
 
+    desktop_macos::hud::clear_hud_window_id_hook();
+    excl_task.abort();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        control_client.call(
+            Some("local"),
+            RpcMethod::SetExcludedWindows(desktop_proto::ExcludeWindowsParams::default()),
+        ),
+    )
+    .await;
     watcher_stop.store(true, Ordering::Relaxed);
     watcher_handle.shutdown().await;
     if let Some(task) = active_turn_task {

@@ -62,6 +62,8 @@ trap 'rm -rf "$(dirname "$STAGE_APP")"' EXIT
 mkdir -p "$STAGE_APP/Contents/MacOS"
 cp "$REPO_ROOT/target/release/desktopd" "$STAGE_APP/Contents/MacOS/desktopd"
 chmod 755 "$STAGE_APP/Contents/MacOS/desktopd"
+cp "$REPO_ROOT/target/release/desktop" "$STAGE_APP/Contents/MacOS/desktop"
+chmod 755 "$STAGE_APP/Contents/MacOS/desktop"
 
 sed "s|__BUNDLE_ID__|$BUNDLE_ID|g" "$REPO_ROOT/packaging/macos/Info.plist.tmpl" \
     > "$STAGE_APP/Contents/Info.plist"
@@ -71,7 +73,8 @@ sed "s|__BUNDLE_ID__|$BUNDLE_ID|g" "$REPO_ROOT/packaging/macos/Info.plist.tmpl" 
 REQ="designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_SHA1\""
 
 echo "Signing $STAGE_APP with '$CERT_NAME' ($CERT_SHA1)..."
-codesign --force --sign "$CERT_SHA1" --requirements "=$REQ" "$STAGE_APP/Contents/MacOS/desktopd"
+codesign --force --sign "$CERT_SHA1" --identifier "$BUNDLE_ID" --requirements "=$REQ" "$STAGE_APP/Contents/MacOS/desktopd"
+codesign --force --sign "$CERT_SHA1" --identifier "$BUNDLE_ID" --requirements "=$REQ" "$STAGE_APP/Contents/MacOS/desktop"
 codesign --force --sign "$CERT_SHA1" --requirements "=$REQ" "$STAGE_APP"
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
@@ -85,7 +88,8 @@ mkdir -p "$BIN_DIR"
 TMP_BIN="$BIN_DIR/desktop.tmp.$$"
 cp "$REPO_ROOT/target/release/desktop" "$TMP_BIN"
 chmod 755 "$TMP_BIN"
-codesign --force --sign - "$TMP_BIN"
+codesign --force --sign "$CERT_SHA1" --identifier "$BUNDLE_ID" --requirements "=$REQ" "$TMP_BIN"
+codesign --verify --strict "$TMP_BIN"
 mv -f "$TMP_BIN" "$BIN_DIR/desktop"
 echo "Installed CLI/MCP binary to $BIN_DIR/desktop"
 
@@ -134,12 +138,12 @@ sed_escape_repl() {
 }
 
 if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
-    COPILOT_PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    COPILOT_PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     if [[ "$BIN_DIR" != "$HOME/.local/bin" ]]; then
         COPILOT_PATH="$BIN_DIR:$COPILOT_PATH"
     fi
     ESC_COPILOT_LABEL="$(sed_escape_repl "$(xml_escape "$COPILOT_LABEL")")"
-    ESC_DESKTOP_BIN="$(sed_escape_repl "$(xml_escape "$BIN_DIR/desktop")")"
+    ESC_DESKTOP_BIN="$(sed_escape_repl "$(xml_escape "$APP_BUNDLE/Contents/MacOS/desktop")")"
     ESC_LOG_DIR="$(sed_escape_repl "$(xml_escape "$HOME/.local/state/agent-desktop")")"
     ESC_COPILOT_PATH="$(sed_escape_repl "$(xml_escape "$COPILOT_PATH")")"
     TMP_COPILOT_PLIST="$(mktemp "$LAUNCH_AGENT_DIR/$COPILOT_LABEL.plist.XXXXXX")"

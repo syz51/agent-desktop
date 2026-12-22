@@ -336,15 +336,39 @@ impl HudHandle {
 static HUD_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
 
 type ExclusionRefreshHook = Arc<dyn Fn() + Send + Sync>;
+type HudWindowIdHook = Arc<dyn Fn(Option<u32>) + Send + Sync>;
 
 /// Optional callback invoked when `HUD_PANEL_WINDOW_ID` changes so a co-hosted `MacOsBackend` can
 /// refresh live `SCStream` exclusion filters off the main thread.
 static EXCLUSION_REFRESH_HOOK: OnceLock<Mutex<Option<ExclusionRefreshHook>>> = OnceLock::new();
 
+/// Optional callback invoked whenever the HUD panel's visible `CGWindowID` changes (`Some(wid)`
+/// when shown, `None` when hidden), allowing standalone HUD processes (such as
+/// `desktop copilot hud`) to register/unregister their window ID with a separate `desktopd`.
+static HUD_WINDOW_ID_HOOK: OnceLock<Mutex<Option<HudWindowIdHook>>> = OnceLock::new();
+
 pub(crate) fn set_exclusion_refresh_hook(hook: impl Fn() + Send + Sync + 'static) {
     let lock = EXCLUSION_REFRESH_HOOK.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(Arc::new(hook));
+    }
+}
+
+/// Register a non-blocking callback invoked whenever the Copilot HUD panel shows (`Some(wid)`)
+/// or hides (`None`). Invoked on the AppKit main thread, so implementations must never block.
+pub fn set_hud_window_id_hook(hook: impl Fn(Option<u32>) + Send + Sync + 'static) {
+    let lock = HUD_WINDOW_ID_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(Arc::new(hook));
+    }
+}
+
+/// Clear any previously registered HUD window ID callback.
+pub fn clear_hud_window_id_hook() {
+    if let Some(lock) = HUD_WINDOW_ID_HOOK.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = None;
     }
 }
 
@@ -355,6 +379,16 @@ fn notify_exclusion_refresh_hook() {
         .and_then(|guard| guard.as_ref().map(Arc::clone));
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+fn notify_hud_window_id_hook(window_id: Option<u32>) {
+    let hook = HUD_WINDOW_ID_HOOK
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().map(Arc::clone));
+    if let Some(hook) = hook {
+        hook(window_id);
     }
 }
 
@@ -370,12 +404,16 @@ pub fn hud_panel_window_id() -> Option<u32> {
 
 fn publish_hud_panel_window_id(panel: &NSPanel) {
     let win_num = panel.windowNumber();
-    if let Ok(wid) = u32::try_from(win_num)
-        && wid != 0
-        && HUD_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid
-    {
+    if let Ok(wid) = u32::try_from(win_num) {
+        publish_hud_window_id_raw(wid);
+    }
+}
+
+fn publish_hud_window_id_raw(wid: u32) {
+    if wid != 0 && HUD_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
+        notify_hud_window_id_hook(Some(wid));
     }
 }
 
@@ -383,6 +421,7 @@ fn clear_hud_panel_window_id() {
     if HUD_PANEL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
+        notify_hud_window_id_hook(None);
     }
 }
 
@@ -2099,18 +2138,32 @@ mod tests {
             hook_hits_clone.fetch_add(1, Ordering::Relaxed);
         });
 
+        let wid_events = Arc::new(Mutex::new(Vec::new()));
+        let wid_events_clone = Arc::clone(&wid_events);
+        set_hud_window_id_hook(move |wid| {
+            wid_events_clone.lock().unwrap().push(wid);
+        });
+
         assert_eq!(hud_panel_window_id(), None);
-        HUD_PANEL_WINDOW_ID.store(98_765, Ordering::Release);
+        publish_hud_window_id_raw(98_765);
         assert_eq!(hud_panel_window_id(), Some(98_765));
         assert!(crate::overlay::daemon_owned_window_ids().contains(&98_765));
+
+        // Publishing the same ID again is a no-op and does not fire hooks again.
+        publish_hud_window_id_raw(98_765);
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
 
         clear_hud_panel_window_id();
         assert_eq!(hud_panel_window_id(), None);
         assert!(!crate::overlay::daemon_owned_window_ids().contains(&98_765));
-        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(*wid_events.lock().unwrap(), vec![Some(98_765), None]);
 
-        // Clearing an already-cleared ID is a no-op and does not fire the hook again.
+        // Clearing an already-cleared ID is a no-op and does not fire hooks again.
         clear_hud_panel_window_id();
-        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(*wid_events.lock().unwrap(), vec![Some(98_765), None]);
+
+        clear_hud_window_id_hook();
     }
 }
