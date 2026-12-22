@@ -2,8 +2,9 @@
 //! boundaries for Tier 2 `desktop-copilot` subsystems (`memory`, `context`,
 //! `router`, watcher/engine, and HUD bridges).
 
+use std::ffi::OsStr;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -72,6 +73,9 @@ impl Default for CopilotConfig {
     fn default() -> Self {
         let home = default_home_dir();
         let memory_dir = home.join(".config").join("agent-desktop").join("copilot");
+        let agy_run_default = home.join(".local").join("bin").join("agy-run");
+        let t3_default = home.join(".local").join("bin").join("t3");
+        let board_default = home.join(".cargo").join("bin").join("board");
         Self {
             profile_path: memory_dir.join("profile.md"),
             playbooks_dir: memory_dir.join("playbooks"),
@@ -85,9 +89,17 @@ impl Default for CopilotConfig {
             default_effort: LlmEffort::Low,
             default_host: DEFAULT_HOST.to_string(),
             hotkey: Some(DEFAULT_HOTKEY.to_string()),
-            agy_run_path: home.join(".local").join("bin").join("agy-run"),
-            t3_bin: home.join(".local").join("bin").join("t3"),
-            board_bin: home.join(".cargo").join("bin").join("board"),
+            agy_run_path: resolve_executable(
+                &agy_run_default,
+                "agy-run",
+                &default_agy_run_candidates(&home),
+            ),
+            t3_bin: resolve_executable(&t3_default, "t3", &default_t3_candidates(&home)),
+            board_bin: resolve_executable(
+                &board_default,
+                "board",
+                &default_board_candidates(&home),
+            ),
             cli_timeout_secs: DEFAULT_CLI_TIMEOUT_SECS,
             cli_max_output_bytes: DEFAULT_CLI_MAX_OUTPUT_BYTES,
         }
@@ -285,6 +297,125 @@ impl From<CopilotConfigDef> for CopilotConfig {
 
 fn default_home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Resolve an external CLI executable path with `PATH` and standard-location fallbacks.
+///
+/// Resolution order:
+/// 1. If `configured` already exists as a file (following symlinks), return it as-is.
+/// 2. Only when `configured`'s file name equals `name` (i.e. a standard binary name rather
+///    than an explicit custom override such as a test path `/nonexistent/fake-t3`), search
+///    `PATH` for an executable file named `name`, then check `extra_candidates` in order.
+/// 3. If nothing matches, return `configured` unchanged so downstream spawn errors still
+///    report the expected configured path.
+#[must_use]
+pub fn resolve_executable(configured: &Path, name: &str, extra_candidates: &[PathBuf]) -> PathBuf {
+    let path_env = std::env::var_os("PATH");
+    resolve_executable_with_path(configured, name, path_env.as_deref(), extra_candidates)
+}
+
+/// Pure, testable core of [`resolve_executable`] taking an explicit `PATH` value.
+#[must_use]
+pub(crate) fn resolve_executable_with_path(
+    configured: &Path,
+    name: &str,
+    path_env: Option<&OsStr>,
+    extra_candidates: &[PathBuf],
+) -> PathBuf {
+    if configured.is_file() {
+        return configured.to_path_buf();
+    }
+
+    if !is_single_file_name(name) || configured.file_name() != Some(OsStr::new(name)) {
+        return configured.to_path_buf();
+    }
+
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    for candidate in extra_candidates {
+        if is_executable_file(candidate) {
+            return candidate.clone();
+        }
+    }
+
+    configured.to_path_buf()
+}
+
+fn is_single_file_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn default_agy_run_candidates(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".local").join("bin").join("agy-run"),
+        PathBuf::from("/opt/homebrew/bin/agy-run"),
+        PathBuf::from("/usr/local/bin/agy-run"),
+    ]
+}
+
+pub(crate) fn default_t3_candidates(home: &Path) -> [PathBuf; 4] {
+    [
+        home.join(".local").join("bin").join("t3"),
+        home.join(".t3").join("bin").join("t3"),
+        PathBuf::from("/opt/homebrew/bin/t3"),
+        PathBuf::from("/usr/local/bin/t3"),
+    ]
+}
+
+pub(crate) fn default_board_candidates(home: &Path) -> [PathBuf; 4] {
+    [
+        home.join(".cargo").join("bin").join("board"),
+        home.join(".local").join("bin").join("board"),
+        PathBuf::from("/opt/homebrew/bin/board"),
+        PathBuf::from("/usr/local/bin/board"),
+    ]
+}
+
+pub(crate) fn resolve_default_agy_run(configured: &Path) -> PathBuf {
+    let home = default_home_dir();
+    resolve_executable(configured, "agy-run", &default_agy_run_candidates(&home))
+}
+
+pub(crate) fn resolve_default_t3(configured: &Path) -> PathBuf {
+    let home = default_home_dir();
+    resolve_executable(configured, "t3", &default_t3_candidates(&home))
+}
+
+pub(crate) fn resolve_default_board(configured: &Path) -> PathBuf {
+    let home = default_home_dir();
+    resolve_executable(configured, "board", &default_board_candidates(&home))
 }
 
 // ---------------------------------------------------------------------------
