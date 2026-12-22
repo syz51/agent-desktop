@@ -21,7 +21,9 @@ pub const MAX_OVERLAY_ITEMS: usize = 32;
 pub const MAX_OVERLAY_LABEL_CHARS: usize = 200;
 pub const MAX_OVERLAY_ID_CHARS: usize = 64;
 pub const MAX_OVERLAY_TTL_MS: u64 = 300_000;
+pub const DEFAULT_OVERLAY_TTL_MS: u64 = 15_000;
 pub const DEFAULT_DRY_RUN_OVERLAY_TTL_MS: u64 = 5_000;
+pub const MAX_OPEN_URL_CHARS: usize = 2_048;
 pub const MAX_EXCLUDED_WINDOWS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +400,13 @@ fn validate_step(
                 ));
             }
         }
+        ActionStep::OpenUrl { url, .. } => {
+            validate_open_url(url).map_err(|err| RpcError {
+                code: err.code,
+                message: format!("step {idx}: {}", err.message),
+                next: err.next,
+            })?;
+        }
         ActionStep::Menu { app, path, .. } => {
             if app.trim().is_empty() || path.is_empty() {
                 return Err(RpcError::new(
@@ -494,7 +503,106 @@ impl WaitParams {
     }
 }
 
+/// Validate a URL for `ActionStep::OpenUrl`, returning the trimmed URL slice when valid.
+///
+/// Strictly permits `http://` and `https://` URLs with a non-empty host, length <= 2048 chars,
+/// and no control or whitespace characters.
+pub fn validate_open_url(url: &str) -> Result<&str, RpcError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_url requires a non-empty http:// or https:// URL",
+            "Pass an explicit http:// or https:// URL (e.g. \"https://example.com\").",
+        ));
+    }
+    if trimmed.chars().count() > MAX_OPEN_URL_CHARS {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("open_url URL exceeds {MAX_OPEN_URL_CHARS} characters"),
+            "Shorten the URL to at most 2048 characters.",
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_url URL must not contain whitespace or control characters",
+            "Percent-encode spaces and remove control characters before calling open_url.",
+        ));
+    }
+    let rest = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        &trimmed[8..]
+    } else {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_url only accepts http:// or https:// URLs",
+            "Use an http:// or https:// URL; local files, javascript:, data:, and custom schemes are rejected.",
+        ));
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_part)| host_part);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "open_url URL has an unclosed IPv6 host bracket",
+                "Pass a valid http:// or https:// URL (e.g. \"https://[::1]:8080/\").",
+            ));
+        };
+        if !after_close.is_empty()
+            && !after_close
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "open_url URL has an invalid port after IPv6 host",
+                "Pass a valid numeric port (e.g. \"https://[::1]:8080/\").",
+            ));
+        }
+        ipv6_host
+    } else {
+        match host_port.split_once(':') {
+            Some((h, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(RpcError::with_next(
+                        ErrorCode::InvalidInput,
+                        "open_url URL has an invalid port",
+                        "Pass a valid numeric port (e.g. \"http://localhost:3000/\").",
+                    ));
+                }
+                h
+            }
+            None => host_port,
+        }
+    };
+
+    if host.is_empty() || host.starts_with('-') {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_url URL requires a non-empty host after http:// or https://",
+            "Pass a full URL with a host (e.g. \"https://example.com\").",
+        ));
+    }
+
+    Ok(trimmed)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverlayParams {
     #[serde(default)]
     pub items: Vec<OverlayItem>,
@@ -596,6 +704,13 @@ fn validate_overlay_items(items: &[OverlayItem], clear: bool) -> Result<(), RpcE
             return Err(RpcError::new(
                 ErrorCode::InvalidInput,
                 format!("item {idx}: ttl_ms must be 1..={MAX_OVERLAY_TTL_MS}"),
+            ));
+        }
+        if item.sticky && item.ttl_ms.is_some() {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("item {idx}: sticky: true cannot be combined with ttl_ms"),
+                "Pass either ttl_ms (1..=300000) for a timed overlay or sticky: true without ttl_ms for a persistent overlay.",
             ));
         }
     }
@@ -992,7 +1107,7 @@ mod tests {
             );
         }
 
-        // Validation rejections: zero ttl, excessive ttl, bad rect, non-finite point, empty ref, bad id.
+        // Validation rejections: zero ttl, excessive ttl, sticky+ttl_ms, bad rect, non-finite point, empty ref, bad id.
         let invalid_cases = vec![
             OverlayItem {
                 id: Some("   ".into()),
@@ -1001,6 +1116,7 @@ mod tests {
                 label: None,
                 color: None,
                 ttl_ms: None,
+                sticky: false,
                 dismissible: false,
             },
             OverlayItem {
@@ -1012,6 +1128,7 @@ mod tests {
                 label: None,
                 color: None,
                 ttl_ms: None,
+                sticky: false,
                 dismissible: false,
             },
             OverlayItem {
@@ -1026,6 +1143,7 @@ mod tests {
                 label: None,
                 color: None,
                 ttl_ms: None,
+                sticky: false,
                 dismissible: false,
             },
             OverlayItem {
@@ -1038,6 +1156,7 @@ mod tests {
                 label: None,
                 color: None,
                 ttl_ms: None,
+                sticky: false,
                 dismissible: false,
             },
             OverlayItem {
@@ -1047,6 +1166,7 @@ mod tests {
                 label: None,
                 color: Some("#xyz".into()),
                 ttl_ms: None,
+                sticky: false,
                 dismissible: false,
             },
             OverlayItem {
@@ -1056,6 +1176,7 @@ mod tests {
                 label: None,
                 color: None,
                 ttl_ms: Some(0),
+                sticky: false,
                 dismissible: false,
             },
             OverlayItem {
@@ -1065,6 +1186,17 @@ mod tests {
                 label: None,
                 color: None,
                 ttl_ms: Some(MAX_OVERLAY_TTL_MS + 1),
+                sticky: false,
+                dismissible: false,
+            },
+            OverlayItem {
+                id: None,
+                target: OverlayTarget::Point { x: 1.0, y: 2.0 },
+                style: OverlayStyle::Box,
+                label: None,
+                color: None,
+                ttl_ms: Some(5_000),
+                sticky: true,
                 dismissible: false,
             },
             OverlayItem {
@@ -1074,6 +1206,7 @@ mod tests {
                 label: Some("x".repeat(MAX_OVERLAY_LABEL_CHARS + 1)),
                 color: None,
                 ttl_ms: None,
+                sticky: false,
                 dismissible: false,
             },
         ];
@@ -1087,6 +1220,48 @@ mod tests {
             assert_eq!(err.code, ErrorCode::InvalidInput);
         }
 
+        // sticky: true without ttl_ms is valid and omits false on the wire.
+        let sticky_item: OverlayParams =
+            serde_json::from_str(r#"{"items":[{"target":{"x":10,"y":20},"sticky":true}]}"#)
+                .unwrap();
+        assert!(sticky_item.validate().is_ok());
+        assert!(sticky_item.items[0].sticky);
+        assert_eq!(sticky_item.items[0].ttl_ms, None);
+        let default_item: OverlayParams =
+            serde_json::from_str(r#"{"items":[{"target":{"x":10,"y":20}}]}"#).unwrap();
+        assert!(!default_item.items[0].sticky);
+        assert!(
+            serde_json::to_value(&default_item).unwrap()["items"][0]
+                .get("sticky")
+                .is_none()
+        );
+
+        // Strict unknown-field rejection on OverlayParams, OverlayItem, and OverlayTarget.
+        let strict_rejects = [
+            // Unknown top-level field (durationMs)
+            r#"{"durationMs":4000,"items":[{"target":{"x":10,"y":20}}]}"#,
+            // Shorthand w/h in target must NOT silently fall through to Point { x, y }
+            r#"{"items":[{"target":{"x":489,"y":182,"w":1467,"h":1004}}]}"#,
+            // Exact combined payload observed in live run
+            r#"{"durationMs":4000,"items":[{"target":{"x":489,"y":182,"w":1467,"h":1004}}]}"#,
+            // Unknown field inside OverlayItem
+            r#"{"items":[{"target":{"x":10,"y":20},"duration_ms":4000}]}"#,
+            // Extra field on ref target
+            r#"{"items":[{"target":{"ref":"@e1","extra":true}}]}"#,
+            // Extra field on rect target
+            r#"{"items":[{"target":{"x":10,"y":20,"width":100,"height":50,"extra":1}}]}"#,
+            // Mixed ref + coordinates
+            r#"{"items":[{"target":{"ref":"@e1","x":10,"y":20}}]}"#,
+            // Partial rect missing height
+            r#"{"items":[{"target":{"x":10,"y":20,"width":100}}]}"#,
+        ];
+        for raw in strict_rejects {
+            assert!(
+                serde_json::from_str::<OverlayParams>(raw).is_err(),
+                "expected strict rejection for {raw}"
+            );
+        }
+
         // Exceeding MAX_OVERLAY_ITEMS fails validation.
         let too_many = OverlayParams {
             items: (0..=MAX_OVERLAY_ITEMS)
@@ -1097,6 +1272,7 @@ mod tests {
                     label: None,
                     color: None,
                     ttl_ms: None,
+                    sticky: false,
                     dismissible: false,
                 })
                 .collect(),
@@ -1106,6 +1282,85 @@ mod tests {
             too_many.validate().unwrap_err().code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn validates_open_url_action_step() {
+        for valid in [
+            "https://www.youtube.com",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42#top",
+            "http://localhost:3000/api",
+            "HTTP://EXAMPLE.COM/Path",
+            "https://[::1]:8080/health",
+            "  https://example.com  ",
+        ] {
+            let trimmed = validate_open_url(valid).unwrap_or_else(|e| panic!("{valid:?}: {e}"));
+            assert_eq!(trimmed, valid.trim());
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "https://",
+            "http://",
+            "https:///path-without-host",
+            "https://:8080/path",
+            "https://user@",
+            "https://example.com:abc/",
+            "https://[::1/bad",
+            "https://[::1]extra/",
+            "https://-flag.example.com",
+            "https://example.com/has space",
+            "https://example.com/has\nnewline",
+            "https://example.com/has\x07bell",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+            "ssh://user@host",
+            "apple-script://run",
+            "ftp://example.com/file",
+            "example.com",
+            // Multi-byte UTF-8 inputs where byte offset 7 or 8 falls mid-character must not panic.
+            "中文测试",
+            "café12é",
+            "🚀🎉🔥",
+        ] {
+            let err = validate_open_url(invalid)
+                .expect_err(&format!("expected invalid URL {invalid:?} to be rejected"));
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(err.next.is_some());
+        }
+
+        // Max length enforcement (> 2048 chars rejected, exact 2048 accepted).
+        let exact = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_OPEN_URL_CHARS - 20)
+        );
+        assert_eq!(exact.chars().count(), MAX_OPEN_URL_CHARS);
+        assert!(validate_open_url(&exact).is_ok());
+        let too_long = format!("{exact}b");
+        assert_eq!(
+            validate_open_url(&too_long).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // ActParams roundtrip & validation for ActionStep::OpenUrl.
+        let act: ActParams = serde_json::from_str(
+            r#"{"steps":[{"op":"open_url","url":"https://www.youtube.com"},{"op":"open_url","url":"http://localhost:8080","confirm":true}]}"#,
+        )
+        .unwrap();
+        assert!(act.validate(true).is_ok());
+        assert!(!act.steps[0].confirm());
+        assert!(act.steps[1].confirm());
+        let rt: ActParams = serde_json::from_str(&serde_json::to_string(&act).unwrap()).unwrap();
+        assert_eq!(rt, act);
+
+        let bad_act: ActParams =
+            serde_json::from_str(r#"{"steps":[{"op":"open_url","url":"file:///etc/passwd"}]}"#)
+                .unwrap();
+        let err = bad_act.validate(true).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("step 0:"));
     }
 
     #[test]

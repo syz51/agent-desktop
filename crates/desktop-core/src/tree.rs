@@ -40,7 +40,7 @@ impl WalkBudget {
         let max_visits = if max_nodes <= 1 {
             1
         } else {
-            max_nodes.saturating_mul(3).clamp(256, 1_500)
+            max_nodes.saturating_mul(5).clamp(512, 5_000)
         };
         Self {
             max_depth,
@@ -2970,5 +2970,76 @@ mod tests {
             ]
         );
         assert_eq!(out.refs.len(), 6);
+    }
+
+    #[test]
+    fn walk_budget_scales_visits_and_honors_large_max_nodes_on_decorative_chromium_tree() {
+        assert_eq!(WalkBudget::new(12, 1).max_visits, 1);
+        assert_eq!(WalkBudget::new(12, 80).max_visits, 512);
+        assert_eq!(WalkBudget::new(12, 250).max_visits, 1_250);
+        assert_eq!(WalkBudget::new(12, 900).max_visits, 4_500);
+        assert_eq!(WalkBudget::new(12, 1_000).max_visits, 5_000);
+        assert_eq!(WalkBudget::new(12, usize::MAX).max_visits, 5_000);
+
+        // Synthetic 75%-decorative 4,000-node Chromium/YouTube-style AX tree:
+        // 1,000 semantic buttons each wrapped in 3 anonymous decorative `group` containers
+        // (1 root + 1,000 * 4 = 4,001 total nodes, 75% decorative).
+        let mut next_id = 2usize;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        let mut rows = Vec::with_capacity(1_000);
+        for i in 0..1_000 {
+            let button = FakeAxNode {
+                id: alloc(),
+                data: make_ax(
+                    "button",
+                    Some(&format!("Video {i}")),
+                    Some(rect(16.0, 40.0 + (i as f64) * 32.0, 240.0, 28.0)),
+                    vec![ElementAction::Press],
+                ),
+                children: vec![],
+            };
+            let wrap3 = FakeAxNode {
+                id: alloc(),
+                data: make_ax("group", None, None, vec![]),
+                children: vec![button],
+            };
+            let wrap2 = FakeAxNode {
+                id: alloc(),
+                data: make_ax("group", None, None, vec![]),
+                children: vec![wrap3],
+            };
+            let wrap1 = FakeAxNode {
+                id: alloc(),
+                data: make_ax("group", None, None, vec![]),
+                children: vec![wrap2],
+            };
+            rows.push(wrap1);
+        }
+
+        let root = FakeAxNode {
+            id: 1,
+            data: make_ax(
+                "window",
+                Some("YouTube - Chrome"),
+                Some(rect(0.0, 0.0, 1440.0, 900.0)),
+                vec![],
+            ),
+            children: rows,
+        };
+
+        let out = walk_fake_tree(root, WalkBudget::new(16, 900));
+        assert!(
+            out.emitted_nodes >= 700,
+            "expected >= 700 semantic nodes on 75%-decorative 4,000-node tree with max_nodes=900, got {} (visited={})",
+            out.emitted_nodes,
+            out.total_visited
+        );
+        assert!(out.emitted_nodes <= 900);
+        assert!(out.total_visited <= 4_500);
     }
 }

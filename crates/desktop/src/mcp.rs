@@ -20,13 +20,11 @@ use serde_json::{Value, json};
 
 use crate::client::DesktopClient;
 
-const INSTRUCTIONS: &str = "Fast desktop control across machines (`host`, default \"local\"). \
-Prefer `snapshot`/`find` (@eN refs) over `screenshot`. Chain `act` steps to cut turns: \
-`open_app`+`wait` (`after:\"snapshot\"`), or `click`+`read_text`+`menu` (`release_after:true` or \
-trailing `session_end`). `focus_mode`: \"auto\" (default: bg AX + bg `open_app`, brief \
-focus-restore for HID), \"background\" (zero-focus), \"foreground\" (activates window). \
-Guide Mode: `overlay` takes `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?}]` \
-or `clear:true`.";
+const INSTRUCTIONS: &str = "Fast desktop control (`host`, default \"local\"). \
+On dense web/Electron apps (Chrome, YouTube, T3 Code), prefer `find(query)` before large `snapshot` dumps; prefer `@eN` refs over `screenshot`. \
+Chain `act`: `open_app`/`open_url`(http(s))+`wait` (`after:\"snapshot\"`), `click`+`read_text`+`menu` (`release_after:true` or `session_end`). \
+`focus_mode`: \"auto\"|\"background\"|\"foreground\". \
+`overlay`: `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?(15s),sticky?}]` or `clear:true`.";
 
 #[must_use]
 pub fn instructions() -> &'static str {
@@ -133,7 +131,7 @@ impl DesktopMcp {
 fn tool_usage_hint(name: &str) -> Option<&'static str> {
     match name {
         "overlay" => Some(
-            "Expected e.g. {\"items\":[{\"target\":{\"x\":10,\"y\":20,\"width\":200,\"height\":80},\"style\":\"box\",\"label\":\"Look here\",\"color\":\"blue\",\"ttl_ms\":4000}]} or {\"items\":[{\"target\":{\"ref\":\"@e1\"},\"label\":\"Click\"}]} or {\"items\":[{\"target\":{\"x\":100,\"y\":100},\"style\":\"pointer\"}]} or {\"clear\":true}",
+            "Expected e.g. {\"items\":[{\"target\":{\"x\":10,\"y\":20,\"width\":200,\"height\":80},\"style\":\"box\",\"label\":\"Look here\",\"color\":\"blue\",\"ttl_ms\":4000}]} or {\"items\":[{\"target\":{\"ref\":\"@e1\"},\"label\":\"Click\",\"sticky\":true}]} or {\"items\":[{\"target\":{\"x\":100,\"y\":100},\"style\":\"pointer\"}]} or {\"clear\":true} (ttl_ms defaults to 15000ms; use width/height, not w/h)",
         ),
         "act" => Some(
             "Expected e.g. {\"steps\":[{\"op\":\"click\",\"ref\":\"@e1\"}],\"after\":\"snapshot\",\"dry_run\":false}",
@@ -590,7 +588,7 @@ pub fn tools() -> Vec<Tool> {
         "description": concat!(
             "T=ref|(x,y,display?)(last-shot|display px);",
             "click{T}|hover{T}|drag{from,to}|scroll{T,direction}|",
-            "set_text{text,ref?}|key{combo}|open_app{app}|focus_window{window_id}|",
+            "set_text{text,ref?}|key{combo}|open_app{app}|open_url{url}|focus_window{window_id}|",
             "menu{app,path}|read_text{mode?}|wait{until}|sleep{ms<=5000}|",
             "overlay{items?,clear?}|session_end(last);confirm?"
         ),
@@ -605,6 +603,7 @@ pub fn tools() -> Vec<Tool> {
                     "set_text",
                     "key",
                     "open_app",
+                    "open_url",
                     "focus_window",
                     "menu",
                     "read_text",
@@ -633,9 +632,10 @@ pub fn tools() -> Vec<Tool> {
             "replace": { "type": "boolean" },
             "submit": { "type": "boolean" },
             "method": { "type": "string", "enum": ["auto", "ax", "paste", "type"] },
-            "combo": { "type": "string", "description": "e.g. Return, Escape, mod+s" },
+            "combo": { "type": "string", "description": "Return|Escape|mod+s" },
             "repeat": { "type": "integer" },
             "app": { "type": "string" },
+            "url": { "type": "string" },
             "window_id": { "type": "integer" },
             "path": { "type": "array", "items": { "type": "string" } },
             "until": {
@@ -654,17 +654,17 @@ pub fn tools() -> Vec<Tool> {
     vec![
         make_tool(
             "list_hosts",
-            "List reachable hosts with status, permissions, and lease.",
+            "List hosts with status, permissions, lease.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
         make_tool(
             "status",
-            "Check daemon health, permissions, screen lock, policy, and lease.",
+            "Daemon health, permissions, lock, policy, lease.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "session_start",
-            "Acquire control lease (optional in open mode; wakes display).",
+            "Acquire control lease (optional in open mode).",
             json!({
                 "type": "object",
                 "properties": {
@@ -701,7 +701,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "snapshot",
-            "Capture compact Accessibility tree with @eN refs (works in background).",
+            "Capture compact AX tree with @eN refs (bg-capable).",
             json!({
                 "type": "object",
                 "properties": {
@@ -719,7 +719,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "find",
-            "Search Accessibility tree by text/role and return matching @eN refs.",
+            "Search AX tree by text/role for @eN refs (prefer before large snapshots).",
             json!({
                 "type": "object",
                 "required": ["query"],
@@ -736,7 +736,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "screenshot",
-            "Capture display, window, app, or region with optional @eN Set-of-Marks.",
+            "Capture display/window/app/region (opt. @eN SoM).",
             json!({
                 "type": "object",
                 "properties": {
@@ -752,7 +752,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 UI steps (dry_run previews; step confirm prompts).",
+            "Run 1..25 UI steps (dry_run previews; confirm prompts).",
             json!({
                 "type": "object",
                 "required": ["steps"],
@@ -787,7 +787,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "menu",
-            "Invoke native menu-bar item via Accessibility.",
+            "Invoke native menu-bar item via AX.",
             json!({
                 "type": "object",
                 "required": ["app", "path"],
@@ -816,7 +816,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "overlay",
-            "Show or clear click-through Guide Mode overlays (excluded from screenshots).",
+            "Show/clear click-through overlays (excluded from screenshots).",
             json!({
                 "type": "object",
                 "properties": {
@@ -833,7 +833,8 @@ pub fn tools() -> Vec<Tool> {
                                 "style": { "type": "string", "enum": ["box", "circle", "arrow", "pointer", "callout"] },
                                 "label": { "type": "string" },
                                 "color": { "type": "string" },
-                                "ttl_ms": { "type": "integer" },
+                                "ttl_ms": { "type": "integer", "description": "ms (def 15000)" },
+                                "sticky": { "type": "boolean" },
                                 "dismissible": { "type": "boolean" }
                             },
                             "additionalProperties": false
@@ -1052,6 +1053,38 @@ mod tests {
             .unwrap();
         assert_eq!(ov_clear[0].as_text().unwrap().text, "overlay: cleared");
 
+        // Batched act with open_url works cleanly and validates schemes.
+        let url_blocks = mcp
+            .dispatch(
+                "act",
+                json!({
+                    "steps": [
+                        { "op": "open_url", "url": "https://www.youtube.com" }
+                    ],
+                    "release_after": true
+                }),
+            )
+            .await
+            .unwrap();
+        let url_txt = url_blocks[0].as_text().unwrap().text.as_str();
+        assert!(url_txt.contains("1/1 steps succeeded"));
+        assert!(url_txt.contains("open_url"));
+        assert!(url_txt.contains("https://www.youtube.com"));
+
+        // Strict overlay rejects unknown fields (durationMs, w/h) with actionable hint.
+        let bad_ov_err = mcp
+            .dispatch(
+                "overlay",
+                json!({
+                    "durationMs": 4000,
+                    "items": [{ "target": { "x": 489, "y": 182, "w": 1467, "h": 1004 } }]
+                }),
+            )
+            .await
+            .expect_err("unknown overlay fields must fail");
+        assert!(bad_ov_err.contains("Expected e.g."));
+        assert!(bad_ov_err.contains("width"));
+
         // Explicit session_end remains safe & idempotent after release_after.
         let end_blocks = mcp.dispatch("session_end", json!({})).await.unwrap();
         let end_txt = end_blocks[0].as_text().unwrap().text.as_str();
@@ -1205,6 +1238,7 @@ mod tests {
             "set_text",
             "key",
             "open_app",
+            "open_url",
             "focus_window",
             "menu",
             "read_text",
@@ -1248,6 +1282,7 @@ mod tests {
             "combo",
             "repeat",
             "app",
+            "url",
             "window_id",
             "path",
             "until",
@@ -1332,6 +1367,8 @@ mod tests {
         }
 
         assert!(INSTRUCTIONS.contains("open_app"));
+        assert!(INSTRUCTIONS.contains("open_url"));
+        assert!(INSTRUCTIONS.contains("find(query)"));
         assert!(INSTRUCTIONS.contains("wait"));
         assert!(INSTRUCTIONS.contains("read_text"));
         assert!(INSTRUCTIONS.contains("menu"));
@@ -1348,7 +1385,7 @@ mod tests {
         // Verify every documented overlay & read_text example parses and validates cleanly.
         for sample in [
             json!({"items":[{"target":{"x":10,"y":20,"width":200,"height":80},"style":"box","label":"Look here","color":"blue","ttl_ms":4000}]}),
-            json!({"items":[{"target":{"ref":"@e1"},"label":"Click"}]}),
+            json!({"items":[{"target":{"ref":"@e1"},"label":"Click","sticky":true}]}),
             json!({"items":[{"target":{"x":100,"y":100},"style":"pointer"}]}),
             json!({"clear":true}),
         ] {

@@ -523,6 +523,7 @@ async fn non_lease_remote_calls_skip_v1_disconnect_while_lease_calls_cleanup() {
                     label: None,
                     color: None,
                     ttl_ms: None,
+                    sticky: false,
                     dismissible: false,
                 }],
                 clear: true,

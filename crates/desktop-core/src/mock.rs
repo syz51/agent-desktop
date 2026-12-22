@@ -105,6 +105,8 @@ pub struct MockState {
     pub scripted_confirm_outcomes: std::collections::VecDeque<MockConfirmOutcome>,
     pub actions_log: Vec<String>,
     pub open_app_calls: Vec<(String, FocusMode)>,
+    pub open_url_calls: Vec<(String, bool)>,
+    pub default_url_app: Option<AppInfo>,
     pub snapshot_calls: Vec<SnapshotParams>,
     pub capture_calls: Vec<(ScreenshotTarget, bool)>,
     pub capture_raw_calls: usize,
@@ -694,6 +696,18 @@ impl PlatformBackend for MockBackend {
             path: None,
             running: true,
         }))
+    }
+
+    fn default_url_app(&self, _url: &str) -> Result<Option<AppInfo>, RpcError> {
+        Ok(self.state.lock().unwrap().default_url_app.clone())
+    }
+
+    fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
+        let mut st = self.state.lock().unwrap();
+        st.open_url_calls.push((url.to_string(), background));
+        st.actions_log
+            .push(format!("open_url:{url}:bg={background}"));
+        Ok(())
     }
 
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
@@ -4971,7 +4985,9 @@ mod tests {
     #[test]
     fn overlay_resolves_refs_tracks_ttl_upserts_and_clears_cleanly() {
         use crate::backend::ResolvedOverlayGeometry;
-        use desktop_proto::{OverlayItem, OverlayParams, OverlayStyle, OverlayTarget};
+        use desktop_proto::{
+            DEFAULT_OVERLAY_TTL_MS, OverlayItem, OverlayParams, OverlayStyle, OverlayTarget,
+        };
 
         let (engine, backend, clock, _tmp) = make_engine();
 
@@ -4992,6 +5008,7 @@ mod tests {
                             label: Some("Click Save\u{202E}".into()),
                             color: Some("blue".into()),
                             ttl_ms: Some(4_000),
+                            sticky: false,
                             dismissible: true,
                         },
                         OverlayItem {
@@ -5001,6 +5018,7 @@ mod tests {
                             label: Some("Here".into()),
                             color: None,
                             ttl_ms: Some(10_000),
+                            sticky: false,
                             dismissible: false,
                         },
                     ],
@@ -5073,6 +5091,7 @@ mod tests {
                         label: None,
                         color: None,
                         ttl_ms: None,
+                        sticky: false,
                         dismissible: false,
                     }],
                     clear: true,
@@ -5120,6 +5139,7 @@ mod tests {
                         label: Some("Updated".into()),
                         color: Some("#22C55E".into()),
                         ttl_ms: Some(2_000),
+                        sticky: false,
                         dismissible: false,
                     }],
                     clear: false,
@@ -5150,7 +5170,45 @@ mod tests {
             assert_eq!(st.overlay_clear_count, 1);
         }
 
-        // 7. Explicit clear=true clears any persistent overlay.
+        // 6b. Omitted ttl_ms without sticky defaults to DEFAULT_OVERLAY_TTL_MS (15s) and auto-expires.
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("guide-agent"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![OverlayItem {
+                        id: Some("default-ttl".into()),
+                        target: OverlayTarget::Point { x: 100.0, y: 100.0 },
+                        style: OverlayStyle::Circle,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().active_overlay_annotations[0].ttl_ms,
+            Some(DEFAULT_OVERLAY_TTL_MS)
+        );
+        clock.advance(Duration::milliseconds(DEFAULT_OVERLAY_TTL_MS as i64 + 1));
+        engine.reap_expired_lease();
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_overlay_annotations
+                .is_empty(),
+            "overlay with omitted ttl_ms and sticky=false must auto-expire after default TTL"
+        );
+        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 2);
+
+        // 7. sticky: true keeps an overlay persistent past default TTL until explicitly cleared.
         engine
             .handle(
                 Some(2),
@@ -5164,12 +5222,19 @@ mod tests {
                         label: None,
                         color: None,
                         ttl_ms: None,
+                        sticky: true,
                         dismissible: false,
                     }],
                     clear: false,
                 }),
             )
             .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().active_overlay_annotations[0].ttl_ms,
+            None
+        );
+        clock.advance(Duration::seconds(60));
+        engine.reap_expired_lease();
         assert_eq!(
             backend
                 .state
@@ -5207,7 +5272,7 @@ mod tests {
                 .active_overlay_annotations
                 .is_empty()
         );
-        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 2);
+        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 3);
 
         // 8. Emergency `desktop stop` also clears active Guide Mode overlays.
         engine
@@ -5223,6 +5288,7 @@ mod tests {
                         label: None,
                         color: None,
                         ttl_ms: None,
+                        sticky: false,
                         dismissible: false,
                     }],
                     clear: false,
@@ -5238,7 +5304,7 @@ mod tests {
                 .active_overlay_annotations
                 .is_empty()
         );
-        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 3);
+        assert_eq!(backend.state.lock().unwrap().overlay_clear_count, 4);
 
         // 9. User-dismissed overlay IDs stay dismissed and do not resurrect on later overlay calls.
         engine
@@ -5254,6 +5320,7 @@ mod tests {
                         label: Some("Dismissible".into()),
                         color: None,
                         ttl_ms: None,
+                        sticky: false,
                         dismissible: true,
                     }],
                     clear: false,
@@ -5279,6 +5346,7 @@ mod tests {
                         label: None,
                         color: None,
                         ttl_ms: None,
+                        sticky: false,
                         dismissible: false,
                     }],
                     clear: false,
@@ -5322,6 +5390,7 @@ mod tests {
                         label: None,
                         color: None,
                         ttl_ms: None,
+                        sticky: false,
                         dismissible: false,
                     }],
                     clear: false,
@@ -5336,5 +5405,260 @@ mod tests {
                 cleared: false,
             }
         );
+    }
+
+    #[test]
+    fn act_open_url_respects_focus_mode_dry_run_confirm_and_rejects_bad_schemes() {
+        let (engine, backend, _clock, _tmp) = make_engine();
+
+        // 1. dry_run plans open_url without invoking backend.open_url.
+        let dry = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "https://www.youtube.com/watch?v=test".into(),
+                        confirm: true,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(dry.dry_run);
+        assert_eq!(dry.completed, 1);
+        assert_eq!(dry.steps[0].op, "open_url");
+        assert!(dry.steps[0].detail.contains("https://www.youtube.com"));
+        assert!(dry.steps[0].detail.contains("[confirm]"));
+        assert!(backend.state.lock().unwrap().open_url_calls.is_empty());
+
+        // 2. Auto/Foreground open_url launches with background=false.
+        let auto_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "  https://www.youtube.com  ".into(),
+                        confirm: false,
+                    }],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(auto_res.completed, 1);
+        assert_eq!(auto_res.steps[0].op, "open_url");
+        assert!(!auto_res.steps[0].used_background);
+        assert!(
+            auto_res.steps[0]
+                .detail
+                .contains("opened url https://www.youtube.com")
+        );
+
+        // 3. Background open_url launches with background=true.
+        let bg_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "http://localhost:3000/status".into(),
+                        confirm: false,
+                    }],
+                    focus_mode: FocusMode::Background,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(bg_res.completed, 1);
+        assert!(bg_res.steps[0].used_background);
+        assert_eq!(
+            backend.state.lock().unwrap().open_url_calls,
+            vec![
+                ("https://www.youtube.com".to_string(), false),
+                ("http://localhost:3000/status".to_string(), true),
+            ]
+        );
+
+        // 4. Disallowed scheme is rejected before backend invocation.
+        let bad_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "file:///etc/passwd".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad_err.code, ErrorCode::InvalidInput);
+        assert_eq!(backend.state.lock().unwrap().open_url_calls.len(), 2);
+
+        // 5. Session scoped_apps blocks open_url when default browser cannot be verified or is outside scope.
+        let _ = engine.handle(Some(1), None, Some("agent"), RpcMethod::SessionEnd);
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-agent"),
+                RpcMethod::SessionStart(desktop_proto::SessionStartParams {
+                    reason: Some("notes only".into()),
+                    apps: Some(vec!["Notes".into()]),
+                    wait_for_lease_ms: None,
+                }),
+            )
+            .unwrap();
+        let unverified_scoped = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "https://example.com".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(unverified_scoped.completed, 0);
+        assert_eq!(
+            unverified_scoped.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
+
+        // When default_url_app resolves to Safari, Notes-only scope still denies it, while deny_apps and confirm_apps enforce policy.
+        let safari = AppInfo {
+            name: "Safari".into(),
+            bundle_id: Some("com.apple.Safari".into()),
+            pid: None,
+            path: Some("/Applications/Safari.app".into()),
+            running: true,
+        };
+        backend.state.lock().unwrap().default_url_app = Some(safari.clone());
+        let scoped_browser_err = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "https://example.com".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(scoped_browser_err.completed, 0);
+        assert_eq!(
+            scoped_browser_err.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
+        let _ = engine.handle(Some(2), None, Some("scoped-agent"), RpcMethod::SessionEnd);
+
+        // deny_apps blocks open_url for the default browser.
+        engine
+            .handle(
+                Some(3),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Safari".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let denied_browser = match engine
+            .handle(
+                Some(3),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "https://example.com".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(denied_browser.completed, 0);
+        assert_eq!(denied_browser.error.unwrap().code, ErrorCode::PolicyDenied);
+
+        // confirm_apps triggers non-blocking confirmation before launching open_url.
+        engine
+            .handle(
+                Some(3),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    confirm_apps: vec!["com.apple.Safari".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_confirm_outcomes
+            .push_back(MockConfirmOutcome::Cancel);
+        let confirm_cancel = match engine
+            .handle(
+                Some(3),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "https://example.com".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(confirm_cancel.completed, 0);
+        assert_eq!(confirm_cancel.steps[0].confirmed, Some(false));
+        assert_eq!(confirm_cancel.error.unwrap().code, ErrorCode::PolicyDenied);
+        assert_eq!(backend.state.lock().unwrap().open_url_calls.len(), 2);
     }
 }
