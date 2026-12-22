@@ -691,6 +691,19 @@ pub(crate) const fn should_auto_hide_on_resign_key_with_permission(
     should_auto_hide_on_resign_key(visible, toast_only_visible, pinned) && !has_permission
 }
 
+/// Whether toggling the HUD via hotkey/menu should hide it (rather than show/focus it).
+///
+/// While a permission prompt is active, toggling always summons and focuses the HUD so an
+/// unresolved approval callback is never stranded off-screen.
+#[must_use]
+pub(crate) const fn should_toggle_hide_hud(
+    visible: bool,
+    toast_only_visible: bool,
+    has_permission: bool,
+) -> bool {
+    visible && !toast_only_visible && !has_permission
+}
+
 /// Compute the AppKit bottom-left frame for the floating HUD panel centered horizontally in the
 /// upper third of the display containing `mouse_location` (multi-monitor aware).
 ///
@@ -2414,7 +2427,9 @@ define_class!(
             command_selector: Sel,
         ) -> bool {
             if command_selector == sel!(insertNewline:) {
-                if let Some(mtm) = MainThreadMarker::new() {
+                if !is_current_event_synthetic()
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
                     if has_active_permission_prompt_on_main() && is_input_field_empty_on_main() {
                         resolve_permission_prompt_on_main(mtm, true);
                     } else {
@@ -2423,7 +2438,9 @@ define_class!(
                 }
                 true
             } else if command_selector == sel!(cancelOperation:) {
-                if let Some(mtm) = MainThreadMarker::new() {
+                if !is_current_event_synthetic()
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
                     if has_active_permission_prompt_on_main() {
                         // Resolve pending approval as Deny rather than leaving the agent hung.
                         resolve_permission_prompt_on_main(mtm, false);
@@ -2597,6 +2614,7 @@ define_class!(
             DispatchQueue::main().exec_async(move || {
                 if let Some(mtm) = MainThreadMarker::new() {
                     if delivered {
+                        clear_permission_prompt_on_main(mtm);
                         hide_hud_on_main(mtm, false);
                     } else {
                         teardown_hud_on_main(mtm);
@@ -3162,7 +3180,7 @@ pub fn install_hud_on_main(
             return ptr::null_mut();
         }
         if is_bare_escape_key(ev.keyCode(), mods, repeat, synthetic)
-            && is_hud_visible_on_main()
+            && is_hud_key_window_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
             if has_active_permission_prompt_on_main() {
@@ -3175,7 +3193,7 @@ pub fn install_hud_on_main(
             return ptr::null_mut();
         }
         if is_bare_return_key(ev.keyCode(), mods, repeat, synthetic)
-            && is_hud_visible_on_main()
+            && is_hud_key_window_on_main()
             && has_active_permission_prompt_on_main()
             && is_input_field_empty_on_main()
             && let Some(mtm) = MainThreadMarker::new()
@@ -3686,7 +3704,12 @@ fn sync_working_timer_on_main(st: &mut HudState, was_working: bool, force_restar
         } else if let Some(started_at) = st.turn_started_at {
             st.vm.turn_elapsed_secs = Some(started_at.elapsed().as_secs());
         }
-    } else if was_working || st.turn_started_at.is_some() || st.active_working_tick_gen != 0 {
+    } else if was_working
+        || st.turn_started_at.is_some()
+        || st.active_working_tick_gen != 0
+        || st.step_count_preset
+        || st.vm.turn_step_count != 0
+    {
         stop_working_timer_on_main(st);
     }
 }
@@ -3889,15 +3912,23 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
     }
 }
 
-fn is_hud_visible_on_main() -> bool {
-    HUD_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.visible))
+fn is_hud_key_window_on_main() -> bool {
+    HUD_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.visible && st.panel.isKeyWindow())
+    })
 }
 
 fn toggle_hud_on_main(mtm: MainThreadMarker) {
     let should_hide = HUD_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|st| st.visible && !st.toast_only_visible)
+        slot.borrow().as_ref().is_some_and(|st| {
+            should_toggle_hide_hud(
+                st.visible,
+                st.toast_only_visible,
+                st.vm.has_pending_permission(),
+            )
+        })
     });
     if should_hide {
         hide_hud_on_main(mtm, true);
@@ -4113,31 +4144,39 @@ fn submit_input_on_main(mtm: MainThreadMarker) {
 }
 
 fn cycle_model_on_main(mtm: MainThreadMarker) {
-    HUD_STATE.with(|slot| {
+    let pending_cb = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+        let st = guard.as_mut()?;
+        let cb = st.permission_slot.clear();
+        st.vm.pending_permission = None;
         let (slug, _label) = st.vm.cycle_model();
         let _ = st
             .command_tx
             .send(HudCommand::SelectModel(slug.to_string()));
         refresh_hud_visuals_on_main(mtm, st, false);
+        cb
     });
+    if let Some(cb) = pending_cb {
+        cb(false);
+    }
 }
 
 fn select_model_on_main(mtm: MainThreadMarker, slug: &str, label: &str) {
-    HUD_STATE.with(|slot| {
+    let pending_cb = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+        let st = guard.as_mut()?;
+        let cb = st.permission_slot.clear();
+        st.vm.pending_permission = None;
         st.vm.select_model(slug, label);
         let _ = st
             .command_tx
             .send(HudCommand::SelectModel(slug.to_string()));
         refresh_hud_visuals_on_main(mtm, st, false);
+        cb
     });
+    if let Some(cb) = pending_cb {
+        cb(false);
+    }
 }
 
 fn toggle_pin_on_main(mtm: MainThreadMarker) {
@@ -5152,13 +5191,18 @@ mod tests {
             assert!((layout.footer_top + FOOTER_HEIGHT - h).abs() < 1e-6);
         }
 
-        // Active permission prompt blocks auto-hide on resign-key; bare Return matches cleanly.
+        // Active permission prompt blocks auto-hide on resign-key and keeps hotkey toggle
+        // focusing the HUD rather than hiding it off-screen; bare Return matches cleanly.
         assert!(!should_auto_hide_on_resign_key_with_permission(
             true, false, false, true
         ));
         assert!(should_auto_hide_on_resign_key_with_permission(
             true, false, false, false
         ));
+        assert!(should_toggle_hide_hud(true, false, false));
+        assert!(!should_toggle_hide_hud(true, false, true));
+        assert!(!should_toggle_hide_hud(true, true, false));
+        assert!(!should_toggle_hide_hud(false, false, false));
         assert!(is_bare_return_key(
             KEY_CODE_RETURN,
             HudModifiers::default(),

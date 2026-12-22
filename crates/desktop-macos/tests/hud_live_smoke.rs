@@ -206,6 +206,30 @@ mod macos_smoke {
                     tracked_threads: Some(1),
                     ..HudLiveUpdate::default()
                 });
+                // Late step-count update followed by another idle update must not leak into next turn.
+                driver_handle.set_turn_step_count(9);
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    phase_label: Some("Idle".to_string()),
+                    ..HudLiveUpdate::default()
+                });
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: true,
+                    phase_label: None,
+                    ..HudLiveUpdate::default()
+                });
+                sync_on_main(|mtm| {
+                    let labels = visible_chrome_labels(mtm);
+                    assert!(
+                        !labels.iter().any(|s| s.contains("step 9")),
+                        "stale step count leaked across idle boundary into new turn: {labels:?}"
+                    );
+                });
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    phase_label: Some("Idle".to_string()),
+                    ..HudLiveUpdate::default()
+                });
                 sync_on_main(|mtm| {
                     verify_layer_and_display(mtm, (164.0, 460.0));
                     let labels = visible_chrome_labels(mtm);
