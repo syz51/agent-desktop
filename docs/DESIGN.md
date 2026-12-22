@@ -75,27 +75,30 @@ flowchart LR
 Following your existing Rust workspace conventions (Edition 2024, resolver 3, crate-local deps, `#![forbid(unsafe_code)]` everywhere except platform FFI crates):
 
 ```text
-<repo>/
+agent-desktop/
 ├── Cargo.toml                  # workspace manifest (edition = "2024", resolver = "3")
 ├── crates/
-│   ├── <prefix>-proto/         # Wire types, RPC messages, UI tree schema, validation, errors
-│   │                           #   (#![forbid(unsafe_code)], zero platform deps)
-│   ├── <prefix>-core/          # Session lease, opt-in policy engine, batch runner,
-│   │                           #   wait engine, audit log, Clock trait, PlatformBackend trait
-│   │                           #   (#![forbid(unsafe_code)], 100% unit-testable with mock backend)
-│   ├── <prefix>-macos/         # macOS backend: objc2 (SCKit, CGEvent, AXUIElement, AppKit, IOKit)
-│   │                           #   Main-thread NSApplication loop, Stop NSPanel, display wake
-│   ├── <prefix>-linux/         # Linux backend: atspi, ashpd (RemoteDesktop/ScreenCast),
-│   │                           #   reis (libei), x11rb (XShm/XTest), headless compositor launcher
-│   ├── <prefix>-daemon/        # Daemon server: UDS + Tailscale HTTP/2 JSON-RPC transport,
-│   │                           #   peer UID / Tailscale WhoIs + token auth, lifecycle
-│   └── <bin>/                  # Unified binary: `<bin> mcp` (rmcp stdio) + CLI + `<bin> daemon`
+│   ├── desktop-proto/          # Wire types, RPC/stream/overlay/dry-run schemas, validation,
+│   │                           #   coordinate mapping, key tables, fleet config (#![forbid(unsafe_code)])
+│   ├── desktop-core/           # Session lease, opt-in policy engine, StreamHub, YieldPause,
+│   │                           #   EscKillSwitch, batch + dry_run/confirm runner, wait engine,
+│   │                           #   Set-of-Marks annotator, audit log, Clock & PlatformBackend traits
+│   │                           #   (#![forbid(unsafe_code)], 100% unit-testable with MockBackend)
+│   ├── desktop-macos/          # macOS backend: objc2 (SCKit warm SCStream + overlay exclusion,
+│   │                           #   CGEvent, AXUIElement, AppKit, IOKit), main-thread NSApplication
+│   │                           #   loop, Stop/Pause/Confirm NSPanel, Guide Mode overlays, display wake
+│   ├── desktop-linux/          # Pure-Rust Linux backend (#![forbid(unsafe_code)]): x11rb
+│   │                           #   (X11/RandR/XTest), authenticated Xvfb, AT-SPI2 via zbus, Wayland
+│   ├── desktop-daemon/         # `desktopd` daemon: 0600 UDS (RPC + NDJSON push streams) + optional
+│   │                           #   Tailscale HTTP (`/v1/rpc`, `/v1/screenshot`, `/v1/stream`),
+│   │                           #   peer UID / Tailscale WhoIs + constant-time bearer auth, lifecycle
+│   └── desktop/                # Unified client binary: `desktop mcp` (14-tool rmcp stdio) + CLI
+│                               #   (`stream`, `overlay`, `act --dry-run`, `resume`, `doctor`, ...)
 ├── packaging/
-│   ├── macos/                  # setup-signing.sh, build-app.sh, Info.plist, LaunchAgent plist
-│   └── linux/                  # systemd --user service, headless Xvfb/Wayland wrapper
+│   ├── macos/                  # setup-signing.sh, build-app.sh, Info.plist.tmpl, LaunchAgent plist
+│   └── linux/                  # install-linux.sh, systemd --user service, headless Xvfb wrapper
 └── docs/
-    ├── DESIGN.md
-    └── API.md
+    └── DESIGN.md
 ```
 
 ---
@@ -175,6 +178,25 @@ Every `snapshot`, `screenshot`, and `act` call supports `focus_mode`:
 - **`"foreground"`:** Explicitly activates/raises the target window and uses standard HID events when desired.
 - **Linux headless bonus:** On Linux headless sessions (`Xvfb` / headless Wayland), every window runs in its own isolated virtual display, so 100% of apps (including Chrome/Electron/canvas) run in the background with zero interference.
 
+### 3.4 Live Change-Gated Screen & UI-Event Streaming (`StreamHub` + `desktop stream` + `/v1/stream`)
+
+For continuous visual monitoring and low-latency co-pilot clients without polling loops:
+
+- **Shared `StreamHub` fan-out (`desktop-core`):** Deduplicates capture feeds per target (`display`, `window`, `app`, `region`) and passes a non-blocking, conflating `LiveFrameSink` to the backend so slow subscribers never stall capture callbacks.
+- **macOS push fast path (`WarmCaptureStream` / `SCStream`):** Pushes native `32BGRA` `WarmFrame`s wrapped in a lazy `MacPushedFrame` (`OnceLock`-cached JPEG/PNG ImageIO encoding). Dropped, unchanged, and `metadata_only` frames pay **zero** image-encoding cost. Linux and macOS `region` targets transparently fall back to a shared polled feed.
+- **Change-gating & trailing-frame coalescing:** Each subscriber configures `max_fps` (`1..=10`, default `4`), `min_delta` (`0..=255` 8×8 luma delta, default `6`), `format` (`jpeg` | `png`), `metadata_only`, `include_events` (default `true`), and `heartbeat_ms` (default `5000 ms`, `0` disables). Intermediate burst frames are coalesced so the settled visual state is always delivered once the FPS window opens.
+- **NDJSON wire events (`StreamEvent`):** Emits `frame` (with `seq`, `width`, `height`, `display_bounds`, `hash`, `visual_delta`, `bytes_len`, optional `data_base64`), `window_changed`, `lease_changed`, `stopped_by_user`, `heartbeat`, and `error`.
+- **Transports & CLI:** Served over local `0600` UDS (`RpcMethod::Stream` switching the connection into NDJSON push mode) and authenticated Tailscale HTTP `POST /v1/stream` (with an idle keepalive probe that detects remote TCP disconnects even when `heartbeat_ms = 0`). The `desktop stream` CLI supports `--target` / `--display` / `--window` / `--app`, `--fps`, `--format`, `--min-delta`, `--metadata-only`, `--out-dir` (writes `frame-000001.jpg`/`.png` while printing metadata NDJSON to stdout), `--no-events`, `--heartbeat-ms`, and `--max-events`.
+- **Policy & teardown:** Enforces `PolicyMode::Confirm`, `confirm_apps`, and `screen_locked` at subscribe time; dropping the last subscriber immediately tears down the underlying `SCStream` or polled feed.
+
+### 3.5 Live Guide Mode Click-Through Overlays & Self-Exclusion (`overlay`)
+
+To guide a human visually on screen without stealing focus, intercepting clicks, or polluting screenshots/streams:
+
+- **Native macOS vector overlays (`desktop-macos/src/overlay.rs`):** Full-display transparent, non-activating, click-through `NSPanel` windows (`NSStatusWindowLevel`) across all displays render `box`, `circle`, `arrow`, `pointer`, and `callout` annotations (up to 32 active items) targeting live `@eN` refs, screen rects, or points, with named/hex colors, optional TTL auto-expiry (`1..=300_000 ms`), and optional `dismissible: true` close buttons hosted in tiny non-activating corner panels so the rest of the screen stays 100% click-through. User-dismissed overlay IDs are drained by `DesktopEngine` so later RPCs do not resurrect them.
+- **`SCContentFilter` self-exclusion:** Every daemon-owned window ID (the Stop/Pause/Confirm pill plus all Guide Mode drawing and dismiss-button panels) is published via `daemon_owned_window_ids()` and excluded through `SCContentFilter(display:excludingWindows:)` across both one-shot `screenshot` captures and active live `SCStream` display streams (automatically invalidating the shareable-content cache and rebuilding active display stream filters when overlays change).
+- **Non-clobbering prefix isolation:** `act(..., dry_run: true)` renders numbered `dry-run-*` preview overlays (default 5 s TTL) and per-step `confirm: true` renders `confirm-step*` target highlights managed by an RAII guard, leaving user-created Guide Mode overlays untouched.
+
 ---
 
 ## 4. MCP & CLI Surface (14 Lean Tools)
@@ -196,7 +218,7 @@ Every tool accepts an optional `host` parameter (default `"local"`).
 13. **`status`** — `(host?)` — Permissions, screen lock/display state, active lease, and daemon version.
 14. **`overlay`** — `(host?, items[], clear?)` — Live click-through Guide Mode screen annotations (`box`, `circle`, `arrow`, `pointer`, `callout`) targeting `@eN` refs, rects, or points, with TTL auto-expiry, optional dismiss button, and ScreenCaptureKit self-exclusion.
 
-*(Note: When an agent calls `snapshot`, `screenshot`, or `act` without calling `session_start` first in default `open` mode, the daemon can **auto-acquire** an implicit session lease bound to the MCP connection — saving yet another LLM round-trip! Explicit `session_start`/`session_end` remain available for scoped control or clean early handoff.)*
+*(Note: When an agent calls `snapshot`, `screenshot`, or `act` without calling `session_start` first in default `open` mode, the daemon can **auto-acquire** an implicit session lease bound to the MCP connection — saving yet another LLM round-trip! Explicit `session_start`/`session_end` remain available for scoped control or clean early handoff. Live change-gated streaming intentionally lives on the CLI/transport layer — `desktop stream`, UDS `RpcMethod::Stream`, and HTTP `POST /v1/stream` — rather than as a 15th request/response MCP tool, because it is a continuous push NDJSON stream.)*
 
 ---
 
@@ -205,7 +227,7 @@ Every tool accepts an optional `host` parameter (default `"local"`).
 Per your preference, **the tool trusts the owner and never blocks you with hardcoded app refusals or forced approval popups**:
 
 - **Default policy (`mode = "open"`):** Every app is controllable immediately with zero modal dialogs. No hardcoded `SENSITIVE_APPS` or `DIALOG_APPS` blocks, and no automatic window hiding in screenshots.
-- **Opt-in guardrails (`~/.config/<bin>/policy.toml`):** If you ever want restrictions on a specific machine, you can optionally configure:
+- **Opt-in guardrails (`~/.config/agent-desktop/policy.toml`):** If you ever want restrictions on a specific machine, you can optionally configure:
   - `mode = "open" | "confirm"` (default `"open"`)
   - `deny_apps = []` (optional user-chosen blocklist)
   - `confirm_apps = []` (optional user-chosen list of apps whose steps highlight their target on screen and prompt via the non-blocking confirmation pill on macOS, or `confirm_dialog` on Linux/headless)
@@ -213,10 +235,10 @@ Per your preference, **the tool trusts the owner and never blocks you with hardc
   - `overlay = true` (show subtle floating status + `Double-Esc or Stop` pill with clickable Stop button while an agent is actively driving the screen; set `false` for headless/quiet runners)
   - `yield_on_mouse_move = true` (soft-pause active HID control without tearing down the lease when physical mouse displacement exceeds `mouse_deadband_px` or physical clicks/non-Esc keys occur; flips the macOS pill to `Paused (you have control) · Resume | Stop`)
   - `mouse_deadband_px = 16.0` (Euclidean cursor displacement threshold in display points/px before physical mouse motion triggers yield-pause)
-- **Live `dry_run` preview & non-blocking risky-step confirmation pill:** Calling `act(..., dry_run: true)` (or `desktop act --dry-run`) resolves every `@eN` ref and coordinate without mutating desktop state, rendering numbered Guide Mode preview overlays (`1`, `2`, `3`, ..., default 5 s TTL, excluded from screenshots) and returning resolved bounds/points. Setting `confirm: true` on any `ActionStep` (or targeting an app in opt-in `confirm_apps`) highlights the exact target on screen and switches the macOS non-activating floating `NSPanel` into `Allow | Cancel | Stop` confirmation mode without stealing app focus; clicking `Cancel` aborts with `policy_denied`, while pressing `Double-Esc` or clicking `Stop` aborts with `stopped_by_user` and clears the highlight overlay on every exit path.
-- **Human-priority physical yield-pause + Double-Esc / Stop kill-switch:** While a control lease is active and `yield_on_mouse_move = true`, physical mouse movement past `mouse_deadband_px`, physical left/right mouse clicks, or physical non-Esc key presses (all ignoring synthetic agent events stamped with `MARK = 0x4453_4B54`) immediately soft-pause the active `act` batch with `paused_by_user` (`paused_early: true`, `paused_step`) while preserving the lease and flipping the macOS pill to `Paused (you have control) · Resume | Stop` until resumed via the pill's `Resume` button, `resume` MCP tool, or `desktop resume`. Pressing physical `Esc` twice within 450 ms (whether running or paused) or clicking `Stop` (or running `<bin> stop`) remains an instant hard abort that latches `stop_flag`, releases the lease, records a short stop cooldown to block racing auto-reacquires, and returns `stopped_by_user`.
+- **Live `dry_run` preview & non-blocking risky-step confirmation pill:** Calling `act(..., dry_run: true)` (or `desktop act --dry-run`) resolves every `@eN` ref and coordinate without mutating desktop state, rendering numbered Guide Mode preview overlays (`1`, `2`, `3`, ..., default 5 s TTL, excluded from screenshots) and returning resolved bounds/points. Setting `confirm: true` on any `ActionStep` (or targeting an app in opt-in `confirm_apps`) highlights the exact target on screen (`confirm-step*` overlay) and switches the macOS non-activating floating `NSPanel` into `Allow | Cancel | Stop` confirmation mode without stealing app focus (temporarily suppressing yield-pause while prompting so the user can move the cursor to click `Allow`/`Cancel` while keeping `Double-Esc` active); clicking `Cancel` aborts with `policy_denied`, while pressing `Double-Esc` or clicking `Stop` aborts with `stopped_by_user` and clears the highlight overlay via an RAII guard on every exit path.
+- **Human-priority physical yield-pause + Double-Esc / Stop kill-switch:** While a control lease is active and `yield_on_mouse_move = true`, physical mouse movement past `mouse_deadband_px`, physical left/right mouse clicks, or physical non-Esc key presses (all ignoring synthetic agent events stamped with `SYNTHETIC_MARK = 0x4453_4B54`) immediately soft-pause the active `act` batch with `paused_by_user` (`paused_early: true`, `paused_step`) while preserving the lease and flipping the macOS pill to `Paused (you have control) · Resume | Stop` until resumed via the pill's `Resume` button, `resume` MCP tool, or `desktop resume`. Pressing physical `Esc` twice within 450 ms (whether running or paused) or clicking `Stop` (or running `desktop stop`) remains an instant hard abort that latches `stop_flag`, releases the lease, records a short stop cooldown to block racing auto-reacquires, emits `stopped_by_user` on active live streams, and returns `stopped_by_user`.
 - **Connection-bound single-writer lease:** Only one agent drives a machine at a time (optional `wait_for_lease_ms` queue). If an agent crashes or disconnects, the daemon detects socket EOF and immediately frees the lease.
-- **Clean audit log:** `~/.local/state/<bin>/events.jsonl` logs session start/end, caller host/agent, step counts, and stops (never logging typed text or clipboard contents).
+- **Clean audit log:** `~/.local/state/agent-desktop/events.jsonl` logs session start/end, caller host/agent, step counts, and stops (never logging typed text or clipboard contents).
 
 ---
 
@@ -251,11 +273,11 @@ Per your preference, **the tool trusts the owner and never blocks you with hardc
 
 ---
 
-## 7. macOS Backend & Local Self-Signed TCC Stability (`<prefix>-macos`)
+## 7. macOS Backend & Local Self-Signed TCC Stability (`desktop-macos`)
 
 ### 7.1 Threading & Crate Stack
-- **Main thread (`NSApplication.run()`):** `ActivationPolicy::Accessory` (`LSUIElement = 1`), floating Stop `NSPanel`, global Esc `NSEvent` monitor, optional `NSAlert` dialog. Receives UI commands from Tokio via `dispatch2::Queue::main()`.
-- **Tokio runtime threads:** UDS + Tailscale HTTP/2 server, lease/policy/batch engine, warm `ScreenCaptureKit` capture (`objc2-screen-capture-kit`), blocking worker pool for `AXUIElement` (`objc2-application-services`) + `CGEvent` (`objc2-core-graphics`) + `IOKit` power assertions.
+- **Main thread (`NSApplication.run()`):** `ActivationPolicy::Accessory` (`LSUIElement = 1`), multi-mode floating `NSPanel` pill (`Double-Esc or Stop`, `Paused (you have control) · Resume | Stop`, and non-blocking `Allow | Cancel | Stop` step confirmation), full-display click-through Guide Mode overlay panels + tiny dismiss-button panels, global physical mouse/keyboard/Double-Esc `NSEvent` monitors (ignoring synthetic events tagged with `SYNTHETIC_MARK`), and optional `NSAlert` dialog. Receives UI commands from Tokio via `dispatch2::DispatchQueue::main()`.
+- **Tokio runtime threads:** UDS + Tailscale HTTP server (`/v1/rpc`, `/v1/screenshot`, `/v1/stream`), lease/policy/batch/stream engine, warm `ScreenCaptureKit` `SCStream` capture & live fan-out (`objc2-screen-capture-kit`, excluding daemon-owned windows via `SCContentFilter`), blocking worker pool for `AXUIElement` + `CGEvent` (`objc2-core-graphics`) + `IOKit` power assertions.
 - **No `osascript`, no subprocess spawning, no Swift compilation at runtime.**
 
 ### 7.2 Persistent TCC Without an Apple Developer Account
@@ -291,7 +313,7 @@ Behind the same `PlatformBackend` trait:
   - Private `~/.config/agent-desktop/fleet.toml` maps aliases to Tailscale hostnames/IPs (never committed to public repos).
   - Daemon binds **strictly** to the Tailscale interface IP (`100.x.y.z:<port>`), never `0.0.0.0`.
   - **Dual auth:** (1) Tailscale WireGuard IP + `tailscale whois` check confirming the peer belongs to your tailnet, plus (2) 256-bit bearer token stored `0600` (never committed to dotfiles).
-  - **Binary frame transfer:** Screenshots stream as raw WebP/JPEG bytes over HTTP/2 rather than double-base64 JSON.
+  - **Binary frame transfer & live streaming:** Screenshots transfer as raw JPEG/PNG bytes over `POST /v1/screenshot` rather than double-base64 JSON, and `POST /v1/stream` serves change-gated NDJSON screen/UI-event streams with idle disconnect detection over the same Tailscale + bearer auth layer (alongside `/v1/rpc`, `/v1/health`, and `/v1/disconnect`).
   - **Fast offline detection:** `list_hosts` uses a 500 ms connect timeout so a sleeping Mac reports `status: "offline"` cleanly.
 
 ---
@@ -319,8 +341,13 @@ Behind the same `PlatformBackend` trait:
   - Tailscale-bound HTTP/2 listener, Tailscale WhoIs + bearer token auth, `~/.config/<bin>/hosts.toml`, `list_hosts`, binary screenshot transfer, Pro ↔ Air end-to-end verification.
 - **Phase 3 — Linux & Headless Backend (`linux`)**
   - X11 (`x11rb` + `MIT-SHM` + `XTest`) + `atspi` + managed headless `Xvfb` session (for 24/7 VPS/container GUI), plus Wayland (`ashpd` + PipeWire + `reis` `libei`).
-- **Phase 4 — Warm Streaming & Optimization**
-  - Persistent low-FPS/on-demand `SCStream` frame ring buffer (sub-15 ms screenshot grabs & true visual-diff `wait`), performance benchmark suite vs `desktop.js`.
+- **Phase 4 — Warm Streaming, Live Guide Overlays & Interactive Safety (Tier 1 macOS — Shipped)**
+  - Persistent `SCStream` warm frame ring + shared `StreamHub` change-gated NDJSON push streaming over local UDS and Tailscale HTTP `POST /v1/stream` + `desktop stream` CLI.
+  - Native macOS Guide Mode click-through vector overlays (`overlay` MCP/CLI) with TTL expiry, optional dismiss buttons, and `SCContentFilter` self-exclusion across screenshots and active live display streams.
+  - Human-priority physical mouse/keyboard yield-pause (`yield_on_mouse_move`, `mouse_deadband_px`) with `Paused (you have control) · Resume | Stop` pill and `resume` MCP/CLI.
+  - Non-mutating `act(..., dry_run: true)` / `desktop act --dry-run` numbered live on-screen previews and per-step `confirm: true` non-blocking target highlight + `Allow | Cancel | Stop` pill.
+- **Tier 2 (Planned) — Thin Live Co-Pilot Client**
+  - Lightweight voice/stream co-pilot client layered cleanly on top of `agent-desktop`'s live `/v1/stream` + `overlay` + `act` primitives without coupling model/voice logic into `desktopd`.
 
 ---
 
