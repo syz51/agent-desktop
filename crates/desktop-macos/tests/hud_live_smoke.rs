@@ -35,7 +35,7 @@ mod macos_smoke {
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSVisualEffectView};
     use objc2_foundation::MainThreadMarker;
 
     fn sync_on_main<F>(f: F)
@@ -57,18 +57,20 @@ mod macos_smoke {
         let windows = app.windows();
         let panel = windows
             .iter()
-            .find(|w| w.contentView().is_some())
-            .expect("HUD panel must be registered in NSApplication.windows()");
+            .find(|w| w.class().name() == c"AgentDesktopHudPanel")
+            .expect("AgentDesktopHudPanel must be registered in NSApplication.windows()");
         let content = panel
             .contentView()
-            .expect("HUD panel must have a contentView");
+            .expect("AgentDesktopHudPanel must have a contentView")
+            .downcast::<NSVisualEffectView>()
+            .expect("AgentDesktopHudPanel contentView must be an NSVisualEffectView");
         assert!(
             content.wantsLayer(),
             "NSVisualEffectView contentView must be layer-backed"
         );
-        // SAFETY: `content` is the `NSVisualEffectView` installed by `install_hud_on_main`;
-        // `maskImage`, `layer`, `cornerRadius`, and `masksToBounds` are standard main-thread
-        // AppKit/QuartzCore getters.
+        // SAFETY: `content` has been verified to be a live `NSVisualEffectView` on the main
+        // thread via `downcast::<NSVisualEffectView>()`; `maskImage`, `layer`, `cornerRadius`,
+        // and `masksToBounds` are standard main-thread AppKit/QuartzCore getters.
         unsafe {
             let mask_image: Option<Retained<AnyObject>> = msg_send![&content, maskImage];
             assert!(
