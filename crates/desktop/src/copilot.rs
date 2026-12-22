@@ -709,39 +709,107 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
 #[cfg(any(target_os = "macos", test))]
 const PERMISSION_WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Brief settle window when the HUD callback resolves with `false` so a
+/// concurrent `HudCommand` (`StopActiveTurn`, `ResetContext`, `Submit`,
+/// `SelectModel`, `Quit`) that synchronously cleared the prompt on the AppKit
+/// main thread can advance `interrupt_epoch` / `stop` before we classify the
+/// decision as `Deny` vs `Cancel`.
+#[cfg(any(target_os = "macos", test))]
+const PERMISSION_DENY_CANCEL_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Serializes interactive HUD permission prompt show/clear dispatches with a
+/// monotonic generation counter so a detached blocking thread from a cancelled
+/// or timed-out turn can never clear a newer turn's permission prompt.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+struct PermissionPromptGate {
+    generation: std::sync::Mutex<u64>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PermissionPromptGate {
+    fn begin_prompt(&self, show: impl FnOnce()) -> u64 {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        let my_gen = *generation;
+        show();
+        my_gen
+    }
+
+    fn clear_if_matching(&self, expected_gen: u64, clear: impl FnOnce()) -> bool {
+        let generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *generation == expected_gen {
+            clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_any(&self, clear: impl FnOnce()) {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        clear();
+    }
+}
+
 /// Wait on a one-shot boolean permission decision from the interactive HUD
-/// while observing `stop` so turn cancellation dismisses the prompt cleanly.
+/// while observing both `stop` and `interrupt_epoch` so turn cancellation
+/// dismisses the prompt cleanly and never misclassifies an interruption as
+/// `Deny`.
 ///
-/// - `Ok(true)` (while not stopped) -> [`desktop_copilot::PermissionDecision::Allow`]
-/// - `Ok(false)` / `Err(Disconnected)` (while not stopped) -> [`desktop_copilot::PermissionDecision::Deny`]
-/// - `stop` becomes `true` -> invokes `on_cancel()` and returns [`desktop_copilot::PermissionDecision::Cancel`]
+/// - `Ok(true)` (while not interrupted) -> [`desktop_copilot::PermissionDecision::Allow`]
+/// - `Ok(false)` / `Err(Disconnected)` (while not interrupted after `deny_settle`) -> [`desktop_copilot::PermissionDecision::Deny`]
+/// - `stop` becomes `true` or `interrupt_epoch` advances -> invokes `on_cancel()` and returns [`desktop_copilot::PermissionDecision::Cancel`]
 #[cfg(any(target_os = "macos", test))]
 fn await_hud_permission_decision(
     rx: &std::sync::mpsc::Receiver<bool>,
     stop: &AtomicBool,
+    interrupt_epoch: &std::sync::atomic::AtomicU64,
+    prompt_epoch: u64,
+    deny_settle: std::time::Duration,
     on_cancel: impl FnOnce(),
 ) -> desktop_copilot::PermissionDecision {
     use std::sync::mpsc::RecvTimeoutError;
 
     use desktop_copilot::PermissionDecision;
 
+    let is_interrupted =
+        || stop.load(Ordering::Acquire) || interrupt_epoch.load(Ordering::Acquire) != prompt_epoch;
+
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if is_interrupted() {
             on_cancel();
             return PermissionDecision::Cancel;
         }
         match rx.recv_timeout(PERMISSION_WAIT_POLL_INTERVAL) {
             Ok(true) => {
-                if stop.load(Ordering::Relaxed) {
+                if is_interrupted() {
                     on_cancel();
                     return PermissionDecision::Cancel;
                 }
                 return PermissionDecision::Allow;
             }
             Ok(false) | Err(RecvTimeoutError::Disconnected) => {
-                if stop.load(Ordering::Relaxed) {
+                if is_interrupted() {
                     on_cancel();
                     return PermissionDecision::Cancel;
+                }
+                if !deny_settle.is_zero() {
+                    std::thread::sleep(deny_settle);
+                    if is_interrupted() {
+                        on_cancel();
+                        return PermissionDecision::Cancel;
+                    }
                 }
                 return PermissionDecision::Deny;
             }
@@ -755,15 +823,17 @@ fn await_hud_permission_decision(
 #[cfg(target_os = "macos")]
 fn make_hud_permission_handler(
     hud: desktop_macos::hud::HudHandle,
+    prompt_gate: Arc<PermissionPromptGate>,
+    interrupt_epoch: Arc<std::sync::atomic::AtomicU64>,
 ) -> desktop_copilot::PermissionPromptHandler {
     use desktop_copilot::{PermissionDecision, PermissionRequest};
     use desktop_macos::hud::HudPermissionRequest;
 
     Arc::new(move |req: PermissionRequest, stop: Arc<AtomicBool>| {
-        if stop.load(Ordering::Relaxed) {
-            hud.clear_permission_prompt();
+        if stop.load(Ordering::Acquire) {
             return PermissionDecision::Cancel;
         }
+        let prompt_epoch = interrupt_epoch.load(Ordering::Acquire);
         let hud_req = HudPermissionRequest {
             id: req.id,
             tool_name: req.tool_name,
@@ -771,12 +841,23 @@ fn make_hud_permission_handler(
             detail: req.detail,
         };
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        hud.show_permission_prompt(hud_req, move |allow| {
-            let _ = tx.send(allow);
+        let my_gen = prompt_gate.begin_prompt(|| {
+            hud.show_permission_prompt(hud_req, move |allow| {
+                let _ = tx.send(allow);
+            });
         });
-        await_hud_permission_decision(&rx, &stop, || {
-            hud.clear_permission_prompt();
-        })
+        await_hud_permission_decision(
+            &rx,
+            &stop,
+            &interrupt_epoch,
+            prompt_epoch,
+            PERMISSION_DENY_CANCEL_SETTLE,
+            || {
+                prompt_gate.clear_if_matching(my_gen, || {
+                    hud.clear_permission_prompt();
+                });
+            },
+        )
     })
 }
 
@@ -1187,9 +1268,18 @@ async fn run_hud_coordinator(
     let watcher_notifier = watcher.notifier();
     let (watcher_handle, mut watcher_events) = watcher.spawn(watcher_stop.clone());
 
+    let prompt_gate = Arc::new(PermissionPromptGate::default());
+    let interrupt_epoch = Arc::new(AtomicU64::new(0));
+    let active_turn_stop_shared: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+
     let session = Arc::new(
-        AgyStreamSession::new(cfg, clock, memory.clone())
-            .with_permission_handler(make_hud_permission_handler(hud.clone())),
+        AgyStreamSession::new(cfg, clock, memory.clone()).with_permission_handler(
+            make_hud_permission_handler(
+                hud.clone(),
+                Arc::clone(&prompt_gate),
+                Arc::clone(&interrupt_epoch),
+            ),
+        ),
     );
     if let Some(saved_model) = persisted_model
         && let Err(err) = session.set_model(&saved_model)
@@ -1223,11 +1313,34 @@ async fn run_hud_coordinator(
     });
 
     // Bridge blocking std::sync::mpsc receiver onto an async Tokio channel (zero polling).
+    // Immediately advance `interrupt_epoch` and trip the active turn's stop flag on
+    // interrupting commands so a concurrent permission prompt cleared by AppKit on the
+    // main thread resolves as `Cancel` rather than `Deny`.
     let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cmd_session = Arc::clone(&session);
+    let cmd_interrupt_epoch = Arc::clone(&interrupt_epoch);
+    let cmd_active_stop = Arc::clone(&active_turn_stop_shared);
     let _ = std::thread::Builder::new()
         .name("desktop-copilot-hud-cmd".into())
         .spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
+                let interrupts_turn = match &cmd {
+                    MacHudCommand::Submit(_)
+                    | MacHudCommand::ResetContext
+                    | MacHudCommand::StopActiveTurn
+                    | MacHudCommand::Quit => true,
+                    MacHudCommand::SelectModel(slug) => {
+                        !slug.trim().eq_ignore_ascii_case(&cmd_session.model())
+                    }
+                };
+                if interrupts_turn {
+                    cmd_interrupt_epoch.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(guard) = cmd_active_stop.lock()
+                        && let Some(stop_flag) = guard.as_ref()
+                    {
+                        stop_flag.store(true, Ordering::Release);
+                    }
+                }
                 let is_quit = matches!(cmd, MacHudCommand::Quit);
                 if async_cmd_tx.send(cmd).is_err() || is_quit {
                     break;
@@ -1263,19 +1376,22 @@ async fn run_hud_coordinator(
                         if let Some(prev_stop) = active_turn_stop.take()
                             && was_running
                         {
-                            prev_stop.store(true, Ordering::Relaxed);
-                            hud.clear_permission_prompt();
+                            prev_stop.store(true, Ordering::Release);
+                            prompt_gate.clear_any(|| hud.clear_permission_prompt());
                             spawn_oob_stop(&control_client, &host);
                         }
                         if let Some(prev_task) = active_turn_task.take() {
                             let _ = prev_task.await;
                         }
 
-                        hud.clear_permission_prompt();
+                        prompt_gate.clear_any(|| hud.clear_permission_prompt());
                         hud.set_turn_step_count(0);
 
                         let turn_stop = Arc::new(AtomicBool::new(false));
                         active_turn_stop = Some(turn_stop.clone());
+                        if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                            *guard = Some(turn_stop.clone());
+                        }
 
                         let active_model = session.model();
                         let tracked_now = memory
@@ -1330,6 +1446,7 @@ async fn run_hud_coordinator(
                         let ctx_ref = Arc::clone(&last_ctx_tokens);
                         let cached_ref = Arc::clone(&last_cached_tokens);
                         let notifier_ref = watcher_notifier.clone();
+                        let gate_ref = Arc::clone(&prompt_gate);
 
                         active_turn_task = Some(tokio::spawn(async move {
                             let needs_identity = !session_ref.is_warm();
@@ -1486,7 +1603,7 @@ async fn run_hud_coordinator(
 
                             let res = session_ref.send_turn(&prompt, opts, &turn_stop).await;
                             // Defensively clear any active inline approval strip once the turn ends.
-                            hud_ref.clear_permission_prompt();
+                            gate_ref.clear_any(|| hud_ref.clear_permission_prompt());
                             // Wake ThreadWatcher in case the turn added or updated tracked T3 threads.
                             notifier_ref.notify_threads_changed();
                             let tracked = memory_ref
@@ -1575,14 +1692,17 @@ async fn run_hud_coordinator(
                         if let Some(prev_stop) = active_turn_stop.take()
                             && was_running
                         {
-                            prev_stop.store(true, Ordering::Relaxed);
-                            hud.clear_permission_prompt();
+                            prev_stop.store(true, Ordering::Release);
+                            prompt_gate.clear_any(|| hud.clear_permission_prompt());
                             spawn_oob_stop(&control_client, &host);
                         }
                         if let Some(prev_task) = active_turn_task.take() {
                             let _ = prev_task.await;
                         }
-                        hud.clear_permission_prompt();
+                        if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                            *guard = None;
+                        }
+                        prompt_gate.clear_any(|| hud.clear_permission_prompt());
 
                         let tracked = memory
                             .load_desk_state()
@@ -1635,9 +1755,9 @@ async fn run_hud_coordinator(
                     }
                     MacHudCommand::StopActiveTurn => {
                         if let Some(stop) = &active_turn_stop {
-                            stop.store(true, Ordering::Relaxed);
+                            stop.store(true, Ordering::Release);
                         }
-                        hud.clear_permission_prompt();
+                        prompt_gate.clear_any(|| hud.clear_permission_prompt());
                         spawn_oob_stop(&control_client, &host);
                     }
                     MacHudCommand::ResetContext => {
@@ -1645,14 +1765,17 @@ async fn run_hud_coordinator(
                         if let Some(stop) = active_turn_stop.take()
                             && was_running
                         {
-                            stop.store(true, Ordering::Relaxed);
-                            hud.clear_permission_prompt();
+                            stop.store(true, Ordering::Release);
+                            prompt_gate.clear_any(|| hud.clear_permission_prompt());
                             spawn_oob_stop(&control_client, &host);
                         }
                         if let Some(task) = active_turn_task.take() {
                             let _ = task.await;
                         }
-                        hud.clear_permission_prompt();
+                        if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                            *guard = None;
+                        }
+                        prompt_gate.clear_any(|| hud.clear_permission_prompt());
                         hud.set_turn_step_count(0);
                         let _ = session.reset();
                         let _ = tokio::time::timeout(
@@ -1691,11 +1814,14 @@ async fn run_hud_coordinator(
                         if let Some(stop) = active_turn_stop.take()
                             && was_running
                         {
-                            stop.store(true, Ordering::Relaxed);
-                            hud.clear_permission_prompt();
+                            stop.store(true, Ordering::Release);
+                            prompt_gate.clear_any(|| hud.clear_permission_prompt());
                             spawn_oob_stop(&control_client, &host);
                         } else {
-                            hud.clear_permission_prompt();
+                            prompt_gate.clear_any(|| hud.clear_permission_prompt());
+                        }
+                        if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                            *guard = None;
                         }
                         break;
                     }
@@ -1725,7 +1851,7 @@ async fn run_hud_coordinator(
         }
     }
 
-    hud.clear_permission_prompt();
+    prompt_gate.clear_any(|| hud.clear_permission_prompt());
     desktop_macos::hud::clear_hud_window_id_hook();
     // Dropping `wid_tx` lets `excl_task` send a best-effort clear and drop its UDS socket
     // cleanly; cap the wait so a stalled local daemon never delays HUD Quit.
@@ -1744,6 +1870,9 @@ async fn run_hud_coordinator(
             .is_err()
     {
         task.abort();
+        // Await the aborted task briefly so its RAII `ActiveWarmGuard` finishes
+        // terminating any `agy acp` process group before `hud.shutdown()` exits the app.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await;
     }
     // Dropping `session` terminates any warm `agy acp` child process cleanly via Drop
     // without wiping persisted `desk_state.json` transient pointers.
@@ -1965,16 +2094,20 @@ mod tests {
 
     #[test]
     fn permission_bridge_handles_allow_deny_disconnected_and_stop_cancels() {
+        use std::sync::atomic::AtomicU64;
         use std::sync::mpsc;
 
         use desktop_copilot::PermissionDecision;
+
+        let epoch = AtomicU64::new(0);
+        let no_settle = std::time::Duration::ZERO;
 
         // 1. Allow decision
         let (tx, rx) = mpsc::channel();
         tx.send(true).unwrap();
         let stop = AtomicBool::new(false);
         let cancelled_cb = AtomicBool::new(false);
-        let decision = await_hud_permission_decision(&rx, &stop, || {
+        let decision = await_hud_permission_decision(&rx, &stop, &epoch, 0, no_settle, || {
             cancelled_cb.store(true, Ordering::Relaxed);
         });
         assert_eq!(decision, PermissionDecision::Allow);
@@ -1985,7 +2118,7 @@ mod tests {
         tx.send(false).unwrap();
         let stop = AtomicBool::new(false);
         let cancelled_cb = AtomicBool::new(false);
-        let decision = await_hud_permission_decision(&rx, &stop, || {
+        let decision = await_hud_permission_decision(&rx, &stop, &epoch, 0, no_settle, || {
             cancelled_cb.store(true, Ordering::Relaxed);
         });
         assert_eq!(decision, PermissionDecision::Deny);
@@ -1996,7 +2129,7 @@ mod tests {
         drop(tx);
         let stop = AtomicBool::new(false);
         let cancelled_cb = AtomicBool::new(false);
-        let decision = await_hud_permission_decision(&rx, &stop, || {
+        let decision = await_hud_permission_decision(&rx, &stop, &epoch, 0, no_settle, || {
             cancelled_cb.store(true, Ordering::Relaxed);
         });
         assert_eq!(decision, PermissionDecision::Deny);
@@ -2008,10 +2141,10 @@ mod tests {
         let stop_bg = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(40));
-            stop_bg.store(true, Ordering::Relaxed);
+            stop_bg.store(true, Ordering::Release);
         });
         let cancelled_cb = AtomicBool::new(false);
-        let decision = await_hud_permission_decision(&rx, &stop, || {
+        let decision = await_hud_permission_decision(&rx, &stop, &epoch, 0, no_settle, || {
             cancelled_cb.store(true, Ordering::Relaxed);
         });
         handle.join().unwrap();
@@ -2023,11 +2156,67 @@ mod tests {
         let stop = AtomicBool::new(true);
         tx.send(false).unwrap();
         let cancelled_cb = AtomicBool::new(false);
-        let decision = await_hud_permission_decision(&rx, &stop, || {
+        let decision = await_hud_permission_decision(&rx, &stop, &epoch, 0, no_settle, || {
             cancelled_cb.store(true, Ordering::Relaxed);
         });
         assert_eq!(decision, PermissionDecision::Cancel);
         assert!(cancelled_cb.load(Ordering::Relaxed));
+
+        // 6. AppKit main-thread Stop/Submit/Reset race: cb(false) arrives just before the
+        //    command bridge advances interrupt_epoch -> settle window classifies it as Cancel.
+        let (tx, rx) = mpsc::channel::<bool>();
+        let stop = AtomicBool::new(false);
+        let shared_epoch = Arc::new(AtomicU64::new(7));
+        let bg_epoch = Arc::clone(&shared_epoch);
+        tx.send(false).unwrap();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            bg_epoch.fetch_add(1, Ordering::AcqRel);
+        });
+        let cancelled_cb = AtomicBool::new(false);
+        let decision = await_hud_permission_decision(
+            &rx,
+            &stop,
+            &shared_epoch,
+            7,
+            PERMISSION_DENY_CANCEL_SETTLE,
+            || {
+                cancelled_cb.store(true, Ordering::Relaxed);
+            },
+        );
+        handle.join().unwrap();
+        assert_eq!(decision, PermissionDecision::Cancel);
+        assert!(cancelled_cb.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn permission_prompt_gate_blocks_stale_clear_from_dismissing_newer_prompt() {
+        let gate = PermissionPromptGate::default();
+        let cleared = AtomicBool::new(false);
+
+        let gen1 = gate.begin_prompt(|| {});
+        let gen2 = gate.begin_prompt(|| {});
+        assert_ne!(gen1, gen2);
+
+        // Stale gen1 clear from an orphaned blocking thread must NOT dismiss gen2.
+        assert!(!gate.clear_if_matching(gen1, || {
+            cleared.store(true, Ordering::Relaxed);
+        }));
+        assert!(!cleared.load(Ordering::Relaxed));
+
+        // Matching gen2 clear DOES dismiss gen2.
+        assert!(gate.clear_if_matching(gen2, || {
+            cleared.store(true, Ordering::Relaxed);
+        }));
+        assert!(cleared.load(Ordering::Relaxed));
+
+        // Coordinator clear_any invalidates gen2 so a subsequent late clear is a no-op.
+        let late_cleared = AtomicBool::new(false);
+        gate.clear_any(|| {});
+        assert!(!gate.clear_if_matching(gen2, || {
+            late_cleared.store(true, Ordering::Relaxed);
+        }));
+        assert!(!late_cleared.load(Ordering::Relaxed));
     }
 
     #[test]
