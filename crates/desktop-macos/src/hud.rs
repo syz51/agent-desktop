@@ -476,9 +476,10 @@ impl HudHandle {
         });
     }
 
-    /// Display a brief non-blocking notice on the HUD (for example, when an async T3 thread
-    /// finishes). If the HUD was hidden, it floats briefly without stealing focus from the user's
-    /// active app and auto-hides after a few seconds unless the user interacts with it.
+    /// Display a brief non-blocking user-facing notice on the HUD (for example, a failed model
+    /// switch). Background `ThreadWatcher` events stay persisted in `history.db` and do not call
+    /// this method. If the HUD was hidden, it floats briefly without stealing focus from the
+    /// user's active app and auto-hides after a few seconds unless the user interacts with it.
     pub fn show_toast(&self, title: &str, body: &str) {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return;
@@ -1169,7 +1170,7 @@ pub(crate) fn should_expand_hud_with_permission(
 
 /// Compute adaptive HUD panel height:
 /// - `60.0pt` single-row Spotlight command bar when idle with no activity or reply
-/// - `164.0..=460.0pt` expanded view when working, showing live step trace, or showing a reply
+/// - `176.0..=560.0pt` expanded view when working, showing live step trace, or showing a reply
 #[cfg(test)]
 #[must_use]
 pub(crate) fn hud_panel_height_for_state(
@@ -1584,6 +1585,17 @@ impl HudViewModel {
     }
 
     pub(crate) fn apply_live_update(&mut self, update: HudLiveUpdate) {
+        let clears_notice = update.working
+            || update.phase_label.is_some()
+            || update.model_slug.is_some()
+            || update.model_label.is_some()
+            || update.activity_lines.is_some()
+            || update.reply_text.is_some()
+            || update.append_reply_delta.is_some();
+        if clears_notice {
+            self.notice_banner = None;
+        }
+
         let working_changed = self.working != update.working;
         self.working = update.working;
 
@@ -1674,6 +1686,7 @@ impl HudViewModel {
     pub(crate) fn select_model(&mut self, slug: &str, label: &str) {
         self.model_slug = slug.to_string();
         self.model_label = label.to_string();
+        self.notice_banner = None;
     }
 
     pub(crate) fn cycle_model(&mut self) -> (&'static str, &'static str) {
@@ -4096,7 +4109,7 @@ fn current_hud_frame_on_main(
     )
 }
 
-fn compute_composer_width(
+pub(crate) fn compute_composer_width(
     panel_width: f64,
     working: bool,
     model_label: &str,
@@ -4112,7 +4125,7 @@ fn compute_composer_width(
         let chip_x = hint_x - 8.0 - chip_w;
         chip_x - 10.0
     };
-    (right_controls_left - INPUT_LEFT_X).max(160.0)
+    (right_controls_left - INPUT_LEFT_X).max(80.0)
 }
 
 fn measure_composer_height(input_view: &HudComposerTextView, content_width: f64) -> f64 {
@@ -4282,10 +4295,9 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
         chip_x - 10.0
     };
 
-    // Multi-line auto-growing composer well & scroll view.
-    let shortcut_label = st.config.hotkey.display_shortcut();
-    let input_w = compute_composer_width(width, working, &st.vm.model_label, &shortcut_label);
-    let _ = right_controls_left;
+    // Multi-line auto-growing composer well & scroll view derived directly from the placed
+    // right-slot control origin so the composer never overlaps the model pill or Stop button.
+    let input_w = (right_controls_left - INPUT_LEFT_X).max(80.0);
     let input_well_rect = NSRect::new(
         NSPoint::new(INPUT_LEFT_X, INPUT_V_MARGIN),
         NSSize::new(input_w, input_h),
@@ -4754,21 +4766,38 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
         .config
         .panel_width
         .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-    // Re-measure composer height whenever non-empty text is present, because `working` or
-    // `model_label` transitions can narrow or widen the composer and change line wrapping.
-    if !st.input_view.string().is_empty() {
-        let shortcut_label = st.config.hotkey.display_shortcut();
-        let composer_w =
-            compute_composer_width(target_w, st.vm.working, &st.vm.model_label, &shortcut_label);
-        st.input_height = measure_composer_height(&st.input_view, composer_w);
-    } else {
-        st.input_height = MIN_INPUT_HEIGHT;
-    }
-    let target_h = st.vm.target_panel_height(target_w, st.input_height);
     let model_label_len = st.vm.model_label.chars().count();
+    let cur_frame = st.visible.then(|| ns_rect_to_rect(st.panel.frame()));
+    let effective_w = cur_frame.map_or(target_w, |f| f.width);
+    // Only re-measure composer height when empty or when a layout change (`working`,
+    // `model_label`, or panel width) alters the composer's wrap width. Quiet metadata-only
+    // updates (e.g. background `tracked_threads` badge refreshes) skip re-measuring so they
+    // never mutate `textContainer` or bounce height when classic scrollbars are enabled.
+    if st.input_view.string().is_empty() {
+        st.input_height = MIN_INPUT_HEIGHT;
+    } else {
+        let composer_width_changed = st.last_layout_signature.is_none_or(|sig| {
+            sig.working != st.vm.working
+                || sig.model_label_len != model_label_len
+                || sig.width_px != effective_w.round() as i64
+        });
+        if composer_width_changed {
+            let shortcut_label = st.config.hotkey.display_shortcut();
+            let outer_w = compute_composer_width(
+                effective_w,
+                st.vm.working,
+                &st.vm.model_label,
+                &shortcut_label,
+            );
+            let scroller_inset =
+                (st.input_scroll.frame().size.width - st.input_scroll.contentSize().width).max(0.0);
+            let content_w = (outer_w - scroller_inset).max(80.0);
+            st.input_height = measure_composer_height(&st.input_view, content_w);
+        }
+    }
+    let target_h = st.vm.target_panel_height(effective_w, st.input_height);
 
-    if st.visible {
-        let cur = ns_rect_to_rect(st.panel.frame());
+    if let Some(cur) = cur_frame {
         let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
         let desired_layout_sig = HudLayoutSignature {
             expanded: st.vm.is_expanded(),
@@ -4893,6 +4922,9 @@ fn hide_hud_on_main(mtm: MainThreadMarker, restore_previous_app: bool) {
         let st = guard.as_mut()?;
         st.visible = false;
         st.toast_only_visible = false;
+        if st.vm.notice_banner.take().is_some() {
+            st.last_body_signature = None;
+        }
         Some((st.panel.clone(), st.previous_app.take()))
     });
 
@@ -5207,10 +5239,10 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
             st.visible = true;
             st.toast_only_visible = true;
             st.active_toast_gen = next_gen;
-            refresh_hud_visuals_on_main(mtm, st, st.vm.working);
+            refresh_hud_visuals_on_main(mtm, st, true);
             Some(st.panel.clone())
         } else {
-            refresh_hud_visuals_on_main(mtm, st, st.vm.working);
+            refresh_hud_visuals_on_main(mtm, st, true);
             None
         }
     });
@@ -6372,5 +6404,50 @@ mod tests {
         assert!(!should_force_terminate_on_undelivered_exit(true, false));
         assert!(!should_force_terminate_on_undelivered_exit(false, true));
         assert!(!should_force_terminate_on_undelivered_exit(true, true));
+    }
+
+    #[test]
+    fn notice_banner_clears_on_live_state_updates_and_composer_width_never_overlaps_right_slot() {
+        let mut vm = HudViewModel::default();
+        assert!(!vm.is_expanded());
+
+        // Interactive toast expands an otherwise empty HUD with a notice banner.
+        assert!(vm.apply_toast("Model switch failed", "backend busy"));
+        assert!(vm.is_expanded());
+        assert!(vm.notice_banner.is_some());
+
+        // Quiet background badge-only update preserves the banner without rewriting chat.
+        vm.apply_live_update(HudLiveUpdate {
+            working: false,
+            tracked_threads: Some(2),
+            context_tokens: Some(1_000),
+            ..HudLiveUpdate::default()
+        });
+        assert!(vm.notice_banner.is_some());
+
+        // Subsequent valid model switch clears the stale error banner and collapses empty HUD.
+        vm.apply_live_update(HudLiveUpdate {
+            working: false,
+            phase_label: Some("Switched to Neon".into()),
+            model_slug: Some(MODEL_NEON_SLUG.into()),
+            model_label: Some("Neon".into()),
+            ..HudLiveUpdate::default()
+        });
+        assert!(vm.notice_banner.is_none());
+        assert!(!vm.is_expanded());
+
+        // Even at MIN_PANEL_WIDTH with maximum-width shortcut & model chip, composer never
+        // extends past the placed right-slot controls.
+        let shortcut = "⌃⌥⇧⌘Key(123)";
+        let model = "VeryLongModelLabel";
+        let hint_w = shortcut_hint_width_for_label(shortcut);
+        let chip_w = (model.chars().count() as f64 * 7.0 + 20.0).clamp(58.0, 108.0);
+        let right_controls_left = MIN_PANEL_WIDTH - BAR_RIGHT_INSET - hint_w - 8.0 - chip_w - 10.0;
+        let composer_w = compute_composer_width(MIN_PANEL_WIDTH, false, model, shortcut);
+        assert!(
+            INPUT_LEFT_X + composer_w <= right_controls_left + 1e-6,
+            "composer right edge ({}) overlapped right-slot controls ({right_controls_left})",
+            INPUT_LEFT_X + composer_w
+        );
     }
 }
