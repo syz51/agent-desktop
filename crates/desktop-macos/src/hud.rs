@@ -564,6 +564,17 @@ impl HudHandle {
 /// Currently visible HUD panel `CGWindowID` (`0` when hidden).
 static HUD_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
 
+/// Latched once a `Quit` or `RestartHud` command has been delivered to the coordinator
+/// so a second menu click while draining an active turn never force-terminates with exit 0.
+static EXIT_COMMAND_DELIVERED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const fn should_force_terminate_on_undelivered_exit(
+    delivered: bool,
+    exit_already_delivered: bool,
+) -> bool {
+    !delivered && !exit_already_delivered
+}
+
 /// Last non-HUD frontmost application captured before the HUD took focus.
 static LAST_PREVIOUS_APP: OnceLock<Mutex<Option<HudPreviousApp>>> = OnceLock::new();
 
@@ -2697,16 +2708,26 @@ define_class!(
             if is_current_event_synthetic() {
                 return;
             }
+            if EXIT_COMMAND_DELIVERED.load(Ordering::Acquire) {
+                return;
+            }
             let delivered = self.ivars().command_tx.send(HudCommand::RestartHud).is_ok();
+            let already_delivered = if delivered {
+                EXIT_COMMAND_DELIVERED.swap(true, Ordering::AcqRel)
+            } else {
+                EXIT_COMMAND_DELIVERED.load(Ordering::Acquire)
+            };
             cancel_all_hud_timers();
+            let force_terminate =
+                should_force_terminate_on_undelivered_exit(delivered, already_delivered);
             DispatchQueue::main().exec_async(move || {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    if delivered {
-                        clear_permission_prompt_on_main(mtm);
-                        hide_hud_on_main(mtm, false);
-                    } else {
+                    if force_terminate {
                         teardown_hud_on_main(mtm);
                         NSApplication::sharedApplication(mtm).terminate(None);
+                    } else {
+                        clear_permission_prompt_on_main(mtm);
+                        hide_hud_on_main(mtm, false);
                     }
                 }
             });
@@ -2718,20 +2739,31 @@ define_class!(
             if is_current_event_synthetic() {
                 return;
             }
+            if EXIT_COMMAND_DELIVERED.load(Ordering::Acquire) {
+                return;
+            }
             let delivered = self.ivars().command_tx.send(HudCommand::Quit).is_ok();
+            let already_delivered = if delivered {
+                EXIT_COMMAND_DELIVERED.swap(true, Ordering::AcqRel)
+            } else {
+                EXIT_COMMAND_DELIVERED.load(Ordering::Acquire)
+            };
             cancel_all_hud_timers();
+            let force_terminate =
+                should_force_terminate_on_undelivered_exit(delivered, already_delivered);
             // Defer state teardown/hide to the next main-queue turn so `&self` (retained by
             // `HudState._target`) and the active `NSMenu` finish unwinding action dispatch first.
-            // When the command receiver is alive, let it shut down cleanly and call
-            // `HudHandle::shutdown()`; only terminate immediately if the receiver is already gone.
+            // When the command receiver is alive (or an exit/restart drain is already underway),
+            // let it shut down cleanly and invoke `HudHandle::shutdown_with`; only terminate
+            // immediately if the receiver was already dead before any exit command was delivered.
             DispatchQueue::main().exec_async(move || {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    if delivered {
-                        clear_permission_prompt_on_main(mtm);
-                        hide_hud_on_main(mtm, false);
-                    } else {
+                    if force_terminate {
                         teardown_hud_on_main(mtm);
                         NSApplication::sharedApplication(mtm).terminate(None);
+                    } else {
+                        clear_permission_prompt_on_main(mtm);
+                        hide_hud_on_main(mtm, false);
                     }
                 }
             });
@@ -2833,6 +2865,7 @@ pub fn install_hud_on_main(
     command_tx: mpsc::Sender<HudCommand>,
 ) {
     teardown_hud_on_main(mtm);
+    EXIT_COMMAND_DELIVERED.store(false, Ordering::Release);
 
     let panel_width = config.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
     let initial_frame = current_hud_frame_on_main(mtm, None, panel_width, COLLAPSED_PANEL_HEIGHT);
@@ -4483,6 +4516,7 @@ fn auto_hide_toast_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
 
 fn teardown_hud_on_main(_mtm: MainThreadMarker) {
     cancel_all_hud_timers();
+    EXIT_COMMAND_DELIVERED.store(false, Ordering::Release);
     set_last_previous_app(None);
     // Take `HudState` out of the `RefCell` before calling AppKit teardown methods so any
     // synchronous delegate notification (`windowDidResignKey:` / `windowDidMove:`) sees `None`.
@@ -5497,5 +5531,11 @@ mod tests {
             "Helium",
             Some("net.imput.helium")
         ));
+
+        // Force-terminate only when no exit/restart command was ever delivered to a live coordinator.
+        assert!(should_force_terminate_on_undelivered_exit(false, false));
+        assert!(!should_force_terminate_on_undelivered_exit(true, false));
+        assert!(!should_force_terminate_on_undelivered_exit(false, true));
+        assert!(!should_force_terminate_on_undelivered_exit(true, true));
     }
 }
