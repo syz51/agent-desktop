@@ -935,7 +935,7 @@ fn build_turn1_preamble_with_ack_mode(
     let spoken_guidance = match ack_mode {
         TtsAckMode::Auto | TtsAckMode::LlmOnly => {
             "- Spoken voice track: ONLY when `[desktop-context]` includes `voice=on`:\n\
-  - Before calling a tool that may take noticeable time (shell commands, builds, remote hosts, screenshots, T3/board lookups — not trivial instant reads), optionally emit one very short `<spoken>...</spoken>` (<= 8-10 words in the user's language, e.g. \"Checking Air's build now.\" / \"好，我查一下 Air 的构建状态。\") with NO body after `</spoken>`, then invoke the tool(s). For long multi-step tasks, emit at most one brief `<spoken>...</spoken>` progress checkpoint only if something notable changes or takes a while.\n\
+  - Before calling a tool that may take noticeable time (shell commands, builds, remote hosts, screenshots, T3/board lookups — skip for trivial instant reads), emit one very short `<spoken>...</spoken>` (<= 8-10 words in the user's language, e.g. \"Checking Air's build now.\" / \"好，我查一下 Air 的构建状态。\") with NO body after `</spoken>`, then invoke the tool(s). For long multi-step tasks, emit at most one brief `<spoken>...</spoken>` progress checkpoint only if something notable changes or takes a while.\n\
   - After tools complete (or for direct replies), start with `<spoken>...</spoken>` containing 1-2 short, natural conversational sentences in the user's language summarizing the takeaway (no file paths, thread/task IDs, code, or bullet lists), then write the full Markdown display reply after `</spoken>` (for a simple 1-sentence answer with no technical details, `<spoken>...</spoken>` alone is enough).\n\
   - When `voice=on` is absent, reply normally with no `<spoken>` tag.\n"
         }

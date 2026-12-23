@@ -9,14 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
+#[cfg(target_os = "macos")]
+use desktop_copilot::TtsAckMode;
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
     LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput,
-    RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, TtsAckMode,
-    display_model_name, format_tool_activity_line, inspect_stt_models, inspect_voice_refs,
-    is_local_stt_compiled, sanitize_notification, send_os_notification,
-    setup_and_verify_stt_models, setup_and_verify_tts, synthesize_and_test_tts,
-    transcribe_live_mic, transcribe_wav_file,
+    RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name,
+    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
+    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
+    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -2053,17 +2054,59 @@ fn approval_spoken_cue(phase: &str, is_cjk: bool) -> &'static str {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// Minimum debounce (ms) for a follow-up tool in a multi-tool chain once cumulative elapsed
+/// time since the first tool started has already reached `ack_fallback_delay_ms`.
+#[cfg(any(target_os = "macos", test))]
+const FALLBACK_ACK_CHAIN_DEBOUNCE_MS: u64 = 150;
+
+/// Compute how long to wait before speaking a deterministic tool-status fallback cue on
+/// `ToolStart`, accounting for cumulative time since the first tool in the turn started so
+/// sequential fast-tool chains do not keep resetting the fallback timer back to zero.
+#[cfg(any(target_os = "macos", test))]
+fn compute_fallback_ack_delay_ms(first_tool_elapsed_ms: u64, fallback_delay_ms: u64) -> u64 {
+    if fallback_delay_ms == 0 {
+        return 0;
+    }
+    if first_tool_elapsed_ms >= fallback_delay_ms {
+        FALLBACK_ACK_CHAIN_DEBOUNCE_MS.min(fallback_delay_ms)
+    } else {
+        fallback_delay_ms.saturating_sub(first_tool_elapsed_ms)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct FallbackAckGate {
     active_tools: usize,
+    first_tool_started_at: Option<std::time::Instant>,
     timer_epoch: u64,
     timer_handle: Option<tokio::task::JoinHandle<()>>,
     closed: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 impl FallbackAckGate {
+    fn record_tool_start(&mut self, now: std::time::Instant, fallback_delay_ms: u64) -> u64 {
+        self.active_tools = self.active_tools.saturating_add(1);
+        let first = *self.first_tool_started_at.get_or_insert(now);
+        let elapsed_ms =
+            u64::try_from(now.saturating_duration_since(first).as_millis()).unwrap_or(u64::MAX);
+        compute_fallback_ack_delay_ms(elapsed_ms, fallback_delay_ms)
+    }
+
+    fn on_tool_done(&mut self) {
+        self.active_tools = self.active_tools.saturating_sub(1);
+        if self.active_tools == 0 {
+            self.cancel_timer();
+        }
+    }
+
+    fn clear_finished_timer(&mut self, expected_epoch: u64) {
+        if self.timer_epoch == expected_epoch {
+            self.timer_handle = None;
+        }
+    }
+
     fn cancel_timer(&mut self) {
         self.timer_epoch = self.timer_epoch.saturating_add(1);
         if let Some(handle) = self.timer_handle.take() {
@@ -5250,7 +5293,10 @@ async fn run_hud_coordinator(
                                         });
 
                                         if let Ok(mut gate) = cb_fallback_gate.lock() {
-                                            gate.active_tools = gate.active_tools.saturating_add(1);
+                                            let wait_ms = gate.record_tool_start(
+                                                std::time::Instant::now(),
+                                                turn_ack_fallback_delay_ms,
+                                            );
                                             if !gate.closed
                                                 && gate.timer_handle.is_none()
                                                 && turn_voice_mode
@@ -5261,7 +5307,6 @@ async fn run_hud_coordinator(
                                                 && turn_ack_fallback_delay_ms > 0
                                                 && !cb_spoke_any.load(Ordering::Acquire)
                                                 && !cb_final_started.load(Ordering::Acquire)
-                                                && cb_tts.is_worker_loaded()
                                             {
                                                 gate.timer_epoch =
                                                     gate.timer_epoch.saturating_add(1);
@@ -5278,14 +5323,27 @@ async fn run_hud_coordinator(
                                                 let tool_name_for_cue = name.clone();
                                                 let handle = tokio::spawn(async move {
                                                     tokio::time::sleep(
-                                                        std::time::Duration::from_millis(
-                                                            turn_ack_fallback_delay_ms,
-                                                        ),
+                                                        std::time::Duration::from_millis(wait_ms),
                                                     )
                                                     .await;
-                                                    let Ok(gate_guard) = timer_gate.lock() else {
+                                                    // If a background `tts.prewarm()` is already
+                                                    // in flight when the timer wakes, wait for
+                                                    // loading to finish (still aborted immediately
+                                                    // by `gate.cancel_timer()` if the tool ends).
+                                                    if !timer_tts.is_worker_loaded()
+                                                        && timer_tts.is_loading()
+                                                    {
+                                                        let mut status_rx =
+                                                            timer_tts.subscribe_status();
+                                                        let _ = status_rx
+                                                            .wait_for(|s| !s.loading)
+                                                            .await;
+                                                    }
+                                                    let Ok(mut gate_guard) = timer_gate.lock()
+                                                    else {
                                                         return;
                                                     };
+                                                    gate_guard.clear_finished_timer(expected_epoch);
                                                     if gate_guard.closed
                                                         || gate_guard.active_tools == 0
                                                         || gate_guard.timer_epoch != expected_epoch
@@ -5325,10 +5383,7 @@ async fn run_hud_coordinator(
                                         failed,
                                     } => {
                                         if let Ok(mut gate) = cb_fallback_gate.lock() {
-                                            gate.active_tools = gate.active_tools.saturating_sub(1);
-                                            if gate.active_tools == 0 {
-                                                gate.cancel_timer();
-                                            }
+                                            gate.on_tool_done();
                                         }
                                         let lines = cb_tracker
                                             .lock()
@@ -5388,6 +5443,11 @@ async fn run_hud_coordinator(
                                                     ephemeral_ack: Some(ack),
                                                     ..HudLiveUpdate::default()
                                                 });
+                                            } else if !cb_tts_turn.has_accepted_ack() {
+                                                // Streamed ack was dropped while the TTS worker
+                                                // was still warming up; let the following
+                                                // ToolStart arm the delayed fallback cue.
+                                                cb_spoke_any.store(false, Ordering::Release);
                                             }
                                         } else {
                                             cb_tts_turn.mark_streamed_ack(&ack);
@@ -8449,5 +8509,53 @@ done
             approval_spoken_cue("Waiting for approval: write_file", true),
             "需要你确认后继续。"
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_ack_gate_preserves_cumulative_delay_across_tool_chains() {
+        assert_eq!(compute_fallback_ack_delay_ms(0, 1_800), 1_800);
+        assert_eq!(compute_fallback_ack_delay_ms(1_100, 1_800), 700);
+        assert_eq!(
+            compute_fallback_ack_delay_ms(2_400, 1_800),
+            FALLBACK_ACK_CHAIN_DEBOUNCE_MS
+        );
+        assert_eq!(compute_fallback_ack_delay_ms(500, 100), 100);
+        assert_eq!(compute_fallback_ack_delay_ms(0, 0), 0);
+
+        let t0 = std::time::Instant::now();
+        let mut gate = FallbackAckGate::default();
+        assert_eq!(gate.record_tool_start(t0, 1_800), 1_800);
+        assert_eq!(gate.active_tools, 1);
+
+        // Simulated timer completes without firing -> clears handle for subsequent tools.
+        let epoch1 = gate.timer_epoch;
+        gate.timer_handle = Some(tokio::spawn(async {}));
+        gate.clear_finished_timer(epoch1);
+        assert!(gate.timer_handle.is_none());
+
+        // Fast tool 1 finishes -> cancels active timer and drops active_tools to 0.
+        gate.timer_handle = Some(tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }));
+        gate.on_tool_done();
+        assert_eq!(gate.active_tools, 0);
+        assert!(gate.timer_handle.is_none());
+
+        // Tool 2 starts 1_100 ms after tool 1 -> uses remaining 700 ms instead of resetting to 1_800 ms.
+        let t1 = t0 + std::time::Duration::from_millis(1_100);
+        assert_eq!(gate.record_tool_start(t1, 1_800), 700);
+        assert_eq!(gate.active_tools, 1);
+
+        // Tool 3 starts after cumulative elapsed exceeds delay -> uses short debounce.
+        gate.on_tool_done();
+        let t2 = t0 + std::time::Duration::from_millis(2_500);
+        assert_eq!(
+            gate.record_tool_start(t2, 1_800),
+            FALLBACK_ACK_CHAIN_DEBOUNCE_MS
+        );
+
+        gate.close();
+        assert!(gate.closed);
+        assert!(gate.timer_handle.is_none());
     }
 }

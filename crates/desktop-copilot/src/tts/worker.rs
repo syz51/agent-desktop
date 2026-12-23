@@ -1191,6 +1191,16 @@ impl TtsTurnStream {
         true
     }
 
+    /// True if at least one ephemeral ack (streamed or fallback/priority) has been accepted
+    /// in this turn.
+    #[must_use]
+    pub fn has_accepted_ack(&self) -> bool {
+        self.ack_state
+            .lock()
+            .map(|st| st.last_ack_at.is_some())
+            .unwrap_or(false)
+    }
+
     /// Supersede any queued or in-flight ephemeral acknowledgement clauses for this turn
     /// without advancing `generation`, flushing already-audible speaker audio, or dropping
     /// any `ClauseKind::Final` speech.
@@ -3153,22 +3163,26 @@ done
         // drops it before playback, and rapid 2nd streamed ack is throttled by cooldown.
         sink.flush_immediately();
         let turn2 = ctrl.begin_turn();
+        assert!(!turn2.has_accepted_ack());
         turn2.push_delta("Checking Air status now.");
         turn2.flush();
         assert!(
             turn2.mark_streamed_ack("Checking Air status now."),
             "first streamed ack should be accepted and demoted"
         );
+        assert!(turn2.has_accepted_ack());
         // Fast tool completes -> supersede the demoted streamed ack before synthesis finishes.
         turn2.supersede_ephemeral();
 
-        // A rapid second streamed ack within cooldown is rejected and superseded immediately.
+        // A rapid second streamed ack within cooldown is rejected and superseded immediately,
+        // while `has_accepted_ack()` remains true because an earlier ack was accepted.
         turn2.push_delta("Checking Pro status now.");
         turn2.flush();
         assert!(
             !turn2.mark_streamed_ack("Checking Pro status now."),
             "second streamed ack within cooldown must be throttled and dropped"
         );
+        assert!(turn2.has_accepted_ack());
 
         // Final post-tool answer plays cleanly.
         turn2.push_delta("Both hosts are healthy.");
@@ -3185,6 +3199,30 @@ done
         );
         let log2 = std::fs::read_to_string(&log_path).expect("read log 2");
         assert!(log2.contains("Both hosts are healthy."));
+
+        // Scenario C: Cold-worker rejection leaves `has_accepted_ack()` false so callers
+        // know nothing actually spoke yet and may still arm a fallback timer once warm.
+        let cold_ctrl = TtsController::with_sink_and_launcher(
+            TtsConfig {
+                enabled: true,
+                idle_unload_secs: 60,
+                voice_dir: dir.path().to_path_buf(),
+                ..TtsConfig::default()
+            },
+            Arc::new(TtsEchoGuard::new()),
+            Arc::new(RecordingAudioSink::new(Arc::new(TtsEchoGuard::new()))),
+            Some(TtsWorkerLaunchSpec::custom(
+                "/bin/sh",
+                vec![script.to_string_lossy().into()],
+            )),
+        );
+        let cold_turn = cold_ctrl.begin_turn();
+        assert!(!cold_turn.mark_streamed_ack("Checking Air now."));
+        assert!(
+            !cold_turn.has_accepted_ack(),
+            "cold-worker drop must leave has_accepted_ack() false"
+        );
+        cold_ctrl.shutdown().await;
 
         ctrl.shutdown().await;
     }
