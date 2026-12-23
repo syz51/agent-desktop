@@ -215,8 +215,9 @@ const WORKING_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Configurable global hotkey descriptor for toggling the Copilot HUD.
 ///
-/// Defaults to `Control+Option+Space` (`key_code = 49`, `control = true`, `option = true`),
-/// avoiding macOS Spotlight (`⌘Space`), EN/ZH IME switch (`⌃Space`), and non-breaking space (`⌥Space`).
+/// Defaults to `Option+Space` (`key_code = 49`, `option = true`), registered via macOS Carbon
+/// `RegisterEventHotKey` so the keystroke is swallowed globally without leaking non-breaking
+/// space (`\u{00A0}`) or unhandled-key `NSBeep` into foreground apps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HudHotkey {
     /// macOS virtual key code (`49` = Space).
@@ -233,7 +234,7 @@ impl Default for HudHotkey {
             key_code: KEY_CODE_SPACE,
             command: false,
             option: true,
-            control: true,
+            control: false,
             shift: false,
         }
     }
@@ -350,6 +351,25 @@ impl HudModifiers {
 }
 
 impl HudHotkey {
+    /// Convert modifier flags to macOS Carbon `RegisterEventHotKey` modifier bitmask.
+    #[must_use]
+    pub const fn carbon_modifiers(self) -> u32 {
+        let mut mask = 0u32;
+        if self.command {
+            mask |= crate::ffi::K_CARBON_CMD_KEY;
+        }
+        if self.shift {
+            mask |= crate::ffi::K_CARBON_SHIFT_KEY;
+        }
+        if self.option {
+            mask |= crate::ffi::K_CARBON_OPTION_KEY;
+        }
+        if self.control {
+            mask |= crate::ffi::K_CARBON_CONTROL_KEY;
+        }
+        mask
+    }
+
     /// True if all modifiers required by this hotkey are currently held.
     #[must_use]
     pub(crate) const fn required_modifiers_held(&self, mods: HudModifiers) -> bool {
@@ -443,7 +463,7 @@ pub enum HudVoiceMode {
 pub struct HudConfig {
     /// Compact title rendered in the macOS menu bar (e.g. `"◈"` or `"AD"`).
     pub menu_bar_title: String,
-    /// Global hotkey to summon/hide the HUD from any application (default: `Control+Option+Space`).
+    /// Global hotkey to summon/hide the HUD from any application (default: `Option+Space`).
     pub hotkey: HudHotkey,
     /// Optional global background trigger for local voice input (default: double-tap `Option` / `⌥⌥`).
     /// Works even while the HUD is hidden/unfocused without stealing foreground focus.
@@ -5738,6 +5758,9 @@ struct HudState {
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
+    /// Active Carbon `RegisterEventHotKey` registration that swallows the HUD toggle keystroke
+    /// globally across macOS apps; `None` falls back to the observe-only `NSEvent` monitors.
+    carbon_hotkey: Option<CarbonHotKeyGuard>,
     global_monitor: Option<Retained<AnyObject>>,
     local_monitor: Option<Retained<AnyObject>>,
     previous_app: Option<Retained<NSRunningApplication>>,
@@ -6399,9 +6422,26 @@ pub fn install_hud_on_main(
 
     status_item.setMenu(Some(&menu));
 
-    // Register global + local monitors for the HUD toggle hotkey and background voice hotkey.
-    // Global voice events operate strictly in the background without stealing foreground focus.
+    // Register the HUD toggle hotkey via Carbon `RegisterEventHotKey` so macOS swallows the
+    // keystroke globally (preventing foreground apps from receiving `\u{00A0}` or calling `NSBeep`).
+    // Fall back gracefully to the observe-only `NSEvent` monitors if registration fails.
     let hotkey = config.hotkey;
+    let carbon_hotkey = match CarbonHotKeyGuard::register(hotkey) {
+        Ok(guard) => Some(guard),
+        Err(status) => {
+            tracing::warn!(
+                status,
+                shortcut = %hotkey.display_shortcut(),
+                "Carbon RegisterEventHotKey failed; falling back to observe-only NSEvent monitor"
+            );
+            None
+        }
+    };
+    let carbon_hotkey_active = carbon_hotkey.is_some();
+
+    // Register global + local monitors for background voice triggers, Esc barge-in/cancel,
+    // and fallback HUD toggle when Carbon hotkey registration is unavailable.
+    // Global voice events operate strictly in the background without stealing foreground focus.
     let voice_hotkey = if config.stt_enabled {
         config.voice_hotkey
     } else {
@@ -6439,7 +6479,8 @@ pub fn install_hud_on_main(
                     handle_voice_hotkey_down_on_main(voice_mode);
                     return;
                 }
-                if hotkey.matches_event(key_code, mods, repeat, synthetic)
+                if !carbon_hotkey_active
+                    && hotkey.matches_event(key_code, mods, repeat, synthetic)
                     && let Some(mtm) = MainThreadMarker::new()
                 {
                     toggle_hud_on_main(mtm);
@@ -6524,7 +6565,7 @@ pub fn install_hud_on_main(
             return ptr::null_mut();
         }
         if hotkey.matches_event(key_code, mods, repeat, synthetic) {
-            if let Some(mtm) = MainThreadMarker::new() {
+            if !carbon_hotkey_active && let Some(mtm) = MainThreadMarker::new() {
                 toggle_hud_on_main(mtm);
             }
             return ptr::null_mut();
@@ -6647,6 +6688,7 @@ pub fn install_hud_on_main(
         menu_voice_item,
         menu_pin_item,
         _target: target,
+        carbon_hotkey,
         global_monitor,
         local_monitor,
         previous_app: None,
@@ -6673,6 +6715,7 @@ pub fn install_hud_on_main(
 
     tracing::info!(
         shortcut = %hotkey.display_shortcut(),
+        carbon_swallow = carbon_hotkey_active,
         "installed macOS Spotlight frosted-glass Copilot HUD"
     );
 
@@ -8539,6 +8582,174 @@ fn toggle_voice_input_on_main() {
     });
 }
 
+/// Four-character Carbon signature (`'ADHK'`) tagging our registered Copilot HUD hotkey.
+const HUD_CARBON_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"ADHK");
+/// Numeric Carbon hotkey ID within [`HUD_CARBON_HOTKEY_SIGNATURE`].
+const HUD_CARBON_HOTKEY_ID: u32 = 1;
+
+/// RAII guard owning a Carbon HIToolbox `RegisterEventHotKey` + `InstallEventHandler`
+/// registration on the application event target.
+///
+/// Unlike `NSEvent::addGlobalMonitorForEventsMatchingMask_handler` (which is observe-only),
+/// Carbon `RegisterEventHotKey` intercepts and consumes the hotkey globally before it reaches
+/// foreground apps, preventing `Option+Space` from inserting `\u{00A0}` or causing `NSBeep()`.
+/// Must be constructed and dropped on the macOS main thread.
+struct CarbonHotKeyGuard {
+    handler_ref: crate::ffi::EventHandlerRef,
+    hotkey_ref: crate::ffi::EventHotKeyRef,
+}
+
+impl CarbonHotKeyGuard {
+    fn register(hotkey: HudHotkey) -> Result<Self, crate::ffi::OSStatus> {
+        use crate::ffi::{
+            CARBON_NO_ERR, EventHotKeyID, EventTypeSpec, GetApplicationEventTarget,
+            InstallEventHandler, K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED,
+            RegisterEventHotKey, RemoveEventHandler,
+        };
+
+        // SAFETY: `GetApplicationEventTarget` is a Carbon HIToolbox main-thread query returning
+        // the process-wide `EventTargetRef` (null only if the HIToolbox runtime is unavailable).
+        let target = unsafe { GetApplicationEventTarget() };
+        if target.is_null() {
+            return Err(-1);
+        }
+
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let mut handler_ref: crate::ffi::EventHandlerRef = ptr::null_mut();
+        // SAFETY: `target` is non-null, `carbon_hotkey_handler` has the exact Carbon
+        // `EventHandlerProcPtr` ABI, `&spec` points to 1 valid `EventTypeSpec`, and
+        // `&mut handler_ref` receives the owned handler reference on success.
+        let install_status = unsafe {
+            InstallEventHandler(
+                target,
+                carbon_hotkey_handler,
+                1,
+                &spec,
+                ptr::null_mut(),
+                &mut handler_ref,
+            )
+        };
+        if install_status != CARBON_NO_ERR || handler_ref.is_null() {
+            return Err(if install_status == CARBON_NO_ERR {
+                -1
+            } else {
+                install_status
+            });
+        }
+
+        let hk_id = EventHotKeyID {
+            signature: HUD_CARBON_HOTKEY_SIGNATURE,
+            id: HUD_CARBON_HOTKEY_ID,
+        };
+        let mut hotkey_ref: crate::ffi::EventHotKeyRef = ptr::null_mut();
+        // SAFETY: `target` is valid, `hk_id` is passed by value, and `&mut hotkey_ref` receives
+        // the owned registration handle on `CARBON_NO_ERR`.
+        let reg_status = unsafe {
+            RegisterEventHotKey(
+                u32::from(hotkey.key_code),
+                hotkey.carbon_modifiers(),
+                hk_id,
+                target,
+                0,
+                &mut hotkey_ref,
+            )
+        };
+        if reg_status != CARBON_NO_ERR || hotkey_ref.is_null() {
+            // SAFETY: `handler_ref` was returned by `InstallEventHandler` above and has not yet
+            // been removed.
+            unsafe {
+                let _ = RemoveEventHandler(handler_ref);
+            }
+            return Err(if reg_status == CARBON_NO_ERR {
+                -1
+            } else {
+                reg_status
+            });
+        }
+
+        Ok(Self {
+            handler_ref,
+            hotkey_ref,
+        })
+    }
+}
+
+impl Drop for CarbonHotKeyGuard {
+    fn drop(&mut self) {
+        // SAFETY: `hotkey_ref` and `handler_ref` are valid handles returned by
+        // `RegisterEventHotKey` / `InstallEventHandler` and are released exactly once on drop.
+        unsafe {
+            if !self.hotkey_ref.is_null() {
+                let _ = crate::ffi::UnregisterEventHotKey(self.hotkey_ref);
+                self.hotkey_ref = ptr::null_mut();
+            }
+            if !self.handler_ref.is_null() {
+                let _ = crate::ffi::RemoveEventHandler(self.handler_ref);
+                self.handler_ref = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Carbon HIToolbox callback invoked on the main thread when our registered global HUD toggle
+/// hotkey is pressed.
+///
+/// # Safety
+/// Invoked solely by macOS Carbon's application event dispatcher with a valid `event` handle.
+unsafe extern "C" fn carbon_hotkey_handler(
+    _next_handler: crate::ffi::EventHandlerCallRef,
+    event: crate::ffi::EventRef,
+    _user_data: *mut std::ffi::c_void,
+) -> crate::ffi::OSStatus {
+    use crate::ffi::{
+        CARBON_EVENT_NOT_HANDLED_ERR, CARBON_NO_ERR, EventHotKeyID, GetEventParameter,
+        K_EVENT_PARAM_DIRECT_OBJECT, TYPE_EVENT_HOT_KEY_ID,
+    };
+
+    if event.is_null() {
+        return CARBON_EVENT_NOT_HANDLED_ERR;
+    }
+
+    let mut hk_id = EventHotKeyID {
+        signature: 0,
+        id: 0,
+    };
+    // SAFETY: `event` is non-null per Carbon dispatcher contract and `&mut hk_id` has exact
+    // size `size_of::<EventHotKeyID>()` matching `TYPE_EVENT_HOT_KEY_ID`.
+    let status = unsafe {
+        GetEventParameter(
+            event,
+            K_EVENT_PARAM_DIRECT_OBJECT,
+            TYPE_EVENT_HOT_KEY_ID,
+            ptr::null_mut(),
+            std::mem::size_of::<EventHotKeyID>(),
+            ptr::null_mut(),
+            (&mut hk_id as *mut EventHotKeyID).cast(),
+        )
+    };
+    if status != CARBON_NO_ERR
+        || hk_id.signature != HUD_CARBON_HOTKEY_SIGNATURE
+        || hk_id.id != HUD_CARBON_HOTKEY_ID
+    {
+        return CARBON_EVENT_NOT_HANDLED_ERR;
+    }
+
+    // Never unwind across the C FFI boundary.
+    let _ = std::panic::catch_unwind(|| {
+        // Because Carbon swallows the Space keyDown before AppKit monitors observe it,
+        // explicitly notify the double-tap voice trigger machine so `Option+Space` never
+        // arms or collides with `⌥⌥` double-Option voice capture.
+        handle_voice_chording_interruption_on_main();
+        if let Some(mtm) = MainThreadMarker::new() {
+            toggle_hud_on_main(mtm);
+        }
+    });
+    CARBON_NO_ERR
+}
+
 fn handle_voice_chording_interruption_on_main() {
     HUD_STATE.with(|slot| {
         if let Some(st) = slot.borrow_mut().as_mut()
@@ -9089,6 +9300,7 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         }
         // SAFETY: Stopping animation with `None` sender is valid per AppKit documentation.
         unsafe { st.spinner.stopAnimation(None) };
+        drop(st.carbon_hotkey.take());
         if let Some(ref mon) = st.global_monitor {
             // SAFETY: `mon` was returned by `addGlobalMonitorForEventsMatchingMask_handler`.
             unsafe { NSEvent::removeMonitor(mon) };
@@ -9511,24 +9723,28 @@ mod tests {
     #[test]
     fn hotkey_matching_enforces_modifiers_and_ignores_repeats_and_synthetic() {
         let default_key = HudHotkey::default();
-        assert_eq!(default_key.display_shortcut(), "⌃⌥Space");
+        assert_eq!(default_key.display_shortcut(), "⌥Space");
+        assert_eq!(
+            default_key.carbon_modifiers(),
+            crate::ffi::K_CARBON_OPTION_KEY
+        );
 
-        let ctrl_opt = HudModifiers {
-            control: true,
+        let opt = HudModifiers {
             option: true,
             ..Default::default()
         };
-        assert!(default_key.matches_event(KEY_CODE_SPACE, ctrl_opt, false, false));
+        assert!(default_key.matches_event(KEY_CODE_SPACE, opt, false, false));
 
         // Synthetic agent key events stamped with SYNTHETIC_MARK must never toggle the HUD.
-        assert!(!default_key.matches_event(KEY_CODE_SPACE, ctrl_opt, false, true));
+        assert!(!default_key.matches_event(KEY_CODE_SPACE, opt, false, true));
         // Key repeats must not flicker-toggle the HUD.
-        assert!(!default_key.matches_event(KEY_CODE_SPACE, ctrl_opt, true, false));
-        // Missing or extra modifiers must not match (including bare Option+Space).
+        assert!(!default_key.matches_event(KEY_CODE_SPACE, opt, true, false));
+        // Missing or extra modifiers must not match (including Ctrl+Option+Space).
         assert!(!default_key.matches_event(KEY_CODE_SPACE, HudModifiers::default(), false, false));
         assert!(!default_key.matches_event(
             KEY_CODE_SPACE,
             HudModifiers {
+                control: true,
                 option: true,
                 ..Default::default()
             },
@@ -9538,7 +9754,6 @@ mod tests {
         assert!(!default_key.matches_event(
             KEY_CODE_SPACE,
             HudModifiers {
-                control: true,
                 option: true,
                 command: true,
                 ..Default::default()
@@ -9549,7 +9764,6 @@ mod tests {
         assert!(!default_key.matches_event(
             KEY_CODE_SPACE,
             HudModifiers {
-                control: true,
                 option: true,
                 shift: true,
                 ..Default::default()
@@ -9558,28 +9772,35 @@ mod tests {
             false
         ));
         // Wrong key code must not match.
-        assert!(!default_key.matches_event(36, ctrl_opt, false, false));
+        assert!(!default_key.matches_event(36, opt, false, false));
 
-        // Configurable multi-modifier shortcut works identically.
+        // Configurable multi-modifier shortcut works identically and maps to Carbon bitmasks.
         let custom = HudHotkey {
             key_code: KEY_CODE_SPACE,
             command: true,
             option: false,
-            control: false,
+            control: true,
             shift: true,
         };
-        assert_eq!(custom.display_shortcut(), "⇧⌘Space");
+        assert_eq!(custom.display_shortcut(), "⌃⇧⌘Space");
+        assert_eq!(
+            custom.carbon_modifiers(),
+            crate::ffi::K_CARBON_CONTROL_KEY
+                | crate::ffi::K_CARBON_SHIFT_KEY
+                | crate::ffi::K_CARBON_CMD_KEY
+        );
         assert!(custom.matches_event(
             KEY_CODE_SPACE,
             HudModifiers {
                 command: true,
+                control: true,
                 shift: true,
                 ..Default::default()
             },
             false,
             false
         ));
-        assert!(!custom.matches_event(KEY_CODE_SPACE, ctrl_opt, false, false));
+        assert!(!custom.matches_event(KEY_CODE_SPACE, opt, false, false));
 
         // Bare Esc helper ignores modified, repeated, and synthetic Esc.
         assert!(is_bare_escape_key(
@@ -9588,7 +9809,7 @@ mod tests {
             false,
             false
         ));
-        assert!(!is_bare_escape_key(KEY_CODE_ESCAPE, ctrl_opt, false, false));
+        assert!(!is_bare_escape_key(KEY_CODE_ESCAPE, opt, false, false));
         assert!(!is_bare_escape_key(
             KEY_CODE_ESCAPE,
             HudModifiers::default(),
@@ -10627,7 +10848,7 @@ mod tests {
         assert_eq!(cfg.voice_hotkey, Some(HudVoiceTrigger::default_voice()));
         assert_eq!(cfg.voice_mode, HudVoiceMode::Hybrid);
         assert_eq!(HudVoiceTrigger::default_voice().display_shortcut(), "⌥⌥");
-        assert_eq!(HudHotkey::default().display_shortcut(), "⌃⌥Space");
+        assert_eq!(HudHotkey::default().display_shortcut(), "⌥Space");
 
         // Mic pill RMS level meter buckets.
         assert_eq!(mic_pill_label(HudSttPhase::Idle, 0.0), "Mic");

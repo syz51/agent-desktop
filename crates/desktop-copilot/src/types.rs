@@ -32,8 +32,8 @@ pub const MAX_RECENT_FILES: usize = 5;
 pub const MAX_EXTRA_ADD_DIRS: usize = 16;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
-/// Default global hotkey for summoning the copilot HUD (`Control+Option+Space` / `⌃⌥Space`).
-pub const DEFAULT_HOTKEY: &str = "ctrl+option+space";
+/// Default global hotkey for summoning the copilot HUD (`Option+Space` / `⌥Space`).
+pub const DEFAULT_HOTKEY: &str = "option+space";
 /// Default timeout for a single `t3`/`board` CLI invocation.
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
 /// Default maximum combined byte capture for `t3`/`board` command output.

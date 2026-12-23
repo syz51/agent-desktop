@@ -56,7 +56,7 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   `ThreadWatcher` (terminal/attention-only event filtering with silent
   `preparing->running` / `starting->running` state updates + opt-in
   `DESKTOP_COPILOT_NOTIFY_ON_COMPLETE=1` native banners alongside `desktop copilot notify`),
-  and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Control+Option+Space` Spotlight HUD with
+  and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD with
   live 1 Hz elapsed turn timer + step counter.
 
 Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
@@ -70,7 +70,7 @@ Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 | `desktop-proto` (`crates/desktop-proto`) | Wire types, stream/overlay/dry-run schemas, validation, coordinate mapping, macOS/X11 key tables, fleet config |
 | `desktop-core` (`crates/desktop-core`) | Session leases, opt-in policy engine, `StreamHub`, `YieldPause`, `EscKillSwitch`, batch action + `dry_run`/confirm runner, tree search, Set-of-Marks annotator, audit log |
 | `desktop-copilot` (`crates/desktop-copilot`) | Pure-Rust (`#![forbid(unsafe_code)]`) Tier 2 Always-On OS Collaborator: warm official `agy acp --stdio` JSON-RPC 2.0 session (`AgyStreamSession`, in-band `session/cancel`, hot model/effort switching, scoped `session/request_permission` allowlist + interactive approval hook, `AGENT_BOARD_HOOKS=off`, real token/cache & phase telemetry), 4-tier memory (`profile.md`, lazy playbooks, `desk_state.json`, SQLite FTS5 `history.db` with passive WAL checkpointing), local `t3`/`board` runner, zero-token `ThreadWatcher` |
-| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and frosted-glass draggable Menu-Bar `◈` + `Control+Option+Space` Copilot HUD with live elapsed timer/step counter & inline Allow/Deny bar) |
+| `desktop-macos` (`crates/desktop-macos`) | Native macOS backend (`AXUIElement`, `ScreenCaptureKit` warm `SCStream` + overlay self-exclusion, `CGEvent`, `IOKit`, `AppKit` Stop/Pause/Confirm pill, Guide Mode overlays, and frosted-glass draggable Menu-Bar `◈` + `Option+Space` Copilot HUD with live elapsed timer/step counter & inline Allow/Deny bar) |
 | `desktop-linux` (`crates/desktop-linux`) | Pure-Rust (`#![forbid(unsafe_code)]`) Linux backend (`x11rb` X11/RandR/XTest, authenticated `Xvfb`, AT-SPI2 via `zbus`, Wayland portal/`grim`) |
 
 ## Install
@@ -111,7 +111,7 @@ tar -xzf agent-desktop-<version>-<target>.tar.gz
 ./packaging/macos/build-app.sh
 
 #    Optional: also install & start the macOS Copilot HUD LaunchAgent
-#    (~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist, Ctrl+Option+Space / Menu Bar ◈)
+#    (~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist, Option+Space / Menu Bar ◈)
 ./packaging/macos/build-app.sh --copilot
 
 # 3. Register Accessibility & Screen Recording permissions if prompted, then verify
@@ -213,7 +213,7 @@ agy mcp add t3-code "$(t3 mcp url)"
 desktop copilot ask "Check git status and summarize any modified crates"
 desktop copilot ask --model gemini-4-neon --effort high "Review the latest diff for edge cases"
 
-# Launch the native macOS frosted-glass Menu-Bar (◈) + Control+Option+Space Spotlight HUD
+# Launch the native macOS frosted-glass Menu-Bar (◈) + Option+Space Spotlight HUD
 desktop copilot hud
 desktop copilot hud --model gemini-4-hydrogen --hotkey cmd+shift+space
 

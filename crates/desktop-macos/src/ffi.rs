@@ -47,6 +47,42 @@ pub type CGContextRef = *mut c_void;
 pub type CGColorSpaceRef = *mut c_void;
 pub type IOPMAssertionID = u32;
 
+// Carbon HIToolbox global hotkey types & constants (`RegisterEventHotKey`).
+pub type OSStatus = i32;
+pub type EventTargetRef = *mut c_void;
+pub type EventHandlerCallRef = *mut c_void;
+pub type EventRef = *mut c_void;
+pub type EventHandlerRef = *mut c_void;
+pub type EventHotKeyRef = *mut c_void;
+pub type EventHandlerProcPtr =
+    unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EventTypeSpec {
+    pub event_class: u32,
+    pub event_kind: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventHotKeyID {
+    pub signature: u32,
+    pub id: u32,
+}
+
+pub const CARBON_NO_ERR: OSStatus = 0;
+pub const CARBON_EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
+pub const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+pub const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+pub const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+pub const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+
+pub const K_CARBON_CMD_KEY: u32 = 1 << 8;
+pub const K_CARBON_SHIFT_KEY: u32 = 1 << 9;
+pub const K_CARBON_OPTION_KEY: u32 = 1 << 11;
+pub const K_CARBON_CONTROL_KEY: u32 = 1 << 12;
+
 pub const K_AX_ERROR_SUCCESS: AXError = 0;
 pub const K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE: u32 = 0;
 pub const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
@@ -526,6 +562,38 @@ pub unsafe fn cf_dict_get(dict: CFDictionaryRef, key: &str) -> CFTypeRef {
     let k = cf_string(key);
     // SAFETY: `dict` is valid per caller and `k` is a live CFString.
     unsafe { CFDictionaryGetValue(dict, k.as_ptr()) }
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    pub fn GetApplicationEventTarget() -> EventTargetRef;
+    pub fn InstallEventHandler(
+        in_target: EventTargetRef,
+        in_handler: EventHandlerProcPtr,
+        in_num_types: usize,
+        in_list: *const EventTypeSpec,
+        in_user_data: *mut c_void,
+        out_ref: *mut EventHandlerRef,
+    ) -> OSStatus;
+    pub fn RemoveEventHandler(in_handler_ref: EventHandlerRef) -> OSStatus;
+    pub fn RegisterEventHotKey(
+        in_hot_key_code: u32,
+        in_hot_key_modifiers: u32,
+        in_hot_key_id: EventHotKeyID,
+        in_target: EventTargetRef,
+        in_options: u32,
+        out_ref: *mut EventHotKeyRef,
+    ) -> OSStatus;
+    pub fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> OSStatus;
+    pub fn GetEventParameter(
+        in_event: EventRef,
+        in_name: u32,
+        in_desired_type: u32,
+        out_actual_type: *mut u32,
+        in_buffer_size: usize,
+        out_actual_size: *mut usize,
+        out_data: *mut c_void,
+    ) -> OSStatus;
 }
 
 unsafe extern "C" {
