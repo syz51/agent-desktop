@@ -961,6 +961,98 @@ fn join_segment_texts(segments: &[SttSegment]) -> String {
         .join(" ")
 }
 
+/// Returns `true` for whitespace and ASCII/CJK/typographic punctuation stripped when checking
+/// whether an STT utterance contains only hesitation fillers.
+fn is_ignorable_stt_punct(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            // CJK & fullwidth punctuation
+            '。' | '，' | '、' | '！' | '？' | '；' | '：'
+                | '（' | '）' | '【' | '】' | '《' | '》' | '〈' | '〉'
+                | '「' | '」' | '『' | '』' | '〔' | '〕'
+                | '～' | '〜' | '－' | '＿' | '／' | '＼'
+                // Halfwidth CJK punctuation
+                | '｡' | '､' | '･' | '｢' | '｣'
+                // General typographic punctuation (ellipsis, middle dots, dashes, curly quotes)
+                | '…' | '‥' | '·' | '・' | '•' | '—' | '–' | '―' | '‐' | '‑'
+                | '‘' | '’' | '“' | '”' | '‹' | '›' | '«' | '»'
+                // Zero-width / BOM invisible separators
+                | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+        )
+}
+
+/// Narrow Chinese hesitation/noise interjection characters (`嗯嗯`, `呃呃`, etc. are combinations
+/// of these characters). Genuine short answers/confirmations (`好`, `对`, `是`, `行`, `不`, `停`,
+/// `谢`, etc.) are intentionally excluded so they are never dropped.
+fn is_zh_filler_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '呃' | '额' | '嗯' | '唔' | '啊' | '哦' | '噢' | '诶' | '唉' | '哎'
+    )
+}
+
+/// Narrow lowercase English hesitation/noise interjection tokens. Genuine short answers and
+/// confirmations (`yes`, `no`, `ok`, `stop`, `thanks`, `hello`, `hi`, `hey`, etc.) are
+/// intentionally excluded so they are never dropped.
+fn is_en_filler_token(token: &str) -> bool {
+    matches!(
+        token,
+        "uh" | "uhh"
+            | "uhhh"
+            | "um"
+            | "umm"
+            | "ummm"
+            | "er"
+            | "erm"
+            | "hm"
+            | "hmm"
+            | "hmmm"
+            | "ah"
+            | "ahh"
+            | "ahhh"
+            | "mm"
+            | "mmm"
+            | "mhm"
+    )
+}
+
+/// Return `true` when `text` is empty after stripping whitespace/punctuation or consists solely
+/// of trivial Chinese/English hesitation filler interjections (e.g. `"呃。"`, `"嗯."`,
+/// `"呃，嗯。"`, `"uh, um..."`, `"hmm?"`).
+///
+/// The stoplist is intentionally narrow so genuine short answers, confirmations, greetings, and
+/// real sentences containing fillers (e.g. `"好"`, `"对"`, `"谢谢"`, `"停"`, `"yes"`, `"no"`,
+/// `"ok"`, `"stop"`, `"hello"`, `"呃，帮我查一下"`, `"um check the build"`) always return
+/// `false`.
+#[must_use]
+pub fn is_trivial_filler_utterance(text: &str) -> bool {
+    let mut ascii_word = String::new();
+    for ch in text.chars() {
+        if is_ignorable_stt_punct(ch) {
+            if !ascii_word.is_empty() {
+                if !is_en_filler_token(&ascii_word) {
+                    return false;
+                }
+                ascii_word.clear();
+            }
+        } else if ch.is_ascii_alphabetic() {
+            ascii_word.push(ch.to_ascii_lowercase());
+        } else if is_zh_filler_char(ch) {
+            if !ascii_word.is_empty() {
+                if !is_en_filler_token(&ascii_word) {
+                    return false;
+                }
+                ascii_word.clear();
+            }
+        } else {
+            return false;
+        }
+    }
+    ascii_word.is_empty() || is_en_filler_token(&ascii_word)
+}
+
 /// Deterministically transcribe a WAV file through the full SenseVoice + Silero VAD pipeline
 /// for `desktop copilot voice test --wav <path>` and automated tests.
 pub fn transcribe_wav_file(
@@ -1742,5 +1834,148 @@ mod tests {
 
         drop(pcm_tx);
         ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn filler_filter_drops_empty_punctuation_and_pure_hesitation_fillers() {
+        for filler in [
+            "",
+            "   \t\n ",
+            "...",
+            "。",
+            "。，、！？…·—,.!?",
+            "呃",
+            "呃。",
+            "额",
+            "额...",
+            "嗯",
+            "嗯.",
+            "唔",
+            "啊",
+            "啊！",
+            "哦",
+            "哦？",
+            "噢",
+            "诶",
+            "唉",
+            "哎",
+            "嗯嗯",
+            "嗯嗯。",
+            "呃呃",
+            "呃，嗯。",
+            "嗯、啊、哦…",
+            "唉，嗯。",
+            "uh",
+            "um",
+            "umm",
+            "uhh",
+            "er",
+            "erm",
+            "hmm",
+            "hm",
+            "ah",
+            "ahh",
+            "mm",
+            "mhm",
+            "Uh.",
+            "Um...",
+            "HMM?!",
+            "uh, um...",
+            "Uhh, erm!",
+            "mm, mhm.",
+            "呃，um...",
+            "uh 嗯。",
+            "呃um",
+        ] {
+            assert!(
+                is_trivial_filler_utterance(filler),
+                "expected filler utterance {filler:?} to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn filler_filter_preserves_short_confirmations_and_real_sentences() {
+        for real in [
+            // Chinese short confirmations, negations, courtesies, and commands
+            "好",
+            "好的",
+            "好。",
+            "对",
+            "对的",
+            "对。",
+            "是",
+            "是的",
+            "行",
+            "可以",
+            "不",
+            "不是",
+            "不要",
+            "谢谢",
+            "谢了",
+            "停",
+            "停！",
+            "别说了",
+            "那个",
+            "嗯，好的。",
+            "哦好",
+            "对啊",
+            // English short confirmations, greetings, courtesies, and commands
+            "yes",
+            "Yes.",
+            "yeah",
+            "yep",
+            "no",
+            "No!",
+            "nope",
+            "ok",
+            "OK.",
+            "okay",
+            "stop",
+            "Stop!",
+            "thanks",
+            "thank you",
+            "hello",
+            "hi",
+            "hey",
+            "uh-huh",
+            "uh yes",
+            "um ok",
+            // Real sentences containing fillers
+            "呃，帮我查一下",
+            "嗯，看看这个 PR",
+            "um check the build",
+            "uh, run cargo test",
+            "um好",
+            "yes呃",
+            // Short numeric/single-letter replies
+            "1",
+            "2",
+            "〇",
+            "a",
+            "y",
+            "n",
+            "u.m.",
+            "err",
+        ] {
+            assert!(
+                !is_trivial_filler_utterance(real),
+                "expected real utterance {real:?} NOT to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn stt_config_filter_filler_utterances_defaults_true_and_supports_override() {
+        let default_cfg = SttConfig::default();
+        assert!(default_cfg.filter_filler_utterances);
+
+        // Omitting the field keeps backward compatibility with existing configs (default true).
+        let omitted: SttConfig = serde_json::from_str(r#"{"auto_submit": true}"#).expect("omitted");
+        assert!(omitted.filter_filler_utterances);
+
+        let disabled: SttConfig =
+            serde_json::from_str(r#"{"filter_filler_utterances": false}"#).expect("disabled");
+        assert!(!disabled.filter_filler_utterances);
     }
 }
