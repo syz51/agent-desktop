@@ -42,6 +42,10 @@ const DEFAULT_MACOS_NOTIFICATION_SOUND: &str = "Glass";
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
 const MAX_NOTIFICATION_SUBTITLE_CHARS: usize = 120;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 512;
+/// Maximum number of episodes accepted by `desktop copilot memory recent --limit`.
+pub const MAX_RECENT_EPISODES_LIMIT: usize = 200;
+const MAX_RECENT_EPISODE_APP_CHARS: usize = 40;
+const MAX_RECENT_EPISODE_SUMMARY_CHARS: usize = 160;
 const NOTIFY_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const NOTIFY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 #[cfg(target_os = "macos")]
@@ -2589,6 +2593,65 @@ pub fn run_memory_events(
                 transition,
                 ev.summary,
             );
+        }
+    }
+    Ok(())
+}
+
+fn validate_memory_recent_args(since_id: Option<i64>, limit: usize) -> Result<()> {
+    if limit == 0 || limit > MAX_RECENT_EPISODES_LIMIT {
+        anyhow::bail!(
+            "--limit must be between 1 and {MAX_RECENT_EPISODES_LIMIT} (got {limit}); pass a value in 1..={MAX_RECENT_EPISODES_LIMIT}"
+        );
+    }
+    if let Some(id) = since_id
+        && id < 0
+    {
+        anyhow::bail!(
+            "--since-id must be >= 0 (got {id}); omit --since-id or pass a non-negative episode ID"
+        );
+    }
+    Ok(())
+}
+
+fn format_recent_episode_line(record: &desktop_copilot::EpisodicRecord) -> String {
+    let hhmm = record.timestamp.format("%H:%M");
+    let app = record
+        .app
+        .as_deref()
+        .map(|a| desktop_proto::sanitize_text(a, MAX_RECENT_EPISODE_APP_CHARS))
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let summary = desktop_proto::sanitize_text(&record.summary, MAX_RECENT_EPISODE_SUMMARY_CHARS);
+    let summary_display = if summary.is_empty() {
+        "(no summary)".to_string()
+    } else {
+        summary
+    };
+    format!("#{} [{hhmm}] {app} · {summary_display}", record.id)
+}
+
+/// List recent episodic history records in compact 1-line-per-episode format
+/// (or full structured JSON with `--json`), ordered oldest-to-newest.
+pub fn run_memory_recent(
+    cfg: &CopilotConfig,
+    since_id: Option<i64>,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    validate_memory_recent_args(since_id, limit)?;
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let episodes = memory.recent_episodes(since_id, limit)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&episodes)?);
+    } else if episodes.is_empty() {
+        match since_id {
+            Some(id) => println!("No episodic history recorded after #{id}."),
+            None => println!("No episodic history recorded."),
+        }
+    } else {
+        for episode in &episodes {
+            println!("{}", format_recent_episode_line(episode));
         }
     }
     Ok(())
@@ -6342,5 +6405,84 @@ done
         assert!(err.contains("launchctl print"));
         assert!(err.contains("exit 125"));
         assert!(err.contains("Domain does not support specified action"));
+    }
+
+    #[test]
+    fn memory_recent_validation_rejects_invalid_limit_and_since_id() {
+        assert!(validate_memory_recent_args(None, 1).is_ok());
+        assert!(validate_memory_recent_args(Some(0), 20).is_ok());
+        assert!(validate_memory_recent_args(Some(42), MAX_RECENT_EPISODES_LIMIT).is_ok());
+
+        let zero_err = validate_memory_recent_args(None, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(zero_err.contains("1 and 200"));
+        assert!(zero_err.contains("got 0"));
+
+        let over_err = validate_memory_recent_args(None, MAX_RECENT_EPISODES_LIMIT + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(over_err.contains("1 and 200"));
+        assert!(over_err.contains("got 201"));
+
+        let neg_err = validate_memory_recent_args(Some(-1), 20)
+            .unwrap_err()
+            .to_string();
+        assert!(neg_err.contains("--since-id must be >= 0"));
+        assert!(neg_err.contains("got -1"));
+    }
+
+    #[test]
+    fn format_recent_episode_line_sanitizes_multiline_and_caps_cleanly() {
+        use chrono::{TimeZone as _, Utc};
+        let ts = Utc.with_ymd_and_hms(2026, 12, 23, 7, 5, 42).unwrap();
+
+        let multi = desktop_copilot::EpisodicRecord {
+            id: 17,
+            timestamp: ts,
+            app: Some("Terminal\nExtra".into()),
+            host: "local".into(),
+            summary: "Line one\n\tLine two\r\nLine three".into(),
+            thread_id: Some("t3-99".into()),
+            pr_url: None,
+            board_id: None,
+        };
+        let line = format_recent_episode_line(&multi);
+        assert_eq!(
+            line,
+            "#17 [07:05] Terminal Extra · Line one Line two Line three"
+        );
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+
+        let long_summary = "a".repeat(MAX_RECENT_EPISODE_SUMMARY_CHARS + 50);
+        let long_ep = desktop_copilot::EpisodicRecord {
+            id: 18,
+            timestamp: ts,
+            app: None,
+            host: "local".into(),
+            summary: long_summary,
+            thread_id: None,
+            pr_url: None,
+            board_id: None,
+        };
+        let long_line = format_recent_episode_line(&long_ep);
+        assert!(long_line.starts_with("#18 [07:05] - · "));
+        assert!(long_line.ends_with('…'));
+        assert!(!long_line.contains('\n'));
+    }
+
+    #[test]
+    fn run_memory_recent_handles_empty_db_without_creating_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        assert!(!cfg.history_db_path.exists());
+
+        run_memory_recent(&cfg, None, 20, false).unwrap();
+        run_memory_recent(&cfg, Some(0), 20, true).unwrap();
+        assert!(
+            !cfg.history_db_path.exists(),
+            "read-only memory recent on empty dir must not create history.db"
+        );
     }
 }
