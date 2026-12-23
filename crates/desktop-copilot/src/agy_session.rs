@@ -572,17 +572,20 @@ fn is_file_write_tool(name: &str) -> bool {
     )
 }
 
-/// Unwrap up to 2 layers of JSON-quoted string wrappers (e.g. `"\"t3_project_list\""` ->
+/// Unwrap up to 2 layers of valid JSON-quoted string wrappers (e.g. `"\"t3_project_list\""` ->
 /// `"t3_project_list"`) emitted by `agy acp` in serialized `call_mcp_tool` payloads.
+///
+/// Ordinary strings that merely begin and end with literal quotes (e.g. `"\"alpha\" vs \"beta\""`)
+/// fail `serde_json::from_str::<String>` and are preserved verbatim.
 fn unwrap_json_quoted_str(raw: &str) -> String {
     let mut current = raw.trim().to_string();
     for _ in 0..2 {
-        if current.len() >= 2 && current.starts_with('"') && current.ends_with('"') {
-            if let Ok(unwrapped) = serde_json::from_str::<String>(&current) {
-                current = unwrapped.trim().to_string();
-            } else {
-                current = current[1..current.len() - 1].trim().to_string();
-            }
+        if current.len() >= 2
+            && current.starts_with('"')
+            && current.ends_with('"')
+            && let Ok(unwrapped) = serde_json::from_str::<String>(&current)
+        {
+            current = unwrapped.trim().to_string();
         } else {
             break;
         }
@@ -1009,7 +1012,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
   - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`\n\
-  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p0\"|\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`\n\
+  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`\n\
   - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}`, `t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}`, `t3_thread_send{threadId,message,environmentId?}`, `t3_thread_search{query,limit:5,environmentId?}`, `t3_thread_list{projectId?,environmentId?}` (pass `environmentId` on `t3_thread_search`/`t3_thread_list`/`t3_thread_send`/`t3_thread_read` for linked remote machines); for GitHub PRs, prefer `t3-code` MCP `pull_request_list`/`pull_request_read` over `gh` CLI (sandbox blocks `~/.config/gh`)\n\
   - `desktop`: `list_windows{include_displays:false}`, `screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}`\n\
 - For slide/browser navigation, prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`) over pointer-coordinate clicks so you do not fight the user's physical mouse.\n\
@@ -2313,9 +2316,9 @@ fn collect_t3_threads_from_value(
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
             // `agy acp` `call_mcp_tool` often wraps JSON payloads as a serialized string.
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 collect_t3_threads_from_value(
                     &parsed,
@@ -2463,21 +2466,23 @@ fn collect_t3_projects_from_value(
                 });
                 let pname = explicit_project_name
                     .or_else(|| {
-                        map.get("name")
-                            .or_else(|| map.get("title"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        ["name", "title"].into_iter().find_map(|key| {
+                            map.get(key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
                     })
                     .or_else(|| {
                         map.get("repositoryIdentity")
                             .and_then(Value::as_object)
                             .and_then(|repo| {
-                                repo.get("name")
-                                    .or_else(|| repo.get("displayName"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
+                                ["name", "displayName"].into_iter().find_map(|key| {
+                                    repo.get(key)
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
                             })
                     })
                     .or_else(|| {
@@ -2534,9 +2539,9 @@ fn collect_t3_projects_from_value(
             }
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 collect_t3_projects_from_value(
                     &parsed,
@@ -2596,9 +2601,9 @@ fn extract_explicit_t3_thread_id_from_value(val: &Value, parse_depth: usize) -> 
             None
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 return extract_explicit_t3_thread_id_from_value(&parsed, parse_depth + 1);
             }
@@ -2817,9 +2822,9 @@ fn find_t3_field_in_value(val: &Value, keys: &[&str], parse_depth: usize) -> Opt
             None
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 return find_t3_field_in_value(&parsed, keys, parse_depth + 1);
             }
@@ -8887,9 +8892,7 @@ done
         assert!(preamble.contains("t3_thread_list(allProjects: true)"));
         assert!(preamble.contains("task_note{id,text,kind?}"));
         assert!(
-            preamble.contains(
-                "task_add{title,body?,board?,priority?:\"p0\"|\"p1\"|\"p2\"|\"p3\",auto?}"
-            )
+            preamble.contains("task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}")
         );
         assert!(preamble.contains(
             "t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}"
@@ -9409,7 +9412,7 @@ done
         assert!(preamble.contains(
             "screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}"
         ));
-        assert!(preamble.contains("priority?:\"p0\"|\"p1\"|\"p2\"|\"p3\""));
+        assert!(preamble.contains("priority?:\"p1\"|\"p2\"|\"p3\""));
         assert!(preamble.contains("20k+ tokens"));
         assert!(!preamble.contains("notify_on_settle:true"));
         assert!(
@@ -10017,7 +10020,14 @@ done
         );
 
         // 3. Real t3_project_list JSON shape (title, workspaceRoot, repositoryIdentity) +
-        //    JSON-quoted ToolName/ServerName + JSON-encoded Arguments with remote environmentId.
+        //    null/empty name fallback to displayName + ordinary quoted titles preserved +
+        //    double-quoted JSON Arguments + remote environmentId.
+        assert_eq!(
+            unwrap_json_quoted_str("\"alpha\" vs \"beta\""),
+            "\"alpha\" vs \"beta\"",
+            "ordinary text starting and ending with quotes must not be mangled"
+        );
+
         let spilled = tmp.path().join("steps").join("19").join("output.txt");
         fs::create_dir_all(spilled.parent().unwrap()).unwrap();
         fs::write(
@@ -10026,6 +10036,7 @@ done
                 "projects": [
                     {
                         "id": "proj-real-1",
+                        "name": null,
                         "title": "agent-desktop",
                         "workspaceRoot": "/Users/dev/Code/agent-desktop",
                         "repositoryIdentity": {
@@ -10037,12 +10048,17 @@ done
                         "id": "proj-real-2",
                         "workspaceRoot": "/Users/dev/Code/other-dir",
                         "repositoryIdentity": {
-                            "name": "repo-from-identity",
-                            "displayName": "example/repo-from-identity"
+                            "name": "",
+                            "displayName": "example/repo-from-display"
                         }
                     }
                 ]
             }"#,
+        )
+        .unwrap();
+
+        let double_quoted_args = serde_json::to_string(
+            &r#"{"threadId":"t3-double-quoted","projectId":"proj-dq","projectName":"dq-repo"}"#,
         )
         .unwrap();
 
@@ -10077,6 +10093,15 @@ done
                     "text": format!("The output was large and was saved to: file://{}", spilled.display())
                 }])],
             },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "\"t3-code\"",
+                    "ToolName": "\"t3_thread_send\"",
+                    "Arguments": double_quoted_args
+                })],
+                outputs: vec![],
+            },
         ];
         let ptrs = extract_memory_pointers(&records, "list projects", "Done.");
         assert_eq!(
@@ -10087,7 +10112,7 @@ done
         );
         assert_eq!(
             ptrs.observed_projects
-                .get("repo-from-identity")
+                .get("example/repo-from-display")
                 .map(String::as_str),
             Some("proj-real-2")
         );
@@ -10097,6 +10122,11 @@ done
                 .map(String::as_str),
             Some("proj-real-1")
         );
+        assert_eq!(
+            ptrs.observed_projects.get("dq-repo").map(String::as_str),
+            Some("proj-dq")
+        );
+        assert_eq!(ptrs.thread_id.as_deref(), Some("t3-double-quoted"));
     }
 
     #[cfg(unix)]

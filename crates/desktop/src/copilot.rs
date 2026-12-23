@@ -115,8 +115,9 @@ fn load_copilot_toml_if_present(
 /// (such as `[tts].enabled` toggled from the HUD bar).
 ///
 /// Updates an existing config file if present; otherwise defaults to
-/// `~/.config/agent-desktop/copilot.toml` (or `<memory_dir>/copilot.toml` when
-/// `--memory-dir` is explicitly set).
+/// `~/.config/agent-desktop/copilot.toml` (or the parent `agent-desktop/copilot.toml`
+/// when `--memory-dir` uses the standard `.../agent-desktop/copilot` layout, and
+/// `<memory_dir>/copilot.toml` for other custom `--memory-dir` paths).
 fn resolve_copilot_toml_write_path(memory_dir: Option<&Path>) -> PathBuf {
     let candidates = copilot_toml_candidates(memory_dir);
     for path in &candidates {
