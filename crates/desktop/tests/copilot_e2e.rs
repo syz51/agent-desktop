@@ -1292,7 +1292,9 @@ done
         script_file.display()
     )));
     assert!(stdin_all.contains("Known T3 Projects: spilled-project=proj-spilled"));
-    assert!(stdin_all.contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500}"));
+    assert!(
+        stdin_all.contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}")
+    );
     assert!(stdin_all.contains("list_windows{include_displays:false}"));
     assert!(stdin_all.contains("desktop copilot memory recent"));
 }

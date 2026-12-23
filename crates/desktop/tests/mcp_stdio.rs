@@ -448,6 +448,55 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
             .contains("watching t3-stdio-1")
     );
 
+    // Watch omitting notify_on_settle defaults to false when copilot.toml omits [watcher].
+    let watch_default = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "threads",
+                "arguments": {
+                    "action": "watch",
+                    "thread_id": "t3-stdio-default"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(watch_default["result"]["isError"], Value::Bool(false));
+    assert!(
+        watch_default["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("notify=false")
+    );
+
+    // history_search with omitted query succeeds and lists recent episodes (0 on fresh DB).
+    let history_empty = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "history_search",
+                "arguments": { "kind": "episodes", "limit": 5 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(history_empty["result"]["isError"], Value::Bool(false));
+    assert!(
+        history_empty["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("0 recent episodes found")
+    );
+
     drop(stdin);
     let exit = child.wait().await.unwrap();
     assert!(exit.success());
