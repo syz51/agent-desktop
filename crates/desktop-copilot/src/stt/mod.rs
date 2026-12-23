@@ -1,0 +1,1234 @@
+//! Local bilingual (English + Chinese code-switching) Speech-to-Text subsystem
+//! powered by SenseVoice INT8 + Silero VAD (`#![forbid(unsafe_code)]`).
+//!
+//! Architecture:
+//! - `models.rs`: official ONNX model inspection & provisioning (`~/.local/share/agent-desktop/models/`)
+//! - `engine.rs`: zero-loss [`VoicePipeline`] (400 ms pre-roll, 512-sample VAD, 600 ms manual-stop flush),
+//!   pure-Rust WAV loader/resampler, live RMS level, and `#[cfg(feature = "local-stt")]` `sherpa-onnx` backend
+//! - `capture.rs`: injectable [`AudioInputSource`] + zero-idle-CPU macOS CoreAudio [`CpalMicSource`]
+//!   with lock-free [`TtsEchoGuard`] echo gating
+//! - `mod.rs`: lazy-load / idle-unload [`SttController`] coordinator and CLI test helpers.
+
+pub mod capture;
+pub mod engine;
+pub mod models;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub use capture::{
+    AudioInputHandle, AudioInputSource, InMemoryPcmSource, default_audio_input_source,
+};
+pub use engine::{
+    DefaultSttEngineFactory, STT_TARGET_SAMPLE_RATE, SttDecoder, SttEngineFactory, SttEnginePair,
+    SttSegment, TRAILING_SILENCE_SAMPLES, VAD_WINDOW_SAMPLES, VadDetector, VadSegment,
+    VoicePipeline, compute_rms_level, decode_wav_bytes_mono_16k, read_wav_mono_16k,
+};
+pub use models::{
+    SENSEVOICE_ARCHIVE_URL, SILERO_VAD_URL, SttModelInspection, SttModelPaths, inspect_stt_models,
+    is_local_stt_compiled, setup_and_verify_stt_models,
+};
+
+use crate::tts::audio::TtsEchoGuard;
+use crate::types::{CopilotError, SttConfig};
+
+/// Live lifecycle phase of [`SttController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttPhase {
+    /// Mic is closed (0% CPU) and ready for activation.
+    #[default]
+    Idle,
+    /// Lazily loading SenseVoice + Silero VAD ONNX models (~570 MB RSS).
+    Loading,
+    /// Microphone is open and streaming audio into Silero VAD.
+    Listening,
+    /// Finalizing trailing silence and decoding speech via SenseVoice.
+    Transcribing,
+}
+
+/// Observable runtime state emitted via [`SttController::subscribe_status`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SttStatus {
+    pub phase: SttPhase,
+    /// Normalized perceptual mic RMS amplitude (`0.0..=1.0`) while [`SttPhase::Listening`].
+    pub rms_level: f32,
+    /// True while SenseVoice + Silero VAD ONNX models are currently resident in RAM.
+    pub model_loaded: bool,
+    /// Monotonic counter incremented on every new error so UI layers can deduplicate toasts.
+    pub error_seq: u64,
+    /// Most recent STT error; cleared once a capture starts or completes cleanly.
+    pub last_error: Option<String>,
+}
+
+/// Completed speech utterance emitted by [`SttController`] to the HUD coordinator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttTranscriptEvent {
+    /// Combined transcribed text ready for submission or composer insertion.
+    pub text: String,
+    /// Individual decoded VAD segments that formed this utterance.
+    pub segments: Vec<SttSegment>,
+    /// Cumulative SenseVoice decode latency in milliseconds.
+    pub decode_ms: u64,
+    /// Cumulative decoded speech audio duration in milliseconds.
+    pub audio_ms: u64,
+    /// Snapshot of `stt.auto_submit` at the time the utterance completed.
+    pub auto_submit: bool,
+}
+
+/// End-to-end STT test report returned by `desktop copilot voice test --wav | --mic`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttTestReport {
+    pub source: String,
+    pub models_dir: PathBuf,
+    pub model_load_ms: u64,
+    pub total_ms: u64,
+    pub decode_ms: u64,
+    pub audio_ms: u64,
+    pub text: String,
+    pub segments: Vec<SttSegment>,
+}
+
+enum SttControlMsg {
+    /// Start listening; `auto_stop_on_pause = true` stops automatically after the first
+    /// finalized VAD pause (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
+    Start { auto_stop_on_pause: bool },
+    /// Upgrade an active capture session between tap-to-toggle and push-to-talk mode.
+    SetAutoStopOnPause(bool),
+    /// Stop recording, flush trailing silence + decode remaining audio, and emit transcript.
+    Stop,
+    /// Immediately abort recording and discard any buffered audio without emitting a transcript.
+    Cancel,
+    /// Apply updated [`SttConfig`] (from soft reload of `copilot.toml`).
+    UpdateConfig(SttConfig),
+    /// Unload SenseVoice + Silero VAD models immediately to reclaim ~570 MB RSS.
+    UnloadModels,
+    /// Graceful shutdown (drops mic stream and frees ONNX models).
+    Shutdown(oneshot::Sender<()>),
+}
+
+struct ActiveCapture {
+    handle: Box<dyn AudioInputHandle>,
+    stop_flag: Arc<AtomicBool>,
+    chunk_rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    rms_rx: watch::Receiver<f32>,
+    auto_stop_on_pause: bool,
+    segments: Vec<SttSegment>,
+    last_rms_publish: Instant,
+}
+
+/// Pure-Rust controller managing lazy SenseVoice + Silero VAD model lifecycle,
+/// zero-idle-CPU mic capture, [`TtsEchoGuard`] gating, and transcript emission.
+pub struct SttController {
+    config: RwLock<SttConfig>,
+    model_loaded: Arc<AtomicBool>,
+    listening: Arc<AtomicBool>,
+    status_tx: watch::Sender<SttStatus>,
+    cmd_tx: mpsc::UnboundedSender<SttControlMsg>,
+    coordinator_started: AtomicBool,
+    coordinator_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for SttController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.status_tx.borrow().clone();
+        f.debug_struct("SttController")
+            .field("phase", &st.phase)
+            .field("model_loaded", &st.model_loaded)
+            .field("listening", &self.listening.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl SttController {
+    /// Construct a lazy `SttController` bound to the shared [`TtsEchoGuard`] using the
+    /// platform audio source (`CpalMicSource` on macOS) and [`DefaultSttEngineFactory`].
+    ///
+    /// Performs **zero** microphone access and **zero** ONNX model loading until activated.
+    #[must_use]
+    pub fn new(
+        config: SttConfig,
+        echo_guard: Arc<TtsEchoGuard>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<SttTranscriptEvent>) {
+        Self::with_backends(
+            config,
+            echo_guard,
+            default_audio_input_source(),
+            Arc::new(DefaultSttEngineFactory),
+        )
+    }
+
+    /// Construct an `SttController` with injectable audio source and STT engine factory
+    /// for deterministic unit and integration tests without a hardware mic or ONNX models.
+    #[must_use]
+    pub fn with_backends(
+        config: SttConfig,
+        echo_guard: Arc<TtsEchoGuard>,
+        audio_source: Arc<dyn AudioInputSource>,
+        engine_factory: Arc<dyn SttEngineFactory>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<SttTranscriptEvent>) {
+        let model_loaded = Arc::new(AtomicBool::new(false));
+        let listening = Arc::new(AtomicBool::new(false));
+        let (status_tx, _status_rx) = watch::channel(SttStatus::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (transcript_tx, transcript_rx) = mpsc::unbounded_channel();
+
+        let controller = Arc::new(Self {
+            config: RwLock::new(config.clone()),
+            model_loaded: Arc::clone(&model_loaded),
+            listening: Arc::clone(&listening),
+            status_tx: status_tx.clone(),
+            cmd_tx,
+            coordinator_started: AtomicBool::new(false),
+            coordinator_handle: Mutex::new(None),
+        });
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let join = handle.spawn(run_stt_coordinator(
+                config,
+                cmd_rx,
+                echo_guard,
+                audio_source,
+                engine_factory,
+                model_loaded,
+                listening,
+                status_tx,
+                transcript_tx,
+            ));
+            controller
+                .coordinator_started
+                .store(true, Ordering::Release);
+            if let Ok(mut guard) = controller.coordinator_handle.lock() {
+                *guard = Some(join);
+            }
+        }
+
+        (controller, transcript_rx)
+    }
+
+    /// Subscribe to live STT phase, mic RMS level, model load state, and error notifications.
+    #[must_use]
+    pub fn subscribe_status(&self) -> watch::Receiver<SttStatus> {
+        self.status_tx.subscribe()
+    }
+
+    /// True if SenseVoice + Silero VAD models are currently resident in RAM.
+    #[must_use]
+    pub fn is_model_loaded(&self) -> bool {
+        self.model_loaded.load(Ordering::Acquire)
+    }
+
+    /// True while actively listening (or loading models for an active capture).
+    #[must_use]
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
+
+    /// Begin voice capture.
+    ///
+    /// When `auto_stop_on_pause` is `true`, recording stops automatically as soon as Silero VAD
+    /// finalizes a spoken phrase after a brief pause; when `false` (push-to-talk), recording
+    /// continues until [`Self::stop_listening`] is called.
+    pub fn start_listening(&self, auto_stop_on_pause: bool) {
+        let _ = self
+            .cmd_tx
+            .send(SttControlMsg::Start { auto_stop_on_pause });
+    }
+
+    /// Update whether the currently active capture stops automatically on a VAD pause.
+    pub fn set_auto_stop_on_pause(&self, auto_stop_on_pause: bool) {
+        let _ = self
+            .cmd_tx
+            .send(SttControlMsg::SetAutoStopOnPause(auto_stop_on_pause));
+    }
+
+    /// Stop active recording, flush trailing silence + decode remaining audio, and emit transcript.
+    pub fn stop_listening(&self) {
+        let _ = self.cmd_tx.send(SttControlMsg::Stop);
+    }
+
+    /// Abort active recording immediately and discard buffered speech without submitting.
+    pub fn cancel_listening(&self) {
+        let _ = self.cmd_tx.send(SttControlMsg::Cancel);
+    }
+
+    /// Apply updated [`SttConfig`] (e.g. after soft-reloading `copilot.toml`).
+    pub fn update_config(&self, config: SttConfig) {
+        if let Ok(mut guard) = self.config.write() {
+            *guard = config.clone();
+        }
+        let _ = self.cmd_tx.send(SttControlMsg::UpdateConfig(config));
+    }
+
+    /// Unload SenseVoice + Silero VAD models immediately (reclaiming ~570 MB RSS).
+    pub fn unload_models(&self) {
+        let _ = self.cmd_tx.send(SttControlMsg::UnloadModels);
+    }
+
+    /// Gracefully stop any active mic stream and unload ONNX models.
+    pub async fn shutdown(&self) {
+        if self.coordinator_started.load(Ordering::Acquire) {
+            let (tx, rx) = oneshot::channel();
+            if self.cmd_tx.send(SttControlMsg::Shutdown(tx)).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            }
+            let handle = self
+                .coordinator_handle
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(h) = handle {
+                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stt_coordinator(
+    mut cfg: SttConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<SttControlMsg>,
+    echo_guard: Arc<TtsEchoGuard>,
+    audio_source: Arc<dyn AudioInputSource>,
+    engine_factory: Arc<dyn SttEngineFactory>,
+    model_loaded: Arc<AtomicBool>,
+    listening: Arc<AtomicBool>,
+    status_tx: watch::Sender<SttStatus>,
+    transcript_tx: mpsc::UnboundedSender<SttTranscriptEvent>,
+) {
+    let mut pipeline: Option<VoicePipeline> = None;
+    let mut active: Option<ActiveCapture> = None;
+    let mut last_used: Option<Instant> = None;
+    let mut pending_reload = false;
+
+    loop {
+        if active.is_none() {
+            let idle_sleep = if pipeline.is_some() {
+                let elapsed = last_used.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                Some(cfg.idle_unload_duration().saturating_sub(elapsed))
+            } else {
+                None
+            };
+
+            tokio::select! {
+                maybe_msg = cmd_rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        break;
+                    };
+                    match msg {
+                        SttControlMsg::Start { auto_stop_on_pause } => {
+                            if !cfg.enabled {
+                                continue;
+                            }
+                            // Open the mic BEFORE lazily loading ONNX models so early words
+                            // spoken during cold load buffer cleanly in `chunk_rx` and are
+                            // never clipped or dropped.
+                            let stop_flag = Arc::new(AtomicBool::new(false));
+                            let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(512);
+                            let (rms_tx, rms_rx) = watch::channel(0.0_f32);
+                            let handle = match audio_source.start(
+                                Arc::clone(&echo_guard),
+                                chunk_tx,
+                                rms_tx,
+                                Arc::clone(&stop_flag),
+                            ) {
+                                Ok(h) => h,
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed starting STT audio capture");
+                                    publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                                    continue;
+                                }
+                            };
+
+                            listening.store(true, Ordering::Release);
+
+                            if pipeline.is_none() {
+                                status_tx.send_modify(|s| {
+                                    s.phase = SttPhase::Loading;
+                                    s.rms_level = 0.0;
+                                    s.last_error = None;
+                                });
+                                let load_cfg = cfg.clone();
+                                let factory = Arc::clone(&engine_factory);
+                                let load_res = tokio::task::spawn_blocking(move || {
+                                    let (dec, vad) = factory.create(&load_cfg)?;
+                                    Ok::<VoicePipeline, CopilotError>(VoicePipeline::new(
+                                        dec, vad, &load_cfg,
+                                    ))
+                                })
+                                .await;
+
+                                match load_res {
+                                    Ok(Ok(p)) => {
+                                        pipeline = Some(p);
+                                        model_loaded.store(true, Ordering::Release);
+                                    }
+                                    Ok(Err(err)) => {
+                                        handle.stop();
+                                        listening.store(false, Ordering::Release);
+                                        tracing::warn!(error = %err, "failed loading local SenseVoice/VAD models");
+                                        publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        handle.stop();
+                                        listening.store(false, Ordering::Release);
+                                        publish_stt_error(
+                                            &status_tx,
+                                            &model_loaded,
+                                            format!("STT model loader task failed: {err}"),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else if let Some(p) = pipeline.as_mut() {
+                                p.reset();
+                            }
+
+                            status_tx.send_modify(|s| {
+                                s.phase = SttPhase::Listening;
+                                s.model_loaded = true;
+                                s.rms_level = 0.0;
+                                s.last_error = None;
+                            });
+                            active = Some(ActiveCapture {
+                                handle,
+                                stop_flag,
+                                chunk_rx,
+                                rms_rx,
+                                auto_stop_on_pause,
+                                segments: Vec::new(),
+                                last_rms_publish: Instant::now(),
+                            });
+                        }
+                        SttControlMsg::SetAutoStopOnPause(_)
+                        | SttControlMsg::Stop
+                        | SttControlMsg::Cancel => {}
+                        SttControlMsg::UpdateConfig(new_cfg) => {
+                            let needs_reload = stt_config_requires_reload(&cfg, &new_cfg);
+                            cfg = new_cfg;
+                            if (needs_reload || pending_reload) && pipeline.take().is_some() {
+                                model_loaded.store(false, Ordering::Release);
+                                status_tx.send_modify(|s| s.model_loaded = false);
+                            }
+                            pending_reload = false;
+                        }
+                        SttControlMsg::UnloadModels => {
+                            pending_reload = false;
+                            if pipeline.take().is_some() {
+                                model_loaded.store(false, Ordering::Release);
+                                status_tx.send_modify(|s| s.model_loaded = false);
+                            }
+                        }
+                        SttControlMsg::Shutdown(reply) => {
+                            drop(pipeline.take());
+                            model_loaded.store(false, Ordering::Release);
+                            listening.store(false, Ordering::Release);
+                            status_tx.send_modify(|s| {
+                                s.phase = SttPhase::Idle;
+                                s.rms_level = 0.0;
+                                s.model_loaded = false;
+                            });
+                            let _ = reply.send(());
+                            return;
+                        }
+                    }
+                }
+                () = async {
+                    match idle_sleep {
+                        Some(dur) => tokio::time::sleep(dur).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if pipeline.take().is_some() {
+                        tracing::info!(
+                            idle_secs = cfg.idle_unload_secs,
+                            "unloading idle SenseVoice + Silero VAD models to reclaim memory"
+                        );
+                        model_loaded.store(false, Ordering::Release);
+                        status_tx.send_modify(|s| s.model_loaded = false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Actively listening: drain commands and audio chunks at 20 ms cadence.
+        let mut should_finalize = false;
+        let mut should_cancel = false;
+        let mut should_unload = false;
+        let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
+
+        while let Ok(msg) = cmd_rx.try_recv() {
+            match msg {
+                SttControlMsg::Start { .. } => {}
+                SttControlMsg::SetAutoStopOnPause(val) => {
+                    if let Some(cap) = active.as_mut() {
+                        cap.auto_stop_on_pause = val;
+                    }
+                }
+                SttControlMsg::Stop => {
+                    should_finalize = true;
+                    break;
+                }
+                SttControlMsg::Cancel => {
+                    should_cancel = true;
+                    break;
+                }
+                SttControlMsg::UpdateConfig(new_cfg) => {
+                    if stt_config_requires_reload(&cfg, &new_cfg) {
+                        pending_reload = true;
+                    }
+                    cfg = new_cfg;
+                }
+                SttControlMsg::UnloadModels => {
+                    should_cancel = true;
+                    should_unload = true;
+                    break;
+                }
+                SttControlMsg::Shutdown(reply) => {
+                    should_cancel = true;
+                    should_unload = true;
+                    shutdown_reply = Some(reply);
+                    break;
+                }
+            }
+        }
+
+        if should_cancel {
+            if let Some(cap) = active.take() {
+                cap.stop_flag.store(true, Ordering::Release);
+                cap.handle.stop();
+            }
+            if should_unload || pending_reload {
+                drop(pipeline.take());
+                model_loaded.store(false, Ordering::Release);
+                pending_reload = false;
+            } else if let Some(p) = pipeline.as_mut() {
+                p.reset();
+            }
+            listening.store(false, Ordering::Release);
+            last_used = Some(Instant::now());
+            if let Some(reply) = shutdown_reply {
+                status_tx.send_modify(|s| {
+                    s.phase = SttPhase::Idle;
+                    s.rms_level = 0.0;
+                    s.model_loaded = false;
+                });
+                let _ = reply.send(());
+                return;
+            }
+            let is_loaded = model_loaded.load(Ordering::Acquire);
+            status_tx.send_modify(|s| {
+                s.phase = SttPhase::Idle;
+                s.rms_level = 0.0;
+                s.model_loaded = is_loaded;
+            });
+            continue;
+        }
+
+        // Abort capture cleanly if the OS audio backend reported a fatal disconnect.
+        if let Some(err_msg) = active.as_ref().and_then(|cap| cap.handle.take_error()) {
+            if let Some(cap) = active.take() {
+                cap.stop_flag.store(true, Ordering::Release);
+                cap.handle.stop();
+            }
+            if pending_reload {
+                drop(pipeline.take());
+                model_loaded.store(false, Ordering::Release);
+                pending_reload = false;
+            } else if let Some(p) = pipeline.as_mut() {
+                p.reset();
+            }
+            listening.store(false, Ordering::Release);
+            last_used = Some(Instant::now());
+            publish_stt_error(&status_tx, &model_loaded, err_msg);
+            continue;
+        }
+
+        // Drain all currently buffered PCM chunks and feed into VoicePipeline.
+        let mut collected_chunks = Vec::new();
+        let mut source_closed = false;
+        if let Some(cap) = active.as_mut() {
+            loop {
+                match cap.chunk_rx.try_recv() {
+                    Ok(chunk) => collected_chunks.push(chunk),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        source_closed = true;
+                        break;
+                    }
+                }
+            }
+            if cap.last_rms_publish.elapsed() >= Duration::from_millis(50) {
+                let rms = *cap.rms_rx.borrow();
+                cap.last_rms_publish = Instant::now();
+                status_tx.send_if_modified(|s| {
+                    if (s.rms_level - rms).abs() > 0.015 {
+                        s.rms_level = rms;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+
+        if !collected_chunks.is_empty()
+            && let Some(mut p) = pipeline.take()
+        {
+            let feed_res = tokio::task::spawn_blocking(move || {
+                let mut segs = Vec::new();
+                for chunk in collected_chunks {
+                    match p.feed(&chunk) {
+                        Ok(mut s) => segs.append(&mut s),
+                        Err(err) => return (p, Err(err)),
+                    }
+                }
+                (p, Ok(segs))
+            })
+            .await;
+
+            match feed_res {
+                Ok((returned, Ok(mut segs))) => {
+                    pipeline = Some(returned);
+                    if !segs.is_empty()
+                        && let Some(cap) = active.as_mut()
+                    {
+                        cap.segments.append(&mut segs);
+                        if cap.auto_stop_on_pause {
+                            should_finalize = true;
+                        }
+                    }
+                }
+                Ok((returned, Err(err))) => {
+                    pipeline = Some(returned);
+                    if let Some(cap) = active.take() {
+                        cap.stop_flag.store(true, Ordering::Release);
+                        cap.handle.stop();
+                    }
+                    listening.store(false, Ordering::Release);
+                    last_used = Some(Instant::now());
+                    publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                    continue;
+                }
+                Err(err) => {
+                    if let Some(cap) = active.take() {
+                        cap.stop_flag.store(true, Ordering::Release);
+                        cap.handle.stop();
+                    }
+                    listening.store(false, Ordering::Release);
+                    model_loaded.store(false, Ordering::Release);
+                    publish_stt_error(
+                        &status_tx,
+                        &model_loaded,
+                        format!("STT decode task failed: {err}"),
+                    );
+                    continue;
+                }
+            }
+        }
+
+        if should_finalize || source_closed {
+            if let Some(cap) = active.take() {
+                finalize_active_capture(
+                    cap,
+                    &mut pipeline,
+                    &listening,
+                    &model_loaded,
+                    &mut last_used,
+                    &status_tx,
+                    &transcript_tx,
+                    cfg.auto_submit,
+                )
+                .await;
+                if pending_reload && pipeline.take().is_some() {
+                    model_loaded.store(false, Ordering::Release);
+                    status_tx.send_modify(|s| s.model_loaded = false);
+                }
+                pending_reload = false;
+            }
+            continue;
+        }
+
+        // Sleep briefly while waiting for the next audio chunk or control command.
+        tokio::select! {
+            maybe_msg = cmd_rx.recv() => {
+                let Some(msg) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    SttControlMsg::Start { .. } => {}
+                    SttControlMsg::SetAutoStopOnPause(val) => {
+                        if let Some(cap) = active.as_mut() {
+                            cap.auto_stop_on_pause = val;
+                        }
+                    }
+                    SttControlMsg::Stop => {
+                        if let Some(cap) = active.take() {
+                            finalize_active_capture(
+                                cap,
+                                &mut pipeline,
+                                &listening,
+                                &model_loaded,
+                                &mut last_used,
+                                &status_tx,
+                                &transcript_tx,
+                                cfg.auto_submit,
+                            )
+                            .await;
+                            if pending_reload && pipeline.take().is_some() {
+                                model_loaded.store(false, Ordering::Release);
+                                status_tx.send_modify(|s| s.model_loaded = false);
+                            }
+                            pending_reload = false;
+                        }
+                    }
+                    SttControlMsg::Cancel | SttControlMsg::UnloadModels => {
+                        if let Some(cap) = active.take() {
+                            cap.stop_flag.store(true, Ordering::Release);
+                            cap.handle.stop();
+                        }
+                        if matches!(msg, SttControlMsg::UnloadModels) || pending_reload {
+                            drop(pipeline.take());
+                            model_loaded.store(false, Ordering::Release);
+                            pending_reload = false;
+                        } else if let Some(p) = pipeline.as_mut() {
+                            p.reset();
+                        }
+                        listening.store(false, Ordering::Release);
+                        last_used = Some(Instant::now());
+                        status_tx.send_modify(|s| {
+                            s.phase = SttPhase::Idle;
+                            s.rms_level = 0.0;
+                            s.model_loaded = model_loaded.load(Ordering::Acquire);
+                        });
+                    }
+                    SttControlMsg::UpdateConfig(new_cfg) => {
+                        if stt_config_requires_reload(&cfg, &new_cfg) {
+                            pending_reload = true;
+                        }
+                        cfg = new_cfg;
+                    }
+                    SttControlMsg::Shutdown(reply) => {
+                        if let Some(cap) = active.take() {
+                            cap.stop_flag.store(true, Ordering::Release);
+                            cap.handle.stop();
+                        }
+                        drop(pipeline.take());
+                        model_loaded.store(false, Ordering::Release);
+                        listening.store(false, Ordering::Release);
+                        status_tx.send_modify(|s| {
+                            s.phase = SttPhase::Idle;
+                            s.rms_level = 0.0;
+                            s.model_loaded = false;
+                        });
+                        let _ = reply.send(());
+                        return;
+                    }
+                }
+            }
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+
+    if let Some(cap) = active.take() {
+        cap.stop_flag.store(true, Ordering::Release);
+        cap.handle.stop();
+    }
+    listening.store(false, Ordering::Release);
+    model_loaded.store(false, Ordering::Release);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_active_capture(
+    mut cap: ActiveCapture,
+    pipeline: &mut Option<VoicePipeline>,
+    listening: &Arc<AtomicBool>,
+    model_loaded: &Arc<AtomicBool>,
+    last_used: &mut Option<Instant>,
+    status_tx: &watch::Sender<SttStatus>,
+    transcript_tx: &mpsc::UnboundedSender<SttTranscriptEvent>,
+    auto_submit: bool,
+) {
+    // Stop hardware mic stream immediately so macOS drops the orange dot before decoding!
+    cap.stop_flag.store(true, Ordering::Release);
+    cap.handle.stop();
+    // Collect any final PCM chunks produced right before stream teardown.
+    let mut tail_chunks = Vec::new();
+    while let Ok(chunk) = cap.chunk_rx.try_recv() {
+        tail_chunks.push(chunk);
+    }
+
+    status_tx.send_modify(|s| {
+        s.phase = SttPhase::Transcribing;
+        s.rms_level = 0.0;
+    });
+
+    if let Some(mut p) = pipeline.take() {
+        let finish_res = tokio::task::spawn_blocking(move || {
+            let mut segs = Vec::new();
+            for chunk in tail_chunks {
+                match p.feed(&chunk) {
+                    Ok(mut s) => segs.append(&mut s),
+                    Err(err) => return (p, Err(err)),
+                }
+            }
+            match p.finish() {
+                Ok(mut final_segs) => {
+                    segs.append(&mut final_segs);
+                    (p, Ok(segs))
+                }
+                Err(err) => (p, Err(err)),
+            }
+        })
+        .await;
+
+        match finish_res {
+            Ok((returned, Ok(mut final_segs))) => {
+                *pipeline = Some(returned);
+                cap.segments.append(&mut final_segs);
+            }
+            Ok((returned, Err(err))) => {
+                *pipeline = Some(returned);
+                listening.store(false, Ordering::Release);
+                *last_used = Some(Instant::now());
+                publish_stt_error(status_tx, model_loaded, err.to_string());
+                return;
+            }
+            Err(err) => {
+                listening.store(false, Ordering::Release);
+                model_loaded.store(false, Ordering::Release);
+                publish_stt_error(
+                    status_tx,
+                    model_loaded,
+                    format!("STT finalize task failed: {err}"),
+                );
+                return;
+            }
+        }
+    }
+
+    listening.store(false, Ordering::Release);
+    *last_used = Some(Instant::now());
+    status_tx.send_modify(|s| {
+        s.phase = SttPhase::Idle;
+        s.rms_level = 0.0;
+    });
+
+    if !cap.segments.is_empty() {
+        let text = join_segment_texts(&cap.segments);
+        if !text.is_empty() {
+            let decode_ms = cap.segments.iter().map(|s| s.decode_ms).sum();
+            let audio_ms = cap.segments.iter().map(|s| s.audio_ms).sum();
+            let _ = transcript_tx.send(SttTranscriptEvent {
+                text,
+                segments: cap.segments,
+                decode_ms,
+                audio_ms,
+                auto_submit,
+            });
+        }
+    }
+}
+
+fn stt_config_requires_reload(old: &SttConfig, new: &SttConfig) -> bool {
+    new.models_dir != old.models_dir
+        || new.threads != old.threads
+        || new.vad_threshold_percent != old.vad_threshold_percent
+        || new.min_silence_ms != old.min_silence_ms
+        || new.min_speech_ms != old.min_speech_ms
+        || new.max_speech_ms != old.max_speech_ms
+        || new.preroll_ms != old.preroll_ms
+}
+
+fn publish_stt_error(
+    status_tx: &watch::Sender<SttStatus>,
+    model_loaded: &Arc<AtomicBool>,
+    message: String,
+) {
+    status_tx.send_modify(|s| {
+        s.phase = SttPhase::Idle;
+        s.rms_level = 0.0;
+        s.model_loaded = model_loaded.load(Ordering::Acquire);
+        s.error_seq = s.error_seq.saturating_add(1);
+        s.last_error = Some(message);
+    });
+}
+
+fn join_segment_texts(segments: &[SttSegment]) -> String {
+    segments
+        .iter()
+        .map(|s| s.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Deterministically transcribe a WAV file through the full SenseVoice + Silero VAD pipeline
+/// for `desktop copilot voice test --wav <path>` and automated tests.
+pub fn transcribe_wav_file(
+    cfg: &SttConfig,
+    wav_path: &Path,
+    factory: Option<Arc<dyn SttEngineFactory>>,
+) -> Result<SttTestReport, CopilotError> {
+    cfg.validate()?;
+    let samples = read_wav_mono_16k(wav_path)?;
+    let factory = factory.unwrap_or_else(|| Arc::new(DefaultSttEngineFactory));
+
+    let load_t0 = Instant::now();
+    let (dec, vad) = factory.create(cfg)?;
+    let model_load_ms = u64::try_from(load_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut pipeline = VoicePipeline::new(dec, vad, cfg);
+
+    let run_t0 = Instant::now();
+    let mut segments = Vec::new();
+    // Feed in 100 ms chunks (1,600 samples @ 16 kHz) matching live mic framing.
+    for chunk in samples.chunks(1_600) {
+        segments.extend(pipeline.feed(chunk)?);
+    }
+    segments.extend(pipeline.finish()?);
+    let total_ms = u64::try_from(run_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let text = join_segment_texts(&segments);
+    let decode_ms = segments.iter().map(|s| s.decode_ms).sum();
+    let audio_ms = segments.iter().map(|s| s.audio_ms).sum();
+
+    Ok(SttTestReport {
+        source: wav_path.display().to_string(),
+        models_dir: cfg.models_dir.clone(),
+        model_load_ms,
+        total_ms,
+        decode_ms,
+        audio_ms,
+        text,
+        segments,
+    })
+}
+
+/// Capture live microphone audio for `duration_secs` and transcribe via SenseVoice + Silero VAD
+/// for `desktop copilot voice test --mic --duration <secs>`.
+pub fn transcribe_live_mic(
+    cfg: &SttConfig,
+    duration_secs: f64,
+) -> Result<SttTestReport, CopilotError> {
+    cfg.validate()?;
+    if !duration_secs.is_finite() || !(0.5..=60.0).contains(&duration_secs) {
+        return Err(CopilotError::InvalidInput(format!(
+            "mic test duration must be within 0.5..=60.0 seconds (got {duration_secs})"
+        )));
+    }
+
+    let factory = DefaultSttEngineFactory;
+    let load_t0 = Instant::now();
+    let (dec, vad) = factory.create(cfg)?;
+    let model_load_ms = u64::try_from(load_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut pipeline = VoicePipeline::new(dec, vad, cfg);
+
+    let source = default_audio_input_source();
+    let echo_guard = Arc::new(TtsEchoGuard::new());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(512);
+    let (rms_tx, _rms_rx) = watch::channel(0.0_f32);
+
+    let handle = source.start(echo_guard, chunk_tx, rms_tx, Arc::clone(&stop_flag))?;
+    let run_t0 = Instant::now();
+    let deadline = run_t0 + Duration::from_secs_f64(duration_secs);
+    let mut segments = Vec::new();
+
+    while Instant::now() < deadline {
+        match chunk_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(chunk) => segments.extend(pipeline.feed(&chunk)?),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    handle.stop();
+    while let Ok(chunk) = chunk_rx.try_recv() {
+        segments.extend(pipeline.feed(&chunk)?);
+    }
+    segments.extend(pipeline.finish()?);
+    let total_ms = u64::try_from(run_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let text = join_segment_texts(&segments);
+    let decode_ms = segments.iter().map(|s| s.decode_ms).sum();
+    let audio_ms = segments.iter().map(|s| s.audio_ms).sum();
+
+    Ok(SttTestReport {
+        source: format!("mic ({duration_secs:.1}s)"),
+        models_dir: cfg.models_dir.clone(),
+        model_load_ms,
+        total_ms,
+        decode_ms,
+        audio_ms,
+        text,
+        segments,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    struct MockVad {
+        in_speech: bool,
+        quiet_run: usize,
+        total_samples: usize,
+        current_start: usize,
+        buf: Vec<f32>,
+        ready: VecDeque<VadSegment>,
+    }
+
+    impl MockVad {
+        fn new() -> Self {
+            Self {
+                in_speech: false,
+                quiet_run: 0,
+                total_samples: 0,
+                current_start: 0,
+                buf: Vec::new(),
+                ready: VecDeque::new(),
+            }
+        }
+    }
+
+    impl VadDetector for MockVad {
+        fn accept_waveform(&mut self, window: &[f32]) {
+            let window_start = self.total_samples;
+            self.total_samples += window.len();
+            let peak = window.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            if peak >= 0.4 {
+                if !self.in_speech {
+                    self.current_start = window_start;
+                }
+                self.in_speech = true;
+                self.quiet_run = 0;
+                self.buf.extend_from_slice(window);
+            } else if self.in_speech {
+                self.buf.extend_from_slice(window);
+                self.quiet_run += 1;
+                if self.quiet_run >= 4 {
+                    self.in_speech = false;
+                    self.quiet_run = 0;
+                    self.ready.push_back(VadSegment {
+                        start_sample: self.current_start,
+                        samples: std::mem::take(&mut self.buf),
+                    });
+                }
+            }
+        }
+
+        fn is_speech_detected(&self) -> bool {
+            self.in_speech
+        }
+
+        fn pop_segment(&mut self) -> Option<VadSegment> {
+            self.ready.pop_front()
+        }
+
+        fn flush(&mut self) {
+            if !self.buf.is_empty() {
+                self.in_speech = false;
+                self.quiet_run = 0;
+                self.ready.push_back(VadSegment {
+                    start_sample: self.current_start,
+                    samples: std::mem::take(&mut self.buf),
+                });
+            }
+        }
+
+        fn reset(&mut self) {
+            self.in_speech = false;
+            self.quiet_run = 0;
+            self.total_samples = 0;
+            self.current_start = 0;
+            self.buf.clear();
+            self.ready.clear();
+        }
+    }
+
+    struct MockDecoder(String);
+
+    impl SttDecoder for MockDecoder {
+        fn decode(&mut self, samples_16k: &[f32]) -> Result<Option<String>, CopilotError> {
+            let peak = samples_16k.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            if peak < 0.2 {
+                return Ok(None);
+            }
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    struct MockFactory {
+        reply: String,
+    }
+
+    impl SttEngineFactory for MockFactory {
+        fn create(&self, _cfg: &SttConfig) -> Result<SttEnginePair, CopilotError> {
+            Ok((
+                Box::new(MockDecoder(self.reply.clone())),
+                Box::new(MockVad::new()),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_lazy_loads_emits_transcript_and_unloads_on_idle() {
+        // 200ms speech + 200ms silence at 16 kHz.
+        let mut samples = vec![0.7_f32; 3_200];
+        samples.extend(vec![0.0_f32; 3_200]);
+
+        let cfg = SttConfig {
+            idle_unload_secs: 1,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(InMemoryPcmSource::new(samples));
+        let factory = Arc::new(MockFactory {
+            reply: "Check PR 78 状态".into(),
+        });
+
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+        // Zero-idle startup: models are NOT loaded until first activation.
+        assert!(!ctrl.is_model_loaded());
+        assert!(!ctrl.is_listening());
+
+        ctrl.start_listening(true);
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("transcript timeout")
+            .expect("transcript event");
+        assert_eq!(ev.text, "Check PR 78 状态");
+        assert!(ev.auto_submit);
+        assert!(ctrl.is_model_loaded());
+        assert!(!ctrl.is_listening());
+
+        // Idle unload must reclaim the models cleanly after idle_unload_secs.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !ctrl.is_model_loaded(),
+            "idle STT models should unload after idle_unload_secs"
+        );
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_gates_audio_when_tts_echo_guard_is_speaking() {
+        let samples = vec![0.8_f32; 6_400];
+        let cfg = SttConfig::default();
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        echo_guard.set_speaking(true);
+
+        let source = Arc::new(InMemoryPcmSource::new(samples));
+        let factory = Arc::new(MockFactory {
+            reply: "should be gated".into(),
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(true);
+        // Wait for capture to drain and return to Idle.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (ctrl.is_listening() || !ctrl.is_model_loaded()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "TTS echo guard must gate loopback speech so no phantom transcript fires"
+        );
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_cancel_discards_active_utterance() {
+        let samples = vec![0.7_f32; 16_000]; // 1s @ 16 kHz, paced 25ms per 100ms chunk
+        let cfg = SttConfig::default();
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(InMemoryPcmSource::new(samples).with_chunk_delay_ms(25));
+        let factory = Arc::new(MockFactory {
+            reply: "aborted speech".into(),
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(false);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ctrl.cancel_listening();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!ctrl.is_listening());
+        assert!(
+            rx.try_recv().is_err(),
+            "cancelled utterance must not emit a transcript"
+        );
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_unload_models_during_active_capture_drops_models_immediately() {
+        let samples = vec![0.7_f32; 16_000];
+        let cfg = SttConfig::default();
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(InMemoryPcmSource::new(samples).with_chunk_delay_ms(25));
+        let factory = Arc::new(MockFactory {
+            reply: "aborted by unload".into(),
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(ctrl.is_model_loaded());
+
+        ctrl.unload_models();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (ctrl.is_listening() || ctrl.is_model_loaded()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!ctrl.is_listening());
+        assert!(!ctrl.is_model_loaded());
+        assert!(rx.try_recv().is_err());
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn stt_config_serde_disables_hotkey_and_expands_tilde_models_dir() {
+        let parsed: SttConfig = serde_json::from_str(
+            r#"{
+                "hotkey": "",
+                "models_dir": "~/.local/share/agent-desktop/models",
+                "max_speech_ms": 45000
+            }"#,
+        )
+        .expect("parse stt config");
+        assert_eq!(parsed.hotkey, None);
+        assert!(
+            !parsed.models_dir.starts_with("~"),
+            "models_dir should expand leading ~: {}",
+            parsed.models_dir.display()
+        );
+        assert!(
+            parsed
+                .models_dir
+                .ends_with(".local/share/agent-desktop/models")
+        );
+        parsed.validate().expect("valid stt config");
+
+        let parsed_none: SttConfig =
+            serde_json::from_str(r#"{"hotkey": "none"}"#).expect("parse none");
+        assert_eq!(parsed_none.hotkey, None);
+        parsed_none.validate().expect("valid none hotkey");
+    }
+}

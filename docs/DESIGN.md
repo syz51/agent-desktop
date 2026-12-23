@@ -407,7 +407,32 @@ Layered cleanly inside `desktop-copilot::tts` (`#![forbid(unsafe_code)]`, leavin
   voice_design_instruct = "female, young adult, clear, warm, natural"
   ```
 
-### 10.7 Quick-Start Commands & Optional macOS LaunchAgent
+### 10.7 Local Bilingual Voice Input (SenseVoice INT8 + Silero VAD)
+
+Layered cleanly inside `desktop-copilot::stt` (`#![forbid(unsafe_code)]`, with ONNX runtime bindings gated behind the opt-in `local-stt` Cargo feature so `desktop-proto`, `desktop-core`, `desktopd`, and Linux CI stay lean), Copilot HUD supports 100% local, zero-cloud bilingual (English + Chinese code-switching) voice input powered by **SenseVoice INT8 (`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`) + Silero VAD**:
+
+- **Zero-idle CPU & memory lifecycle:** The macOS CoreAudio microphone stream (`cpal`) opens strictly while recording and closes immediately before decoding starts (`0%` idle CPU, macOS drops the orange microphone indicator immediately on stop). SenseVoice + Silero VAD ONNX models (~570 MB RSS) load lazily on first voice activation (buffering live mic PCM while warming so early speech is never lost) and unload automatically after `stt.idle_unload_secs` (default `600 s`) and on HUD exit/restart.
+- **Zero-loss onset pre-roll & manual-stop flush (`VoicePipeline`):** Keeps a rolling 400 ms (`6,400` samples @ 16 kHz) onset pre-roll ring buffer prepended when Silero VAD triggers (`threshold = 0.30`, `min_silence = 0.45 s`, `min_speech = 0.20 s`, `max_speech = 15.0 s`) so soft initial consonants are never clipped. On manual stop or push-to-talk release, appends 600 ms of trailing silence, flushes Silero VAD, and decodes any buffered short push-to-talk audio so trailing words are never dropped.
+- **Global background hotkey, Mic pill & TTS echo guard:** Works globally in the background via **`Option+Shift+Space`** (configurable under `[stt].hotkey`) even when the HUD is hidden or unfocused, without stealing keyboard/mouse focus from the foreground app (showing `◈🎙` in the macOS menu bar while listening). Default `mode = "hybrid"` supports both quick tap (`< 350 ms` → hands-free toggle until pause or second tap) and hold (`>= 350 ms` → push-to-talk releasing immediately to transcribe), alongside explicit `"toggle"` and `"push_to_talk"` modes. The HUD command bar exposes a live **Mic** pill with a 4-step perceptual RMS meter (`● ▁/▃/▅/▇`), Option-click / `Esc` cancellation, and automatic instant TTS barge-in on mic start plus lock-free `TtsEchoGuard::is_speaking()` echo gating inside the capture callback. When `stt.auto_submit = true` (default), transcribed speech dispatches directly into the warm `AgyStreamSession`; when `false`, it populates the HUD composer and focuses the HUD for review.
+- **Packaging & permissions:** `packaging/macos/Info.plist.tmpl` includes `NSMicrophoneUsageDescription`, and `./packaging/macos/build-app.sh --copilot` builds `desktop` with `--features local-stt` and signs `/Applications/AgentDesktop.app` so macOS Microphone TCC grants persist across rebuilds.
+- **Configuration (`~/.config/agent-desktop/copilot.toml`):**
+  ```toml
+  [stt]
+  enabled = true
+  hotkey = "option+shift+space"    # global background voice hotkey (set "" or "none" to disable)
+  mode = "hybrid"                  # "hybrid" (<350ms tap / >=350ms hold) | "toggle" | "push_to_talk"
+  auto_submit = true               # true = dispatch straight to Copilot; false = populate composer
+  models_dir = "~/.local/share/agent-desktop/models"  # ~ expands to $HOME; or DESKTOP_COPILOT_MODELS_DIR env
+  threads = 4                      # ONNX Runtime CPU threads (1..=16)
+  idle_unload_secs = 600           # unload ONNX models after 10 min idle (0 MB idle RSS)
+  vad_threshold_percent = 30       # 0.30 Silero VAD onset threshold
+  min_silence_ms = 450
+  min_speech_ms = 200
+  max_speech_ms = 15000
+  preroll_ms = 400
+  ```
+
+### 10.8 Quick-Start Commands & Optional macOS LaunchAgent
 
 ```sh
 # Single turn via official `agy` (optional: --model, --effort low|medium|high, --no-visual, --cwd, --timeout-ms)
@@ -436,10 +461,13 @@ desktop copilot memory recent --since-id 42 --json
 desktop copilot memory search "overlay clamp" --app Xcode --limit 5
 desktop copilot memory events --kind t3_thread_status --limit 20
 
-# Provision, verify, test, or silence local OmniVoice 4-bit MLX TTS runtime
+# Provision, verify, test, or silence local voice runtimes (OmniVoice TTS + SenseVoice STT)
 desktop copilot voice setup
+desktop copilot voice setup --stt-only
 desktop copilot voice status
 desktop copilot voice test --tts-text "Task 53 passed in v0.4.2. 第53个任务已完成。"
+desktop copilot voice test --wav /path/to/sample.wav
+desktop copilot voice test --mic --duration 5
 desktop copilot voice stop
 
 # Optional: install & bootstrap ~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist

@@ -11,6 +11,7 @@ pub mod agy_session;
 pub mod memory;
 pub mod notify;
 pub mod reminders;
+pub mod stt;
 pub mod t3_runner;
 pub mod tts;
 pub mod types;
@@ -39,6 +40,15 @@ pub use notify::{
 pub use reminders::{
     ReminderFiredEvent, ReminderNotifier, ReminderScheduler, ReminderSchedulerHandle,
 };
+pub use stt::{
+    AudioInputHandle, AudioInputSource, DefaultSttEngineFactory, InMemoryPcmSource,
+    SENSEVOICE_ARCHIVE_URL, SILERO_VAD_URL, STT_TARGET_SAMPLE_RATE, SttController, SttDecoder,
+    SttEngineFactory, SttEnginePair, SttModelInspection, SttModelPaths, SttPhase, SttSegment,
+    SttStatus, SttTestReport, SttTranscriptEvent, TRAILING_SILENCE_SAMPLES, VAD_WINDOW_SAMPLES,
+    VadDetector, VadSegment, VoicePipeline, compute_rms_level, decode_wav_bytes_mono_16k,
+    default_audio_input_source, inspect_stt_models, is_local_stt_compiled, read_wav_mono_16k,
+    setup_and_verify_stt_models, transcribe_live_mic, transcribe_wav_file,
+};
 pub use t3_runner::{
     LocalT3Runner, build_t3_interrupt_args, build_t3_list_args, build_t3_send_args,
     build_t3_show_args, build_t3_start_args, parse_t3_thread_list, parse_t3_thread_send,
@@ -60,16 +70,21 @@ pub use types::{
     CopilotError, DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES,
     DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
     DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
-    DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS,
-    DEFAULT_TTS_MODEL, DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS,
-    DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DeskState, DesktopCallFuture, DesktopTransport,
-    EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
-    MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
-    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_STEPS,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec,
-    MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord,
-    ReminderStatus, RuntimeIdentity, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS,
-    TrackedThread, TtsConfig, TtsSpokenMode, display_model_name, resolve_executable,
+    DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS,
+    DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PREROLL_MS,
+    DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS,
+    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_IDLE_UNLOAD_SECS,
+    DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS,
+    DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV, DeskState,
+    DesktopCallFuture, DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary,
+    LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS,
+    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS, MAX_TTS_MAX_FALLBACK_CHARS,
+    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
+    MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
+    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, SttConfig,
+    SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, TrackedThread,
+    TtsConfig, TtsSpokenMode, default_stt_models_dir, display_model_name, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,

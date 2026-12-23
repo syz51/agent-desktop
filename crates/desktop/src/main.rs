@@ -405,7 +405,7 @@ enum CopilotSubcommand {
         #[command(subcommand)]
         action: CopilotMemorySubcommand,
     },
-    /// Provision, inspect, and test local OmniVoice 4-bit MLX TTS voice talk-back.
+    /// Provision, inspect, and test local voice input (SenseVoice STT) and talk-back (OmniVoice TTS).
     Voice {
         #[command(subcommand)]
         action: CopilotVoiceSubcommand,
@@ -414,21 +414,42 @@ enum CopilotSubcommand {
 
 #[derive(Debug, Subcommand)]
 enum CopilotVoiceSubcommand {
-    /// Provision and verify the local OmniVoice 4-bit MLX runtime and private voice reference directory.
+    /// Provision and verify local OmniVoice 4-bit MLX TTS and SenseVoice INT8 + Silero VAD STT models.
     Setup {
-        /// Only check `uv` and `~/.config/agent-desktop/voice/` without loading or downloading the MLX model.
+        /// Check local runtimes/directories without downloading or loading model weights.
         #[arg(long)]
         skip_model_download: bool,
-    },
-    /// Synthesize and test local OmniVoice TTS end-to-end (sanitizer, clause split, digit normalization, audio).
-    Test {
-        /// Text to synthesize through the full TTS pipeline.
+        /// Only provision/verify local STT (SenseVoice INT8 + Silero VAD ONNX models).
+        #[arg(long, conflicts_with = "tts_only")]
+        stt_only: bool,
+        /// Only provision/verify local TTS (OmniVoice 4-bit MLX runtime and voice refs).
+        #[arg(long, conflicts_with = "stt_only")]
+        tts_only: bool,
+        /// Override local STT ONNX models directory (`~/.local/share/agent-desktop/models`).
         #[arg(long)]
-        tts_text: String,
+        models_dir: Option<PathBuf>,
+    },
+    /// Test local voice pipelines: TTS synthesis (`--tts-text`), deterministic WAV STT (`--wav`), or live mic STT (`--mic`).
+    Test {
+        /// Text to synthesize through the full OmniVoice TTS pipeline.
+        #[arg(long, conflicts_with_all = ["wav", "mic"])]
+        tts_text: Option<String>,
+        /// Path to a WAV file to transcribe through the SenseVoice + Silero VAD pipeline.
+        #[arg(long, conflicts_with_all = ["tts_text", "mic"])]
+        wav: Option<PathBuf>,
+        /// Capture live audio from the default macOS microphone and transcribe via SenseVoice.
+        #[arg(long, conflicts_with_all = ["tts_text", "wav"])]
+        mic: bool,
+        /// Capture duration in seconds for `--mic` mode (`1..=60`, default `5`).
+        #[arg(long = "duration")]
+        duration_secs: Option<u64>,
+        /// Override local STT ONNX models directory for `--wav` or `--mic`.
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
         /// Override OmniVoice diffusion inference steps (`1..=32`, default from `copilot.toml` or `8`).
         #[arg(long)]
         steps: Option<u32>,
-        /// Disable language-aware digit/version/percentage normalization for this test run.
+        /// Disable language-aware digit/version/percentage normalization for this TTS test run.
         #[arg(long)]
         no_normalize_digits: bool,
         /// Skip speaker playback (useful for headless checks or `--out-wav` capture).
@@ -438,7 +459,7 @@ enum CopilotVoiceSubcommand {
         #[arg(long)]
         out_wav: Option<PathBuf>,
     },
-    /// Show current local TTS configuration and `~/.config/agent-desktop/voice/` reference status.
+    /// Show current local TTS & STT configuration, compiled features, and model readiness.
     Status,
     /// Immediately stop/cancel active TTS playback on the running Copilot HUD without muting.
     Stop,
@@ -1911,11 +1932,25 @@ async fn run_cli_command(
                 match action {
                     CopilotVoiceSubcommand::Setup {
                         skip_model_download,
+                        stt_only,
+                        tts_only,
+                        models_dir,
                     } => {
-                        desktop::copilot::run_voice_setup(&cfg, skip_model_download, json_out)?;
+                        desktop::copilot::run_voice_setup(
+                            &cfg,
+                            skip_model_download,
+                            stt_only,
+                            tts_only,
+                            models_dir.as_deref(),
+                            json_out,
+                        )?;
                     }
                     CopilotVoiceSubcommand::Test {
                         tts_text,
+                        wav,
+                        mic,
+                        duration_secs,
+                        models_dir,
                         steps,
                         no_normalize_digits,
                         no_audio,
@@ -1923,7 +1958,11 @@ async fn run_cli_command(
                     } => {
                         desktop::copilot::run_voice_test(
                             &cfg,
-                            &tts_text,
+                            tts_text.as_deref(),
+                            wav.as_deref(),
+                            mic,
+                            duration_secs,
+                            models_dir.as_deref(),
                             steps,
                             no_normalize_digits,
                             no_audio,
@@ -2972,7 +3011,35 @@ mod tests {
             Command::Copilot {
                 action: CopilotSubcommand::Voice {
                     action: CopilotVoiceSubcommand::Setup {
-                        skip_model_download: true
+                        skip_model_download: true,
+                        stt_only: false,
+                        tts_only: false,
+                        models_dir: None,
+                    }
+                },
+                ..
+            }
+        ));
+
+        let stt_setup = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "setup",
+            "--stt-only",
+            "--models-dir",
+            "/tmp/stt-models",
+        ])
+        .unwrap();
+        assert!(matches!(
+            stt_setup.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Setup {
+                        skip_model_download: false,
+                        stt_only: true,
+                        tts_only: false,
+                        models_dir: Some(_),
                     }
                 },
                 ..
@@ -2998,7 +3065,11 @@ mod tests {
             Command::Copilot {
                 action: CopilotSubcommand::Voice {
                     action: CopilotVoiceSubcommand::Test {
-                        ref tts_text,
+                        tts_text: Some(ref tts_text),
+                        wav: None,
+                        mic: false,
+                        duration_secs: None,
+                        models_dir: None,
                         steps: Some(10),
                         no_normalize_digits: false,
                         no_audio: true,
@@ -3007,6 +3078,60 @@ mod tests {
                 },
                 ..
             } if tts_text == "Task 53 finished. 任务53已完成。"
+        ));
+
+        let wav_test = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "test",
+            "--wav",
+            "/tmp/clip.wav",
+            "--models-dir",
+            "/tmp/models",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            wav_test.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Test {
+                        tts_text: None,
+                        wav: Some(_),
+                        mic: false,
+                        models_dir: Some(_),
+                        ..
+                    }
+                },
+                ..
+            }
+        ));
+
+        let mic_test = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "test",
+            "--mic",
+            "--duration",
+            "7",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mic_test.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Test {
+                        tts_text: None,
+                        wav: None,
+                        mic: true,
+                        duration_secs: Some(7),
+                        ..
+                    }
+                },
+                ..
+            }
         ));
 
         let status = Cli::try_parse_from(["desktop", "copilot", "voice", "status"]).unwrap();

@@ -241,11 +241,25 @@ desktop copilot memory recent --since-id 42 --json
 desktop copilot memory search "overlay" --app Xcode --limit 5
 desktop copilot memory events --kind t3_thread_status --limit 20
 
-# Local OmniVoice 4-bit MLX bilingual (EN/ZH) TTS talk-back (macOS Apple Silicon; lazy load & idle unload)
-desktop copilot voice setup
+# Local bilingual (EN/ZH) voice I/O: SenseVoice INT8 + Silero VAD STT & OmniVoice 4-bit MLX TTS
+desktop copilot voice setup                 # provisions both OmniVoice TTS + SenseVoice/Silero STT models
+desktop copilot voice setup --stt-only      # download & verify only SenseVoice INT8 + Silero VAD ONNX models
 desktop copilot voice status
 desktop copilot voice test --tts-text "Task 53 passed in v0.4.2. 第53个任务已完成。"
+desktop copilot voice test --wav /path/to/sample.wav
+desktop copilot voice test --mic --duration 5
+desktop copilot voice stop
 ```
+
+**Local STT voice input (`~/.local/share/agent-desktop/models/`):** `./packaging/macos/build-app.sh --copilot`
+compiles `desktop` with `--features local-stt` and adds `NSMicrophoneUsageDescription` to the signed
+`/Applications/AgentDesktop.app` bundle. Press **`Option+Shift+Space`** from any app (even with the
+HUD hidden, without stealing focus) or click the **Mic** pill in the HUD bar: a quick tap (`< 350 ms`)
+toggles hands-free listening until a natural pause or second tap, while holding (`>= 350 ms`) acts as
+push-to-talk (configurable via `[stt]` in `~/.config/agent-desktop/copilot.toml`). The microphone opens
+strictly while recording (`0%` idle CPU), SenseVoice + Silero VAD models load lazily on first use and
+unload after 10 min idle, and starting the mic automatically barges in on active TTS and gates playback
+via `TtsEchoGuard`.
 
 **Local TTS & private voice cloning (`~/.config/agent-desktop/voice/`):** Toggle spoken replies
 anytime from the **Speak / Mute** pill in the Copilot HUD bar (persisted under `[tts]` in
