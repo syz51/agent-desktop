@@ -217,6 +217,76 @@ impl MemoryStore {
         })
     }
 
+    /// Replace `profile.md` atomically (`0600`) with mirrored content from the Hub.
+    pub fn replace_profile_content(&self, content: &str) -> Result<(), CopilotError> {
+        let _guard = self
+            .profile_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("profile lock poisoned".into()))?;
+        atomic_write_private(&self.config.profile_path, content.as_bytes())
+    }
+
+    /// Replace `<playbooks_dir>/<slug>.md` atomically (`0600`) with mirrored content from the Hub.
+    pub fn replace_playbook_content(
+        &self,
+        slug: &str,
+        content: &str,
+    ) -> Result<PathBuf, CopilotError> {
+        validate_playbook_slug(slug)?;
+        let path = self.config.playbooks_dir.join(format!("{slug}.md"));
+        atomic_write_private(&path, content.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Remove `<playbooks_dir>/<slug>.md` if it exists (used when Hub deletes a playbook).
+    pub fn delete_playbook(&self, slug: &str) -> Result<bool, CopilotError> {
+        validate_playbook_slug(slug)?;
+        let path = self.config.playbooks_dir.join(format!("{slug}.md"));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CopilotError::Memory(format!(
+                "delete playbook {}: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Write a conflict copy next to a mirrored doc (`<filename>.conflict-<host>-<ts>.bak`).
+    ///
+    /// Uses a `.bak` extension (never `.md`) so playbook conflict backups inside
+    /// `playbooks/` are never discovered by [`Self::list_playbooks`] or replicated
+    /// back to the Fleet Hub.
+    pub fn write_conflict_copy(
+        &self,
+        target_path: &Path,
+        origin_host: &str,
+        content: &str,
+    ) -> Result<PathBuf, CopilotError> {
+        let base_name = target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("doc");
+        let safe_host: String = origin_host
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let ts = self.clock.now().format("%Y%m%dT%H%M%SZ");
+        let conflict_name = format!("{base_name}.conflict-{safe_host}-{ts}.bak");
+        let conflict_path = target_path
+            .parent()
+            .unwrap_or(&self.config.memory_dir)
+            .join(conflict_name);
+        atomic_write_private(&conflict_path, content.as_bytes())?;
+        Ok(conflict_path)
+    }
+
     // -----------------------------------------------------------------------
     // Tier 2: Lazy Playbooks
     // -----------------------------------------------------------------------
@@ -266,6 +336,9 @@ impl MemoryStore {
             let Some(slug) = file_name.strip_suffix(".md") else {
                 continue;
             };
+            if slug.contains(".conflict-") {
+                continue;
+            }
             if validate_playbook_slug(slug).is_ok() {
                 slugs.push(slug.to_string());
             }
@@ -419,6 +492,96 @@ impl MemoryStore {
         res
     }
 
+    /// Atomically merge Hub-replicated threads and fleet context into `desk_state.json`
+    /// under the cross-process `desk_state.json.lock`, normalizing local host-tagged
+    /// `recent_files` (`<local_alias>:<path>` -> `<path>`) so local paths never duplicate.
+    ///
+    /// Returns `Ok(true)` if `active_threads` changed.
+    pub fn merge_remote_desk_state(
+        &self,
+        local_alias: &str,
+        remote_threads: &[TrackedThread],
+        remote_ctx: Option<&crate::hub::FleetContextState>,
+    ) -> Result<bool, CopilotError> {
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let before_threads = state.active_threads.clone();
+
+            for th in remote_threads {
+                if is_subagent_thread_id(&th.thread_id) {
+                    continue;
+                }
+                if let Some(existing) = state
+                    .active_threads
+                    .iter_mut()
+                    .find(|t| t.thread_id == th.thread_id)
+                {
+                    if th.updated_at >= existing.updated_at {
+                        *existing = th.clone();
+                    }
+                } else {
+                    state.active_threads.push(th.clone());
+                }
+            }
+
+            if let Some(ctx) = remote_ctx {
+                if let Some(ref pr) = ctx.last_pr {
+                    state.last_pr = Some(pr.clone());
+                }
+                if let Some(ref tid) = ctx.last_thread_id {
+                    state.last_thread_id = Some(tid.clone());
+                }
+                if let Some(ref model) = ctx.preferred_model
+                    && state.preferred_model.is_none()
+                {
+                    state.preferred_model = Some(model.clone());
+                }
+                for raw_f in ctx.recent_files.iter().rev() {
+                    let normalized = normalize_synced_file_for_host(raw_f, local_alias);
+                    if normalized.is_empty() {
+                        continue;
+                    }
+                    state.recent_files.retain(|x| x != &normalized);
+                    state.recent_files.insert(0, normalized);
+                }
+                for act in &ctx.recent_actions {
+                    if !state
+                        .recent_actions
+                        .iter()
+                        .any(|a| a.timestamp == act.timestamp && a.summary == act.summary)
+                    {
+                        state.recent_actions.push(act.clone());
+                    }
+                }
+                state.recent_actions.sort_by_key(|a| a.timestamp);
+                for (host_key, projs) in &ctx.known_t3_projects_by_host {
+                    let entry = state
+                        .known_t3_projects_by_host
+                        .entry(host_key.clone())
+                        .or_default();
+                    for (name, id) in projs {
+                        entry.insert(name.clone(), id.clone());
+                    }
+                    if host_key.eq_ignore_ascii_case(local_alias) {
+                        for (name, id) in projs {
+                            state.known_t3_projects.insert(name.clone(), id.clone());
+                        }
+                    }
+                }
+            }
+
+            let now = self.clock.now();
+            prune_stale_active_threads(&mut state.active_threads, now);
+            cap_action_log(&mut state.recent_actions, self.config.max_action_log);
+            cap_known_t3_projects(&mut state.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
+            cap_recent_files(&mut state.recent_files, &self.config.memory_dir);
+
+            let threads_changed = state.active_threads != before_threads;
+            self.save_desk_state_unlocked(&state)?;
+            Ok(threads_changed)
+        })
+    }
+
     /// Persist `DeskState` atomically (`0600` on Unix).
     ///
     /// Prunes stale/subagent `active_threads` (capped at [`MAX_ACTIVE_THREADS`]),
@@ -486,6 +649,9 @@ impl MemoryStore {
                 .iter_mut()
                 .find(|t| t.thread_id == thread.thread_id)
             {
+                if thread.environment_id.is_none() {
+                    thread.environment_id = existing.environment_id.clone();
+                }
                 if !thread.pinned {
                     thread.pinned = existing.pinned;
                 }
@@ -683,11 +849,37 @@ impl MemoryStore {
                 entry.updated_at = now;
                 entry.clone()
             } else {
+                let requested_host = host.and_then(non_empty_trimmed);
+                let normalized_host = self.config.normalize_host(
+                    requested_host
+                        .as_deref()
+                        .unwrap_or(&self.config.default_host),
+                );
+                let is_local_target = requested_host.as_deref().is_none_or(|h| {
+                    h.eq_ignore_ascii_case("local")
+                        || self
+                            .config
+                            .canonical_host_alias()
+                            .is_some_and(|alias| alias.eq_ignore_ascii_case(h))
+                });
+                let resolved_env_id = self
+                    .config
+                    .fleet_meta
+                    .get(&normalized_host)
+                    .and_then(|m| m.t3_environment_id.clone())
+                    .or_else(|| {
+                        is_local_target
+                            .then(|| {
+                                self.config
+                                    .local_t3_environment_id()
+                                    .map(ToString::to_string)
+                            })
+                            .flatten()
+                    });
                 let entry = TrackedThread {
                     thread_id: thread_id.to_string(),
-                    host: host
-                        .and_then(non_empty_trimmed)
-                        .unwrap_or_else(|| self.config.default_host.clone()),
+                    host: normalized_host,
+                    environment_id: resolved_env_id,
                     project: project
                         .and_then(non_empty_trimmed)
                         .unwrap_or_else(|| "unknown".to_string()),
@@ -702,7 +894,6 @@ impl MemoryStore {
                     archived: false,
                     notify_on_settle,
                     wake_prompt: clean_wake,
-                    environment_id: None,
                 };
                 state.active_threads.push(entry.clone());
                 entry
@@ -966,6 +1157,25 @@ impl MemoryStore {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        let local_host = self.config.normalize_host(&self.config.default_host);
+        self.upsert_known_t3_projects_for_host(&local_host, projects)
+    }
+
+    /// Merge observed T3 project name -> project ID entries scoped to `host` into
+    /// `desk_state.json::known_t3_projects_by_host` (and mirror into legacy
+    /// `known_t3_projects` when `host` is the local machine).
+    pub fn upsert_known_t3_projects_for_host<I, K, V>(
+        &self,
+        host: &str,
+        projects: I,
+    ) -> Result<DeskState, CopilotError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let host_key = self.config.normalize_host(host);
+        let local_key = self.config.normalize_host(&self.config.default_host);
         let mut incoming: Vec<(String, String)> = Vec::new();
         for (raw_name, raw_id) in projects {
             let name = collapse_to_one_line(raw_name.as_ref());
@@ -983,19 +1193,33 @@ impl MemoryStore {
         self.with_desk_state_write_lock(|| {
             let mut state = self.load_desk_state_unlocked()?;
 
-            let before = state.known_t3_projects.clone();
+            let before_legacy = state.known_t3_projects.clone();
+            let before_by_host = state.known_t3_projects_by_host.clone();
             let mut preferred_keys: HashSet<String> = HashSet::with_capacity(incoming.len());
-            for (name, id) in incoming {
+            let host_map = state
+                .known_t3_projects_by_host
+                .entry(host_key.clone())
+                .or_default();
+            for (name, id) in &incoming {
                 preferred_keys.insert(name.clone());
-                state.known_t3_projects.insert(name, id);
+                host_map.insert(name.clone(), id.clone());
             }
-            cap_known_t3_projects(
-                &mut state.known_t3_projects,
-                Some(&preferred_keys),
-                MAX_KNOWN_T3_PROJECTS,
-            );
+            cap_known_t3_projects(host_map, Some(&preferred_keys), MAX_KNOWN_T3_PROJECTS);
 
-            if state.known_t3_projects == before {
+            if host_key == local_key {
+                for (name, id) in incoming {
+                    state.known_t3_projects.insert(name, id);
+                }
+                cap_known_t3_projects(
+                    &mut state.known_t3_projects,
+                    Some(&preferred_keys),
+                    MAX_KNOWN_T3_PROJECTS,
+                );
+            }
+
+            if state.known_t3_projects == before_legacy
+                && state.known_t3_projects_by_host == before_by_host
+            {
                 return Ok(state);
             }
 
@@ -1058,18 +1282,25 @@ impl MemoryStore {
                 "episodic record summary must not be empty".into(),
             ));
         }
-        let host = record.host.trim();
-        if host.is_empty() {
+        let raw_host = record.host.trim();
+        if raw_host.is_empty() {
             return Err(CopilotError::InvalidInput(
                 "episodic record host must not be empty".into(),
             ));
         }
+        let host = self.config.normalize_host(raw_host);
+        let uid = record
+            .uid
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let app = record.app.as_deref().and_then(non_empty_trimmed);
         let thread_id = record.thread_id.as_deref().and_then(non_empty_trimmed);
         let pr_url = record.pr_url.as_deref().and_then(non_empty_trimmed);
         let board_id = record.board_id.as_deref().and_then(non_empty_trimmed);
         let timestamp = format_utc_sortable(record.timestamp);
+        let synced: i64 = i64::from(record.hub_seq.is_some());
 
         let mut guard = self
             .db
@@ -1078,9 +1309,20 @@ impl MemoryStore {
         let conn = self.ensure_db_open(&mut guard)?;
 
         conn.execute(
-            "INSERT INTO episodes (timestamp, app, host, summary, thread_id, pr_url, board_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![timestamp, app, host, summary, thread_id, pr_url, board_id],
+            "INSERT INTO episodes (uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq, synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                uid,
+                timestamp,
+                app,
+                host,
+                summary,
+                thread_id,
+                pr_url,
+                board_id,
+                record.hub_seq,
+                synced
+            ],
         )?;
 
         tighten_sqlite_permissions(&self.config.history_db_path);
@@ -1125,6 +1367,7 @@ impl MemoryStore {
         let mut stmt = conn.prepare_cached(
             "SELECT
                  e.id,
+                 e.uid,
                  e.timestamp,
                  e.app,
                  e.host,
@@ -1132,6 +1375,7 @@ impl MemoryStore {
                  e.thread_id,
                  e.pr_url,
                  e.board_id,
+                 e.hub_seq,
                  bm25(episodes_fts) AS rank
              FROM episodes_fts
              JOIN episodes AS e ON e.id = episodes_fts.rowid
@@ -1146,23 +1390,26 @@ impl MemoryStore {
             params![fts_query, app_filter, host_filter, limit_i64],
             |row| {
                 let id: i64 = row.get(0)?;
-                let ts_raw: String = row.get(1)?;
-                let app: Option<String> = row.get(2)?;
-                let host: String = row.get(3)?;
-                let summary: String = row.get(4)?;
-                let thread_id: Option<String> = row.get(5)?;
-                let pr_url: Option<String> = row.get(6)?;
-                let board_id: Option<String> = row.get(7)?;
-                let rank: f64 = row.get(8)?;
+                let uid: Option<String> = row.get(1)?;
+                let ts_raw: String = row.get(2)?;
+                let app: Option<String> = row.get(3)?;
+                let host: String = row.get(4)?;
+                let summary: String = row.get(5)?;
+                let thread_id: Option<String> = row.get(6)?;
+                let pr_url: Option<String> = row.get(7)?;
+                let board_id: Option<String> = row.get(8)?;
+                let hub_seq: Option<i64> = row.get(9)?;
+                let rank: f64 = row.get(10)?;
                 Ok((
-                    id, ts_raw, app, host, summary, thread_id, pr_url, board_id, rank,
+                    id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq, rank,
                 ))
             },
         )?;
 
         let mut hits = Vec::new();
         for row in rows {
-            let (id, ts_raw, app, host, summary, thread_id, pr_url, board_id, rank) = row?;
+            let (id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq, rank) =
+                row?;
             let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
                 .map(|dt| dt.with_timezone(&Utc))
                 .map_err(|err| {
@@ -1173,6 +1420,7 @@ impl MemoryStore {
             hits.push(MemorySearchHit {
                 record: EpisodicRecord {
                     id,
+                    uid,
                     timestamp,
                     app,
                     host,
@@ -1180,6 +1428,7 @@ impl MemoryStore {
                     thread_id,
                     pr_url,
                     board_id,
+                    hub_seq,
                 },
                 rank,
             });
@@ -1222,6 +1471,7 @@ impl MemoryStore {
 
         struct RawEpisodeRow {
             id: i64,
+            uid: Option<String>,
             ts_raw: String,
             app: Option<String>,
             host: String,
@@ -1229,24 +1479,27 @@ impl MemoryStore {
             thread_id: Option<String>,
             pr_url: Option<String>,
             board_id: Option<String>,
+            hub_seq: Option<i64>,
         }
 
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawEpisodeRow> {
             Ok(RawEpisodeRow {
                 id: row.get(0)?,
-                ts_raw: row.get(1)?,
-                app: row.get(2)?,
-                host: row.get(3)?,
-                summary: row.get(4)?,
-                thread_id: row.get(5)?,
-                pr_url: row.get(6)?,
-                board_id: row.get(7)?,
+                uid: row.get(1)?,
+                ts_raw: row.get(2)?,
+                app: row.get(3)?,
+                host: row.get(4)?,
+                summary: row.get(5)?,
+                thread_id: row.get(6)?,
+                pr_url: row.get(7)?,
+                board_id: row.get(8)?,
+                hub_seq: row.get(9)?,
             })
         };
 
         let raw_rows: Vec<RawEpisodeRow> = if let Some(after_id) = since_id {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+                "SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
                  FROM episodes
                  WHERE id > ?1
                  ORDER BY id ASC
@@ -1256,9 +1509,9 @@ impl MemoryStore {
             mapped.collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+                "SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
                  FROM (
-                     SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+                     SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
                      FROM episodes
                      ORDER BY id DESC
                      LIMIT ?1
@@ -1281,6 +1534,7 @@ impl MemoryStore {
                 })?;
             out.push(EpisodicRecord {
                 id: row.id,
+                uid: row.uid,
                 timestamp,
                 app: row.app,
                 host: row.host,
@@ -1288,6 +1542,7 @@ impl MemoryStore {
                 thread_id: row.thread_id,
                 pr_url: row.pr_url,
                 board_id: row.board_id,
+                hub_seq: row.hub_seq,
             });
         }
 
@@ -1329,7 +1584,7 @@ impl MemoryStore {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let mut stmt = conn.prepare_cached(
-            "SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+            "SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
              FROM episodes
              WHERE (?1 IS NULL OR LOWER(app) = LOWER(?1))
                AND (?2 IS NULL OR LOWER(host) = LOWER(?2))
@@ -1339,19 +1594,23 @@ impl MemoryStore {
 
         let rows = stmt.query_map(params![app_filter, host_filter, limit_i64], |row| {
             let id: i64 = row.get(0)?;
-            let ts_raw: String = row.get(1)?;
-            let app: Option<String> = row.get(2)?;
-            let host: String = row.get(3)?;
-            let summary: String = row.get(4)?;
-            let thread_id: Option<String> = row.get(5)?;
-            let pr_url: Option<String> = row.get(6)?;
-            let board_id: Option<String> = row.get(7)?;
-            Ok((id, ts_raw, app, host, summary, thread_id, pr_url, board_id))
+            let uid: Option<String> = row.get(1)?;
+            let ts_raw: String = row.get(2)?;
+            let app: Option<String> = row.get(3)?;
+            let host: String = row.get(4)?;
+            let summary: String = row.get(5)?;
+            let thread_id: Option<String> = row.get(6)?;
+            let pr_url: Option<String> = row.get(7)?;
+            let board_id: Option<String> = row.get(8)?;
+            let hub_seq: Option<i64> = row.get(9)?;
+            Ok((
+                id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq,
+            ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, ts_raw, app, host, summary, thread_id, pr_url, board_id) = row?;
+            let (id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq) = row?;
             let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
                 .map(|dt| dt.with_timezone(&Utc))
                 .map_err(|err| {
@@ -1361,6 +1620,7 @@ impl MemoryStore {
                 })?;
             out.push(EpisodicRecord {
                 id,
+                uid,
                 timestamp,
                 app,
                 host,
@@ -1368,6 +1628,7 @@ impl MemoryStore {
                 thread_id,
                 pr_url,
                 board_id,
+                hub_seq,
             });
         }
 
@@ -1399,13 +1660,23 @@ impl MemoryStore {
         }
 
         let thread_id = event.thread_id.as_deref().and_then(non_empty_trimmed);
-        let host = event.host.as_deref().and_then(non_empty_trimmed);
+        let host = event
+            .host
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .map(|h| self.config.normalize_host(&h));
         let project = event.project.as_deref().and_then(non_empty_trimmed);
         let topic = event.topic.as_deref().and_then(non_empty_trimmed);
         let previous_status = event.previous_status.as_deref().and_then(non_empty_trimmed);
         let status = event.status.as_deref().and_then(non_empty_trimmed);
         let payload_json = event.payload_json.as_deref().and_then(non_empty_trimmed);
         let timestamp = format_utc_sortable(event.timestamp);
+        let uid = event
+            .uid
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let synced: i64 = i64::from(event.hub_seq.is_some());
 
         let mut guard = self
             .db
@@ -1415,10 +1686,11 @@ impl MemoryStore {
 
         conn.execute(
             "INSERT INTO events (
-                 timestamp, kind, source, thread_id, host, project, topic,
-                 previous_status, status, title, summary, payload_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 uid, timestamp, kind, source, thread_id, host, project, topic,
+                 previous_status, status, title, summary, payload_json, hub_seq, synced
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
+                uid,
                 timestamp,
                 kind,
                 source,
@@ -1430,7 +1702,9 @@ impl MemoryStore {
                 status,
                 title,
                 summary,
-                payload_json
+                payload_json,
+                event.hub_seq,
+                synced
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -1473,6 +1747,7 @@ impl MemoryStore {
         let mut stmt = conn.prepare_cached(
             "SELECT
                  id,
+                 uid,
                  timestamp,
                  kind,
                  source,
@@ -1484,7 +1759,8 @@ impl MemoryStore {
                  status,
                  title,
                  summary,
-                 payload_json
+                 payload_json,
+                 hub_seq
              FROM events
              WHERE (?1 IS NULL OR LOWER(kind) = LOWER(?1))
                AND (?2 IS NULL OR thread_id = ?2)
@@ -1494,20 +1770,23 @@ impl MemoryStore {
 
         let rows = stmt.query_map(params![kind_filter, thread_filter, limit_i64], |row| {
             let id: i64 = row.get(0)?;
-            let ts_raw: String = row.get(1)?;
-            let kind: String = row.get(2)?;
-            let source: String = row.get(3)?;
-            let thread_id: Option<String> = row.get(4)?;
-            let host: Option<String> = row.get(5)?;
-            let project: Option<String> = row.get(6)?;
-            let topic: Option<String> = row.get(7)?;
-            let previous_status: Option<String> = row.get(8)?;
-            let status: Option<String> = row.get(9)?;
-            let title: String = row.get(10)?;
-            let summary: String = row.get(11)?;
-            let payload_json: Option<String> = row.get(12)?;
+            let uid: Option<String> = row.get(1)?;
+            let ts_raw: String = row.get(2)?;
+            let kind: String = row.get(3)?;
+            let source: String = row.get(4)?;
+            let thread_id: Option<String> = row.get(5)?;
+            let host: Option<String> = row.get(6)?;
+            let project: Option<String> = row.get(7)?;
+            let topic: Option<String> = row.get(8)?;
+            let previous_status: Option<String> = row.get(9)?;
+            let status: Option<String> = row.get(10)?;
+            let title: String = row.get(11)?;
+            let summary: String = row.get(12)?;
+            let payload_json: Option<String> = row.get(13)?;
+            let hub_seq: Option<i64> = row.get(14)?;
             Ok((
                 id,
+                uid,
                 ts_raw,
                 kind,
                 source,
@@ -1520,6 +1799,7 @@ impl MemoryStore {
                 title,
                 summary,
                 payload_json,
+                hub_seq,
             ))
         })?;
 
@@ -1527,6 +1807,7 @@ impl MemoryStore {
         for row in rows {
             let (
                 id,
+                uid,
                 ts_raw,
                 kind,
                 source,
@@ -1539,6 +1820,7 @@ impl MemoryStore {
                 title,
                 summary,
                 payload_json,
+                hub_seq,
             ) = row?;
             let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -1549,6 +1831,7 @@ impl MemoryStore {
                 })?;
             out.push(BackgroundEventRecord {
                 id,
+                uid,
                 timestamp,
                 kind,
                 source,
@@ -1561,6 +1844,7 @@ impl MemoryStore {
                 title,
                 summary,
                 payload_json,
+                hub_seq,
             });
         }
 
@@ -1591,6 +1875,13 @@ impl MemoryStore {
             message
         };
         let wake_prompt = input.wake_prompt.as_deref().and_then(non_empty_trimmed);
+        let origin_host = self.config.normalize_host(&self.config.default_host);
+        let target_host = input
+            .target_host
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .unwrap_or_else(|| crate::types::DEFAULT_REMINDER_TARGET_HOST.to_string());
+        let uid = uuid::Uuid::new_v4().to_string();
         let created_at = self.clock.now();
         let created_str = format_utc_sortable(created_at);
         let fire_str = format_utc_sortable(input.fire_at);
@@ -1602,15 +1893,28 @@ impl MemoryStore {
         let conn = self.ensure_db_open(&mut guard)?;
 
         conn.execute(
-            "INSERT INTO reminders (created_at, fire_at, title, message, wake_prompt, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
-            params![created_str, fire_str, title, message, wake_prompt],
+            "INSERT INTO reminders (
+                 uid, created_at, fire_at, title, message, wake_prompt, status,
+                 origin_host, target_host, synced, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, 0, ?9)",
+            params![
+                uid,
+                created_str,
+                fire_str,
+                title,
+                message,
+                wake_prompt,
+                origin_host,
+                target_host,
+                created_str
+            ],
         )?;
         let id = conn.last_insert_rowid();
         tighten_sqlite_permissions(&self.config.history_db_path);
 
         Ok(ReminderRecord {
             id,
+            uid: Some(uid),
             created_at,
             fire_at: input.fire_at,
             title,
@@ -1618,6 +1922,9 @@ impl MemoryStore {
             wake_prompt,
             status: ReminderStatus::Pending,
             fired_at: None,
+            origin_host: Some(origin_host),
+            target_host: Some(target_host),
+            hub_seq: None,
         })
     }
 
@@ -1644,12 +1951,14 @@ impl MemoryStore {
         let conn = self.ensure_db_open(&mut guard)?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let sql = if include_completed {
-            "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+            "SELECT id, uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
+                    origin_host, target_host, hub_seq
              FROM reminders
              ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END ASC, fire_at ASC, id ASC
              LIMIT ?1"
         } else {
-            "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+            "SELECT id, uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
+                    origin_host, target_host, hub_seq
              FROM reminders
              WHERE status = 'pending'
              ORDER BY fire_at ASC, id ASC
@@ -1677,15 +1986,18 @@ impl MemoryStore {
             return Ok(None);
         }
         let conn = self.ensure_db_open(&mut guard)?;
+        let now_str = format_utc_sortable(self.clock.now());
         let changed = conn.execute(
-            "UPDATE reminders SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
-            params![id],
+            "UPDATE reminders SET status = 'cancelled', synced = 0, updated_at = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![id, now_str],
         )?;
         if changed == 0 {
             return Ok(None);
         }
         let mut stmt = conn.prepare_cached(
-            "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+            "SELECT id, uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
+                    origin_host, target_host, hub_seq
              FROM reminders WHERE id = ?1",
         )?;
         let raw = stmt.query_row(params![id], parse_reminder_row)?;
@@ -1745,7 +2057,8 @@ impl MemoryStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let raw_rows: Vec<RawReminderRow> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+                "SELECT id, uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
+                        origin_host, target_host, hub_seq
                  FROM reminders
                  WHERE status = 'pending' AND fire_at <= ?1
                  ORDER BY fire_at ASC, id ASC",
@@ -1758,7 +2071,8 @@ impl MemoryStore {
         for raw in raw_rows {
             let mut rec = decode_reminder_row(raw)?;
             tx.execute(
-                "UPDATE reminders SET status = 'fired', fired_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                "UPDATE reminders SET status = 'fired', fired_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND status = 'pending'",
                 params![&now_str, rec.id],
             )?;
             rec.status = ReminderStatus::Fired;
@@ -1770,6 +2084,595 @@ impl MemoryStore {
             tighten_sqlite_permissions(&self.config.history_db_path);
         }
         Ok(claimed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 4d: Fleet Hub Mirror, Outbox & Cross-Host Delta Queries
+    // -----------------------------------------------------------------------
+
+    /// Read a key from local `history.db::sync_meta` without creating an empty DB.
+    pub fn get_sync_meta(&self, key: &str) -> Result<Option<String>, CopilotError> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(None);
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let mut stmt = conn.prepare_cached("SELECT value FROM sync_meta WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Persist a key/value entry in `history.db::sync_meta`.
+    pub fn set_sync_meta(&self, key: &str, value: &str) -> Result<(), CopilotError> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+        conn.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(())
+    }
+
+    /// Return the highest Hub sequence applied locally (`0` if never synced).
+    pub fn last_hub_seq(&self) -> Result<i64, CopilotError> {
+        if let Some(raw) = self.get_sync_meta("last_hub_seq")?
+            && let Ok(seq) = raw.trim().parse::<i64>()
+        {
+            return Ok(seq);
+        }
+        Ok(self.load_desk_state()?.last_hub_seq.unwrap_or(0))
+    }
+
+    /// Record the highest Hub sequence applied locally into `sync_meta` and `desk_state.json`.
+    pub fn set_last_hub_seq(&self, seq: i64) -> Result<(), CopilotError> {
+        self.set_sync_meta("last_hub_seq", &seq.to_string())?;
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            if state.last_hub_seq != Some(seq) {
+                state.last_hub_seq = Some(seq);
+                state.updated_at = Some(self.clock.now());
+                self.save_desk_state_unlocked(&state)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Return unsynced local episodes queued in the outbox (`synced = 0`), oldest first.
+    pub fn unsynced_episodes(&self, limit: usize) -> Result<Vec<EpisodicRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
+             FROM episodes
+             WHERE synced = 0
+             ORDER BY id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, mut uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq) =
+                row?;
+            if uid.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                let generated = uuid::Uuid::new_v4().to_string();
+                let _ = conn.execute(
+                    "UPDATE episodes SET uid = ?1 WHERE id = ?2",
+                    params![&generated, id],
+                );
+                uid = Some(generated);
+            }
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid episode timestamp {ts_raw:?} for row {id}: {err}"
+                    ))
+                })?;
+            out.push(EpisodicRecord {
+                id,
+                uid,
+                timestamp,
+                app,
+                host: self.config.normalize_host(&host),
+                summary,
+                thread_id,
+                pr_url,
+                board_id,
+                hub_seq,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Mark episodes synced by `uid` and store their assigned `hub_seq`.
+    pub fn mark_episodes_synced(&self, acked: &[(String, i64)]) -> Result<(), CopilotError> {
+        if acked.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open_mut(&mut guard)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE episodes SET synced = 1, hub_seq = ?2 WHERE uid = ?1")?;
+            for (uid, seq) in acked {
+                stmt.execute(params![uid, seq])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return unsynced local background events queued in the outbox (`synced = 0`), oldest first.
+    pub fn unsynced_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BackgroundEventRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, uid, timestamp, kind, source, thread_id, host, project, topic,
+                    previous_status, status, title, summary, payload_json, hub_seq
+             FROM events
+             WHERE synced = 0
+             ORDER BY id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                mut uid,
+                ts_raw,
+                kind,
+                source,
+                thread_id,
+                host,
+                project,
+                topic,
+                previous_status,
+                status,
+                title,
+                summary,
+                payload_json,
+                hub_seq,
+            ) = row?;
+            if uid.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                let generated = uuid::Uuid::new_v4().to_string();
+                let _ = conn.execute(
+                    "UPDATE events SET uid = ?1 WHERE id = ?2",
+                    params![&generated, id],
+                );
+                uid = Some(generated);
+            }
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid event timestamp {ts_raw:?} for row {id}: {err}"
+                    ))
+                })?;
+            out.push(BackgroundEventRecord {
+                id,
+                uid,
+                timestamp,
+                kind,
+                source,
+                thread_id,
+                host: host.map(|h| self.config.normalize_host(&h)),
+                project,
+                topic,
+                previous_status,
+                status,
+                title,
+                summary,
+                payload_json,
+                hub_seq,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Mark events synced by `uid` and store their assigned `hub_seq`.
+    pub fn mark_events_synced(&self, acked: &[(String, i64)]) -> Result<(), CopilotError> {
+        if acked.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open_mut(&mut guard)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE events SET synced = 1, hub_seq = ?2 WHERE uid = ?1")?;
+            for (uid, seq) in acked {
+                stmt.execute(params![uid, seq])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return unsynced local reminders queued in the outbox (`synced = 0`), oldest first.
+    pub fn unsynced_reminders(&self, limit: usize) -> Result<Vec<ReminderRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
+                    origin_host, target_host, hub_seq
+             FROM reminders
+             WHERE synced = 0
+             ORDER BY id ASC
+             LIMIT ?1",
+        )?;
+        let raw_rows: Vec<RawReminderRow> = stmt
+            .query_map(params![limit_i64], parse_reminder_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            let mut rec = decode_reminder_row(raw)?;
+            if rec.uid.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                let generated = uuid::Uuid::new_v4().to_string();
+                let _ = conn.execute(
+                    "UPDATE reminders SET uid = ?1 WHERE id = ?2",
+                    params![&generated, rec.id],
+                );
+                rec.uid = Some(generated);
+            }
+            if rec.origin_host.is_none() {
+                rec.origin_host = Some(self.config.normalize_host(&self.config.default_host));
+            }
+            if rec.target_host.is_none() {
+                rec.target_host = Some(crate::types::DEFAULT_REMINDER_TARGET_HOST.to_string());
+            }
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    /// Mark reminders synced by `uid` and store their assigned `hub_seq`.
+    pub fn mark_reminders_synced(&self, acked: &[(String, i64)]) -> Result<(), CopilotError> {
+        if acked.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open_mut(&mut guard)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE reminders SET synced = 1, hub_seq = ?2 WHERE uid = ?1")?;
+            for (uid, seq) in acked {
+                stmt.execute(params![uid, seq])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Count total unsynced outbox items (episodes + events + reminders) without creating an empty DB.
+    pub fn count_unsynced_outbox(&self) -> Result<usize, CopilotError> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(0);
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let total: i64 = conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM episodes WHERE synced = 0) +
+                (SELECT COUNT(*) FROM events WHERE synced = 0) +
+                (SELECT COUNT(*) FROM reminders WHERE synced = 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(total.max(0)).unwrap_or(0))
+    }
+
+    /// Idempotently upsert a Hub-replicated episode into local `history.db` (also updates FTS5).
+    pub fn upsert_synced_episode(&self, record: &EpisodicRecord) -> Result<(), CopilotError> {
+        let uid = record
+            .uid
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .ok_or_else(|| CopilotError::InvalidInput("synced episode requires uid".into()))?;
+        let summary = record.summary.trim();
+        if summary.is_empty() {
+            return Ok(());
+        }
+        let host = record.host.trim();
+        let timestamp = format_utc_sortable(record.timestamp);
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+        conn.execute(
+            "INSERT INTO episodes (uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq, synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+             ON CONFLICT(uid) DO UPDATE SET
+                 hub_seq = COALESCE(excluded.hub_seq, episodes.hub_seq),
+                 synced = 1",
+            params![
+                uid,
+                timestamp,
+                record.app,
+                host,
+                summary,
+                record.thread_id,
+                record.pr_url,
+                record.board_id,
+                record.hub_seq,
+            ],
+        )?;
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(())
+    }
+
+    /// Idempotently upsert a Hub-replicated background event into local `history.db`.
+    pub fn upsert_synced_event(&self, event: &BackgroundEventRecord) -> Result<(), CopilotError> {
+        let uid = event
+            .uid
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .ok_or_else(|| CopilotError::InvalidInput("synced event requires uid".into()))?;
+        let timestamp = format_utc_sortable(event.timestamp);
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+        conn.execute(
+            "INSERT INTO events (
+                 uid, timestamp, kind, source, thread_id, host, project, topic,
+                 previous_status, status, title, summary, payload_json, hub_seq, synced
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1)
+             ON CONFLICT(uid) DO UPDATE SET
+                 hub_seq = COALESCE(excluded.hub_seq, events.hub_seq),
+                 synced = 1",
+            params![
+                uid,
+                timestamp,
+                event.kind,
+                event.source,
+                event.thread_id,
+                event.host,
+                event.project,
+                event.topic,
+                event.previous_status,
+                event.status,
+                event.title,
+                event.summary,
+                event.payload_json,
+                event.hub_seq,
+            ],
+        )?;
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(())
+    }
+
+    /// Idempotently upsert a Hub-replicated reminder into local `history.db`.
+    pub fn upsert_synced_reminder(&self, reminder: &ReminderRecord) -> Result<(), CopilotError> {
+        let uid = reminder
+            .uid
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .ok_or_else(|| CopilotError::InvalidInput("synced reminder requires uid".into()))?;
+        let created_str = format_utc_sortable(reminder.created_at);
+        let fire_str = format_utc_sortable(reminder.fire_at);
+        let fired_str = reminder.fired_at.map(format_utc_sortable);
+        let updated_str = format_utc_sortable(self.clock.now());
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+        conn.execute(
+            "INSERT INTO reminders (
+                 uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
+                 origin_host, target_host, hub_seq, synced, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12)
+             ON CONFLICT(uid) DO UPDATE SET
+                 status = excluded.status,
+                 fired_at = COALESCE(excluded.fired_at, reminders.fired_at),
+                 target_host = COALESCE(excluded.target_host, reminders.target_host),
+                 hub_seq = COALESCE(excluded.hub_seq, reminders.hub_seq),
+                 synced = 1,
+                 updated_at = excluded.updated_at",
+            params![
+                uid,
+                created_str,
+                fire_str,
+                reminder.title,
+                reminder.message,
+                reminder.wake_prompt,
+                reminder.status.as_str(),
+                fired_str,
+                reminder.origin_host,
+                reminder.target_host,
+                reminder.hub_seq,
+                updated_str,
+            ],
+        )?;
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(())
+    }
+
+    /// Query recent cross-host episodes from the local FTS5 mirror (`0 ms` network cost),
+    /// optionally restricted to `hub_seq > since_hub_seq` and excluding `exclude_host`.
+    /// Returned oldest-to-newest for clean prompt injection.
+    pub fn recent_cross_host_episodes(
+        &self,
+        since_hub_seq: Option<i64>,
+        exclude_host: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EpisodicRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let exclude = exclude_host.and_then(non_empty_trimmed);
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
+             FROM (
+                 SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
+                 FROM episodes
+                 WHERE (?1 IS NULL OR (hub_seq IS NOT NULL AND hub_seq > ?1))
+                   AND (?2 IS NULL OR LOWER(host) != LOWER(?2))
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?3
+             )
+             ORDER BY timestamp ASC, id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![since_hub_seq, exclude, limit_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq) = row?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid episode timestamp {ts_raw:?} for row {id}: {err}"
+                    ))
+                })?;
+            out.push(EpisodicRecord {
+                id,
+                uid,
+                timestamp,
+                app,
+                host,
+                summary,
+                thread_id,
+                pr_url,
+                board_id,
+                hub_seq,
+            });
+        }
+        Ok(out)
     }
 
     /// Run a passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
@@ -2536,6 +3439,17 @@ fn collapse_spaces(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn normalize_synced_file_for_host(raw: &str, local_alias: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && prefix.eq_ignore_ascii_case(local_alias)
+        && (rest.starts_with('/') || rest.starts_with('~'))
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
 fn non_empty_trimmed(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -2551,6 +3465,7 @@ fn non_empty_trimmed(input: &str) -> Option<String> {
 
 type RawReminderRow = (
     i64,
+    Option<String>,
     String,
     String,
     String,
@@ -2558,6 +3473,9 @@ type RawReminderRow = (
     Option<String>,
     String,
     Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
 );
 
 fn parse_reminder_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawReminderRow> {
@@ -2570,11 +3488,28 @@ fn parse_reminder_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawReminderRo
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
     ))
 }
 
 fn decode_reminder_row(raw: RawReminderRow) -> Result<ReminderRecord, CopilotError> {
-    let (id, created_raw, fire_raw, title, message, wake_prompt, status_raw, fired_raw) = raw;
+    let (
+        id,
+        uid,
+        created_raw,
+        fire_raw,
+        title,
+        message,
+        wake_prompt,
+        status_raw,
+        fired_raw,
+        origin_host,
+        target_host,
+        hub_seq,
+    ) = raw;
     let created_at = DateTime::parse_from_rfc3339(&created_raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|err| {
@@ -2600,6 +3535,7 @@ fn decode_reminder_row(raw: RawReminderRow) -> Result<ReminderRecord, CopilotErr
     let status = ReminderStatus::parse(&status_raw)?;
     Ok(ReminderRecord {
         id,
+        uid,
         created_at,
         fire_at,
         title,
@@ -2607,6 +3543,9 @@ fn decode_reminder_row(raw: RawReminderRow) -> Result<ReminderRecord, CopilotErr
         wake_prompt,
         status,
         fired_at,
+        origin_host,
+        target_host,
+        hub_seq,
     })
 }
 
@@ -2747,16 +3686,52 @@ fn open_and_init_history_db(path: &Path) -> Result<Connection, CopilotError> {
 
         CREATE TABLE IF NOT EXISTS reminders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid TEXT,
             created_at TEXT NOT NULL,
             fire_at TEXT NOT NULL,
             title TEXT NOT NULL,
             message TEXT NOT NULL,
             wake_prompt TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
-            fired_at TEXT
+            fired_at TEXT,
+            origin_host TEXT,
+            target_host TEXT,
+            hub_seq INTEGER,
+            synced INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT
         );
 
-        CREATE INDEX IF NOT EXISTS idx_reminders_status_fire_at ON reminders(status, fire_at);",
+        CREATE INDEX IF NOT EXISTS idx_reminders_status_fire_at ON reminders(status, fire_at);
+
+        CREATE TABLE IF NOT EXISTS sync_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+
+    // Idempotent schema migrations for existing `history.db` files created prior to fleet sync.
+    ensure_sqlite_column(&conn, "episodes", "uid", "TEXT")?;
+    ensure_sqlite_column(&conn, "episodes", "hub_seq", "INTEGER")?;
+    ensure_sqlite_column(&conn, "episodes", "synced", "INTEGER NOT NULL DEFAULT 0")?;
+
+    ensure_sqlite_column(&conn, "events", "uid", "TEXT")?;
+    ensure_sqlite_column(&conn, "events", "hub_seq", "INTEGER")?;
+    ensure_sqlite_column(&conn, "events", "synced", "INTEGER NOT NULL DEFAULT 0")?;
+
+    ensure_sqlite_column(&conn, "reminders", "uid", "TEXT")?;
+    ensure_sqlite_column(&conn, "reminders", "origin_host", "TEXT")?;
+    ensure_sqlite_column(&conn, "reminders", "target_host", "TEXT")?;
+    ensure_sqlite_column(&conn, "reminders", "hub_seq", "INTEGER")?;
+    ensure_sqlite_column(&conn, "reminders", "synced", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_sqlite_column(&conn, "reminders", "updated_at", "TEXT")?;
+
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_uid ON episodes(uid);
+         CREATE INDEX IF NOT EXISTS idx_episodes_hub_seq ON episodes(hub_seq);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_events_uid ON events(uid);
+         CREATE INDEX IF NOT EXISTS idx_events_hub_seq ON events(hub_seq);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_reminders_uid ON reminders(uid);
+         CREATE INDEX IF NOT EXISTS idx_reminders_hub_seq ON reminders(hub_seq);",
     )?;
 
     if !is_memory {
@@ -2764,6 +3739,25 @@ fn open_and_init_history_db(path: &Path) -> Result<Connection, CopilotError> {
     }
 
     Ok(conn)
+}
+
+fn ensure_sqlite_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_def: &str,
+) -> Result<(), CopilotError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3315,6 +4309,7 @@ mod tests {
         let t1 = TrackedThread {
             thread_id: "t3-001".into(),
             host: "local".into(),
+            environment_id: None,
             project: "agent-desktop".into(),
             topic: "memory engine".into(),
             status: "running".into(),
@@ -3323,7 +4318,6 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
-            environment_id: None,
         };
         let state = store
             .upsert_tracked_thread(t1.clone())
@@ -3422,6 +4416,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: t0,
                 app: Some("Xcode".into()),
                 host: "local".into(),
@@ -3429,6 +4424,7 @@ mod tests {
                 thread_id: Some("t3-alpha".into()),
                 pr_url: Some("https://github.com/example/repo/pull/37".into()),
                 board_id: Some("agent-desktop-43".into()),
+                hub_seq: None,
             })
             .expect("record episode 1");
 
@@ -3436,6 +4432,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: Some("Terminal".into()),
                 host: "peer-linux".into(),
@@ -3443,6 +4440,7 @@ mod tests {
                 thread_id: Some("t3-beta".into()),
                 pr_url: Some("https://github.com/example/repo/pull/37".into()),
                 board_id: Some("agent-desktop-43".into()),
+                hub_seq: None,
             })
             .expect("record episode 2");
 
@@ -3450,6 +4448,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: None,
                 host: "local".into(),
@@ -3457,6 +4456,7 @@ mod tests {
                 thread_id: None,
                 pr_url: None,
                 board_id: None,
+                hub_seq: None,
             })
             .expect("record episode 3");
 
@@ -3563,6 +4563,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: Some("Notes".into()),
                 host: "local".into(),
@@ -3570,6 +4571,7 @@ mod tests {
                 thread_id: None,
                 pr_url: None,
                 board_id: None,
+                hub_seq: None,
             })
             .expect("record episode");
 
@@ -3612,6 +4614,7 @@ mod tests {
         assert!(matches!(
             store.record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: None,
                 host: "local".into(),
@@ -3619,12 +4622,14 @@ mod tests {
                 thread_id: None,
                 pr_url: None,
                 board_id: None,
+                hub_seq: None,
             }),
             Err(CopilotError::InvalidInput(_))
         ));
         assert!(matches!(
             store.record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: None,
                 host: "  ".into(),
@@ -3632,6 +4637,7 @@ mod tests {
                 thread_id: None,
                 pr_url: None,
                 board_id: None,
+                hub_seq: None,
             }),
             Err(CopilotError::InvalidInput(_))
         ));
@@ -3640,6 +4646,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: Some("Terminal".into()),
                 host: "local".into(),
@@ -3647,6 +4654,7 @@ mod tests {
                 thread_id: Some("t3-unique-thread-99".into()),
                 pr_url: Some("https://github.com/example/repo/pull/888".into()),
                 board_id: Some("agent-desktop-999".into()),
+                hub_seq: None,
             })
             .expect("record pointer episode");
 
@@ -3711,6 +4719,7 @@ mod tests {
         let t1 = TrackedThread {
             thread_id: "  t3-trim  ".into(),
             host: "local".into(),
+            environment_id: None,
             project: "agent-desktop".into(),
             topic: "v1".into(),
             status: "running".into(),
@@ -3719,7 +4728,6 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
-            environment_id: None,
         };
         let s1 = store.upsert_tracked_thread(t1).expect("upsert trimmed");
         assert_eq!(s1.active_threads.len(), 1);
@@ -3728,6 +4736,7 @@ mod tests {
         let t1_v2 = TrackedThread {
             thread_id: "t3-trim".into(),
             host: "local".into(),
+            environment_id: None,
             project: "agent-desktop".into(),
             topic: "v2".into(),
             status: "idle".into(),
@@ -3736,7 +4745,6 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
-            environment_id: None,
         };
         let s2 = store.upsert_tracked_thread(t1_v2).expect("overwrite v2");
         assert_eq!(s2.active_threads.len(), 1);
@@ -3817,6 +4825,7 @@ mod tests {
         mem_store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: Some("Pages".into()),
                 host: "local".into(),
@@ -3824,6 +4833,7 @@ mod tests {
                 thread_id: None,
                 pr_url: None,
                 board_id: None,
+                hub_seq: None,
             })
             .expect("record in-memory episode");
 
@@ -3892,6 +4902,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: Some("Terminal".into()),
                 host: "local".into(),
@@ -3899,6 +4910,7 @@ mod tests {
                 thread_id: Some("t3-wal-1".into()),
                 pr_url: None,
                 board_id: Some("agent-desktop-60".into()),
+                hub_seq: None,
             })
             .expect("record episode");
         assert!(store.config().history_db_path.exists());
@@ -4025,6 +5037,7 @@ mod tests {
         // Validation rejects empty kind/source/summary.
         let invalid = BackgroundEventRecord {
             id: 0,
+            uid: None,
             timestamp: clock.now(),
             kind: "   ".into(),
             source: "thread_watcher".into(),
@@ -4037,6 +5050,7 @@ mod tests {
             title: "t".into(),
             summary: "s".into(),
             payload_json: None,
+            hub_seq: None,
         };
         assert!(store.record_event(&invalid).is_err());
 
@@ -4044,6 +5058,7 @@ mod tests {
         let id1 = store
             .record_event(&BackgroundEventRecord {
                 id: 0,
+                uid: None,
                 timestamp: t1,
                 kind: "t3_thread_status".into(),
                 source: "thread_watcher".into(),
@@ -4056,6 +5071,7 @@ mod tests {
                 title: "T3 completed: HUD layout".into(),
                 summary: "[t3-alpha] agent-desktop (local) -> completed".into(),
                 payload_json: Some("{\"status\":\"completed\"}".into()),
+                hub_seq: None,
             })
             .expect("record event 1");
 
@@ -4064,6 +5080,7 @@ mod tests {
         let id2 = store
             .record_event(&BackgroundEventRecord {
                 id: 0,
+                uid: None,
                 timestamp: t2,
                 kind: "milestone".into(),
                 source: "copilot".into(),
@@ -4076,6 +5093,7 @@ mod tests {
                 title: "CI passed".into(),
                 summary: "Linux CI workflow succeeded".into(),
                 payload_json: None,
+                hub_seq: None,
             })
             .expect("record event 2");
         assert!(id2 > id1);
@@ -4128,6 +5146,7 @@ mod tests {
                 message: "Ping in 1m".into(),
                 fire_at: base + Duration::seconds(60),
                 wake_prompt: None,
+                target_host: None,
             })
             .unwrap();
         let r2 = store
@@ -4136,6 +5155,7 @@ mod tests {
                 message: "Wake in 5m".into(),
                 fire_at: base + Duration::seconds(300),
                 wake_prompt: Some("Run follow-up".into()),
+                target_host: None,
             })
             .unwrap();
         assert_eq!(
@@ -4251,6 +5271,7 @@ mod tests {
             .upsert_tracked_thread(TrackedThread {
                 thread_id: "t3-pinned-done".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "reference".into(),
                 status: "running".into(),
@@ -4259,7 +5280,6 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             })
             .unwrap();
         let entry = resumed
@@ -4279,6 +5299,7 @@ mod tests {
         let mk = |id: &str, status: &str, age_secs: i64| TrackedThread {
             thread_id: id.into(),
             host: "local".into(),
+            environment_id: None,
             project: "agent-desktop".into(),
             topic: format!("topic {id}"),
             status: status.into(),
@@ -4287,7 +5308,6 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
-            environment_id: None,
         };
 
         // Pure helper checks: removes subagents, removes terminal >= 10 min (unless pinned),
@@ -4454,6 +5474,7 @@ mod tests {
             store
                 .record_episode(&EpisodicRecord {
                     id: 0,
+                    uid: None,
                     timestamp: clock.now(),
                     app: Some("Terminal".into()),
                     host: "local".into(),
@@ -4461,6 +5482,7 @@ mod tests {
                     thread_id: Some(format!("t3-{i}")),
                     pr_url: None,
                     board_id: None,
+                    hub_seq: None,
                 })
                 .expect("record episode");
         }
@@ -4499,6 +5521,156 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Episode 3", "Episode 4", "Episode 5"]
         );
+    }
+
+    #[test]
+    fn history_db_migrates_legacy_schema_without_fleet_columns_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("history.db");
+
+        // Seed a legacy pre-fleet SQLite schema missing uid/hub_seq/synced/origin_host/target_host.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE episodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    app TEXT,
+                    host TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    thread_id TEXT,
+                    pr_url TEXT,
+                    board_id TEXT
+                );
+                INSERT INTO episodes (timestamp, app, host, summary)
+                VALUES ('2026-12-20T00:00:00Z', 'Terminal', 'local', 'Legacy episode before fleet sync');
+
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    thread_id TEXT,
+                    host TEXT,
+                    project TEXT,
+                    topic TEXT,
+                    previous_status TEXT,
+                    status TEXT,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    payload_json TEXT
+                );
+
+                CREATE TABLE reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    fire_at TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    wake_prompt TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    fired_at TEXT
+                );
+                INSERT INTO reminders (created_at, fire_at, title, message, status)
+                VALUES ('2026-12-20T00:00:00Z', '2026-12-25T00:00:00Z', 'Legacy reminder', 'Ping', 'pending');",
+            )
+            .unwrap();
+        }
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path());
+        cfg.hub.host_alias = Some("mac-a".into());
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 24, 1, 0, 0)
+            .single()
+            .unwrap();
+        let clock = Arc::new(MockClock::new(now));
+        let store = MemoryStore::new(cfg, clock);
+
+        // Legacy rows load cleanly and receive auto-generated UIDs when queued for sync.
+        let recent = store.recent_episodes(None, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].summary, "Legacy episode before fleet sync");
+
+        let unsynced_eps = store.unsynced_episodes(10).unwrap();
+        assert_eq!(unsynced_eps.len(), 1);
+        assert!(unsynced_eps[0].uid.is_some());
+        assert_eq!(unsynced_eps[0].host, "mac-a");
+
+        let unsynced_rems = store.unsynced_reminders(10).unwrap();
+        assert_eq!(unsynced_rems.len(), 1);
+        assert!(unsynced_rems[0].uid.is_some());
+        assert_eq!(unsynced_rems[0].origin_host.as_deref(), Some("mac-a"));
+        assert_eq!(unsynced_rems[0].target_host.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn diff_review_regressions_conflict_copy_not_playbook_and_watch_thread_remote_env_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("agent-desktop").join("copilot");
+        let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        cfg.hub.host_alias = Some("mac-a".into());
+        cfg.fleet_meta.insert(
+            "mac-a".into(),
+            crate::types::FleetHostMeta {
+                t3_environment_id: Some("env-a".into()),
+                ..Default::default()
+            },
+        );
+        let clock = Arc::new(MockClock::new(
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 24, 1, 0, 0)
+                .single()
+                .unwrap(),
+        ));
+        let store = MemoryStore::new(cfg, clock);
+
+        // #5: Conflict copy written next to playbook uses `.bak` and is invisible to `list_playbooks`.
+        let pb_path = store
+            .save_playbook("deploy", "# Deploy\nStep 1\n")
+            .expect("save playbook");
+        let conflict = store
+            .write_conflict_copy(&pb_path, "mac-b", "# Old draft\n")
+            .expect("write conflict copy");
+        assert!(conflict.extension().and_then(|s| s.to_str()) == Some("bak"));
+        assert_eq!(store.list_playbooks().unwrap(), vec!["deploy".to_string()]);
+
+        // #6: Standard .../agent-desktop/copilot layout resolves shared config in parent dir.
+        assert_eq!(
+            crate::types::resolve_shared_config_path(Some(&mem_dir)),
+            tmp.path()
+                .join("agent-desktop")
+                .join(crate::types::SHARED_CONFIG_FILENAME)
+        );
+
+        // #7: `watch_thread` for remote host `mac-b` (missing from fleet_meta) must NOT inherit `env-a`!
+        let remote = store
+            .watch_thread(
+                "t3-remote-99",
+                Some("mac-b"),
+                Some("agent-desktop"),
+                Some("remote build"),
+                Some("running"),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(remote.host, "mac-b");
+        assert_eq!(
+            remote.environment_id, None,
+            "remote host missing from fleet_meta must not inherit local_t3_environment_id"
+        );
+        // Local host watch DOES attach `env-a`.
+        let local = store
+            .watch_thread(
+                "t3-local-1",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("local build"),
+                Some("running"),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(local.host, "mac-a");
+        assert_eq!(local.environment_id.as_deref(), Some("env-a"));
     }
 
     #[test]
@@ -4626,6 +5798,7 @@ mod tests {
             store
                 .record_episode(&EpisodicRecord {
                     id: 0,
+                    uid: None,
                     timestamp: clock.now(),
                     app: Some(app.into()),
                     host: host.into(),
@@ -4633,6 +5806,7 @@ mod tests {
                     thread_id: None,
                     pr_url: None,
                     board_id: None,
+                    hub_seq: None,
                 })
                 .expect("record episode");
         }

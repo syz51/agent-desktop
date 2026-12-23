@@ -314,6 +314,7 @@ async fn thread_watcher_e2e_over_real_uds_desktop_engine() {
         .upsert_tracked_thread(TrackedThread {
             thread_id: "t3-e2e-1".into(),
             host: "local".into(),
+            environment_id: None,
             project: "agent-desktop".into(),
             topic: "copilot-v2".into(),
             status: "running".into(),
@@ -322,7 +323,6 @@ async fn thread_watcher_e2e_over_real_uds_desktop_engine() {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
-            environment_id: None,
         })
         .unwrap();
     watcher_handle.notify_threads_changed();
@@ -427,6 +427,7 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
     store
         .record_episode(&EpisodicRecord {
             id: 0,
+            uid: None,
             timestamp: sample_time(),
             app: Some("Terminal".into()),
             host: "pro".into(),
@@ -434,6 +435,7 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
             thread_id: Some("t3-77".into()),
             pr_url: None,
             board_id: Some("agent-desktop-55".into()),
+            hub_seq: None,
         })
         .unwrap();
 
@@ -477,6 +479,7 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
     store
         .record_event(&BackgroundEventRecord {
             id: 0,
+            uid: None,
             timestamp: sample_time(),
             kind: "t3_thread_status".into(),
             source: "thread_watcher".into(),
@@ -489,6 +492,7 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
             title: "T3 completed: clippy".into(),
             summary: "[t3-77] agent-desktop (pro) -> completed".into(),
             payload_json: None,
+            hub_seq: None,
         })
         .unwrap();
     let out_events = Command::new(bin)
@@ -1355,6 +1359,7 @@ async fn desktop_copilot_memory_recent_cli_supports_since_id_limit_empty_db_and_
     store
         .record_episode(&EpisodicRecord {
             id: 0,
+            uid: None,
             timestamp: Utc.with_ymd_and_hms(2026, 12, 23, 8, 15, 0).unwrap(),
             app: Some("Terminal".into()),
             host: "local".into(),
@@ -1362,11 +1367,13 @@ async fn desktop_copilot_memory_recent_cli_supports_since_id_limit_empty_db_and_
             thread_id: Some("t3-rec-1".into()),
             pr_url: None,
             board_id: Some("agent-desktop-80".into()),
+            hub_seq: None,
         })
         .unwrap();
     store
         .record_episode(&EpisodicRecord {
             id: 0,
+            uid: None,
             timestamp: Utc.with_ymd_and_hms(2026, 12, 23, 9, 30, 0).unwrap(),
             app: None,
             host: "local".into(),
@@ -1374,11 +1381,13 @@ async fn desktop_copilot_memory_recent_cli_supports_since_id_limit_empty_db_and_
             thread_id: None,
             pr_url: Some("https://github.com/example/agent-desktop/pull/74".into()),
             board_id: None,
+            hub_seq: None,
         })
         .unwrap();
     store
         .record_episode(&EpisodicRecord {
             id: 0,
+            uid: None,
             timestamp: Utc.with_ymd_and_hms(2026, 12, 23, 10, 45, 0).unwrap(),
             app: Some("Safari".into()),
             host: "local".into(),
@@ -1386,6 +1395,7 @@ async fn desktop_copilot_memory_recent_cli_supports_since_id_limit_empty_db_and_
             thread_id: None,
             pr_url: None,
             board_id: None,
+            hub_seq: None,
         })
         .unwrap();
     let seeded = store.recent_episodes(None, 10).unwrap();
@@ -1517,4 +1527,119 @@ async fn desktop_copilot_memory_recent_cli_supports_since_id_limit_empty_db_and_
             "expected stderr to contain {expected:?}, got: {stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn desktop_copilot_fleet_status_sync_and_split_config_work_end_to_end() {
+    use desktop_copilot::{
+        HubConfig, HubRole, HubStore, LOCAL_CONFIG_FILENAME, SHARED_CONFIG_FILENAME, bind_hub_http,
+        serve_hub_http,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(SystemClock);
+    let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+    let hub_cfg = HubConfig {
+        role: HubRole::Hub,
+        bind: "127.0.0.1".into(),
+        port: 0,
+        token: Some("cli-e2e-fleet-token".into()),
+        require_tailscale: false,
+        ..HubConfig::default()
+    };
+    let (listener, addr, router, hub_handle) =
+        bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock)
+            .await
+            .expect("bind e2e hub");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_task = tokio::spawn(async move {
+        let _ = serve_hub_http(listener, router, shutdown_rx).await;
+    });
+
+    let mem_dir = tmp.path().join("spoke-a");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    std::fs::write(
+        mem_dir.join(SHARED_CONFIG_FILENAME),
+        "model = \"gemini-4-neon\"\n[tts]\nspoken_mode = \"summary\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mem_dir.join(LOCAL_CONFIG_FILENAME),
+        format!(
+            "[tts]\nenabled = false\n\n[hub]\nrole = \"spoke\"\nhost_alias = \"mac-a\"\nurl = \"http://{addr}\"\ntoken = \"cli-e2e-fleet-token\"\n"
+        ),
+    )
+    .unwrap();
+
+    // Local TTS toggle must persist strictly to copilot.local.toml without clobbering copilot.shared.toml.
+    let written = desktop::copilot::persist_tts_enabled(Some(&mem_dir), true).unwrap();
+    assert_eq!(written, mem_dir.join(LOCAL_CONFIG_FILENAME));
+    let shared_after = std::fs::read_to_string(mem_dir.join(SHARED_CONFIG_FILENAME)).unwrap();
+    assert!(shared_after.contains("gemini-4-neon"));
+    assert!(!shared_after.contains("enabled = true"));
+
+    let bin = env!("CARGO_BIN_EXE_desktop");
+    // Seed a profile rule via CLI, then sync and inspect fleet status via CLI.
+    let out_rule = Command::new(bin)
+        .args([
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "add-rule",
+            "Sync this rule across the fleet.",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_rule.status.success());
+
+    let out_sync = Command::new(bin)
+        .args([
+            "--json",
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "fleet",
+            "sync",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_sync.status.success(),
+        "fleet sync failed: {}",
+        String::from_utf8_lossy(&out_sync.stderr)
+    );
+    let sync_json: Value = serde_json::from_slice(&out_sync.stdout).unwrap();
+    assert_eq!(sync_json["ok"], true);
+    assert_eq!(sync_json["queued_outbox"], 0);
+    assert!(sync_json["last_hub_seq"].as_i64().unwrap() >= 1);
+
+    let out_status = Command::new(bin)
+        .args([
+            "--json",
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "fleet",
+            "status",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_status.status.success(),
+        "fleet status failed: {}",
+        String::from_utf8_lossy(&out_status.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&out_status.stdout).unwrap();
+    assert_eq!(status_json["role"], "spoke");
+    assert_eq!(status_json["host_alias"], "mac-a");
+    assert_eq!(status_json["hub_reachable"], true);
+    assert_eq!(status_json["queued_outbox"], 0);
+
+    let _ = shutdown_tx.send(true);
+    hub_handle.shutdown().await;
+    let _ = server_task.await;
 }

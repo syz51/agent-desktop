@@ -83,6 +83,10 @@ pub struct WatcherConfig {
     pub overlay_host: Option<String>,
     /// Auto-expire TTL (in milliseconds) for Guide Mode callout overlays.
     pub overlay_ttl_ms: u64,
+    /// Canonical fleet host alias for this machine (owner-scoped watching: skip foreign host threads).
+    pub local_host_alias: Option<String>,
+    /// Optional local T3 Code `environment_id` UUID for this machine.
+    pub local_environment_id: Option<String>,
 }
 
 impl Default for WatcherConfig {
@@ -96,6 +100,8 @@ impl Default for WatcherConfig {
             show_guide_callout: false,
             overlay_host: None,
             overlay_ttl_ms: DEFAULT_WATCHER_OVERLAY_TTL_MS,
+            local_host_alias: None,
+            local_environment_id: None,
         }
     }
 }
@@ -133,6 +139,7 @@ impl WatcherEvent {
     pub fn to_background_event(&self) -> BackgroundEventRecord {
         BackgroundEventRecord {
             id: 0,
+            uid: None,
             timestamp: self.observed_at,
             kind: "t3_thread_status".to_string(),
             source: "thread_watcher".to_string(),
@@ -146,6 +153,7 @@ impl WatcherEvent {
             title: self.title.clone(),
             summary: self.notification.clone(),
             payload_json: serde_json::to_string(self).ok(),
+            hub_seq: None,
         }
     }
 }
@@ -195,8 +203,52 @@ pub fn is_remote_environment_thread(thread: &TrackedThread) -> bool {
         .is_some_and(|env| !is_local_t3_environment_id(env))
 }
 
+/// Returns `true` if a tracked thread belongs to this host's local T3 instance
+/// and should be polled by this machine's [`ThreadWatcher`].
+///
+/// Prevents duplicate polling across fleet spokes and stops local `t3 thread show`
+/// from infinitely failing on remote `environment_id` threads.
+#[must_use]
+pub fn is_owned_by_local_watcher(thread: &TrackedThread, cfg: &WatcherConfig) -> bool {
+    let local_alias = cfg
+        .local_host_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let local_env = cfg
+        .local_environment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(thread_env) = thread
+        .environment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !is_local_t3_environment_id(thread_env)
+    {
+        if let Some(my_env) = local_env {
+            return thread_env == my_env;
+        }
+        if let Some(my_alias) = local_alias {
+            return thread.host.trim().eq_ignore_ascii_case(my_alias);
+        }
+        return false;
+    }
+
+    let host = thread.host.trim();
+    if host.is_empty() || host.eq_ignore_ascii_case("local") {
+        return true;
+    }
+    match local_alias {
+        Some(my_alias) => host.eq_ignore_ascii_case(my_alias),
+        None => false,
+    }
+}
+
 /// Returns `true` if a tracked thread is still active (running or waiting) and
-/// pollable via the local `t3` CLI.
+/// pollable via the local `t3` CLI in standalone mode.
 #[must_use]
 pub fn is_active_pollable_thread(thread: &TrackedThread) -> bool {
     !thread.archived
@@ -422,15 +474,21 @@ impl ThreadWatcher {
         now.signed_duration_since(waiting_since) >= ttl
     }
 
-    /// Read `DeskState` and return actively running or non-stale waiting local
-    /// tracked threads that still need polling.
+    /// Read `DeskState` and return actively running or non-stale waiting tracked
+    /// threads owned by this machine that still need polling.
     pub fn pollable_threads(&self) -> Result<Vec<TrackedThread>, CopilotError> {
         let state = self.memory.load_desk_state()?;
         let now = self.clock.now();
         Ok(state
             .active_threads
             .into_iter()
-            .filter(|t| is_active_pollable_thread(t) && !self.is_stale_waiting_thread(t, now))
+            .filter(|t| {
+                !t.archived
+                    && !crate::memory::is_subagent_thread_id(&t.thread_id)
+                    && !is_attention_status(&t.status)
+                    && is_owned_by_local_watcher(t, &self.config)
+                    && !self.is_stale_waiting_thread(t, now)
+            })
             .collect())
     }
 
@@ -516,7 +574,14 @@ impl ThreadWatcher {
                 }
             }
 
-            let host_opt = (!thread.host.trim().is_empty()).then_some(thread.host.as_str());
+            let host_opt = if self.config.local_host_alias.is_some()
+                || thread.host.trim().is_empty()
+                || thread.host.trim().eq_ignore_ascii_case("local")
+            {
+                None
+            } else {
+                Some(thread.host.as_str())
+            };
             let summary = match run_blocking_aware(|| {
                 self.t3.show_thread(&thread.thread_id, host_opt, stop)
             }) {
@@ -1073,6 +1138,7 @@ mod tests {
             .upsert_tracked_thread(TrackedThread {
                 thread_id: "t3-alpha".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "engine wiring".into(),
                 status: "running".into(),
@@ -1081,7 +1147,6 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             })
             .unwrap();
         handle.notify_threads_changed();
@@ -1136,6 +1201,7 @@ mod tests {
             .upsert_tracked_thread(TrackedThread {
                 thread_id: "t3-blocked".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "ci fix".into(),
                 status: "running".into(),
@@ -1144,7 +1210,6 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             })
             .unwrap();
         t3.push_status(
@@ -1251,6 +1316,7 @@ mod tests {
             .upsert_tracked_thread(TrackedThread {
                 thread_id: mcp_id.into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "Fix active_threads registration".into(),
                 status: "preparing".into(),
@@ -1259,7 +1325,6 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             })
             .unwrap();
 
@@ -1336,6 +1401,7 @@ mod tests {
             .upsert_tracked_thread(TrackedThread {
                 thread_id: "t3-seq".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "quiet events".into(),
                 status: "preparing".into(),
@@ -1344,7 +1410,6 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             })
             .unwrap();
         t3.push_status("t3-seq", "starting", None);
@@ -1456,6 +1521,72 @@ mod tests {
             .expect("t3-wake present");
         assert_eq!(wake_entry.wake_prompt, None);
         assert_eq!(wake_entry.status, "needs_input");
+    }
+
+    #[tokio::test]
+    async fn owner_scoped_watcher_polls_only_local_host_and_skips_foreign_env_threads() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let stop = AtomicBool::new(false);
+
+        // Thread owned by this machine (`mac-a`, matching env-a).
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-own".into(),
+                host: "mac-a".into(),
+                environment_id: Some("env-a".into()),
+                project: "agent-desktop".into(),
+                topic: "own work".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+        // Thread owned by peer machine (`mac-b`, foreign env-b) -> MUST be skipped!
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-foreign".into(),
+                host: "mac-b".into(),
+                environment_id: Some("env-b".into()),
+                project: "agent-desktop".into(),
+                topic: "peer work".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+
+        t3.push_status("t3-own", "completed", Some("Done on mac-a"));
+        t3.push_status("t3-foreign", "completed", Some("Should never be polled"));
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            t3.clone(),
+            clock,
+            WatcherConfig {
+                local_host_alias: Some("mac-a".into()),
+                local_environment_id: Some("env-a".into()),
+                ..WatcherConfig::default()
+            },
+        );
+
+        let pollable = watcher.pollable_threads().unwrap();
+        assert_eq!(pollable.len(), 1);
+        assert_eq!(pollable[0].thread_id, "t3-own");
+
+        let events = watcher.poll_once(&stop).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].thread_id, "t3-own");
+        assert_eq!(t3.show_calls(), 1);
     }
 
     #[tokio::test]

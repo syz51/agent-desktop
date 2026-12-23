@@ -8,6 +8,7 @@
 //! (`watcher`), and shared domain types and configuration (`types`).
 
 pub mod agy_session;
+pub mod hub;
 pub mod memory;
 pub mod notify;
 pub mod reminders;
@@ -22,12 +23,21 @@ pub use agy_session::{
     DEFAULT_STREAM_TURN_TIMEOUT_MS, PermissionDecision, PermissionPromptHandler, PermissionRequest,
     SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome,
     build_agy_acp_args, build_agy_acp_args_with_extra_dirs, build_agy_stream_args,
-    format_tool_activity_line, has_enabled_http_mcp_servers, infer_agent_desktop_config_dir,
-    is_auto_allowed_permission,
+    build_fleet_delta_header, build_fleet_handoff_block, format_tool_activity_line,
+    has_enabled_http_mcp_servers, infer_agent_desktop_config_dir, is_auto_allowed_permission,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
+pub use hub::{
+    DOC_KEY_PLAYBOOK_PREFIX, DOC_KEY_PROFILE, DOC_KEY_SHARED_CONFIG, DocMergeOutcome,
+    FleetContextState, HostPresence, HubDeliveryEvent, HubDelta, HubDoc, HubDocPushRequest,
+    HubDocPushResponse, HubHealth, HubPushAck, HubPushBatch, HubServerHandle, HubSnapshot,
+    HubStore, HubStreamEvent, HubSyncClient, HubSyncHandle, HubSyncStatus, HubSyncWorker,
+    QueuedDelivery, bind_hub_http, merge_profile_markdown, merge_shared_toml,
+    parse_playbook_doc_key, playbook_doc_key, serve_hub_http, sha256_hex, supervise_hub_http,
+    validate_doc_key,
+};
 pub use memory::{
     MemoryStore, ProfileUpdate, is_excluded_recent_file_path, is_subagent_thread_id,
     is_terminal_thread_status, prune_stale_active_threads,
@@ -72,28 +82,35 @@ pub use types::{
     CopilotError, CopilotWatcherConfig, DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
     DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL,
     DEFAULT_DICTATION_HOTKEY, DEFAULT_DICTATION_PASTE_SETTLE_MS, DEFAULT_HOST, DEFAULT_HOTKEY,
-    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
-    DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS,
-    DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS,
-    DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME,
-    DEFAULT_STT_THREADS, DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
-    DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MAX_ACK_CHARS,
-    DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
-    DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE,
-    DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV,
-    DeskState, DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod,
-    DoubleTapModifier, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
-    MAX_ACTIVE_THREADS, MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS,
-    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS,
-    MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS,
-    MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
-    MIN_DICTATION_PASTE_SETTLE_MS, MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS,
+    DEFAULT_HUB_CONNECT_TIMEOUT_MS, DEFAULT_HUB_PORT, DEFAULT_HUB_SYNC_INTERVAL_SECS,
+    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_REMINDER_TARGET_HOST,
+    DEFAULT_SMART_COPILOT_MODEL, DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS,
+    DEFAULT_STT_MAX_SPEECH_MS, DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS,
+    DEFAULT_STT_PAUSE_GRACE_MS, DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME,
+    DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS, DEFAULT_STT_VAD_THRESHOLD_PERCENT,
+    DEFAULT_TTS_ACK_FALLBACK_DELAY_MS, DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS,
+    DEFAULT_TTS_MAX_ACK_CHARS, DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS,
+    DEFAULT_TTS_MODEL, DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION,
+    DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT,
+    DESKTOP_COPILOT_MODELS_DIR_ENV, DeskState, DesktopCallFuture, DesktopTransport,
+    DictationConfig, DictationInsertMethod, DoubleTapModifier, EpisodicRecord, ExecutionRung,
+    FleetHostMeta, FleetPeerSummary, HubConfig, HubRole, LEGACY_CONFIG_FILENAME,
+    LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
+    MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS, MAX_FLEET_DELTA_CHARS,
+    MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS, MAX_HUB_CONNECT_TIMEOUT_MS,
+    MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS,
+    MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS,
+    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS,
+    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS,
+    MIN_HUB_SYNC_INTERVAL_SECS, MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS,
     MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
-    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, SttConfig,
-    SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, TrackedThread,
-    TtsAckMode, TtsConfig, TtsSpokenMode, WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir,
-    display_model_name, format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
-    parse_double_tap_modifier_hotkey, resolve_executable,
+    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity,
+    SHARED_CONFIG_FILENAME, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
+    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
+    WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir, display_model_name,
+    format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
+    load_layered_copilot_config, merge_toml_tables, parse_double_tap_modifier_hotkey,
+    resolve_executable, resolve_local_config_write_path, resolve_shared_config_path,
 };
 pub use watcher::{
     DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS, DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS,
@@ -101,8 +118,8 @@ pub use watcher::{
     DEFAULT_WATCHER_WAITING_POLL_INTERVAL_SECS, DEFAULT_WATCHER_WAITING_STALE_TTL_SECS,
     ThreadWatcher, ThreadWatcherHandle, WatcherConfig, WatcherEvent, WatcherNotifier,
     count_active_tracked_threads, format_watcher_notification, is_active_pollable_thread,
-    is_attention_status, is_needs_input_status, is_permanent_t3_poll_error,
-    is_remote_environment_thread, is_waiting_thread_status,
+    is_attention_status, is_needs_input_status, is_owned_by_local_watcher,
+    is_permanent_t3_poll_error, is_remote_environment_thread, is_waiting_thread_status,
 };
 
 #[cfg(test)]
@@ -417,6 +434,7 @@ mod tests {
         let thread = TrackedThread {
             thread_id: "t3-demo-1".into(),
             host: "local".into(),
+            environment_id: None,
             project: "agent-desktop".into(),
             topic: "copilot v2".into(),
             status: "running".into(),
@@ -425,7 +443,6 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
-            environment_id: None,
         };
         let bundle = MemoryBundle {
             profile: "Use concise answers.".into(),
@@ -451,8 +468,10 @@ mod tests {
                     "agent-desktop".into(),
                     "proj-1".into(),
                 )]),
+                known_t3_projects_by_host: std::collections::BTreeMap::new(),
                 recent_files: vec!["/Users/alice/notes/script.md".into()],
                 last_thread_id: Some("t3-demo-1".into()),
+                last_hub_seq: None,
                 updated_at: Some(now),
             },
         };
@@ -464,6 +483,7 @@ mod tests {
         let hit = MemorySearchHit {
             record: EpisodicRecord {
                 id: 7,
+                uid: None,
                 timestamp: now,
                 app: Some("Terminal".into()),
                 host: "local".into(),
@@ -471,6 +491,7 @@ mod tests {
                 thread_id: Some("t3-demo-1".into()),
                 pr_url: None,
                 board_id: Some("agent-desktop-55".into()),
+                hub_seq: None,
             },
             rank: -1.25,
         };
@@ -729,6 +750,83 @@ mod tests {
             bad_cooldown.validate(),
             Err(CopilotError::Config(_))
         ));
+    }
+
+    #[test]
+    fn layered_config_merges_shared_and_local_and_local_always_wins() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+
+        std::fs::write(
+            dir.join(SHARED_CONFIG_FILENAME),
+            r#"
+model = "gemini-4-neon"
+idle_reset_secs = 900
+
+[tts]
+spoken_mode = "summary"
+ack_mode = "llm_only"
+steps = 12
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join(LOCAL_CONFIG_FILENAME),
+            r#"
+hotkey = "cmd+shift+space"
+
+[tts]
+enabled = true
+steps = 8
+
+[hub]
+role = "spoke"
+host_alias = "mac-a"
+url = "100.64.0.10"
+connect_timeout_ms = 500
+
+[fleet_meta.mac-b]
+hostname = "Workstation-B"
+t3_environment_id = "env-uuid-b"
+board_device = "mac-b-runner"
+capabilities = ["always-on", "macos-gui"]
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_layered_copilot_config(Some(dir))
+            .expect("load layered config")
+            .expect("config present");
+        assert_eq!(loaded.loaded_paths.len(), 2);
+        assert_eq!(loaded.config.model, "gemini-4-neon");
+        assert_eq!(loaded.config.idle_reset_secs, 900);
+        assert_eq!(loaded.config.hotkey.as_deref(), Some("cmd+shift+space"));
+        // Deep-merged [tts]: shared `ack_mode` kept while local `enabled` and `steps` override!
+        assert_eq!(loaded.config.tts.ack_mode, TtsAckMode::LlmOnly);
+        assert!(loaded.config.tts.enabled);
+        assert_eq!(loaded.config.tts.steps, 8);
+        // Hub & fleet_meta parsed and normalized.
+        assert_eq!(loaded.config.hub.role, HubRole::Spoke);
+        assert_eq!(loaded.config.canonical_host_alias(), Some("mac-a"));
+        assert_eq!(
+            loaded.config.hub.normalized_url().as_deref(),
+            Some("http://100.64.0.10:9488")
+        );
+        assert_eq!(loaded.config.normalize_host("local"), "mac-a");
+        assert_eq!(
+            loaded
+                .config
+                .resolve_host_by_t3_environment_id("env-uuid-b"),
+            Some("mac-b")
+        );
+        loaded.config.validate().expect("layered config valid");
+
+        // Local toggle writes strictly to copilot.local.toml when split files exist.
+        assert_eq!(
+            resolve_local_config_write_path(Some(dir)),
+            dir.join(LOCAL_CONFIG_FILENAME)
+        );
     }
 
     #[test]

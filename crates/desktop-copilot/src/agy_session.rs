@@ -1032,6 +1032,9 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 
     out.push_str("\n\n## Runtime");
     if let Some(id) = identity {
+        if let Some(alias) = id.local_alias.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = write!(out, "\n- local_alias: {}", sanitize_single_line(alias));
+        }
         if let Some(host) = id
             .local_hostname
             .as_deref()
@@ -1066,15 +1069,28 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
                 .fleet_peers
                 .iter()
                 .map(|p| {
-                    let status = if p.online { "online" } else { "offline" };
-                    match p.host_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                        Some(hn) => format!(
-                            "{} ({}, {status})",
-                            sanitize_single_line(&p.name),
-                            sanitize_single_line(hn)
-                        ),
-                        None => format!("{} ({status})", sanitize_single_line(&p.name)),
+                    let mut attrs: Vec<String> = Vec::new();
+                    if let Some(hn) = p.host_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        attrs.push(sanitize_single_line(hn));
                     }
+                    attrs.push(if p.online { "online" } else { "offline" }.to_string());
+                    if p.screen_locked == Some(true) {
+                        attrs.push("locked".to_string());
+                    }
+                    if let Some(env_id) = p
+                        .t3_environment_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        attrs.push(format!("t3_env={}", sanitize_single_line(env_id)));
+                    }
+                    if let Some(dev) = p.board_device.as_deref().filter(|s| !s.trim().is_empty()) {
+                        attrs.push(format!("board={}", sanitize_single_line(dev)));
+                    }
+                    if !p.capabilities.is_empty() {
+                        attrs.push(format!("caps={}", p.capabilities.join("/")));
+                    }
+                    format!("{} ({})", sanitize_single_line(&p.name), attrs.join(", "))
                 })
                 .collect();
             let _ = write!(out, "\n- fleet: {}", peers.join(", "));
@@ -1235,19 +1251,114 @@ fn split_action_status_and_body(ok: bool, summary: &str) -> (&'static str, &str)
     }
 }
 
+/// Format a compact Turn 1 Fleet Handoff block summarizing recent cross-host
+/// episodes so switching between fleet machines preserves immediate context.
+#[must_use]
+pub fn build_fleet_handoff_block(episodes: &[EpisodicRecord]) -> Option<String> {
+    if episodes.is_empty() {
+        return None;
+    }
+    let mut out = String::from("## Recent Fleet Context (other hosts)");
+    let mut count = 0usize;
+    for ep in episodes
+        .iter()
+        .rev()
+        .take(crate::types::MAX_FLEET_DELTA_EPISODES)
+        .rev()
+    {
+        let summary = truncate_chars(&sanitize_single_line(&ep.summary), 180);
+        if summary.is_empty() {
+            continue;
+        }
+        let mut line = format!(
+            "\n- [{}] {}: {}",
+            sanitize_single_line(&ep.host),
+            ep.timestamp.format("%H:%M UTC"),
+            summary
+        );
+        if let Some(ref tid) = ep.thread_id {
+            let _ = write!(line, " (thread={})", sanitize_single_line(tid));
+        }
+        if let Some(ref pr) = ep.pr_url {
+            let _ = write!(line, " (pr={})", sanitize_single_line(pr));
+        }
+        if out.len() + line.len() > crate::types::MAX_FLEET_DELTA_CHARS {
+            break;
+        }
+        out.push_str(&line);
+        count += 1;
+    }
+    (count > 0).then_some(out)
+}
+
+/// Format a bounded `[fleet-delta]` header prepended to a warm follow-up turn
+/// when another fleet host advanced `hub_seq` while this session was parked.
+///
+/// Strictly capped at [`crate::types::MAX_FLEET_DELTA_EPISODES`] entries and
+/// [`crate::types::MAX_FLEET_DELTA_CHARS`] bytes so warm prompt overhead stays tiny
+/// and server-side KV cache remains intact.
+#[must_use]
+pub fn build_fleet_delta_header(episodes: &[EpisodicRecord]) -> Option<String> {
+    if episodes.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[fleet-delta] Activity on other hosts since your last turn:");
+    let mut count = 0usize;
+    for ep in episodes
+        .iter()
+        .rev()
+        .take(crate::types::MAX_FLEET_DELTA_EPISODES)
+        .rev()
+    {
+        let summary = truncate_chars(&sanitize_single_line(&ep.summary), 180);
+        if summary.is_empty() {
+            continue;
+        }
+        let mut line = format!(
+            "\n- [{}] {}: {}",
+            sanitize_single_line(&ep.host),
+            ep.timestamp.format("%H:%M UTC"),
+            summary
+        );
+        if let Some(ref tid) = ep.thread_id {
+            let _ = write!(line, " (thread={})", sanitize_single_line(tid));
+        }
+        if let Some(ref pr) = ep.pr_url {
+            let _ = write!(line, " (pr={})", sanitize_single_line(pr));
+        }
+        if out.len() + line.len() > crate::types::MAX_FLEET_DELTA_CHARS {
+            break;
+        }
+        out.push_str(&line);
+        count += 1;
+    }
+    (count > 0).then_some(out)
+}
+
 fn compose_turn_payload(
     first_turn_preamble: Option<(&MemoryBundle, TtsAckMode)>,
     config: &CopilotConfig,
     identity: Option<&RuntimeIdentity>,
     now: DateTime<Utc>,
+    fleet_handoff: Option<&str>,
     context_header: Option<&str>,
     user_prompt: &str,
 ) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let mut parts: Vec<String> = Vec::with_capacity(4);
     if let Some((bundle, ack_mode)) = first_turn_preamble {
-        parts.push(build_turn1_preamble_with_ack_mode(
-            bundle, config, identity, now, ack_mode,
-        ));
+        let mut preamble =
+            build_turn1_preamble_with_ack_mode(bundle, config, identity, now, ack_mode);
+        if let Some(handoff) = fleet_handoff
+            && !handoff.trim().is_empty()
+        {
+            preamble.push_str("\n\n");
+            preamble.push_str(handoff.trim());
+        }
+        parts.push(preamble);
+    } else if let Some(delta) = fleet_handoff
+        && !delta.trim().is_empty()
+    {
+        parts.push(delta.trim().to_string());
     }
     if let Some(header) = context_header
         && !header.trim().is_empty()
@@ -3245,6 +3356,7 @@ struct WarmProcess {
     preamble_sent: bool,
     turns_completed: usize,
     tool_count: usize,
+    last_synced_hub_seq: Option<i64>,
     terminated: bool,
 }
 
@@ -3409,6 +3521,7 @@ impl WarmProcess {
             preamble_sent: false,
             turns_completed: 0,
             tool_count: 0,
+            last_synced_hub_seq: None,
             terminated: false,
         })
     }
@@ -3695,6 +3808,7 @@ pub struct AgyStreamSession {
     http_mcp_settle_ms: u64,
     mcp_config_path: PathBuf,
     mcp_servers: Vec<McpServerSpec>,
+    hub_sync_notifier: Option<Arc<Notify>>,
 }
 
 impl fmt::Debug for AgyStreamSession {
@@ -3778,7 +3892,17 @@ impl AgyStreamSession {
             http_mcp_settle_ms,
             mcp_config_path: default_mcp_config_path(),
             mcp_servers: Vec::new(),
+            hub_sync_notifier: None,
         }
+    }
+
+    /// Attach a non-blocking wakeup handle notified after each completed turn so
+    /// the background Fleet Hub sync worker flushes local outbox entries immediately
+    /// without adding any latency to the HUD turn path.
+    #[must_use]
+    pub fn with_hub_sync_notifier(mut self, notifier: Arc<Notify>) -> Self {
+        self.hub_sync_notifier = Some(notifier);
+        self
     }
 
     /// Attach session-scoped stdio MCP servers injected via ACP `session/new`
@@ -4552,6 +4676,40 @@ impl AgyStreamSession {
         } else {
             None
         };
+        let current_hub_seq = self.memory.last_hub_seq().ok().filter(|&s| s > 0);
+        let local_alias = self.config.canonical_host_alias();
+        let fleet_handoff = if is_first_turn {
+            guard_warm.as_mut().last_synced_hub_seq = current_hub_seq;
+            if current_hub_seq.is_some() || local_alias.is_some() {
+                self.memory
+                    .recent_cross_host_episodes(
+                        None,
+                        local_alias,
+                        crate::types::MAX_FLEET_DELTA_EPISODES,
+                    )
+                    .ok()
+                    .and_then(|eps| build_fleet_handoff_block(&eps))
+            } else {
+                None
+            }
+        } else if let Some(hub_seq) = current_hub_seq {
+            let prev_seq = guard_warm.as_mut().last_synced_hub_seq.unwrap_or(0);
+            if hub_seq > prev_seq {
+                guard_warm.as_mut().last_synced_hub_seq = Some(hub_seq);
+                self.memory
+                    .recent_cross_host_episodes(
+                        Some(prev_seq),
+                        local_alias,
+                        crate::types::MAX_FLEET_DELTA_EPISODES,
+                    )
+                    .ok()
+                    .and_then(|eps| build_fleet_delta_header(&eps))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut payload = compose_turn_payload(
             is_first_turn
                 .then_some(memory_bundle.as_ref())
@@ -4560,6 +4718,7 @@ impl AgyStreamSession {
             &self.config,
             Some(&effective_identity),
             self.clock.now(),
+            fleet_handoff.as_deref(),
             context_header.as_deref(),
             trimmed_prompt,
         );
@@ -4682,11 +4841,26 @@ impl AgyStreamSession {
                             .await?;
 
                         let fresh_bundle = load_bundle();
+                        let fresh_hub_seq = self.memory.last_hub_seq().ok().filter(|&s| s > 0);
+                        guard_warm.as_mut().last_synced_hub_seq = fresh_hub_seq;
+                        let fresh_handoff = if fresh_hub_seq.is_some() || local_alias.is_some() {
+                            self.memory
+                                .recent_cross_host_episodes(
+                                    None,
+                                    local_alias,
+                                    crate::types::MAX_FLEET_DELTA_EPISODES,
+                                )
+                                .ok()
+                                .and_then(|eps| build_fleet_handoff_block(&eps))
+                        } else {
+                            None
+                        };
                         payload = compose_turn_payload(
                             Some((&fresh_bundle, effective_ack_mode)),
                             &self.config,
                             Some(&effective_identity),
                             self.clock.now(),
+                            fresh_handoff.as_deref(),
                             context_header.as_deref(),
                             trimmed_prompt,
                         );
@@ -5721,6 +5895,10 @@ impl AgyStreamSession {
                     .environment_id
                     .clone()
                     .or_else(|| prev.and_then(|p| p.environment_id.clone()));
+                let mapped_host = resolved_environment_id
+                    .as_deref()
+                    .and_then(|eid| self.config.resolve_host_by_t3_environment_id(eid))
+                    .map(ToString::to_string);
                 // Preserve `updated_at` when re-observing an unchanged transient `waiting`
                 // thread so read/list calls do not reset its 24h stale-waiting TTL.
                 let effective_updated_at = match prev {
@@ -5734,11 +5912,11 @@ impl AgyStreamSession {
                 };
                 let tracked = TrackedThread {
                     thread_id: obs.thread_id.clone(),
-                    host: obs
-                        .host
-                        .clone()
+                    host: mapped_host
+                        .or_else(|| obs.host.clone())
                         .or_else(|| prev.map(|p| p.host.clone()))
-                        .unwrap_or_else(|| host.to_string()),
+                        .unwrap_or_else(|| self.config.normalize_host(host)),
+                    environment_id: resolved_environment_id,
                     project: resolved_project,
                     topic: resolved_topic,
                     status: effective_status.clone(),
@@ -5748,7 +5926,6 @@ impl AgyStreamSession {
                         && crate::watcher::is_attention_status(&effective_status),
                     notify_on_settle: prev.is_some_and(|p| p.notify_on_settle),
                     wake_prompt: prev.and_then(|p| p.wake_prompt.clone()),
-                    environment_id: resolved_environment_id,
                 };
                 if let Err(err) = self.memory.upsert_tracked_thread(tracked) {
                     tracing::warn!(error = %err, "failed auto-registering observed T3 thread");
@@ -5838,16 +6015,21 @@ impl AgyStreamSession {
         );
         let record = EpisodicRecord {
             id: 0,
+            uid: None,
             timestamp: self.clock.now(),
             app: focused_app.map(ToString::to_string),
-            host: host.to_string(),
+            host: self.config.normalize_host(host),
             summary: episode_summary,
             thread_id: pointers.thread_id,
             pr_url,
             board_id: pointers.board_id,
+            hub_seq: None,
         };
         if let Err(err) = self.memory.record_episode(&record) {
             tracing::warn!(error = %err, "failed recording turn episode in history.db");
+        }
+        if let Some(notifier) = &self.hub_sync_notifier {
+            notifier.notify_one();
         }
     }
 }
@@ -7108,6 +7290,7 @@ done
             },
         };
         let identity = RuntimeIdentity {
+            local_alias: None,
             local_hostname: Some("Workstation-Pro".into()),
             platform: "macos".into(),
             username: Some("alice".into()),
@@ -7119,11 +7302,21 @@ done
                     name: "local".into(),
                     host_name: Some("Workstation-Pro".into()),
                     online: true,
+                    t3_environment_id: None,
+                    board_device: None,
+                    capabilities: Vec::new(),
+                    screen_locked: None,
+                    last_active_at: None,
                 },
                 crate::types::FleetPeerSummary {
                     name: "laptop".into(),
                     host_name: Some("Laptop-Air".into()),
                     online: true,
+                    t3_environment_id: None,
+                    board_device: None,
+                    capabilities: Vec::new(),
+                    screen_locked: None,
+                    last_active_at: None,
                 },
             ],
         };
@@ -9141,6 +9334,7 @@ done
                     TrackedThread {
                         thread_id: "t3-visible".into(),
                         host: "local".into(),
+                        environment_id: None,
                         project: "agent-desktop".into(),
                         topic: "Active work".into(),
                         status: "running".into(),
@@ -9149,11 +9343,11 @@ done
                         archived: false,
                         notify_on_settle: true,
                         wake_prompt: Some("Summarize".into()),
-                        environment_id: None,
                     },
                     TrackedThread {
                         thread_id: "t3-hidden".into(),
                         host: "local".into(),
+                        environment_id: None,
                         project: "agent-desktop".into(),
                         topic: "Archived work".into(),
                         status: "completed".into(),
@@ -9162,7 +9356,6 @@ done
                         archived: true,
                         notify_on_settle: false,
                         wake_prompt: None,
-                        environment_id: None,
                     },
                 ],
                 ..Default::default()
@@ -9503,6 +9696,7 @@ done
             TrackedThread {
                 thread_id: "thread:subagent:bad".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "p".into(),
                 topic: "subagent".into(),
                 status: "running".into(),
@@ -9511,11 +9705,11 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             },
             TrackedThread {
                 thread_id: "t3-old-done".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "p".into(),
                 topic: "expired done".into(),
                 status: "completed".into(),
@@ -9524,11 +9718,11 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             },
             TrackedThread {
                 thread_id: "t3-active-live".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "still running".into(),
                 status: "running".into(),
@@ -9537,13 +9731,13 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             },
         ];
         for i in 0..10 {
             bloated_threads.push(TrackedThread {
                 thread_id: format!("t3-recent-done-{i}"),
                 host: "local".into(),
+                environment_id: None,
                 project: "p".into(),
                 topic: format!("done {i}"),
                 status: "completed".into(),
@@ -9552,7 +9746,6 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             });
         }
         let bundle = MemoryBundle {
@@ -9705,6 +9898,7 @@ done
             .upsert_tracked_thread(TrackedThread {
                 thread_id: "t3-done-old".into(),
                 host: "local".into(),
+                environment_id: None,
                 project: "agent-desktop".into(),
                 topic: "finished work".into(),
                 status: "completed".into(),
@@ -9713,7 +9907,6 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
-                environment_id: None,
             })
             .unwrap();
 
@@ -10072,6 +10265,94 @@ done
         assert!(
             !sent_override.contains("Before calling a tool that may take noticeable time"),
             "StreamTurnOptions::ack_mode = Some(Off) must suppress pre-tool ack guidance in Turn 1 preamble"
+        );
+    }
+
+    #[test]
+    fn fleet_handoff_delta_bounds_and_t3_environment_id_resolution_work() {
+        let now = sample_time();
+        let eps: Vec<EpisodicRecord> = (1..=8)
+            .map(|i| EpisodicRecord {
+                id: i,
+                uid: Some(format!("ep-{i}")),
+                timestamp: now + ChronoDuration::minutes(i),
+                app: Some("Terminal".into()),
+                host: "mac-b".into(),
+                summary: format!("Completed fleet step {i} {}", "x".repeat(160)),
+                thread_id: Some(format!("t3-{i}")),
+                pr_url: None,
+                board_id: None,
+                hub_seq: Some(i),
+            })
+            .collect();
+
+        let handoff = build_fleet_handoff_block(&eps).expect("handoff block");
+        assert!(handoff.contains("## Recent Fleet Context (other hosts)"));
+        assert!(handoff.len() <= crate::types::MAX_FLEET_DELTA_CHARS);
+        assert!(
+            handoff
+                .lines()
+                .filter(|l| l.starts_with("- [mac-b]"))
+                .count()
+                <= crate::types::MAX_FLEET_DELTA_EPISODES
+        );
+
+        let delta = build_fleet_delta_header(&eps).expect("delta header");
+        assert!(delta.starts_with("[fleet-delta]"));
+        assert!(delta.len() <= crate::types::MAX_FLEET_DELTA_CHARS);
+        assert!(
+            delta.lines().filter(|l| l.starts_with("- [mac-b]")).count()
+                <= crate::types::MAX_FLEET_DELTA_EPISODES
+        );
+
+        // Remote environmentId UUID is preserved on TrackedThread and mapped via fleet_meta!
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path());
+        cfg.hub.host_alias = Some("mac-a".into());
+        cfg.fleet_meta.insert(
+            "mac-b".into(),
+            crate::types::FleetHostMeta {
+                hostname: Some("Workstation-B".into()),
+                t3_environment_id: Some("env-uuid-9999".into()),
+                board_device: Some("mac-b-runner".into()),
+                capabilities: vec!["always-on".into()],
+            },
+        );
+        let clock = Arc::new(MockClock::new(now));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory.clone());
+
+        let records = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_launch",
+                "Arguments": {
+                    "environmentId": "env-uuid-9999",
+                    "title": "Remote build"
+                }
+            })],
+            outputs: vec![json!({
+                "output": r#"{"threadId":"t3-remote-1","environmentId":"env-uuid-9999","title":"Remote build","status":"running"}"#
+            })],
+        }];
+        session.record_turn_memory(
+            "local",
+            Some("Terminal"),
+            None,
+            "gemini-4-hydrogen",
+            "launch remote build",
+            &records,
+            TurnOutcomeStatus::Ok,
+            "Launched on mac-b.",
+        );
+
+        let ds = memory.load_desk_state().unwrap();
+        assert_eq!(ds.active_threads.len(), 1);
+        assert_eq!(ds.active_threads[0].host, "mac-b");
+        assert_eq!(
+            ds.active_threads[0].environment_id.as_deref(),
+            Some("env-uuid-9999")
         );
     }
 

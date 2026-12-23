@@ -190,6 +190,7 @@ impl CopilotMcp {
                         message,
                         fire_at,
                         wake_prompt: req.wake_prompt,
+                        target_host: None,
                     })
                     .map_err(|e| e.to_string())?;
 
@@ -848,6 +849,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: sample_time(),
                 app: Some("Terminal".into()),
                 host: "local".into(),
@@ -855,6 +857,7 @@ mod tests {
                 thread_id: Some("t3-42".into()),
                 pr_url: Some("https://github.com/example/repo/pull/42".into()),
                 board_id: Some("agent-desktop-42".into()),
+                hub_seq: None,
             })
             .unwrap();
         let search = mcp
@@ -977,6 +980,7 @@ mod tests {
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: sample_time(),
                 app: Some("Terminal".into()),
                 host: "local".into(),
@@ -984,12 +988,14 @@ mod tests {
                 thread_id: Some("t3-1".into()),
                 pr_url: None,
                 board_id: None,
+                hub_seq: None,
             })
             .unwrap();
         clock.advance(ChronoDuration::seconds(30));
         store
             .record_episode(&EpisodicRecord {
                 id: 0,
+                uid: None,
                 timestamp: clock.now(),
                 app: Some("Safari".into()),
                 host: "remote-mac".into(),
@@ -997,6 +1003,7 @@ mod tests {
                 thread_id: None,
                 pr_url: Some("https://github.com/example/repo/pull/99".into()),
                 board_id: None,
+                hub_seq: None,
             })
             .unwrap();
 
