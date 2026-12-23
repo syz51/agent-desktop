@@ -209,8 +209,6 @@ pub struct ClauseSplitter {
     fence_len: usize,
     /// Partial current line buffer used solely to detect opening/closing code fences cleanly.
     line_buf: String,
-    /// True when the current line began inside a code fence or started with fence characters.
-    line_is_fence_candidate: bool,
 }
 
 impl ClauseSplitter {
@@ -225,7 +223,6 @@ impl ClauseSplitter {
             fence_char: '`',
             fence_len: 3,
             line_buf: String::new(),
-            line_is_fence_candidate: false,
         }
     }
 
@@ -238,7 +235,6 @@ impl ClauseSplitter {
             }
             if ch == '\n' {
                 let line = std::mem::take(&mut self.line_buf);
-                self.line_is_fence_candidate = false;
                 if self.consume_line_for_fence(&line) {
                     continue;
                 }
@@ -264,14 +260,8 @@ impl ClauseSplitter {
                 if leading_spaces <= 3 {
                     let first = trimmed_start.chars().next().unwrap_or('`');
                     let run_len = trimmed_start.chars().take_while(|&c| c == first).count();
-                    if run_len >= 3 {
-                        // Definitely a code fence opener — wait for newline to enter fence mode.
-                        self.line_is_fence_candidate = true;
-                        continue;
-                    }
-                    if trimmed_start.len() == run_len && run_len < 3 {
-                        // Still accumulating opening backticks/tildes; hold briefly until next char.
-                        self.line_is_fence_candidate = true;
+                    if run_len >= 3 || trimmed_start.len() == run_len {
+                        // Accumulating or holding a potential fence opener until newline.
                         continue;
                     }
                 }
@@ -279,7 +269,6 @@ impl ClauseSplitter {
 
             // Not a code fence opener: flush line_buf into the streaming prose buffer immediately
             // so clauses inside a long single paragraph emit BEFORE any newline arrives!
-            self.line_is_fence_candidate = false;
             let text_so_far = std::mem::take(&mut self.line_buf);
             // Keep a sentinel space/marker? No — if we flushed mid-line, we are no longer at line start,
             // so subsequent ``` on the same line is inline code, not a fenced block.
@@ -294,7 +283,6 @@ impl ClauseSplitter {
     pub fn finish(&mut self) -> Vec<PreparedClause> {
         let mut out = Vec::new();
         let trailing_line = std::mem::take(&mut self.line_buf);
-        self.line_is_fence_candidate = false;
         if !self.in_code_fence && !self.consume_line_for_fence(&trailing_line) {
             self.buffer.push_str(&trailing_line);
         }
@@ -317,7 +305,6 @@ impl ClauseSplitter {
         self.fence_char = '`';
         self.fence_len = 3;
         self.line_buf.clear();
-        self.line_is_fence_candidate = false;
     }
 
     /// Inspect a complete line (without `\n`) for opening/closing Markdown code fences.

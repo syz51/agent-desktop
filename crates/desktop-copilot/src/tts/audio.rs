@@ -2,11 +2,15 @@
 //! for SenseVoice STT (`agent-desktop-57`), WAV encoder, and macOS CoreAudio
 //! playback via `cpal` (`#![forbid(unsafe_code)]`).
 
+#[cfg(target_os = "macos")]
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -66,7 +70,7 @@ impl TtsEchoGuard {
 
 /// Abstract audio output sink used by [`crate::tts::TtsController`].
 ///
-/// Implemented by [`CpalAudioSink`] on macOS for live CoreAudio playback and by
+/// Implemented by `CpalAudioSink` on macOS for live CoreAudio playback and by
 /// [`NullAudioSink`] / [`RecordingAudioSink`] for headless CLI (`--no-audio`)
 /// and deterministic unit/integration tests on both macOS and Linux.
 pub trait AudioOutputSink: Send + Sync {
@@ -301,7 +305,8 @@ pub fn write_pcm_f32_wav(
     Ok(())
 }
 
-/// Shared FIFO sample buffer used by the live macOS `cpal` audio sink (and unit-tested directly).
+/// Shared FIFO sample buffer used by the live macOS `cpal` audio sink.
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct PcmRingState {
     /// Queued mono samples already resampled to the output device sample rate.
@@ -314,6 +319,7 @@ struct PcmRingState {
     last_activity: Instant,
 }
 
+#[cfg(target_os = "macos")]
 impl PcmRingState {
     fn new() -> Self {
         Self {

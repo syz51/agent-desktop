@@ -4149,9 +4149,6 @@ async fn run_hud_coordinator(
                         | MacHudCommand::BargeInTts
                         | MacHudCommand::SetTtsEnabled(false)
                 );
-                if triggers_barge_in {
-                    cmd_tts.barge_in();
-                }
                 let interrupts_turn = match &cmd {
                     MacHudCommand::Submit(_)
                     | MacHudCommand::ResetContext
@@ -4164,6 +4161,9 @@ async fn run_hud_coordinator(
                         .map(|cur| !slug.trim().eq_ignore_ascii_case(&cur))
                         .unwrap_or(true),
                 };
+                if triggers_barge_in || interrupts_turn {
+                    cmd_tts.barge_in();
+                }
                 if interrupts_turn {
                     cmd_interrupt_epoch.fetch_add(1, Ordering::AcqRel);
                     if let Ok(guard) = cmd_active_stop.lock()

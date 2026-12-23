@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::t3_runner::terminate_child_tree;
 use crate::tts::audio::{AudioOutputSink, RecordingAudioSink, TtsEchoGuard, default_audio_sink};
@@ -743,6 +743,9 @@ impl TtsWorkerProcess {
                     )));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if current_generation.load(Ordering::Acquire) != generation {
+                        return Ok((route_seen, samples_seen, 0));
+                    }
                     if !self.is_alive() {
                         return Err(CopilotError::Tts(
                             "OmniVoice worker exited unexpectedly during synthesis".into(),
@@ -898,7 +901,6 @@ pub struct TtsController {
     audio_sink: Arc<dyn AudioOutputSink>,
     worker_loaded: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<ControllerMsg>,
-    wake_notify: Arc<Notify>,
     coordinator_started: AtomicBool,
     coordinator_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -940,7 +942,6 @@ impl TtsController {
         let generation = Arc::new(AtomicU64::new(1));
         let worker_loaded = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let wake_notify = Arc::new(Notify::new());
 
         let controller = Arc::new(Self {
             config: RwLock::new(config.clone()),
@@ -950,7 +951,6 @@ impl TtsController {
             audio_sink: Arc::clone(&audio_sink),
             worker_loaded: Arc::clone(&worker_loaded),
             cmd_tx,
-            wake_notify: Arc::clone(&wake_notify),
             coordinator_started: AtomicBool::new(false),
             coordinator_handle: Mutex::new(None),
         });
@@ -1052,7 +1052,6 @@ impl TtsController {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.audio_sink.flush_immediately();
         let _ = self.cmd_tx.send(ControllerMsg::CancelPending);
-        self.wake_notify.notify_waiters();
     }
 
     /// Request immediate unload of the OmniVoice MLX worker (reclaiming RSS to 0 MB).
