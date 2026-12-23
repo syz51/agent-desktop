@@ -71,9 +71,9 @@ pub use types::{
     DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
     DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
     DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS,
-    DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PREROLL_MS,
-    DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS,
-    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_IDLE_UNLOAD_SECS,
+    DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS,
+    DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME,
+    DEFAULT_STT_THREADS, DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_IDLE_UNLOAD_SECS,
     DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
     DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS,
     DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV, DeskState,
@@ -123,6 +123,15 @@ mod tests {
         assert_eq!(DEFAULT_HOTKEY, "ctrl+option+space");
         assert_eq!(cfg.stt.hotkey.as_deref(), Some(DEFAULT_STT_HOTKEY));
         assert_eq!(DEFAULT_STT_HOTKEY, "double_option");
+        assert_eq!(cfg.stt.min_silence_ms, DEFAULT_STT_MIN_SILENCE_MS);
+        assert_eq!(DEFAULT_STT_MIN_SILENCE_MS, 1_000);
+        assert_eq!(cfg.stt.pause_grace_ms, DEFAULT_STT_PAUSE_GRACE_MS);
+        assert_eq!(DEFAULT_STT_PAUSE_GRACE_MS, 600);
+        let mut bad_grace = cfg.stt.clone();
+        bad_grace.pause_grace_ms = 5_001;
+        assert!(bad_grace.validate().is_err());
+        bad_grace.pause_grace_ms = 0;
+        bad_grace.validate().expect("zero pause grace is valid");
         assert_eq!(
             parse_double_tap_modifier_hotkey("double_option"),
             Some(DoubleTapModifier::Option)

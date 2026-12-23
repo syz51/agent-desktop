@@ -483,6 +483,8 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("  mode:               {:?}", cfg.stt.mode);
     println!("  auto_submit:        {}", cfg.stt.auto_submit);
     println!("  threads:            {}", cfg.stt.threads);
+    println!("  min_silence_ms:     {}", cfg.stt.min_silence_ms);
+    println!("  pause_grace_ms:     {}", cfg.stt.pause_grace_ms);
     println!("  preroll_ms:         {}", cfg.stt.preroll_ms);
     println!("  idle_unload_secs:   {}", cfg.stt.idle_unload_secs);
     println!("  models_dir:         {}", stt_models.models_dir.display());
