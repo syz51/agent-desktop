@@ -42,6 +42,10 @@ const DEFAULT_MACOS_NOTIFICATION_SOUND: &str = "Glass";
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
 const MAX_NOTIFICATION_SUBTITLE_CHARS: usize = 120;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 512;
+const NOTIFY_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const NOTIFY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+#[cfg(target_os = "macos")]
+const MAX_CONCURRENT_WATCHER_NOTIFICATIONS: usize = 2;
 
 /// Maximum request/response line length accepted on the local HUD control socket.
 #[cfg(unix)]
@@ -2698,10 +2702,28 @@ fn build_osascript_notify_args_from_sanitized(
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
+fn escape_pango_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn build_linux_notify_args_from_sanitized(clean: &SanitizedNotification) -> Vec<String> {
     let message = match &clean.subtitle {
-        Some(sub) => format!("{sub} — {}", clean.body),
-        None => clean.body.clone(),
+        Some(sub) => format!(
+            "{} — {}",
+            escape_pango_markup(sub),
+            escape_pango_markup(&clean.body)
+        ),
+        None => escape_pango_markup(&clean.body),
     };
     vec![
         "--app-name=AgentDesktop".to_string(),
@@ -2709,6 +2731,111 @@ fn build_linux_notify_args_from_sanitized(clean: &SanitizedNotification) -> Vec<
         clean.title.clone(),
         message,
     ]
+}
+
+#[derive(Debug)]
+enum NotifyCommandError {
+    NotFound,
+    Spawn(std::io::Error),
+    TimedOut,
+    Cancelled,
+    Failed {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+}
+
+fn run_notify_command_with_timeout(
+    program: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<(), NotifyCommandError> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                NotifyCommandError::NotFound
+            } else {
+                NotifyCommandError::Spawn(err)
+            }
+        })?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(NotifyCommandError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(NotifyCommandError::TimedOut);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(NOTIFY_POLL_INTERVAL.min(remaining));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(NotifyCommandError::Spawn(err));
+            }
+        }
+    };
+
+    if status.success() {
+        return Ok(());
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+    }
+    Err(NotifyCommandError::Failed {
+        exit_code: status.code(),
+        stderr: String::from_utf8_lossy(&stderr_buf).trim().to_string(),
+    })
+}
+
+fn format_notify_command_error(
+    program: &str,
+    err: NotifyCommandError,
+    not_found_hint: &str,
+    runtime_hint: &str,
+) -> anyhow::Error {
+    match err {
+        NotifyCommandError::NotFound => anyhow::anyhow!("{not_found_hint}"),
+        NotifyCommandError::Spawn(io_err) => {
+            anyhow::anyhow!("failed to execute `{program}`: {io_err}")
+        }
+        NotifyCommandError::TimedOut => anyhow::anyhow!(
+            "desktop notification timed out after {}s waiting for `{program}`; {runtime_hint}",
+            NOTIFY_COMMAND_TIMEOUT.as_secs()
+        ),
+        NotifyCommandError::Cancelled => {
+            anyhow::anyhow!("desktop notification cancelled while waiting for `{program}`")
+        }
+        NotifyCommandError::Failed { exit_code, stderr } => {
+            let code = exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+            if stderr.is_empty() {
+                anyhow::anyhow!("`{program}` failed (exit {code}); {runtime_hint}")
+            } else {
+                anyhow::anyhow!("`{program}` failed (exit {code}): {stderr} ({runtime_hint})")
+            }
+        }
+    }
 }
 
 fn validate_local_notify_host(explicit_host: Option<&str>) -> Result<()> {
@@ -2733,27 +2860,28 @@ pub fn send_macos_notification(
     subtitle: Option<&str>,
     sound: bool,
 ) -> Result<CopilotNotifyReport> {
+    send_macos_notification_with_cancel(title, body, subtitle, sound, None)
+}
+
+#[cfg(target_os = "macos")]
+fn send_macos_notification_with_cancel(
+    title: &str,
+    body: &str,
+    subtitle: Option<&str>,
+    sound: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<CopilotNotifyReport> {
     let clean = sanitize_notification_fields(title, body, subtitle)?;
     let args = build_osascript_notify_args_from_sanitized(&clean, sound);
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("failed to execute `/usr/bin/osascript` for macOS notification")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_string(), |c| c.to_string());
-        if detail.is_empty() {
-            anyhow::bail!(
-                "macOS notification failed (`osascript` exited with {code}); ensure Notification Center is available in this GUI session"
-            );
-        }
-        anyhow::bail!("macOS notification failed (`osascript` exited with {code}): {detail}");
-    }
+    run_notify_command_with_timeout("/usr/bin/osascript", &args, NOTIFY_COMMAND_TIMEOUT, cancel)
+        .map_err(|err| {
+            format_notify_command_error(
+                "/usr/bin/osascript",
+                err,
+                "failed to execute `/usr/bin/osascript` for macOS notification: binary not found",
+                "ensure Notification Center is available in this GUI session",
+            )
+        })?;
     Ok(CopilotNotifyReport {
         sent: true,
         platform: "macos",
@@ -2773,35 +2901,16 @@ fn send_non_macos_notification(
 ) -> Result<CopilotNotifyReport> {
     let clean = sanitize_notification_fields(title, body, subtitle)?;
     let args = build_linux_notify_args_from_sanitized(&clean);
-    let output = std::process::Command::new("notify-send")
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!(
-                    "desktop notification unavailable: `notify-send` was not found in PATH. Install `libnotify` (e.g. `sudo apt install libnotify-bin`) on Linux to enable `desktop copilot notify`."
-                )
-            } else {
-                anyhow::anyhow!("failed to execute `notify-send`: {err}")
-            }
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_string(), |c| c.to_string());
-        if detail.is_empty() {
-            anyhow::bail!(
-                "`notify-send` failed (exit {code}); ensure a desktop notification daemon and D-Bus session are running"
-            );
-        }
-        anyhow::bail!(
-            "`notify-send` failed (exit {code}): {detail} (ensure a desktop notification daemon and D-Bus session are running)"
-        );
-    }
+    run_notify_command_with_timeout("notify-send", &args, NOTIFY_COMMAND_TIMEOUT, None).map_err(
+        |err| {
+            format_notify_command_error(
+                "notify-send",
+                err,
+                "desktop notification unavailable: `notify-send` was not found in PATH. Install `libnotify` (e.g. `sudo apt install libnotify-bin`) on Linux to enable `desktop copilot notify`.",
+                "ensure a desktop notification daemon and D-Bus session are running",
+            )
+        },
+    )?;
     Ok(CopilotNotifyReport {
         sent: true,
         platform: std::env::consts::OS,
@@ -3220,6 +3329,9 @@ async fn run_hud_coordinator(
     let t3 = Arc::new(LocalT3Runner::from_config(&active_cfg));
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
+    let notify_semaphore = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_WATCHER_NOTIFICATIONS,
+    ));
     let watcher = ThreadWatcher::new(
         memory.clone(),
         t3,
@@ -4087,17 +4199,30 @@ async fn run_hud_coordinator(
                 if watcher_notifications_enabled()
                     && should_notify_for_watcher_event(&ev.previous_status, &ev.status)
                 {
-                    let (title, subtitle, body) = format_watcher_os_notification(&ev);
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(err) =
-                            send_macos_notification(&title, &body, subtitle.as_deref(), false)
-                        {
-                            tracing::debug!(
-                                error = %err,
-                                "best-effort macOS notification for watcher event failed"
-                            );
-                        }
-                    });
+                    if let Ok(permit) = Arc::clone(&notify_semaphore).try_acquire_owned() {
+                        let (title, subtitle, body) = format_watcher_os_notification(&ev);
+                        let notify_stop = Arc::clone(&watcher_stop);
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            if let Err(err) = send_macos_notification_with_cancel(
+                                &title,
+                                &body,
+                                subtitle.as_deref(),
+                                false,
+                                Some(notify_stop.as_ref()),
+                            ) {
+                                tracing::debug!(
+                                    error = %err,
+                                    "best-effort macOS notification for watcher event failed"
+                                );
+                            }
+                        });
+                    } else {
+                        tracing::debug!(
+                            thread_id = %ev.thread_id,
+                            "skipped watcher macOS notification because concurrent notification limit was reached"
+                        );
+                    }
                 }
             }
         }
@@ -4131,7 +4256,7 @@ async fn run_hud_coordinator(
         )
         .await;
     }
-    watcher_stop.store(true, Ordering::Relaxed);
+    watcher_stop.store(true, Ordering::Release);
     watcher_handle.shutdown().await;
     stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
     if let Some(mut task) = active_turn_task
@@ -5267,16 +5392,31 @@ done
                 .contains("--body")
         );
 
-        // 6. Linux notify-send arg builder and host validation.
-        let clean = sanitize_notification_fields("-t", "-b", Some("sub")).unwrap();
+        // 6. Linux notify-send arg builder (escapes Pango/XML markup in body/subtitle) and host validation.
+        let clean = sanitize_notification_fields(
+            "-t <plain>",
+            "Build & test <a href=\"https://evil.example\">click</a>",
+            Some("Vec<String> & co"),
+        )
+        .unwrap();
         assert_eq!(
             build_linux_notify_args_from_sanitized(&clean),
-            vec!["--app-name=AgentDesktop", "--", "-t", "sub — -b"]
+            vec![
+                "--app-name=AgentDesktop",
+                "--",
+                "-t <plain>",
+                "Vec&lt;String&gt; &amp; co — Build &amp; test &lt;a href=\"https://evil.example\"&gt;click&lt;/a&gt;"
+            ]
         );
-        let clean_no_sub = sanitize_notification_fields("Title", "Body", None).unwrap();
+        let clean_no_sub = sanitize_notification_fields("Title", "A & B <C>", None).unwrap();
         assert_eq!(
             build_linux_notify_args_from_sanitized(&clean_no_sub),
-            vec!["--app-name=AgentDesktop", "--", "Title", "Body"]
+            vec![
+                "--app-name=AgentDesktop",
+                "--",
+                "Title",
+                "A &amp; B &lt;C&gt;"
+            ]
         );
         assert!(validate_local_notify_host(None).is_ok());
         assert!(validate_local_notify_host(Some("local")).is_ok());
@@ -5287,6 +5427,70 @@ done
                 .to_string()
                 .contains("local OS notifications")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notify_command_runner_enforces_timeout_cancellation_and_errors() {
+        // 1. Timeout kills a stalled subprocess promptly.
+        let err = run_notify_command_with_timeout(
+            "/bin/sleep",
+            &["5".to_string()],
+            std::time::Duration::from_millis(80),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, NotifyCommandError::TimedOut));
+        let formatted = format_notify_command_error("/bin/sleep", err, "missing", "hint");
+        assert!(formatted.to_string().contains("timed out"));
+
+        // 2. Cancellation flag terminates an in-flight subprocess promptly.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let err = run_notify_command_with_timeout(
+            "/bin/sleep",
+            &["5".to_string()],
+            std::time::Duration::from_secs(5),
+            Some(cancel.as_ref()),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert!(matches!(err, NotifyCommandError::Cancelled));
+
+        // 3. Missing binary returns NotFound.
+        let err = run_notify_command_with_timeout(
+            "/nonexistent-binary-agent-desktop-notify-test",
+            &[],
+            std::time::Duration::from_secs(1),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, NotifyCommandError::NotFound));
+        let formatted = format_notify_command_error("notify-send", err, "install libnotify", "h");
+        assert!(formatted.to_string().contains("install libnotify"));
+
+        // 4. Non-zero exit captures stderr cleanly.
+        let err = run_notify_command_with_timeout(
+            "/bin/sh",
+            &["-c".to_string(), "echo boom >&2; exit 42".to_string()],
+            std::time::Duration::from_secs(2),
+            None,
+        )
+        .unwrap_err();
+        match &err {
+            NotifyCommandError::Failed { exit_code, stderr } => {
+                assert_eq!(*exit_code, Some(42));
+                assert_eq!(stderr, "boom");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let formatted = format_notify_command_error("notify-send", err, "missing", "check dbus");
+        assert!(formatted.to_string().contains("exit 42"));
+        assert!(formatted.to_string().contains("boom"));
     }
 
     #[test]
