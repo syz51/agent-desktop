@@ -678,6 +678,68 @@ fn resolve_local_hostname_fallback() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Resolve the OS machine hostname directly (preferring `hostname` over ambient shell
+/// env vars such as `HOST=0.0.0.0` from web dev tools), falling back to
+/// `HOSTNAME`/`COMPUTERNAME` only when `hostname` is unavailable.
+fn resolve_os_hostname() -> Option<String> {
+    if let Some(os_host) = Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(os_host);
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Some(val) = std::env::var_os(key) {
+            let s = val.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Derive a stable, valid `agent-board` `AgentId` (`antigravity:copilot-<host>`) for
+/// `desktop-copilot`'s `agy acp` process.
+///
+/// `WarmProcess::spawn_process` sets `AGENT_BOARD_HOOKS=off` so HUD turns stay fast and
+/// do not inject board snapshots; injecting `BOARD_AGENT` lets the `board` MCP server
+/// (spawned at `agy` boot without `ANTIGRAVITY_CONVERSATION_ID`) and shell `board` CLI
+/// share one registered identity without colliding across devices or leaking per-spawn
+/// agents on idle resets.
+fn build_copilot_board_agent(hostname: Option<&str>) -> String {
+    const MAX_HOST_SLUG_LEN: usize = 64;
+
+    let lowered = hostname.map(|h| h.trim().to_ascii_lowercase());
+    let raw = lowered
+        .as_deref()
+        .map(|h| h.strip_suffix(".local").unwrap_or(h))
+        .unwrap_or("");
+    let mut slug = String::with_capacity(raw.len().min(MAX_HOST_SLUG_LEN));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= MAX_HOST_SLUG_LEN {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "antigravity:copilot-local".to_string()
+    } else {
+        format!("antigravity:copilot-{slug}")
+    }
+}
+
 fn resolve_effective_identity(
     explicit: Option<&RuntimeIdentity>,
     target_host: &str,
@@ -1855,10 +1917,16 @@ impl WarmProcess {
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
         let args = build_agy_acp_args(unsafe_skip_permissions, memory_dir);
+        let board_agent = build_copilot_board_agent(resolve_os_hostname().as_deref());
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
             .current_dir(cwd)
+            .env_remove("T3CODE_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("OPENCODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env("AGENT_BOARD_HOOKS", "off")
+            .env("BOARD_AGENT", &board_agent)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -4894,6 +4962,11 @@ PID=$$
 printf '%s\n' "$PID" >> "{pid_log}"
 printf '%s\n' "$*" >> "{args_log}"
 printf 'AGENT_BOARD_HOOKS=%s\n' "${{AGENT_BOARD_HOOKS:-unset}}" >> "{env_log}"
+printf 'BOARD_AGENT=%s\n' "${{BOARD_AGENT:-unset}}" >> "{env_log}"
+printf 'T3CODE_THREAD_ID=%s\n' "${{T3CODE_THREAD_ID:-unset}}" >> "{env_log}"
+printf 'CLAUDE_CODE_SESSION_ID=%s\n' "${{CLAUDE_CODE_SESSION_ID:-unset}}" >> "{env_log}"
+printf 'OPENCODE_SESSION_ID=%s\n' "${{OPENCODE_SESSION_ID:-unset}}" >> "{env_log}"
+printf 'ANTIGRAVITY_CONVERSATION_ID=%s\n' "${{ANTIGRAVITY_CONVERSATION_ID:-unset}}" >> "{env_log}"
 
 SESSION_ID="acp-session-$PID"
 MODEL="gemini-4-hydrogen"
@@ -5559,9 +5632,22 @@ done
         let pid1 = session.child_pid().expect("warm child alive after turn 1");
         assert!(session.is_warm());
 
-        // Verify AGENT_BOARD_HOOKS=off and exact ACP spawn args.
+        // Verify AGENT_BOARD_HOOKS=off, BOARD_AGENT, ambient session scrubbing, and exact ACP spawn args.
         let env_content = fs::read_to_string(&env_log).expect("read env log");
         assert!(env_content.contains("AGENT_BOARD_HOOKS=off"));
+        let board_agent_line = env_content
+            .lines()
+            .find_map(|line| line.strip_prefix("BOARD_AGENT="))
+            .expect("BOARD_AGENT must be injected into agy acp");
+        assert!(
+            board_agent_line.starts_with("antigravity:copilot-")
+                && board_agent_line.len() > "antigravity:copilot-".len(),
+            "unexpected BOARD_AGENT value: {board_agent_line}"
+        );
+        assert!(env_content.contains("T3CODE_THREAD_ID=unset"));
+        assert!(env_content.contains("CLAUDE_CODE_SESSION_ID=unset"));
+        assert!(env_content.contains("OPENCODE_SESSION_ID=unset"));
+        assert!(env_content.contains("ANTIGRAVITY_CONVERSATION_ID=unset"));
         let args_content = fs::read_to_string(&args_log).expect("read args log");
         assert!(args_content.contains("acp --stdio --add-dir"));
         assert!(!args_content.contains("--dangerously-skip-permissions"));
@@ -6157,6 +6243,11 @@ PID=$$
 printf '%s\n' "$PID" >> "{pid_log}"
 printf '%s\n' "$*" >> "{args_log}"
 printf 'AGENT_BOARD_HOOKS=%s\n' "${{AGENT_BOARD_HOOKS:-unset}}" >> "{env_log}"
+printf 'BOARD_AGENT=%s\n' "${{BOARD_AGENT:-unset}}" >> "{env_log}"
+printf 'T3CODE_THREAD_ID=%s\n' "${{T3CODE_THREAD_ID:-unset}}" >> "{env_log}"
+printf 'CLAUDE_CODE_SESSION_ID=%s\n' "${{CLAUDE_CODE_SESSION_ID:-unset}}" >> "{env_log}"
+printf 'OPENCODE_SESSION_ID=%s\n' "${{OPENCODE_SESSION_ID:-unset}}" >> "{env_log}"
+printf 'ANTIGRAVITY_CONVERSATION_ID=%s\n' "${{ANTIGRAVITY_CONVERSATION_ID:-unset}}" >> "{env_log}"
 SESSION_ID="acp-edge-$PID"
 MODEL="gemini-4-hydrogen"
 
@@ -7031,5 +7122,36 @@ done
 
         prewarm_stop.store(true, Ordering::Release);
         let _ = prewarm_handle.await;
+    }
+
+    #[test]
+    fn build_copilot_board_agent_sanitizes_hostname_and_falls_back_cleanly() {
+        assert_eq!(
+            build_copilot_board_agent(Some("Workstation-Pro.local")),
+            "antigravity:copilot-workstation-pro"
+        );
+        assert_eq!(
+            build_copilot_board_agent(Some("Workstation-Pro.Local")),
+            "antigravity:copilot-workstation-pro"
+        );
+        assert_eq!(
+            build_copilot_board_agent(Some("  Dev_Box 01.LOCAL  ")),
+            "antigravity:copilot-dev-box-01"
+        );
+        assert_eq!(
+            build_copilot_board_agent(Some("   ")),
+            "antigravity:copilot-local"
+        );
+        assert_eq!(
+            build_copilot_board_agent(Some("!!!.local")),
+            "antigravity:copilot-local"
+        );
+        assert_eq!(build_copilot_board_agent(None), "antigravity:copilot-local");
+
+        let long_host = format!("{}-host.local", "a".repeat(80));
+        let agent = build_copilot_board_agent(Some(&long_host));
+        assert!(agent.starts_with("antigravity:copilot-"));
+        assert!(agent.len() <= "antigravity:copilot-".len() + 64);
+        assert!(!agent.ends_with('-'));
     }
 }
