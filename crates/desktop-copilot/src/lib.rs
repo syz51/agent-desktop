@@ -47,7 +47,7 @@ pub use t3_runner::{
 pub use tts::{
     AudioOutputSink, ClauseLanguage, ClauseSplitConfig, ClauseSplitter, ClauseVoiceRoute,
     LoadedVoiceRefs, NullAudioSink, OMNIVOICE_WORKER_SCRIPT, PreparedClause, RecordedAudioChunk,
-    RecordingAudioSink, TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupReport,
+    RecordingAudioSink, TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupReport, TtsStatus,
     TtsTestReport, TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig,
     VoiceRefEntry, VoiceRefInspection, WorkerReadyInfo, inspect_voice_refs, normalize_spoken_text,
     prepare_spoken_clause, route_clause_voice, sanitize_for_speech, setup_and_verify_tts,

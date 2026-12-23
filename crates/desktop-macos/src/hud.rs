@@ -497,12 +497,18 @@ impl HudHandle {
     /// Update the Speak / Mute / Speaking visual state of the Copilot HUD bar toggle and
     /// menu-bar item without disrupting the body scroll position. Safe to call from any thread.
     pub fn set_tts_state(&self, enabled: bool, speaking: bool) {
+        self.set_tts_runtime_state(enabled, false, speaking);
+    }
+
+    /// Update the Speak / Loading / Speaking / Muted visual state of the Copilot HUD bar toggle
+    /// and menu-bar item without disrupting the body scroll position. Safe to call from any thread.
+    pub fn set_tts_runtime_state(&self, enabled: bool, loading: bool, speaking: bool) {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                set_tts_state_on_main(mtm, enabled, speaking);
+                set_tts_state_on_main(mtm, enabled, loading, speaking);
             }
         });
     }
@@ -1602,6 +1608,7 @@ pub(crate) struct HudViewModel {
     pub notice_banner: Option<String>,
     pub pinned: bool,
     pub tts_enabled: bool,
+    pub tts_loading: bool,
     pub tts_speaking: bool,
 }
 
@@ -1626,6 +1633,7 @@ impl Default for HudViewModel {
             notice_banner: None,
             pinned: false,
             tts_enabled: false,
+            tts_loading: false,
             tts_speaking: false,
         }
     }
@@ -5148,7 +5156,9 @@ pub fn install_hud_on_main(
             && is_hud_key_window_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
-            emit_barge_in_tts_on_main();
+            if is_tts_speaking_on_main() {
+                emit_barge_in_tts_on_main();
+            }
             if has_active_permission_prompt_on_main() {
                 // Resolve active permission prompt as Deny rather than leaving the agent hung.
                 resolve_permission_prompt_on_main(mtm, false);
@@ -5858,6 +5868,12 @@ fn update_tts_visuals(st: &HudState) {
             .set_pill_style(PillStyle::copied_emerald());
         st.bar_tts_button
             .set_styled_title("Speaking", 11.0, &emerald);
+        st.menu_tts_item.setState(NSControlStateValueOn);
+    } else if st.vm.tts_enabled && st.vm.tts_loading {
+        let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
+        st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
+        st.bar_tts_button
+            .set_styled_title("Loading…", 11.0, &active_blue);
         st.menu_tts_item.setState(NSControlStateValueOn);
     } else if st.vm.tts_enabled {
         let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
@@ -6585,6 +6601,7 @@ fn toggle_tts_on_main(_mtm: MainThreadMarker) {
         };
         st.vm.tts_enabled = !st.vm.tts_enabled;
         if !st.vm.tts_enabled {
+            st.vm.tts_loading = false;
             st.vm.tts_speaking = false;
         }
         update_tts_visuals(st);
@@ -6594,13 +6611,14 @@ fn toggle_tts_on_main(_mtm: MainThreadMarker) {
     });
 }
 
-fn set_tts_state_on_main(_mtm: MainThreadMarker, enabled: bool, speaking: bool) {
+fn set_tts_state_on_main(_mtm: MainThreadMarker, enabled: bool, loading: bool, speaking: bool) {
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(st) = guard.as_mut() else {
             return;
         };
         st.vm.tts_enabled = enabled;
+        st.vm.tts_loading = enabled && loading;
         st.vm.tts_speaking = enabled && speaking;
         update_tts_visuals(st);
     });
@@ -8467,6 +8485,7 @@ mod tests {
 
         let vm = HudViewModel::default();
         assert!(!vm.tts_enabled);
+        assert!(!vm.tts_loading);
         assert!(!vm.tts_speaking);
 
         assert_ne!(

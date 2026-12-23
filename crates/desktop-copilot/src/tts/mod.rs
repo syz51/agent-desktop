@@ -25,8 +25,8 @@ pub use text::{
     prepare_spoken_clause, route_clause_voice, sanitize_for_speech,
 };
 pub use worker::{
-    OMNIVOICE_WORKER_SCRIPT, TtsClauseReport, TtsController, TtsSetupReport, TtsTestReport,
-    TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig, VoiceRefEntry,
-    VoiceRefInspection, WorkerReadyInfo, inspect_voice_refs, materialize_worker_script,
-    setup_and_verify_tts, synthesize_and_test_tts,
+    OMNIVOICE_WORKER_SCRIPT, TtsClauseReport, TtsController, TtsSetupReport, TtsStatus,
+    TtsTestReport, TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig,
+    VoiceRefEntry, VoiceRefInspection, WorkerReadyInfo, inspect_voice_refs,
+    materialize_worker_script, setup_and_verify_tts, synthesize_and_test_tts,
 };

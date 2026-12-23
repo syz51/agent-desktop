@@ -218,9 +218,11 @@ def main() -> int:
             ref_slot = cached_refs.get(language)
             if ref_slot is not None:
                 used_route = f"ref-{language}"
+                # Omit `language` (keeping OmniVoice's default "None") when cloning from
+                # cached ref_tokens, matching tts-pilot so code-switched ZH+EN clauses
+                # render naturally without forcing a single-language prompt tag.
                 gen_iter = model.generate(
                     text=text,
-                    language=language,
                     ref_tokens=ref_slot["tokens"],
                     ref_text=ref_slot["text"],
                     num_steps=steps,
