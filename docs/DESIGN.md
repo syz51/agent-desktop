@@ -419,10 +419,10 @@ Layered cleanly inside `desktop-copilot::stt` (`#![forbid(unsafe_code)]`, with O
   ```toml
   [stt]
   enabled = true
-  hotkey = "option+shift+space"    # global background voice hotkey (or omit to disable)
+  hotkey = "option+shift+space"    # global background voice hotkey (set "" or "none" to disable)
   mode = "hybrid"                  # "hybrid" (<350ms tap / >=350ms hold) | "toggle" | "push_to_talk"
   auto_submit = true               # true = dispatch straight to Copilot; false = populate composer
-  models_dir = "~/.local/share/agent-desktop/models"  # or DESKTOP_COPILOT_MODELS_DIR env
+  models_dir = "~/.local/share/agent-desktop/models"  # ~ expands to $HOME; or DESKTOP_COPILOT_MODELS_DIR env
   threads = 4                      # ONNX Runtime CPU threads (1..=16)
   idle_unload_secs = 600           # unload ONNX models after 10 min idle (0 MB idle RSS)
   vad_threshold_percent = 30       # 0.30 Silero VAD onset threshold

@@ -172,39 +172,71 @@ fn download_and_extract_sensevoice(
 ) -> Result<(), CopilotError> {
     let pid = std::process::id();
     let archive_path = models_dir.join(format!(".sensevoice.{pid}.tar.bz2"));
-    download_file_atomic(SENSEVOICE_ARCHIVE_URL, &archive_path)?;
-
-    let extract_out = Command::new("tar")
-        .arg("-xjf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(models_dir)
-        .stdin(Stdio::null())
-        .output();
-    let _ = std::fs::remove_file(&archive_path);
-
-    let output = extract_out.map_err(|err| {
+    let staging_root = models_dir.join(format!(".sensevoice-staging.{pid}"));
+    let _ = std::fs::remove_dir_all(&staging_root);
+    std::fs::create_dir_all(&staging_root).map_err(|err| {
         CopilotError::Stt(format!(
-            "failed running `tar -xjf` to extract SenseVoice archive: {err}"
+            "failed creating staging directory {}: {err}",
+            staging_root.display()
         ))
     })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CopilotError::Stt(format!(
-            "extracting SenseVoice archive failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    if file_len_if_regular(&paths.sensevoice_model).unwrap_or(0) == 0
-        || file_len_if_regular(&paths.sensevoice_tokens).unwrap_or(0) == 0
-    {
-        return Err(CopilotError::Stt(format!(
-            "extracted SenseVoice archive is missing model.int8.onnx or tokens.txt under {}",
-            paths.sensevoice_dir.display()
-        )));
-    }
-    Ok(())
+
+    let result = (|| -> Result<(), CopilotError> {
+        download_file_atomic(SENSEVOICE_ARCHIVE_URL, &archive_path)?;
+
+        let output = Command::new("tar")
+            .arg("-xjf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&staging_root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| {
+                CopilotError::Stt(format!(
+                    "failed running `tar -xjf` to extract SenseVoice archive: {err}"
+                ))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CopilotError::Stt(format!(
+                "extracting SenseVoice archive failed ({}): {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        let staged_paths = SttModelPaths::from_dir(&staging_root);
+        if file_len_if_regular(&staged_paths.sensevoice_model).unwrap_or(0) == 0
+            || file_len_if_regular(&staged_paths.sensevoice_tokens).unwrap_or(0) == 0
+        {
+            return Err(CopilotError::Stt(format!(
+                "extracted SenseVoice archive is missing model.int8.onnx or tokens.txt under {}",
+                staged_paths.sensevoice_dir.display()
+            )));
+        }
+
+        // Atomically replace target directory only after verifying complete extraction so an
+        // interrupted extract never leaves a truncated `model.int8.onnx` marked ready.
+        if paths.sensevoice_dir.exists() {
+            std::fs::remove_dir_all(&paths.sensevoice_dir).map_err(|err| {
+                CopilotError::Stt(format!(
+                    "failed clearing stale SenseVoice directory {}: {err}",
+                    paths.sensevoice_dir.display()
+                ))
+            })?;
+        }
+        std::fs::rename(&staged_paths.sensevoice_dir, &paths.sensevoice_dir).map_err(|err| {
+            CopilotError::Stt(format!(
+                "failed moving staged SenseVoice directory into {}: {err}",
+                paths.sensevoice_dir.display()
+            ))
+        })?;
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_file(&archive_path);
+    let _ = std::fs::remove_dir_all(&staging_root);
+    result
 }
 
 fn download_file_atomic(url: &str, dest: &Path) -> Result<(), CopilotError> {

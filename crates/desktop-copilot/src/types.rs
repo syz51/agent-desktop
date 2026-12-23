@@ -272,15 +272,22 @@ pub struct SttConfig {
     /// when `false`, fills the HUD composer box for review before pressing Enter.
     #[serde(default = "default_true")]
     pub auto_submit: bool,
-    /// Global background hotkey to trigger voice input even when HUD is hidden/unfocused.
-    #[serde(default = "default_stt_hotkey")]
+    /// Global background hotkey to trigger voice input even when HUD is hidden/unfocused
+    /// (set `hotkey = ""` in `copilot.toml` to disable).
+    #[serde(
+        default = "default_stt_hotkey",
+        deserialize_with = "deserialize_optional_stt_hotkey"
+    )]
     pub hotkey: Option<String>,
     /// Gesture mode for the global voice hotkey (`"hybrid"`, `"toggle"`, or `"push_to_talk"`).
     #[serde(default)]
     pub mode: SttInputMode,
     /// Directory containing SenseVoice INT8 folder and `silero_vad.onnx`
     /// (default `~/.local/share/agent-desktop/models`, overridable via `DESKTOP_COPILOT_MODELS_DIR`).
-    #[serde(default = "default_stt_models_dir")]
+    #[serde(
+        default = "default_stt_models_dir",
+        deserialize_with = "deserialize_expanded_path"
+    )]
     pub models_dir: PathBuf,
     /// ONNX Runtime CPU threads used by SenseVoice (`1..=16`, default `4`).
     #[serde(default = "default_stt_threads")]
@@ -309,6 +316,52 @@ fn default_stt_hotkey() -> Option<String> {
     Some(DEFAULT_STT_HOTKEY.to_string())
 }
 
+fn deserialize_optional_stt_hotkey<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(normalize_optional_stt_hotkey(raw))
+}
+
+fn normalize_optional_stt_hotkey(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn deserialize_expanded_path<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = PathBuf::deserialize(deserializer)?;
+    Ok(expand_tilde_path(raw))
+}
+
+/// Expand a leading `~` or `~/` against the user's home directory so copied TOML config
+/// examples like `"~/.local/share/agent-desktop/models"` resolve cleanly even when launched
+/// from `/` under `launchd`.
+#[must_use]
+pub(crate) fn expand_tilde_path(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return default_home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return default_home_dir().join(rest);
+    }
+    path
+}
+
 /// Resolve the default local STT models directory (`DESKTOP_COPILOT_MODELS_DIR` if set,
 /// else `~/.local/share/agent-desktop/models`).
 #[must_use]
@@ -316,7 +369,7 @@ pub fn default_stt_models_dir() -> PathBuf {
     if let Ok(raw) = std::env::var(DESKTOP_COPILOT_MODELS_DIR_ENV) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return expand_tilde_path(PathBuf::from(trimmed));
         }
     }
     default_home_dir()
@@ -413,8 +466,8 @@ impl SttConfig {
     /// Validate STT configuration invariants at startup or config-load boundaries.
     pub fn validate(&self) -> Result<(), CopilotError> {
         validate_non_empty_path("stt.models_dir", &self.models_dir)?;
-        if let Some(hotkey) = &self.hotkey {
-            desktop_proto::parse_key_combo(hotkey, cfg!(target_os = "macos")).map_err(|err| {
+        if let Some(hotkey) = normalize_optional_stt_hotkey(self.hotkey.clone()) {
+            desktop_proto::parse_key_combo(&hotkey, cfg!(target_os = "macos")).map_err(|err| {
                 CopilotError::Config(format!("invalid stt.hotkey {hotkey:?}: {err}"))
             })?;
         }

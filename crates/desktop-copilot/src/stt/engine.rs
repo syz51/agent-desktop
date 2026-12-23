@@ -108,7 +108,6 @@ pub struct VoicePipeline {
     active_speech_start_sample: Option<usize>,
     max_speech_samples: usize,
     in_speech: bool,
-    emitted_in_utterance: bool,
 }
 
 impl VoicePipeline {
@@ -136,7 +135,6 @@ impl VoicePipeline {
             active_speech_start_sample: None,
             max_speech_samples,
             in_speech: false,
-            emitted_in_utterance: false,
         }
     }
 
@@ -204,8 +202,8 @@ impl VoicePipeline {
                 append_bounded(&mut self.active_speech, &window, self.max_speech_samples);
             }
 
-            let drained = self.drain_vad_segments(&mut out)?;
-            if drained {
+            let popped_any = self.drain_vad_segments(&mut out)?;
+            if popped_any {
                 self.in_speech = false;
                 self.active_speech.clear();
                 self.active_speech_start_sample = None;
@@ -228,11 +226,11 @@ impl VoicePipeline {
             self.vad.accept_waveform(&window);
         }
         self.vad.flush();
-        let drained = self.drain_vad_segments(&mut out)?;
+        let popped_any = self.drain_vad_segments(&mut out)?;
 
-        // Fallback for very brief push-to-talk utterances that triggered speech onset
-        // (or held non-silent audio) but closed before Silero VAD's segment threshold.
-        if !drained && !self.emitted_in_utterance && !self.active_speech.is_empty() {
+        // Fallback for very brief push-to-talk utterances (or a brief trailing phrase after a
+        // pause in multi-segment PTT) that triggered speech onset without closing a VAD segment.
+        if !popped_any && !self.active_speech.is_empty() {
             let mut combined = self
                 .active_speech_start_sample
                 .map(|start| self.slice_preroll_before(start))
@@ -257,12 +255,16 @@ impl VoicePipeline {
         self.active_speech.clear();
         self.active_speech_start_sample = None;
         self.in_speech = false;
-        self.emitted_in_utterance = false;
     }
 
+    /// Pop all queued VAD segments and decode each one.
+    ///
+    /// Returns `Ok(true)` whenever at least one VAD segment was popped (even if the decoder
+    /// returned empty/noise text) so callers always clear `in_speech` and `active_speech`.
     fn drain_vad_segments(&mut self, out: &mut Vec<SttSegment>) -> Result<bool, CopilotError> {
-        let mut emitted = false;
+        let mut popped_any = false;
         while let Some(vad_seg) = self.vad.pop_segment() {
+            popped_any = true;
             let mut combined = self.slice_preroll_before(vad_seg.start_sample);
             combined.extend_from_slice(&vad_seg.samples);
             self.last_emitted_end_sample = self
@@ -270,11 +272,9 @@ impl VoicePipeline {
                 .max(vad_seg.start_sample.saturating_add(vad_seg.samples.len()));
             if let Some(seg) = self.decode_samples(&combined)? {
                 out.push(seg);
-                emitted = true;
-                self.emitted_in_utterance = true;
             }
         }
-        Ok(emitted)
+        Ok(popped_any)
     }
 
     fn decode_samples(&mut self, samples_16k: &[f32]) -> Result<Option<SttSegment>, CopilotError> {
@@ -553,9 +553,11 @@ mod sherpa_backend {
             debug: false,
             ..Default::default()
         };
-        let vad = VoiceActivityDetector::create(&vad_cfg, 30.0).ok_or_else(|| {
-            CopilotError::Stt("failed initializing Silero VoiceActivityDetector".into())
-        })?;
+        let buffer_size_in_seconds = (cfg.max_speech_secs() + 15.0).max(30.0);
+        let vad =
+            VoiceActivityDetector::create(&vad_cfg, buffer_size_in_seconds).ok_or_else(|| {
+                CopilotError::Stt("failed initializing Silero VoiceActivityDetector".into())
+            })?;
 
         Ok((
             Box::new(SherpaSenseVoiceDecoder { recognizer }),
@@ -774,5 +776,51 @@ mod tests {
         assert_eq!(out.len(), 4_000);
         assert!(compute_rms_level(&out) > 0.3);
         assert_eq!(compute_rms_level(&[0.0; 128]), 0.0);
+    }
+
+    #[test]
+    fn pipeline_empty_decode_resets_in_speech_and_multi_segment_ptt_preserves_trailing_phrase() {
+        struct EmptyThenTextDecoder {
+            calls: usize,
+        }
+        impl SttDecoder for EmptyThenTextDecoder {
+            fn decode(&mut self, _samples_16k: &[f32]) -> Result<Option<String>, CopilotError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(format!("seg-{}", self.calls)))
+                }
+            }
+        }
+
+        let cfg = SttConfig::default();
+        // Close after 4 silent windows during feed.
+        let vad = Box::new(EnergyMockVad::new(0.5, 4));
+        let mut pipeline =
+            VoicePipeline::new(Box::new(EmptyThenTextDecoder { calls: 0 }), vad, &cfg);
+
+        // First burst decodes as empty (noise/cough): `in_speech` must reset cleanly.
+        let mut burst1 = vec![0.75_f32; 1_024];
+        burst1.extend(vec![0.0_f32; 2_560]);
+        let segs1 = pipeline.feed(&burst1).expect("feed noise");
+        assert!(segs1.is_empty());
+        assert!(
+            !pipeline.is_in_speech(),
+            "empty-decode popped VAD segment must still reset in_speech"
+        );
+
+        // Second burst closes normally, followed by a brief third burst without trailing silence.
+        let mut burst2 = vec![0.75_f32; 1_024];
+        burst2.extend(vec![0.0_f32; 2_560]);
+        let segs2 = pipeline.feed(&burst2).expect("feed seg2");
+        assert_eq!(segs2.len(), 1);
+        assert_eq!(segs2[0].text, "seg-2");
+
+        let trailing_short = vec![0.75_f32; 1_024];
+        let _ = pipeline.feed(&trailing_short).expect("feed trailing");
+        let flushed = pipeline.finish().expect("finish trailing");
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].text, "seg-3");
     }
 }

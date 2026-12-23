@@ -1,9 +1,9 @@
 //! Injectable microphone / PCM audio capture sources with lock-free
 //! [`TtsEchoGuard`] gating and zero-idle-CPU macOS CoreAudio capture (`#![forbid(unsafe_code)]`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
@@ -18,6 +18,12 @@ use crate::types::CopilotError;
 pub trait AudioInputHandle: Send {
     /// Stop audio capture and release any OS audio hardware resources.
     fn stop(self: Box<Self>);
+
+    /// Return and clear any fatal asynchronous capture error reported by the OS audio backend
+    /// (for example, when a Bluetooth headset or USB microphone disconnects mid-utterance).
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Abstract 16 kHz mono PCM input source for [`crate::stt::SttController`].
@@ -185,6 +191,7 @@ struct CpalMicHandle {
     // Dropping `cpal::Stream` stops CoreAudio capture immediately.
     _stream: Option<cpal::Stream>,
     rms_tx: watch::Sender<f32>,
+    error_slot: Arc<Mutex<Option<String>>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -193,6 +200,10 @@ impl AudioInputHandle for CpalMicHandle {
         self.stop_flag.store(true, Ordering::Release);
         self._stream = None;
         let _ = self.rms_tx.send(0.0);
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error_slot.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -231,8 +242,27 @@ impl AudioInputSource for CpalMicSource {
         let sample_format = supported.sample_format();
         let stream_config: cpal::StreamConfig = supported.into();
 
-        let err_fn = |err| {
-            tracing::warn!(error = %err, "CoreAudio microphone capture stream error");
+        let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_stop = Arc::clone(&stop_flag);
+        let err_slot = Arc::clone(&error_slot);
+        let err_rms = rms_tx.clone();
+        let err_fn = move |err: cpal::Error| {
+            let fatal = !matches!(
+                err.kind(),
+                cpal::ErrorKind::DeviceChanged
+                    | cpal::ErrorKind::RealtimeDenied
+                    | cpal::ErrorKind::Xrun
+            );
+            tracing::warn!(error = %err, fatal, "CoreAudio microphone capture stream error");
+            if fatal {
+                err_stop.store(true, Ordering::Release);
+                let _ = err_rms.send(0.0);
+                if let Ok(mut guard) = err_slot.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(format!("microphone capture stream disconnected: {err}"));
+                }
+            }
         };
 
         let cb_stop = Arc::clone(&stop_flag);
@@ -339,6 +369,7 @@ impl AudioInputSource for CpalMicSource {
             stop_flag,
             _stream: Some(stream),
             rms_tx,
+            error_slot,
         }))
     }
 }

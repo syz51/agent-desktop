@@ -82,7 +82,7 @@ pub const MENU_RESET_SESSION_LABEL: &str = "Reset Session (Reload MCPs & Memory)
 pub const MENU_RESTART_HUD_LABEL: &str = "Restart Copilot HUD";
 
 const DEFAULT_PANEL_WIDTH: f64 = 680.0;
-const MIN_PANEL_WIDTH: f64 = 440.0;
+const MIN_PANEL_WIDTH: f64 = 540.0;
 const MAX_PANEL_WIDTH: f64 = 960.0;
 
 /// Single-row Spotlight/Raycast frosted command bar height when idle and empty.
@@ -6034,21 +6034,39 @@ fn current_hud_frame_on_main(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn compute_composer_width(
     panel_width: f64,
     working: bool,
     model_label: &str,
     shortcut_label: &str,
 ) -> f64 {
+    compute_composer_width_for_controls(panel_width, working, model_label, shortcut_label, true)
+}
+
+pub(crate) fn compute_composer_width_for_controls(
+    panel_width: f64,
+    working: bool,
+    model_label: &str,
+    shortcut_label: &str,
+    stt_enabled: bool,
+) -> f64 {
+    let mic_reserve = if stt_enabled {
+        8.0 + BAR_MIC_BTN_WIDTH
+    } else {
+        0.0
+    };
     let right_controls_left = if working {
         let stop_x = panel_width - BAR_RIGHT_INSET - STOP_BTN_WIDTH;
-        stop_x - 10.0
+        let tts_x = stop_x - 8.0 - BAR_TTS_BTN_WIDTH;
+        tts_x - mic_reserve - 10.0
     } else {
         let hint_w = shortcut_hint_width_for_label(shortcut_label);
         let hint_x = panel_width - BAR_RIGHT_INSET - hint_w;
         let chip_w = (model_label.chars().count() as f64 * 7.0 + 20.0).clamp(58.0, 108.0);
         let chip_x = hint_x - 8.0 - chip_w;
-        chip_x - 10.0
+        let tts_x = chip_x - 8.0 - BAR_TTS_BTN_WIDTH;
+        tts_x - mic_reserve - 10.0
     };
     (right_controls_left - INPUT_LEFT_X).max(80.0)
 }
@@ -6908,11 +6926,12 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
         });
         if composer_width_changed {
             let shortcut_label = st.config.hotkey.display_shortcut();
-            let outer_w = compute_composer_width(
+            let outer_w = compute_composer_width_for_controls(
                 effective_w,
                 st.vm.working,
                 &st.vm.model_label,
                 &shortcut_label,
+                st.config.stt_enabled,
             );
             let scroller_inset =
                 (st.input_scroll.frame().size.width - st.input_scroll.contentSize().width).max(0.0);
@@ -7373,10 +7392,8 @@ fn set_input_text_on_main(mtm: MainThreadMarker, text: &str, focus_hud: bool) {
     }
 }
 
-fn click_bar_mic_on_main(mtm: MainThreadMarker) {
-    let option_held = NSApplication::sharedApplication(mtm)
-        .currentEvent()
-        .is_some_and(|ev| ev.modifierFlags().contains(NSEventModifierFlags::Option));
+fn click_bar_mic_on_main(_mtm: MainThreadMarker) {
+    let option_held = is_current_event_option_held();
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(st) = guard.as_mut() else {
@@ -9068,13 +9085,22 @@ mod tests {
         assert!(vm.notice_banner.is_none());
         assert!(!vm.is_expanded());
 
-        // Even at MIN_PANEL_WIDTH with maximum-width shortcut & model chip, composer never
-        // extends past the placed right-slot controls.
+        // Even at MIN_PANEL_WIDTH with maximum-width shortcut, model chip, TTS pill, and Mic pill,
+        // composer never extends past the placed right-slot controls.
         let shortcut = "⌃⌥⇧⌘Key(123)";
         let model = "VeryLongModelLabel";
         let hint_w = shortcut_hint_width_for_label(shortcut);
         let chip_w = (model.chars().count() as f64 * 7.0 + 20.0).clamp(58.0, 108.0);
-        let right_controls_left = MIN_PANEL_WIDTH - BAR_RIGHT_INSET - hint_w - 8.0 - chip_w - 10.0;
+        let right_controls_left = MIN_PANEL_WIDTH
+            - BAR_RIGHT_INSET
+            - hint_w
+            - 8.0
+            - chip_w
+            - 8.0
+            - BAR_TTS_BTN_WIDTH
+            - 8.0
+            - BAR_MIC_BTN_WIDTH
+            - 10.0;
         let composer_w = compute_composer_width(MIN_PANEL_WIDTH, false, model, shortcut);
         assert!(
             INPUT_LEFT_X + composer_w <= right_controls_left + 1e-6,

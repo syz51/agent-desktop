@@ -304,6 +304,7 @@ async fn run_stt_coordinator(
     let mut pipeline: Option<VoicePipeline> = None;
     let mut active: Option<ActiveCapture> = None;
     let mut last_used: Option<Instant> = None;
+    let mut pending_reload = false;
 
     loop {
         if active.is_none() {
@@ -409,20 +410,16 @@ async fn run_stt_coordinator(
                         | SttControlMsg::Stop
                         | SttControlMsg::Cancel => {}
                         SttControlMsg::UpdateConfig(new_cfg) => {
-                            let needs_reload = new_cfg.models_dir != cfg.models_dir
-                                || new_cfg.threads != cfg.threads
-                                || new_cfg.vad_threshold_percent != cfg.vad_threshold_percent
-                                || new_cfg.min_silence_ms != cfg.min_silence_ms
-                                || new_cfg.min_speech_ms != cfg.min_speech_ms
-                                || new_cfg.max_speech_ms != cfg.max_speech_ms
-                                || new_cfg.preroll_ms != cfg.preroll_ms;
+                            let needs_reload = stt_config_requires_reload(&cfg, &new_cfg);
                             cfg = new_cfg;
-                            if needs_reload && pipeline.take().is_some() {
+                            if (needs_reload || pending_reload) && pipeline.take().is_some() {
                                 model_loaded.store(false, Ordering::Release);
                                 status_tx.send_modify(|s| s.model_loaded = false);
                             }
+                            pending_reload = false;
                         }
                         SttControlMsg::UnloadModels => {
+                            pending_reload = false;
                             if pipeline.take().is_some() {
                                 model_loaded.store(false, Ordering::Release);
                                 status_tx.send_modify(|s| s.model_loaded = false);
@@ -464,6 +461,7 @@ async fn run_stt_coordinator(
         // Actively listening: drain commands and audio chunks at 20 ms cadence.
         let mut should_finalize = false;
         let mut should_cancel = false;
+        let mut should_unload = false;
         let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
 
         while let Ok(msg) = cmd_rx.try_recv() {
@@ -483,14 +481,19 @@ async fn run_stt_coordinator(
                     break;
                 }
                 SttControlMsg::UpdateConfig(new_cfg) => {
+                    if stt_config_requires_reload(&cfg, &new_cfg) {
+                        pending_reload = true;
+                    }
                     cfg = new_cfg;
                 }
                 SttControlMsg::UnloadModels => {
                     should_cancel = true;
+                    should_unload = true;
                     break;
                 }
                 SttControlMsg::Shutdown(reply) => {
                     should_cancel = true;
+                    should_unload = true;
                     shutdown_reply = Some(reply);
                     break;
                 }
@@ -502,14 +505,16 @@ async fn run_stt_coordinator(
                 cap.stop_flag.store(true, Ordering::Release);
                 cap.handle.stop();
             }
-            if let Some(p) = pipeline.as_mut() {
+            if should_unload || pending_reload {
+                drop(pipeline.take());
+                model_loaded.store(false, Ordering::Release);
+                pending_reload = false;
+            } else if let Some(p) = pipeline.as_mut() {
                 p.reset();
             }
             listening.store(false, Ordering::Release);
             last_used = Some(Instant::now());
             if let Some(reply) = shutdown_reply {
-                drop(pipeline.take());
-                model_loaded.store(false, Ordering::Release);
                 status_tx.send_modify(|s| {
                     s.phase = SttPhase::Idle;
                     s.rms_level = 0.0;
@@ -518,10 +523,31 @@ async fn run_stt_coordinator(
                 let _ = reply.send(());
                 return;
             }
+            let is_loaded = model_loaded.load(Ordering::Acquire);
             status_tx.send_modify(|s| {
                 s.phase = SttPhase::Idle;
                 s.rms_level = 0.0;
+                s.model_loaded = is_loaded;
             });
+            continue;
+        }
+
+        // Abort capture cleanly if the OS audio backend reported a fatal disconnect.
+        if let Some(err_msg) = active.as_ref().and_then(|cap| cap.handle.take_error()) {
+            if let Some(cap) = active.take() {
+                cap.stop_flag.store(true, Ordering::Release);
+                cap.handle.stop();
+            }
+            if pending_reload {
+                drop(pipeline.take());
+                model_loaded.store(false, Ordering::Release);
+                pending_reload = false;
+            } else if let Some(p) = pipeline.as_mut() {
+                p.reset();
+            }
+            listening.store(false, Ordering::Release);
+            last_used = Some(Instant::now());
+            publish_stt_error(&status_tx, &model_loaded, err_msg);
             continue;
         }
 
@@ -621,6 +647,11 @@ async fn run_stt_coordinator(
                     cfg.auto_submit,
                 )
                 .await;
+                if pending_reload && pipeline.take().is_some() {
+                    model_loaded.store(false, Ordering::Release);
+                    status_tx.send_modify(|s| s.model_loaded = false);
+                }
+                pending_reload = false;
             }
             continue;
         }
@@ -651,6 +682,11 @@ async fn run_stt_coordinator(
                                 cfg.auto_submit,
                             )
                             .await;
+                            if pending_reload && pipeline.take().is_some() {
+                                model_loaded.store(false, Ordering::Release);
+                                status_tx.send_modify(|s| s.model_loaded = false);
+                            }
+                            pending_reload = false;
                         }
                     }
                     SttControlMsg::Cancel | SttControlMsg::UnloadModels => {
@@ -658,9 +694,10 @@ async fn run_stt_coordinator(
                             cap.stop_flag.store(true, Ordering::Release);
                             cap.handle.stop();
                         }
-                        if matches!(msg, SttControlMsg::UnloadModels) {
-                            pipeline = None;
+                        if matches!(msg, SttControlMsg::UnloadModels) || pending_reload {
+                            drop(pipeline.take());
                             model_loaded.store(false, Ordering::Release);
+                            pending_reload = false;
                         } else if let Some(p) = pipeline.as_mut() {
                             p.reset();
                         }
@@ -673,6 +710,9 @@ async fn run_stt_coordinator(
                         });
                     }
                     SttControlMsg::UpdateConfig(new_cfg) => {
+                        if stt_config_requires_reload(&cfg, &new_cfg) {
+                            pending_reload = true;
+                        }
                         cfg = new_cfg;
                     }
                     SttControlMsg::Shutdown(reply) => {
@@ -795,6 +835,16 @@ async fn finalize_active_capture(
             });
         }
     }
+}
+
+fn stt_config_requires_reload(old: &SttConfig, new: &SttConfig) -> bool {
+    new.models_dir != old.models_dir
+        || new.threads != old.threads
+        || new.vad_threshold_percent != old.vad_threshold_percent
+        || new.min_silence_ms != old.min_silence_ms
+        || new.min_speech_ms != old.min_speech_ms
+        || new.max_speech_ms != old.max_speech_ms
+        || new.preroll_ms != old.preroll_ms
 }
 
 fn publish_stt_error(
@@ -1122,5 +1172,63 @@ mod tests {
             "cancelled utterance must not emit a transcript"
         );
         ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_unload_models_during_active_capture_drops_models_immediately() {
+        let samples = vec![0.7_f32; 16_000];
+        let cfg = SttConfig::default();
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(InMemoryPcmSource::new(samples).with_chunk_delay_ms(25));
+        let factory = Arc::new(MockFactory {
+            reply: "aborted by unload".into(),
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(ctrl.is_model_loaded());
+
+        ctrl.unload_models();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (ctrl.is_listening() || ctrl.is_model_loaded()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!ctrl.is_listening());
+        assert!(!ctrl.is_model_loaded());
+        assert!(rx.try_recv().is_err());
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn stt_config_serde_disables_hotkey_and_expands_tilde_models_dir() {
+        let parsed: SttConfig = serde_json::from_str(
+            r#"{
+                "hotkey": "",
+                "models_dir": "~/.local/share/agent-desktop/models",
+                "max_speech_ms": 45000
+            }"#,
+        )
+        .expect("parse stt config");
+        assert_eq!(parsed.hotkey, None);
+        assert!(
+            !parsed.models_dir.starts_with("~"),
+            "models_dir should expand leading ~: {}",
+            parsed.models_dir.display()
+        );
+        assert!(
+            parsed
+                .models_dir
+                .ends_with(".local/share/agent-desktop/models")
+        );
+        parsed.validate().expect("valid stt config");
+
+        let parsed_none: SttConfig =
+            serde_json::from_str(r#"{"hotkey": "none"}"#).expect("parse none");
+        assert_eq!(parsed_none.hotkey, None);
+        parsed_none.validate().expect("valid none hotkey");
     }
 }
