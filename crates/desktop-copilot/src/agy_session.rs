@@ -678,6 +678,30 @@ fn resolve_local_hostname_fallback() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Resolve the OS machine hostname directly (preferring `hostname` over ambient shell
+/// env vars such as `HOST=0.0.0.0` from web dev tools), falling back to
+/// `HOSTNAME`/`COMPUTERNAME` only when `hostname` is unavailable.
+fn resolve_os_hostname() -> Option<String> {
+    if let Some(os_host) = Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(os_host);
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Some(val) = std::env::var_os(key) {
+            let s = val.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// Derive a stable, valid `agent-board` `AgentId` (`antigravity:copilot-<host>`) for
 /// `desktop-copilot`'s `agy acp` process.
 ///
@@ -689,20 +713,16 @@ fn resolve_local_hostname_fallback() -> Option<String> {
 fn build_copilot_board_agent(hostname: Option<&str>) -> String {
     const MAX_HOST_SLUG_LEN: usize = 64;
 
-    let raw = hostname
-        .map(str::trim)
-        .map(|h| {
-            h.strip_suffix(".local")
-                .or_else(|| h.strip_suffix(".LOCAL"))
-                .unwrap_or(h)
-        })
+    let lowered = hostname.map(|h| h.trim().to_ascii_lowercase());
+    let raw = lowered
+        .as_deref()
+        .map(|h| h.strip_suffix(".local").unwrap_or(h))
         .unwrap_or("");
     let mut slug = String::with_capacity(raw.len().min(MAX_HOST_SLUG_LEN));
     let mut prev_dash = false;
     for ch in raw.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            slug.push(lower);
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
             prev_dash = false;
         } else if !slug.is_empty() && !prev_dash {
             slug.push('-');
@@ -1897,7 +1917,7 @@ impl WarmProcess {
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
         let args = build_agy_acp_args(unsafe_skip_permissions, memory_dir);
-        let board_agent = build_copilot_board_agent(resolve_local_hostname_fallback().as_deref());
+        let board_agent = build_copilot_board_agent(resolve_os_hostname().as_deref());
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
             .current_dir(cwd)
@@ -7108,6 +7128,10 @@ done
     fn build_copilot_board_agent_sanitizes_hostname_and_falls_back_cleanly() {
         assert_eq!(
             build_copilot_board_agent(Some("Workstation-Pro.local")),
+            "antigravity:copilot-workstation-pro"
+        );
+        assert_eq!(
+            build_copilot_board_agent(Some("Workstation-Pro.Local")),
             "antigravity:copilot-workstation-pro"
         );
         assert_eq!(

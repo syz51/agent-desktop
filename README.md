@@ -157,7 +157,7 @@ desktop resume
 ### Tier 2 Always-On Copilot (`desktop copilot`)
 
 Runs strictly on demand (**0 idle LLM tokens**) via a warm persistent official `agy` CLI
-JSON-RPC 2.0 ACP session (`AGENT_BOARD_HOOKS=off agy acp --stdio --add-dir <memory_dir>`),
+JSON-RPC 2.0 ACP session (`AGENT_BOARD_HOOKS=off BOARD_AGENT=antigravity:copilot-<host> agy acp --stdio --add-dir <memory_dir>`, with ambient session env vars scrubbed),
 automatically inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP
 servers (`desktop`, `t3-code`, `board`, `gemini-notebook`). On macOS HUD startup and after
 **Reset**, completes a 0-token background `prewarm` (`initialize` → `session/new` →
