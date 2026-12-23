@@ -540,9 +540,13 @@ mod macos_backend {
 
 #[cfg(target_os = "macos")]
 pub use hud::{
-    HudCommand, HudConfig, HudHandle, HudHotkey, HudStatusUpdate, clear_hud_window_id_hook,
+    HudCommand, HudConfig, HudHandle, HudHotkey, HudStatusUpdate, HudSttPhase, HudSttTarget,
+    active_excluded_hud_window_ids, clear_hud_window_id_hook, clear_hud_window_ids_hook,
     hud_panel_window_id, hud_voice_pill_window_id, run_hud_main_loop, set_hud_window_id_hook,
+    set_hud_window_ids_hook,
 };
+#[cfg(target_os = "macos")]
+pub use input::{TextInsertMethod, insert_text_at_cursor};
 #[cfg(target_os = "macos")]
 pub use macos_backend::{MacOsBackend, UiHandle, run_main_loop};
 
