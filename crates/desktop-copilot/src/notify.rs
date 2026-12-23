@@ -407,4 +407,30 @@ mod tests {
         assert_eq!(linux_strs[2], clean.title);
         assert!(linux_strs[3].contains("repo: agent-desktop"));
     }
+
+    #[test]
+    fn notification_request_defaults_to_silent_and_omits_macos_sound_clause() {
+        let req: NotificationRequest = serde_json::from_str(
+            r#"{"title":"T3 thread settled","body":"All checks passed","subtitle":"agent-desktop"}"#,
+        )
+        .expect("deserialize minimal NotificationRequest");
+        assert!(!req.sound);
+        assert!(!req.toast);
+        assert!(req.badge);
+
+        let clean = sanitize_notification(&req).expect("valid silent notification");
+        assert!(!clean.sound);
+
+        let args = build_macos_osascript_args(&clean);
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(strs.iter().all(|s| !s.contains("sound name")));
+        assert!(strs.iter().all(|s| !s.contains(DEFAULT_MACOS_NOTIFY_SOUND)));
+        let sep_idx = strs.iter().position(|s| s == "--").expect("argv separator");
+        assert_eq!(strs[sep_idx + 1], "All checks passed");
+        assert_eq!(strs[sep_idx + 2], "T3 thread settled");
+        assert_eq!(strs[sep_idx + 3], "agent-desktop");
+    }
 }
