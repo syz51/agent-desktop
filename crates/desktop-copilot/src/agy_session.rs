@@ -38,7 +38,7 @@
 //!   `total_ms` phase telemetry.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
@@ -333,13 +333,33 @@ pub fn build_agy_acp_args(
     build_agy_acp_args_with_extra_dirs(unsafe_skip_permissions, memory_dir, &[])
 }
 
+/// Return the parent `agent-desktop` config directory when `memory_dir` uses
+/// the standard `.../agent-desktop/copilot` layout so `agy acp` can inspect
+/// `copilot.toml` and `voice/` without hitting macOS Seatbelt errors while
+/// keeping custom/temp `memory_dir` paths isolated.
+#[must_use]
+pub fn infer_agent_desktop_config_dir(memory_dir: &Path) -> Option<&Path> {
+    if memory_dir.file_name() != Some(OsStr::new("copilot")) {
+        return None;
+    }
+    let parent = memory_dir.parent()?;
+    if parent.file_name() == Some(OsStr::new("agent-desktop")) {
+        Some(parent)
+    } else {
+        None
+    }
+}
+
 /// Build the exact CLI argument list for spawning a warm `agy acp --stdio`
 /// process with optional additional `--add-dir` paths from
 /// [`CopilotConfig::extra_add_dirs`].
 ///
-/// Existing directories in `extra_add_dirs` are deduplicated against
-/// `memory_dir` (and each other) using canonicalized paths when available;
-/// non-existent or non-directory paths are skipped gracefully with a debug log.
+/// When `memory_dir` uses the standard `.../agent-desktop/copilot` layout, its
+/// parent `agent-desktop` config directory is also added (deduplicated) so
+/// Copilot can read `copilot.toml` and `voice/` inside the sandbox. Existing
+/// directories in `extra_add_dirs` are deduplicated against both and each other
+/// using canonicalized paths when available; non-existent or non-directory
+/// paths are skipped gracefully with a debug log.
 #[must_use]
 pub fn build_agy_acp_args_with_extra_dirs(
     unsafe_skip_permissions: bool,
@@ -351,10 +371,18 @@ pub fn build_agy_acp_args_with_extra_dirs(
     if let Some(dir) = memory_dir
         && !dir.as_os_str().is_empty()
     {
-        args.push(OsString::from("--add-dir"));
-        args.push(dir.as_os_str().to_os_string());
+        if let Some(config_dir) = infer_agent_desktop_config_dir(dir) {
+            let key = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+            if seen_dirs.insert(key) {
+                args.push(OsString::from("--add-dir"));
+                args.push(config_dir.as_os_str().to_os_string());
+            }
+        }
         let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        seen_dirs.insert(key);
+        if seen_dirs.insert(key) {
+            args.push(OsString::from("--add-dir"));
+            args.push(dir.as_os_str().to_os_string());
+        }
     }
     for dir in extra_add_dirs {
         if dir.as_os_str().is_empty() || dir.to_str().is_some_and(|s| s.trim().is_empty()) {
@@ -545,30 +573,59 @@ fn is_file_write_tool(name: &str) -> bool {
     )
 }
 
-fn extract_mcp_server_name(args: Option<&Value>) -> Option<String> {
-    let map = args?.as_object()?;
-    for key in ["ServerName", "server_name", "serverName", "server"] {
-        if let Some(s) = map.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_ascii_lowercase());
+/// Unwrap up to 2 layers of valid JSON-quoted string wrappers (e.g. `"\"t3_project_list\""` ->
+/// `"t3_project_list"`) emitted by `agy acp` in serialized `call_mcp_tool` payloads.
+///
+/// Ordinary strings that merely begin and end with literal quotes (e.g. `"\"alpha\" vs \"beta\""`)
+/// fail `serde_json::from_str::<String>` and are preserved verbatim.
+fn unwrap_json_quoted_str(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    for _ in 0..2 {
+        if current.len() >= 2
+            && current.starts_with('"')
+            && current.ends_with('"')
+            && let Ok(unwrapped) = serde_json::from_str::<String>(&current)
+        {
+            current = unwrapped.trim().to_string();
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn extract_mcp_field_from_value(args: Option<&Value>, keys: &[&str]) -> Option<String> {
+    let val = args?;
+    let owned_parsed;
+    let map = match val {
+        Value::Object(map) => map,
+        Value::String(s) => {
+            let unwrapped = unwrap_json_quoted_str(s);
+            if !unwrapped.starts_with('{') {
+                return None;
+            }
+            owned_parsed = serde_json::from_str::<Value>(&unwrapped).ok()?;
+            owned_parsed.as_object()?
+        }
+        _ => return None,
+    };
+    for key in keys {
+        if let Some(s) = map.get(*key).and_then(Value::as_str) {
+            let unwrapped = unwrap_json_quoted_str(s);
+            if !unwrapped.is_empty() {
+                return Some(unwrapped.to_ascii_lowercase());
             }
         }
     }
     None
 }
 
+fn extract_mcp_server_name(args: Option<&Value>) -> Option<String> {
+    extract_mcp_field_from_value(args, &["ServerName", "server_name", "serverName", "server"])
+}
+
 fn extract_mcp_tool_name(args: Option<&Value>) -> Option<String> {
-    let map = args?.as_object()?;
-    for key in ["ToolName", "tool_name", "toolName", "tool"] {
-        if let Some(s) = map.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_ascii_lowercase());
-            }
-        }
-    }
-    None
+    extract_mcp_field_from_value(args, &["ToolName", "tool_name", "toolName", "tool"])
 }
 
 fn extract_file_target_path(args: Option<&Value>) -> Option<PathBuf> {
@@ -956,13 +1013,13 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
   - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`\n\
-  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?,auto?}`, `task_note{id,text,kind?}`\n\
-  - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500}`, `t3_thread_send{threadId,message}`, `t3_thread_search{query,limit:5}`\n\
-  - `desktop`: `list_windows{include_displays:false}`, `screenshot{target,format?,focus_mode?}`\n\
+  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`\n\
+  - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}`, `t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}`, `t3_thread_send{threadId,message,environmentId?}`, `t3_thread_search{query,limit:5,environmentId?}`, `t3_thread_list{projectId?,environmentId?}` (pass `environmentId` on `t3_thread_search`/`t3_thread_list`/`t3_thread_send`/`t3_thread_read` for linked remote machines); for GitHub PRs, prefer `t3-code` MCP `pull_request_list`/`pull_request_read` over `gh` CLI (sandbox blocks `~/.config/gh`)\n\
+  - `desktop`: `list_windows{include_displays:false}`, `screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}`\n\
 - For slide/browser navigation, prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`) over pointer-coordinate clicks so you do not fight the user's physical mouse.\n\
-- Inspect large offloaded tool outputs (`steps/*/output.txt`) with built-in `grep_search` or `read_file` — NEVER shell out to `python3` or `uv run` to parse them.\n\
+- Inspect large offloaded tool outputs (`steps/*/output.txt`) with built-in `grep_search` first — avoid reading full spilled JSON files with `read_file` (which bloats conversation context by 20k+ tokens across subsequent turns; use narrow `read_file` line ranges only when needed) and NEVER shell out to `python3` or `uv run` to parse them.\n\
 - Avoid speculative broad calls (such as `t3_thread_list(allProjects: true)` or `task_list(all_boards: true)`) when the user only asked about one repo or board.\n\
-- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); use `copilot` MCP `reminder` for delayed follow-ups/timers and `threads(action:\"watch\", notify_on_settle:true, wake_prompt?)` after `t3_thread_launch`.\n\
+- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); use `copilot` MCP `reminder` for delayed follow-ups/timers and `threads(action:\"watch\", thread_id, notify_on_settle?, wake_prompt?)` after `t3_thread_launch`.\n\
 - For direct zero-cursor OS helpers (clipboard read/write, open app/URL/file, focus window), use `desktop` MCP `read_text(mode:\"clipboard\")` and `act` (`set_clipboard`, `open_app`, `open_url`, `open_file`, `focus_window`).\n\
 - For past Copilot recall, use `copilot` MCP `history_search` instead of shelling out to `sqlite3`.\n\
 - The HUD's **Reset Session** control cleanly restarts `agy acp` (reloading updated MCP binaries like `board` and edited `profile.md`) without quitting the HUD.\n\
@@ -1550,6 +1607,31 @@ struct ActiveToolCall {
     outputs: Vec<Value>,
 }
 
+fn is_non_empty_tool_output(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// Collect all non-null, non-empty output payloads from an ACP `tool_call` /
+/// `tool_call_update` notification without short-circuiting across `rawOutput`,
+/// `output`, and `content`, so a spill notice in `content` is never masked by
+/// an empty or wrapper `rawOutput`.
+fn collect_non_empty_tool_outputs(update: &Value, outputs: &mut Vec<Value>) {
+    for key in ["rawOutput", "output", "content"] {
+        if let Some(val) = update.get(key)
+            && is_non_empty_tool_output(val)
+            && !outputs.contains(val)
+        {
+            outputs.push(val.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedT3Thread {
     pub thread_id: String,
@@ -2046,9 +2128,8 @@ fn collect_t3_input_hints(val: &Value, hints: &mut T3InputHints, parse_depth: us
                     .get("title")
                     .or_else(|| map.get("topic"))
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                    .map(unwrap_json_quoted_str)
+                    .filter(|s| !s.is_empty());
             }
             if hints.project.is_none() {
                 hints.project = map
@@ -2057,9 +2138,8 @@ fn collect_t3_input_hints(val: &Value, hints: &mut T3InputHints, parse_depth: us
                     .or_else(|| map.get("projectId"))
                     .or_else(|| map.get("project_id"))
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                    .map(unwrap_json_quoted_str)
+                    .filter(|s| !s.is_empty());
             }
             if hints.host.is_none() {
                 hints.host = extract_normalized_t3_host(map);
@@ -2069,9 +2149,9 @@ fn collect_t3_input_hints(val: &Value, hints: &mut T3InputHints, parse_depth: us
             }
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 collect_t3_input_hints(&parsed, hints, parse_depth + 1);
             }
@@ -2113,20 +2193,20 @@ fn extract_explicit_t3_environment_id(
 fn extract_normalized_t3_host(map: &serde_json::Map<String, Value>) -> Option<String> {
     map.get("host")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(unwrap_json_quoted_str)
         .filter(|s| !s.is_empty())
         .map(|raw| {
             if raw.eq_ignore_ascii_case("environment-local") {
                 "local".to_string()
             } else {
-                raw.to_string()
+                raw
             }
         })
         .or_else(|| {
             map.get("environmentId")
                 .or_else(|| map.get("environment_id"))
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .map(unwrap_json_quoted_str)
                 .filter(|s| {
                     s.eq_ignore_ascii_case("environment-local") || s.eq_ignore_ascii_case("local")
                 })
@@ -2302,9 +2382,9 @@ fn collect_t3_threads_from_value(
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
             // `agy acp` `call_mcp_tool` often wraps JSON payloads as a serialized string.
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 collect_t3_threads_from_value(
                     &parsed,
@@ -2349,10 +2429,10 @@ fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Op
         if let Some(raw) = map
             .get(key)
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(unwrap_json_quoted_str)
             .filter(|s| !s.is_empty())
         {
-            return (!is_local_t3_environment_id(raw)).then(|| raw.to_string());
+            return (!is_local_t3_environment_id(&raw)).then_some(raw);
         }
     }
     None
@@ -2360,20 +2440,36 @@ fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Op
 
 fn extract_t3_remote_env_label(inputs: &[Value]) -> Option<String> {
     for val in inputs {
-        if let Some(map) = val.as_object() {
+        if let Some(label) = extract_t3_remote_env_label_from_value(val, 0) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn extract_t3_remote_env_label_from_value(val: &Value, parse_depth: usize) -> Option<String> {
+    match val {
+        Value::Object(map) => {
             for key in ["Arguments", "arguments"] {
-                if let Some(nested) = map.get(key).and_then(Value::as_object)
-                    && let Some(label) = extract_remote_env_label_from_map(nested)
+                if let Some(nested) = map.get(key)
+                    && let Some(label) = extract_t3_remote_env_label_from_value(nested, parse_depth)
                 {
                     return Some(label);
                 }
             }
-            if let Some(label) = extract_remote_env_label_from_map(map) {
-                return Some(label);
-            }
+            extract_remote_env_label_from_map(map)
         }
+        Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
+            let unwrapped = unwrap_json_quoted_str(s);
+            if unwrapped.starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
+            {
+                return extract_t3_remote_env_label_from_value(&parsed, parse_depth + 1);
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 fn qualify_project_cache_key(name: &str, remote_env: Option<&str>) -> String {
@@ -2435,11 +2531,24 @@ fn collect_t3_projects_from_value(
                 });
                 let pname = explicit_project_name
                     .or_else(|| {
-                        map.get("name")
-                            .or_else(|| map.get("title"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        ["name", "title"].into_iter().find_map(|key| {
+                            map.get(key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                    })
+                    .or_else(|| {
+                        map.get("repositoryIdentity")
+                            .and_then(Value::as_object)
+                            .and_then(|repo| {
+                                ["name", "displayName"].into_iter().find_map(|key| {
+                                    repo.get(key)
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                            })
                     })
                     .or_else(|| {
                         ["cwd", "workspaceRoot", "repoPath", "path"]
@@ -2495,9 +2604,9 @@ fn collect_t3_projects_from_value(
             }
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 collect_t3_projects_from_value(
                     &parsed,
@@ -2557,9 +2666,9 @@ fn extract_explicit_t3_thread_id_from_value(val: &Value, parse_depth: usize) -> 
             None
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 return extract_explicit_t3_thread_id_from_value(&parsed, parse_depth + 1);
             }
@@ -2778,9 +2887,9 @@ fn find_t3_field_in_value(val: &Value, keys: &[&str], parse_depth: usize) -> Opt
             None
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            let unwrapped = unwrap_json_quoted_str(s);
+            if (unwrapped.starts_with('{') || unwrapped.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(&unwrapped)
             {
                 return find_t3_field_in_value(&parsed, keys, parse_depth + 1);
             }
@@ -4908,10 +5017,6 @@ impl AgyStreamSession {
                                 .get("args")
                                 .or_else(|| update.get("rawInput"))
                                 .or_else(|| update.get("input"));
-                            let raw_output = update
-                                .get("rawOutput")
-                                .or_else(|| update.get("output"))
-                                .or_else(|| update.get("content"));
 
                             let incoming_name = update
                                 .get("name")
@@ -4954,14 +5059,11 @@ impl AgyStreamSession {
                             }
                             if let Some(inp) = raw_input
                                 && !inp.is_null()
+                                && !entry.inputs.contains(inp)
                             {
                                 entry.inputs.push(inp.clone());
                             }
-                            if let Some(out_val) = raw_output
-                                && !out_val.is_null()
-                            {
-                                entry.outputs.push(out_val.clone());
-                            }
+                            collect_non_empty_tool_outputs(update, &mut entry.outputs);
                             let parsed_detail = extract_tool_detail(raw_input).or_else(|| {
                                 incoming_title
                                     .filter(|t| !t.eq_ignore_ascii_case(&entry.name))
@@ -8956,9 +9058,18 @@ done
         assert!(preamble.contains("python3"));
         assert!(preamble.contains("t3_thread_list(allProjects: true)"));
         assert!(preamble.contains("task_note{id,text,kind?}"));
+        assert!(
+            preamble.contains("task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}")
+        );
         assert!(preamble.contains(
-            "t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}"
+            "t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}"
         ));
+        assert!(preamble.contains(
+            "t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}"
+        ));
+        assert!(preamble.contains("pull_request_list"));
+        assert!(preamble.contains("pull_request_read"));
+        assert!(!preamble.contains("notify_on_settle:true"));
         assert!(preamble.contains("Reset Session"));
         assert!(
             preamble.contains("Known T3 Projects: agent-board=proj-board, agent-desktop=proj-desk")
@@ -9462,11 +9573,21 @@ done
 
         let preamble = build_turn1_preamble_at(&bundle, &cfg, None, now);
         assert!(preamble.contains("t3_project_list{limit:20}"));
-        assert!(preamble.contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500}"));
-        assert!(preamble.contains("t3_thread_send{threadId,message}"));
-        assert!(preamble.contains("t3_thread_search{query,limit:5}"));
+        assert!(
+            preamble
+                .contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}")
+        );
+        assert!(preamble.contains("t3_thread_send{threadId,message,environmentId?}"));
+        assert!(preamble.contains("t3_thread_search{query,limit:5,environmentId?}"));
+        assert!(preamble.contains("t3_thread_list{projectId?,environmentId?}"));
+        assert!(preamble.contains("t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}"));
         assert!(preamble.contains("list_windows{include_displays:false}"));
-        assert!(preamble.contains("screenshot{target,format?,focus_mode?}"));
+        assert!(preamble.contains(
+            "screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}"
+        ));
+        assert!(preamble.contains("priority?:\"p1\"|\"p2\"|\"p3\""));
+        assert!(preamble.contains("20k+ tokens"));
+        assert!(!preamble.contains("notify_on_settle:true"));
         assert!(
             preamble.contains("prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`)")
         );
@@ -10201,6 +10322,314 @@ done
         assert_eq!(
             wait_entry.updated_at, wait_t0,
             "unchanged waiting read must preserve original updated_at for 24h stale TTL"
+        );
+    }
+
+    #[test]
+    fn build_agy_acp_args_includes_parent_agent_desktop_dir_only_for_standard_layout() {
+        let tmp = TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join("agent-desktop");
+        let mem_dir = config_dir.join("copilot");
+        let extra_repo = tmp.path().join("repo");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(&extra_repo).unwrap();
+
+        assert_eq!(
+            infer_agent_desktop_config_dir(&mem_dir),
+            Some(config_dir.as_path())
+        );
+
+        // Standard .../agent-desktop/copilot layout adds parent agent-desktop + copilot
+        // and deduplicates config_dir/memory_dir if repeated in extra_add_dirs.
+        let args: Vec<String> = build_agy_acp_args_with_extra_dirs(
+            false,
+            Some(&mem_dir),
+            &[config_dir.clone(), mem_dir.clone(), extra_repo.clone()],
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args,
+            vec![
+                "acp",
+                "--stdio",
+                "--add-dir",
+                config_dir.to_str().unwrap(),
+                "--add-dir",
+                mem_dir.to_str().unwrap(),
+                "--add-dir",
+                extra_repo.to_str().unwrap(),
+            ]
+        );
+
+        // Custom temp layout ending in /copilot whose parent is NOT `agent-desktop`
+        // must NOT expose the temp parent directory.
+        let isolated_copilot = tmp.path().join("copilot");
+        fs::create_dir_all(&isolated_copilot).unwrap();
+        assert_eq!(infer_agent_desktop_config_dir(&isolated_copilot), None);
+        let isolated_args: Vec<String> = build_agy_acp_args(false, Some(&isolated_copilot))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            isolated_args,
+            vec![
+                "acp",
+                "--stdio",
+                "--add-dir",
+                isolated_copilot.to_str().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn real_acp_quoted_mcp_names_content_spill_and_t3_project_list_shape() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("mem");
+        fs::create_dir_all(&mem_dir).unwrap();
+
+        // 1. JSON-quoted ServerName / ToolName unwrap cleanly for routing & permission policy.
+        let quoted_args = json!({
+            "ServerName": "\"t3-code\"",
+            "ToolName": "\"t3_project_list\"",
+            "Arguments": "{\"limit\":20}"
+        });
+        assert_eq!(
+            extract_mcp_server_name(Some(&quoted_args)).as_deref(),
+            Some("t3-code")
+        );
+        assert_eq!(
+            extract_mcp_tool_name(Some(&quoted_args)).as_deref(),
+            Some("t3_project_list")
+        );
+        assert!(is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&quoted_args),
+            &mem_dir,
+            false
+        ));
+        // Blocking `schedule` must still be denied even when JSON-quoted.
+        let quoted_schedule = json!({
+            "ServerName": "\"t3-code\"",
+            "ToolName": "\"schedule\""
+        });
+        assert!(!is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&quoted_schedule),
+            &mem_dir,
+            true
+        ));
+
+        // 2. collect_non_empty_tool_outputs keeps both wrapper rawOutput and content spill notice
+        //    without short-circuiting and without duplicate pushes.
+        let mut outputs = Vec::new();
+        let update_frame = json!({
+            "rawOutput": {"status": "spilled"},
+            "output": "",
+            "content": [{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "The output was large and was saved to: file:///tmp/steps/19/output.txt"
+                }
+            }]
+        });
+        collect_non_empty_tool_outputs(&update_frame, &mut outputs);
+        collect_non_empty_tool_outputs(&update_frame, &mut outputs);
+        assert_eq!(
+            outputs.len(),
+            2,
+            "must capture both rawOutput and content once"
+        );
+
+        // 3. Real t3_project_list JSON shape (title, workspaceRoot, repositoryIdentity) +
+        //    null/empty name fallback to displayName + ordinary quoted titles preserved +
+        //    double-quoted JSON Arguments + remote environmentId.
+        assert_eq!(
+            unwrap_json_quoted_str("\"alpha\" vs \"beta\""),
+            "\"alpha\" vs \"beta\"",
+            "ordinary text starting and ending with quotes must not be mangled"
+        );
+
+        let spilled = tmp.path().join("steps").join("19").join("output.txt");
+        fs::create_dir_all(spilled.parent().unwrap()).unwrap();
+        fs::write(
+            &spilled,
+            r#"{
+                "projects": [
+                    {
+                        "id": "proj-real-1",
+                        "name": null,
+                        "title": "agent-desktop",
+                        "workspaceRoot": "/Users/dev/Code/agent-desktop",
+                        "repositoryIdentity": {
+                            "name": "agent-desktop",
+                            "displayName": "example/agent-desktop"
+                        }
+                    },
+                    {
+                        "id": "proj-real-2",
+                        "workspaceRoot": "/Users/dev/Code/other-dir",
+                        "repositoryIdentity": {
+                            "name": "",
+                            "displayName": "example/repo-from-display"
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let double_quoted_args = serde_json::to_string(
+            &r#"{"threadId":"t3-double-quoted","projectId":"proj-dq","projectName":"dq-repo"}"#,
+        )
+        .unwrap();
+
+        let records = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "\"t3-code\"",
+                    "ToolName": "\"t3_project_list\"",
+                    "Arguments": "{\"limit\":20}"
+                })],
+                outputs: vec![
+                    json!({"status": "spilled"}),
+                    json!([{
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": format!("The output was large and was saved to: file://{}", spilled.display())
+                        }
+                    }]),
+                ],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "\"t3-code\"",
+                    "ToolName": "\"t3_project_list\"",
+                    "Arguments": "{\"limit\":20,\"environmentId\":\"env-remote-mac\"}"
+                })],
+                outputs: vec![json!([{
+                    "type": "text",
+                    "text": format!("The output was large and was saved to: file://{}", spilled.display())
+                }])],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "\"t3-code\"",
+                    "ToolName": "\"t3_thread_send\"",
+                    "Arguments": double_quoted_args
+                })],
+                outputs: vec![],
+            },
+        ];
+        let ptrs = extract_memory_pointers(&records, "list projects", "Done.");
+        assert_eq!(
+            ptrs.observed_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-real-1")
+        );
+        assert_eq!(
+            ptrs.observed_projects
+                .get("example/repo-from-display")
+                .map(String::as_str),
+            Some("proj-real-2")
+        );
+        assert_eq!(
+            ptrs.observed_projects
+                .get("agent-desktop@env-remote-mac")
+                .map(String::as_str),
+            Some("proj-real-1")
+        );
+        assert_eq!(
+            ptrs.observed_projects.get("dq-repo").map(String::as_str),
+            Some("proj-dq")
+        );
+        assert_eq!(ptrs.thread_id.as_deref(), Some("t3-double-quoted"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_stream_captures_content_spill_alongside_wrapper_raw_output_and_quoted_tool_name() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("mem");
+        let spilled = tmp.path().join("steps").join("27").join("output.txt");
+        fs::create_dir_all(spilled.parent().unwrap()).unwrap();
+        fs::write(
+            &spilled,
+            r#"{"projects":[{"id":"proj-live-1","title":"agent-desktop","workspaceRoot":"/Users/dev/Code/agent-desktop","repositoryIdentity":{"name":"agent-desktop","displayName":"example/agent-desktop"}}]}"#,
+        )
+        .unwrap();
+
+        let script_body = format!(
+            r###"#!/bin/sh
+set -u
+SESSION_ID="acp-spill-$$"
+extract_id() {{
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+extract_str() {{
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"
+}}
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s"}}}}\n' "$ID" "$SESSION_ID"
+      ;;
+    session/set_config_option)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$ID"
+      ;;
+    session/prompt)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-proj","name":"call_mcp_tool","status":"in_progress","rawInput":{{"ServerName":"\\"t3-code\\"","ToolName":"\\"t3_project_list\\"","Arguments":"{{\\"limit\\":20}}"}}}}}}}}\n' "$SESSION_ID"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-proj","name":"call_mcp_tool","status":"completed","rawOutput":{{"wrapped":true}},"content":[{{"type":"content","content":{{"type":"text","text":"The output was large and was saved to: file://{spilled}"}}}}]}}}}}}\n' "$SESSION_ID"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Found agent-desktop."}}}}}}}}\n' "$SESSION_ID"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":120,"outputTokens":10,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":130}}}}}}\n' "$ID"
+      ;;
+  esac
+done
+"###,
+            spilled = spilled.display(),
+        );
+
+        let fake_agy = write_executable_script(tmp.path(), "fake-agy-spill-fix.sh", &script_body);
+        let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        cfg.agy_bin = fake_agy;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory.clone()).with_http_mcp_settle_ms(0);
+        let stop = AtomicBool::new(false);
+
+        session
+            .send_turn(
+                "List T3 projects",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn succeeds");
+
+        let ds = memory.load_desk_state().expect("load desk_state");
+        assert_eq!(
+            ds.known_t3_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-live-1"),
+            "known_t3_projects must populate from real ACP quoted ToolName + content spill notice"
         );
     }
 }

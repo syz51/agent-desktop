@@ -17,8 +17,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use desktop_copilot::{
-    Clock, CopilotConfig, MemoryStore, NotificationRequest, ReminderInput, SystemClock,
-    sanitize_notification, send_os_notification,
+    Clock, CopilotConfig, EpisodicRecord, MemoryStore, NotificationRequest, ReminderInput,
+    SystemClock, sanitize_notification, send_os_notification,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -52,17 +52,20 @@ pub struct CopilotMcp {
     memory: Arc<MemoryStore>,
     clock: Arc<dyn Clock>,
     control_sock: Option<PathBuf>,
+    notify_on_settle_default: bool,
 }
 
 impl CopilotMcp {
     #[must_use]
     pub fn new(cfg: CopilotConfig, control_sock: Option<PathBuf>) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let notify_on_settle_default = cfg.watcher.notify_on_settle_default;
         let memory = Arc::new(MemoryStore::new(cfg, Arc::clone(&clock)));
         Self {
             memory,
             clock,
             control_sock,
+            notify_on_settle_default,
         }
     }
 
@@ -72,11 +75,13 @@ impl CopilotMcp {
         clock: Arc<dyn Clock>,
         control_sock: Option<PathBuf>,
     ) -> Self {
+        let notify_on_settle_default = cfg.watcher.notify_on_settle_default;
         let memory = Arc::new(MemoryStore::new(cfg, Arc::clone(&clock)));
         Self {
             memory,
             clock,
             control_sock,
+            notify_on_settle_default,
         }
     }
 
@@ -289,46 +294,34 @@ impl CopilotMcp {
                     .query
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        "history_search(kind:\"episodes\") requires a non-empty `query`".to_string()
-                    })?;
-                let hits = self
-                    .memory
-                    .search_episodes(query, req.app.as_deref(), req.host.as_deref(), limit)
-                    .map_err(|e| e.to_string())?;
-                if hits.is_empty() {
-                    return Ok(vec![ContentBlock::text(format!(
-                        "history_search: 0 episode matches for {query:?}"
-                    ))]);
+                    .filter(|s| !s.is_empty());
+                if let Some(query) = query {
+                    let hits = self
+                        .memory
+                        .search_episodes(query, req.app.as_deref(), req.host.as_deref(), limit)
+                        .map_err(|e| e.to_string())?;
+                    if hits.is_empty() {
+                        return Ok(vec![ContentBlock::text(format!(
+                            "history_search: 0 episode matches for {query:?}"
+                        ))]);
+                    }
+                    let mut out = format!("history_search: {} episode match(es)", hits.len());
+                    append_episode_lines(&mut out, hits.into_iter().map(|hit| hit.record));
+                    Ok(vec![ContentBlock::text(out)])
+                } else {
+                    let episodes = self
+                        .memory
+                        .list_recent_episodes(req.app.as_deref(), req.host.as_deref(), limit)
+                        .map_err(|e| e.to_string())?;
+                    if episodes.is_empty() {
+                        return Ok(vec![ContentBlock::text(
+                            "history_search: 0 recent episodes found",
+                        )]);
+                    }
+                    let mut out = format!("history_search: {} recent episode(s)", episodes.len());
+                    append_episode_lines(&mut out, episodes);
+                    Ok(vec![ContentBlock::text(out)])
                 }
-                let mut out = format!("history_search: {} episode match(es)", hits.len());
-                for hit in hits {
-                    let r = hit.record;
-                    let _ = write!(
-                        out,
-                        "\n- #{} [{}] host={} app={}: {}",
-                        r.id,
-                        r.timestamp.to_rfc3339(),
-                        r.host,
-                        r.app.as_deref().unwrap_or("-"),
-                        r.summary
-                    );
-                    let mut ptrs = Vec::new();
-                    if let Some(tid) = r.thread_id {
-                        ptrs.push(format!("thread={tid}"));
-                    }
-                    if let Some(pr) = r.pr_url {
-                        ptrs.push(format!("pr={pr}"));
-                    }
-                    if let Some(bid) = r.board_id {
-                        ptrs.push(format!("board={bid}"));
-                    }
-                    if !ptrs.is_empty() {
-                        let _ = write!(out, " ({})", ptrs.join(", "));
-                    }
-                }
-                Ok(vec![ContentBlock::text(out)])
             }
             "events" => {
                 let events = self
@@ -414,7 +407,9 @@ impl CopilotMcp {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "threads watch requires `thread_id`".to_string())?;
-                let notify_on_settle = req.notify_on_settle.unwrap_or(true);
+                let notify_on_settle = req
+                    .notify_on_settle
+                    .unwrap_or(self.notify_on_settle_default);
                 let watched = self
                     .memory
                     .watch_thread(
@@ -520,6 +515,33 @@ impl CopilotMcp {
             other => Err(format!(
                 "unknown threads action {other:?}; expected \"list\", \"watch\", \"pin\", \"unpin\", \"archive\", \"unarchive\", or \"prune\""
             )),
+        }
+    }
+}
+
+fn append_episode_lines(out: &mut String, episodes: impl IntoIterator<Item = EpisodicRecord>) {
+    for r in episodes {
+        let _ = write!(
+            out,
+            "\n- #{} [{}] host={} app={}: {}",
+            r.id,
+            r.timestamp.to_rfc3339(),
+            r.host,
+            r.app.as_deref().unwrap_or("-"),
+            r.summary
+        );
+        let mut ptrs = Vec::new();
+        if let Some(tid) = r.thread_id {
+            ptrs.push(format!("thread={tid}"));
+        }
+        if let Some(pr) = r.pr_url {
+            ptrs.push(format!("pr={pr}"));
+        }
+        if let Some(bid) = r.board_id {
+            ptrs.push(format!("board={bid}"));
+        }
+        if !ptrs.is_empty() {
+            let _ = write!(out, " ({})", ptrs.join(", "));
         }
     }
 }
@@ -689,7 +711,7 @@ pub fn tools() -> Vec<Tool> {
             json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "FTS5 search keywords (required for kind=\"episodes\")" },
+                    "query": { "type": "string", "description": "Optional FTS5 search keywords; when omitted or empty for kind=\"episodes\", lists the most recent episodes" },
                     "kind": { "type": "string", "enum": ["episodes", "events"], "default": "episodes" },
                     "app": { "type": "string" },
                     "host": { "type": "string" },
@@ -713,7 +735,7 @@ pub fn tools() -> Vec<Tool> {
                     "project": { "type": "string" },
                     "topic": { "type": "string" },
                     "status": { "type": "string" },
-                    "notify_on_settle": { "type": "boolean", "default": true },
+                    "notify_on_settle": { "type": "boolean", "description": "Optional override; defaults to [watcher].notify_on_settle_default in copilot.toml (false by default)" },
                     "wake_prompt": { "type": "string", "description": "Optional follow-up prompt run by Copilot when thread settles or needs input" },
                     "max_age_hours": { "type": "integer", "minimum": 0 },
                     "remove_archived": { "type": "boolean", "default": false },
@@ -932,5 +954,161 @@ mod tests {
         assert!(list_after_txt.contains("t3-active"));
         assert!(list_after_txt.contains("t3-done-pinned [completed] [pinned]"));
         assert!(!list_after_txt.contains("t3-done-stale"));
+    }
+
+    #[tokio::test]
+    async fn history_search_empty_query_lists_recent_episodes_with_filters() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let mcp = CopilotMcp::with_clock(cfg.clone(), clock.clone(), None);
+
+        // Empty DB with omitted query succeeds without error.
+        let empty_res = mcp
+            .dispatch("history_search", json!({}))
+            .await
+            .expect("omitted query on empty db");
+        assert_eq!(
+            empty_res[0].as_text().unwrap().text,
+            "history_search: 0 recent episodes found"
+        );
+
+        let store = MemoryStore::new(cfg, clock.clone());
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: sample_time(),
+                app: Some("Terminal".into()),
+                host: "local".into(),
+                summary: "Checked cargo build".into(),
+                thread_id: Some("t3-1".into()),
+                pr_url: None,
+                board_id: None,
+            })
+            .unwrap();
+        clock.advance(ChronoDuration::seconds(30));
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: clock.now(),
+                app: Some("Safari".into()),
+                host: "remote-mac".into(),
+                summary: "Reviewed PR checks".into(),
+                thread_id: None,
+                pr_url: Some("https://github.com/example/repo/pull/99".into()),
+                board_id: None,
+            })
+            .unwrap();
+
+        // Empty string and omitted query both return recent episodes newest-first.
+        for args in [
+            json!({}),
+            json!({ "kind": "episodes", "query": "" }),
+            json!({ "kind": "episodes", "query": "   " }),
+        ] {
+            let res = mcp
+                .dispatch("history_search", args)
+                .await
+                .expect("recent episodes fallback");
+            let txt = res[0].as_text().unwrap().text.as_str();
+            assert!(txt.contains("history_search: 2 recent episode(s)"));
+            let idx_pr = txt.find("Reviewed PR checks").expect("newest episode");
+            let idx_build = txt.find("Checked cargo build").expect("older episode");
+            assert!(idx_pr < idx_build, "recent episodes should be newest-first");
+        }
+
+        // Optional app/host filters apply on empty-query fallback.
+        let filtered = mcp
+            .dispatch(
+                "history_search",
+                json!({ "app": "Terminal", "host": "local", "limit": 5 }),
+            )
+            .await
+            .expect("filtered recent episodes");
+        let filtered_txt = filtered[0].as_text().unwrap().text.as_str();
+        assert!(filtered_txt.contains("history_search: 1 recent episode(s)"));
+        assert!(filtered_txt.contains("Checked cargo build"));
+        assert!(filtered_txt.contains("thread=t3-1"));
+        assert!(!filtered_txt.contains("Reviewed PR checks"));
+    }
+
+    #[tokio::test]
+    async fn threads_watch_uses_configured_notify_on_settle_default() {
+        let tmp = TempDir::new().unwrap();
+        let clock = Arc::new(MockClock::new(sample_time()));
+
+        // Default config has watcher.notify_on_settle_default == false.
+        let cfg_default = CopilotConfig::with_memory_dir(tmp.path().join("default"));
+        assert!(!cfg_default.watcher.notify_on_settle_default);
+        let mcp_default = CopilotMcp::with_clock(cfg_default.clone(), clock.clone(), None);
+        let res = mcp_default
+            .dispatch(
+                "threads",
+                json!({
+                    "action": "watch",
+                    "thread_id": "t3-quiet",
+                    "project": "agent-desktop",
+                    "topic": "Quiet watch"
+                }),
+            )
+            .await
+            .expect("watch with default notify=false");
+        assert!(res[0].as_text().unwrap().text.contains("notify=false"));
+
+        // Explicit notify_on_settle: true overrides default false.
+        let res_override = mcp_default
+            .dispatch(
+                "threads",
+                json!({
+                    "action": "watch",
+                    "thread_id": "t3-loud",
+                    "notify_on_settle": true
+                }),
+            )
+            .await
+            .expect("watch with explicit notify=true");
+        assert!(
+            res_override[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("notify=true")
+        );
+
+        // Configured watcher.notify_on_settle_default = true makes omitted notify_on_settle true.
+        let mut cfg_notify = CopilotConfig::with_memory_dir(tmp.path().join("notify-on"));
+        cfg_notify.watcher.notify_on_settle_default = true;
+        let mcp_notify = CopilotMcp::with_clock(cfg_notify, clock, None);
+        let res_cfg = mcp_notify
+            .dispatch(
+                "threads",
+                json!({
+                    "action": "watch",
+                    "thread_id": "t3-cfg-default"
+                }),
+            )
+            .await
+            .expect("watch with configured notify=true");
+        assert!(res_cfg[0].as_text().unwrap().text.contains("notify=true"));
+
+        // Explicit notify_on_settle: false still overrides configured true.
+        let res_cfg_off = mcp_notify
+            .dispatch(
+                "threads",
+                json!({
+                    "action": "watch",
+                    "thread_id": "t3-cfg-override-off",
+                    "notify_on_settle": false
+                }),
+            )
+            .await
+            .expect("watch with explicit notify=false");
+        assert!(
+            res_cfg_off[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("notify=false")
+        );
     }
 }
