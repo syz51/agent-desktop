@@ -3938,8 +3938,8 @@ fn build_watcher_hud_live_update(
     }
 }
 
-/// Parse a user-facing hotkey string (e.g. `"ctrl+option+space"`, `"option+space"`,
-/// `"cmd+shift+space"`) into macOS [`desktop_macos::hud::HudHotkey`].
+/// Parse a user-facing hotkey string (e.g. `"option+space"`, `"alt+space"`,
+/// `"ctrl+option+space"`, `"cmd+shift+space"`) into macOS [`desktop_macos::hud::HudHotkey`].
 #[cfg(target_os = "macos")]
 pub fn parse_hud_hotkey(combo: &str) -> Result<desktop_macos::hud::HudHotkey> {
     let parsed = desktop_proto::parse_key_combo(combo, true)
@@ -4005,7 +4005,7 @@ pub fn run_hud(
                     tracing::warn!(
                         hotkey = combo,
                         error = %err,
-                        "invalid hotkey in copilot.toml; falling back to default Control+Option+Space"
+                        "invalid hotkey in copilot.toml; falling back to default Option+Space"
                     );
                     HudHotkey::default()
                 }
@@ -6427,6 +6427,9 @@ done
         assert!(!opt.command);
         assert!(!opt.shift);
         assert!(!opt.control);
+
+        let alt = parse_hud_hotkey("alt+space").expect("alt+space");
+        assert_eq!(alt, opt);
 
         let cmd_shift = parse_hud_hotkey("cmd+shift+space").expect("cmd+shift+space");
         assert_eq!(cmd_shift.key_code, desktop_macos::hud::KEY_CODE_SPACE);

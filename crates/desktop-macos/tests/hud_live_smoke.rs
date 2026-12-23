@@ -30,8 +30,9 @@ mod macos_smoke {
     use std::time::Duration;
 
     use desktop_macos::hud::{
-        HudConfig, HudHandle, HudLiveUpdate, HudPermissionRequest, MENU_RESET_SESSION_LABEL,
-        MENU_RESTART_HUD_LABEL, MODEL_HYDROGEN_SLUG, hud_body_markdown_stats, hud_menu_item_titles,
+        HudConfig, HudHandle, HudHotkeySwallowMode, HudLiveUpdate, HudPermissionRequest,
+        MENU_RESET_SESSION_LABEL, MENU_RESTART_HUD_LABEL, MODEL_HYDROGEN_SLUG,
+        hud_body_markdown_stats, hud_hotkey_swallow_mode, hud_menu_item_titles,
         hud_panel_window_id, install_hud_on_main,
     };
     use dispatch2::DispatchQueue;
@@ -234,6 +235,12 @@ mod macos_smoke {
         assert!(
             menu_titles.iter().any(|t| t == "Quit"),
             "expected Quit menu item alongside Restart, got {menu_titles:?}"
+        );
+        let swallow_mode = hud_hotkey_swallow_mode(mtm);
+        assert_ne!(
+            swallow_mode,
+            HudHotkeySwallowMode::ObserveOnly,
+            "expected active global hotkey swallowing (EventTap or Carbon), got {swallow_mode:?}"
         );
 
         let handle = HudHandle::new();
