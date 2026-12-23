@@ -119,9 +119,25 @@ const BODY_TEXT_INSET_Y: f64 = 10.0;
 
 const STOP_BTN_WIDTH: f64 = 72.0;
 const STOP_BTN_HEIGHT: f64 = 26.0;
-const BAR_MIC_BTN_WIDTH: f64 = 58.0;
+const BAR_MIC_BTN_WIDTH: f64 = 72.0;
 const BAR_TTS_BTN_WIDTH: f64 = 66.0;
 const BAR_TTS_BTN_HEIGHT: f64 = 24.0;
+/// Dimensions and screen placement for the floating non-activating voice capture pill shown when
+/// voice input is active while the main Copilot HUD is hidden.
+const VOICE_PILL_WIDTH: f64 = 248.0;
+const VOICE_PILL_HEIGHT: f64 = 44.0;
+const VOICE_PILL_CORNER_RADIUS: f64 = 22.0;
+const VOICE_PILL_TOP_INSET: f64 = 18.0;
+/// Window level above normal HUD panels so the active voice pill remains unobstructed.
+const VOICE_PILL_WINDOW_LEVEL: isize = HUD_WINDOW_LEVEL + 1;
+/// Animation cadence for the live voice indicator beacon & 5-bar waveform (active only while
+/// `stt_phase != Idle`, returning to 0% idle CPU immediately on Idle).
+const VOICE_PULSE_INTERVAL: Duration = Duration::from_millis(100);
+/// Perceptual RMS threshold above which the indicator promotes from "Listening" to "Speaking".
+const VOICE_SPEAKING_RMS_THRESHOLD: f32 = 0.12;
+/// Number of 100 ms pulse ticks (500 ms) to hold the "Speaking" label after speech energy drops
+/// so natural inter-syllable gaps never flicker between "Speaking" and "Listening".
+const VOICE_SPEAKING_HOLD_TICKS: u8 = 5;
 /// Tap-vs-hold threshold for hybrid voice activation (`< 350 ms` = tap-to-toggle, `>= 350 ms` = PTT).
 const VOICE_TAP_THRESHOLD: Duration = Duration::from_millis(350);
 /// Maximum hold time for the first modifier tap of a double-tap gesture (e.g. `⌥⌥`).
@@ -170,6 +186,11 @@ pub(crate) const HUD_ACTIVITY_SUCCESS_RGBA: (f64, f64, f64, f64) = (0.58, 0.96, 
 pub(crate) const HUD_ACTIVITY_ERROR_RGBA: (f64, f64, f64, f64) = (1.0, 0.74, 0.64, 0.98);
 pub(crate) const HUD_ACTIVITY_ACTIVE_RGBA: (f64, f64, f64, f64) = (0.70, 0.90, 1.0, 0.98);
 pub(crate) const HUD_STOP_DENY_TEXT_RGBA: (f64, f64, f64, f64) = (1.0, 0.84, 0.85, 1.0);
+pub(crate) const HUD_VOICE_LISTENING_TEXT_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 1.0);
+pub(crate) const HUD_VOICE_PILL_BG_RGBA: (f64, f64, f64, f64) = (0.06, 0.07, 0.10, 0.92);
+pub(crate) const HUD_VOICE_PLACEHOLDER_RGBA: (f64, f64, f64, f64) = (1.0, 0.88, 0.90, 0.96);
+const HUD_VOICE_BORDER_CRIMSON_RGBA: (f64, f64, f64, f64) = (1.0, 0.30, 0.36, 0.92);
+const HUD_VOICE_BORDER_BLUE_RGBA: (f64, f64, f64, f64) = (0.38, 0.76, 1.0, 0.88);
 pub(crate) const HUD_ALLOW_TEXT_RGBA: (f64, f64, f64, f64) = (0.76, 1.0, 0.86, 1.0);
 pub(crate) const HUD_PINNED_TEXT_RGBA: (f64, f64, f64, f64) = (0.74, 0.91, 1.0, 1.0);
 pub(crate) const HUD_COPIED_TEXT_RGBA: (f64, f64, f64, f64) = (0.74, 0.99, 0.85, 1.0);
@@ -870,6 +891,7 @@ impl HudHandle {
 
 /// Currently visible HUD panel `CGWindowID` (`0` when hidden).
 static HUD_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+static HUD_VOICE_PILL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Latched once a `Quit` or `RestartHud` command has been delivered to the coordinator
 /// so a second menu click while draining an active turn never force-terminates with exit 0.
@@ -1003,6 +1025,19 @@ pub fn hud_panel_window_id() -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+/// Return the macOS `CGWindowID` of the floating non-activating Copilot Voice Pill `NSPanel`,
+/// if currently visible (mutually exclusive with the main HUD panel).
+#[must_use]
+pub fn hud_voice_pill_window_id() -> Option<u32> {
+    let id = HUD_VOICE_PILL_WINDOW_ID.load(Ordering::Acquire);
+    (id != 0).then_some(id)
+}
+
+#[must_use]
+fn active_excluded_hud_window_id() -> Option<u32> {
+    hud_panel_window_id().or_else(hud_voice_pill_window_id)
+}
+
 fn publish_hud_panel_window_id(panel: &NSPanel) {
     let win_num = panel.windowNumber();
     if let Ok(wid) = u32::try_from(win_num) {
@@ -1014,7 +1049,7 @@ fn publish_hud_window_id_raw(wid: u32) {
     if wid != 0 && HUD_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
-        notify_hud_window_id_hook(Some(wid));
+        notify_hud_window_id_hook(active_excluded_hud_window_id());
     }
 }
 
@@ -1022,7 +1057,30 @@ fn clear_hud_panel_window_id() {
     if HUD_PANEL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
-        notify_hud_window_id_hook(None);
+        notify_hud_window_id_hook(active_excluded_hud_window_id());
+    }
+}
+
+fn publish_voice_pill_window_id(panel: &NSPanel) {
+    let win_num = panel.windowNumber();
+    if let Ok(wid) = u32::try_from(win_num) {
+        publish_voice_pill_window_id_raw(wid);
+    }
+}
+
+fn publish_voice_pill_window_id_raw(wid: u32) {
+    if wid != 0 && HUD_VOICE_PILL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid {
+        crate::capture::invalidate_shareable_content_cache();
+        notify_exclusion_refresh_hook();
+        notify_hud_window_id_hook(active_excluded_hud_window_id());
+    }
+}
+
+fn clear_voice_pill_window_id() {
+    if HUD_VOICE_PILL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
+        crate::capture::invalidate_shareable_content_cache();
+        notify_exclusion_refresh_hook();
+        notify_hud_window_id_hook(active_excluded_hud_window_id());
     }
 }
 
@@ -1110,7 +1168,7 @@ pub(crate) const fn resolve_local_escape_action_with_stt(
 }
 
 /// Visual label for the command-bar Mic pill (`bar_mic_button`), including a live 4-step
-/// perceptual RMS meter while actively listening.
+/// multi-bar perceptual RMS meter while actively listening.
 #[must_use]
 pub(crate) fn mic_pill_label(phase: HudSttPhase, rms_level: f32) -> &'static str {
     match phase {
@@ -1119,14 +1177,101 @@ pub(crate) fn mic_pill_label(phase: HudSttPhase, rms_level: f32) -> &'static str
         HudSttPhase::Transcribing => "STT…",
         HudSttPhase::Listening => {
             if rms_level < 0.08 {
-                "● ▁"
+                "● ▁▃▁"
             } else if rms_level < 0.25 {
-                "● ▃"
+                "● ▃▅▃"
             } else if rms_level < 0.55 {
-                "● ▅"
+                "● ▅▇▅"
             } else {
-                "● ▇"
+                "● ▇█▇"
             }
+        }
+    }
+}
+
+/// Primary status label shown on the floating Voice Pill while STT is active.
+#[must_use]
+pub(crate) const fn voice_pill_status_label(phase: HudSttPhase, speaking: bool) -> &'static str {
+    match phase {
+        HudSttPhase::Idle => "",
+        HudSttPhase::Loading => "Loading mic…",
+        HudSttPhase::Listening => {
+            if speaking {
+                "Speaking"
+            } else {
+                "Listening"
+            }
+        }
+        HudSttPhase::Transcribing => "Transcribing…",
+    }
+}
+
+/// Context-aware composer placeholder text shown inside the visible HUD while voice capture is
+/// active (falls back to `default_placeholder` when idle).
+#[must_use]
+pub(crate) fn voice_composer_placeholder(
+    phase: HudSttPhase,
+    speaking: bool,
+    default_placeholder: &str,
+) -> &str {
+    match phase {
+        HudSttPhase::Idle => default_placeholder,
+        HudSttPhase::Loading => "Loading local voice model…",
+        HudSttPhase::Listening => {
+            if speaking {
+                "Speaking… (click Mic or ⌥⌥ to send)"
+            } else {
+                "Listening… speak now (Esc to cancel)"
+            }
+        }
+        HudSttPhase::Transcribing => "Transcribing voice…",
+    }
+}
+
+/// Whether the floating top-center Voice Pill should be visible on screen.
+///
+/// Mutually exclusive with the main HUD panel: when the HUD itself is open, the HUD glows
+/// prominently instead of duplicating a second floating indicator.
+#[must_use]
+pub(crate) const fn should_show_floating_voice_pill(
+    stt_phase: HudSttPhase,
+    hud_visible: bool,
+) -> bool {
+    !matches!(stt_phase, HudSttPhase::Idle) && !hud_visible
+}
+
+/// Compute normalized heights (`0.16..=1.0`) for the 5-bar live audio waveform rendered inside
+/// the floating Voice Pill.
+#[must_use]
+pub(crate) fn compute_voice_waveform_bars(
+    phase: HudSttPhase,
+    rms_level: f32,
+    pulse_step: u8,
+) -> [f64; 5] {
+    const MIN_BAR: f64 = 0.16;
+    const CENTER_WEIGHTS: [f64; 5] = [0.56, 0.84, 1.0, 0.84, 0.56];
+    let t = f64::from(pulse_step) * 0.65;
+    match phase {
+        HudSttPhase::Idle => [MIN_BAR; 5],
+        HudSttPhase::Loading | HudSttPhase::Transcribing => {
+            let mut bars = [MIN_BAR; 5];
+            for (idx, bar) in bars.iter_mut().enumerate() {
+                let wave = ((t - (idx as f64) * 0.9).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                *bar = (0.22 + wave * 0.52).clamp(MIN_BAR, 0.82);
+            }
+            bars
+        }
+        HudSttPhase::Listening => {
+            let energy = f64::from(rms_level.clamp(0.0, 1.0));
+            let mut bars = [MIN_BAR; 5];
+            for (idx, bar) in bars.iter_mut().enumerate() {
+                let ripple = ((t + (idx as f64) * 1.15).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                // Gentle breathing baseline when silent; vivid center-weighted surge when speaking.
+                let idle_breath = 0.18 + ripple * 0.14 * CENTER_WEIGHTS[idx];
+                let speech_boost = energy * (0.68 + 0.32 * ripple) * CENTER_WEIGHTS[idx];
+                *bar = (idle_breath + speech_boost).clamp(MIN_BAR, 1.0);
+            }
+            bars
         }
     }
 }
@@ -1474,6 +1619,48 @@ pub(crate) fn compute_hud_frame_appkit(
     let min_y = visible.y + SCREEN_MARGIN;
     let max_y = (visible.y + visible.height - SCREEN_MARGIN - height).max(min_y);
     let y = (desired_top - height).round().clamp(min_y, max_y);
+
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Compute the AppKit bottom-left frame for the floating top-center Voice Pill on the active
+/// display containing `mouse_location` (multi-monitor aware).
+#[must_use]
+pub(crate) fn compute_voice_pill_frame_appkit(
+    screens: &[ScreenRectPair],
+    mouse_location: Point,
+    fallback_visible: Option<Rect>,
+) -> Rect {
+    let visible = screens
+        .iter()
+        .find(|s| rect_contains_inclusive(s.frame, mouse_location))
+        .map(|s| s.visible_frame)
+        .or(fallback_visible)
+        .or_else(|| screens.first().map(|s| s.visible_frame))
+        .unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+
+    let width = VOICE_PILL_WIDTH.min((visible.width - SCREEN_MARGIN * 2.0).max(160.0));
+    let height = VOICE_PILL_HEIGHT.min((visible.height - SCREEN_MARGIN * 2.0).max(32.0));
+    let min_x = visible.x + SCREEN_MARGIN;
+    let max_x = (visible.x + visible.width - SCREEN_MARGIN - width).max(min_x);
+    let x = (visible.x + (visible.width - width) * 0.5)
+        .round()
+        .clamp(min_x, max_x);
+
+    let min_y = visible.y + SCREEN_MARGIN;
+    let max_y = (visible.y + visible.height - SCREEN_MARGIN - height).max(min_y);
+    let desired_y = visible.y + visible.height - VOICE_PILL_TOP_INSET - height;
+    let y = desired_y.round().clamp(min_y, max_y);
 
     Rect {
         x,
@@ -2857,6 +3044,7 @@ struct HudTimerState {
     copy_reset_deadline: Option<(u64, Instant)>,
     code_copy_reset_deadline: Option<(u64, Instant)>,
     working_tick_deadline: Option<(u64, Instant)>,
+    voice_pulse_deadline: Option<(u64, Instant)>,
 }
 
 struct HudTimerScheduler {
@@ -2868,6 +3056,7 @@ static TOAST_GEN: AtomicU64 = AtomicU64::new(1);
 static COPY_GEN: AtomicU64 = AtomicU64::new(1);
 static CODE_COPY_GEN: AtomicU64 = AtomicU64::new(1);
 static WORKING_TICK_GEN: AtomicU64 = AtomicU64::new(1);
+static VOICE_PULSE_GEN: AtomicU64 = AtomicU64::new(1);
 static HUD_TIMER_SCHEDULER: OnceLock<Arc<HudTimerScheduler>> = OnceLock::new();
 
 fn hud_timer_scheduler() -> &'static Arc<HudTimerScheduler> {
@@ -2878,6 +3067,7 @@ fn hud_timer_scheduler() -> &'static Arc<HudTimerScheduler> {
                 copy_reset_deadline: None,
                 code_copy_reset_deadline: None,
                 working_tick_deadline: None,
+                voice_pulse_deadline: None,
             }),
             cv: Condvar::new(),
         });
@@ -2941,11 +3131,30 @@ fn cancel_working_tick() {
     }
 }
 
+fn schedule_voice_pulse_at(generation: u64, deadline: Instant) {
+    let sched = hud_timer_scheduler();
+    if let Ok(mut guard) = sched.state.lock() {
+        guard.voice_pulse_deadline = Some((generation, deadline));
+        sched.cv.notify_all();
+    }
+}
+
+fn cancel_voice_pulse() {
+    VOICE_PULSE_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(sched) = HUD_TIMER_SCHEDULER.get()
+        && let Ok(mut guard) = sched.state.lock()
+    {
+        guard.voice_pulse_deadline = None;
+        sched.cv.notify_all();
+    }
+}
+
 fn cancel_all_hud_timers() {
     TOAST_GEN.fetch_add(1, Ordering::AcqRel);
     COPY_GEN.fetch_add(1, Ordering::AcqRel);
     CODE_COPY_GEN.fetch_add(1, Ordering::AcqRel);
     WORKING_TICK_GEN.fetch_add(1, Ordering::AcqRel);
+    VOICE_PULSE_GEN.fetch_add(1, Ordering::AcqRel);
     if let Some(sched) = HUD_TIMER_SCHEDULER.get()
         && let Ok(mut guard) = sched.state.lock()
     {
@@ -2953,6 +3162,7 @@ fn cancel_all_hud_timers() {
         guard.copy_reset_deadline = None;
         guard.code_copy_reset_deadline = None;
         guard.working_tick_deadline = None;
+        guard.voice_pulse_deadline = None;
         sched.cv.notify_all();
     }
 }
@@ -2967,6 +3177,7 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
         let mut fired_copy = None;
         let mut fired_code_copy = None;
         let mut fired_working_tick = None;
+        let mut fired_voice_pulse = None;
 
         if let Some((generation, deadline)) = guard.toast_deadline
             && now >= deadline
@@ -2992,11 +3203,18 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
             guard.working_tick_deadline = None;
             fired_working_tick = Some(generation);
         }
+        if let Some((generation, deadline)) = guard.voice_pulse_deadline
+            && now >= deadline
+        {
+            guard.voice_pulse_deadline = None;
+            fired_voice_pulse = Some(generation);
+        }
 
         if fired_toast.is_some()
             || fired_copy.is_some()
             || fired_code_copy.is_some()
             || fired_working_tick.is_some()
+            || fired_voice_pulse.is_some()
         {
             drop(guard);
             if let Some(generation) = fired_toast {
@@ -3027,6 +3245,13 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
                     }
                 });
             }
+            if let Some(generation) = fired_voice_pulse {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        on_voice_pulse_tick_on_main(mtm, generation);
+                    }
+                });
+            }
             guard = match sched.state.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
@@ -3039,6 +3264,7 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
             guard.copy_reset_deadline.map(|(_, d)| d),
             guard.code_copy_reset_deadline.map(|(_, d)| d),
             guard.working_tick_deadline.map(|(_, d)| d),
+            guard.voice_pulse_deadline.map(|(_, d)| d),
         ]
         .into_iter()
         .flatten()
@@ -3130,6 +3356,236 @@ impl HudPanel {
                 backing: NSBackingStoreType::Buffered,
                 defer: false
             ]
+        }
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AgentDesktopHudVoicePanel"]
+    struct HudVoicePanel;
+
+    impl HudVoicePanel {
+        #[allow(non_snake_case)]
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+impl HudVoicePanel {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: `initWithContentRect:styleMask:backing:defer:` is the designated `NSWindow` /
+        // `NSPanel` initializer on a freshly allocated `HudVoicePanel`.
+        unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        }
+    }
+}
+
+struct VoicePillIvars {
+    stt_phase: Cell<HudSttPhase>,
+    rms_pct: Cell<u8>,
+    pulse_step: Cell<u8>,
+    speaking: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AgentDesktopHudVoicePillView"]
+    #[ivars = VoicePillIvars]
+    struct HudVoicePillView;
+
+    impl HudVoicePillView {
+        #[allow(non_snake_case)]
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if is_synthetic_event(event) {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                click_bar_mic_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let phase = self.ivars().stt_phase.get();
+            let rms = f32::from(self.ivars().rms_pct.get()) / 100.0;
+            let pulse_step = self.ivars().pulse_step.get();
+            let speaking = self.ivars().speaking.get();
+            let radius = (bounds.size.height * 0.5).min(VOICE_PILL_CORNER_RADIUS);
+
+            // High-contrast smoked dark capsule backing.
+            let pill_bg =
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
+            srgb_color(HUD_VOICE_PILL_BG_RGBA).setFill();
+            pill_bg.fill();
+
+            let pulse_wave = ((f64::from(pulse_step) * 0.45).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let is_listening = matches!(phase, HudSttPhase::Listening);
+
+            // Subtle inner glow wash reacting dynamically to speech energy while listening.
+            let wash_rect = NSRect::new(
+                NSPoint::new(bounds.origin.x + 1.5, bounds.origin.y + 1.5),
+                NSSize::new(
+                    (bounds.size.width - 3.0).max(1.0),
+                    (bounds.size.height - 3.0).max(1.0),
+                ),
+            );
+            let wash_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                wash_rect,
+                (radius - 1.5).max(1.0),
+                (radius - 1.5).max(1.0),
+            );
+            if is_listening {
+                let wash_alpha = 0.14 + f64::from(rms) * 0.16 + pulse_wave * 0.06;
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.16, 0.24, wash_alpha).setFill();
+                wash_path.fill();
+            } else if !matches!(phase, HudSttPhase::Idle) {
+                let wash_alpha = 0.12 + pulse_wave * 0.08;
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.52, 0.96, wash_alpha).setFill();
+                wash_path.fill();
+            }
+
+            // Crisp glowing outer border ring.
+            let border_rect = NSRect::new(
+                NSPoint::new(bounds.origin.x + 1.25, bounds.origin.y + 1.25),
+                NSSize::new(
+                    (bounds.size.width - 2.5).max(1.0),
+                    (bounds.size.height - 2.5).max(1.0),
+                ),
+            );
+            let border_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                border_rect,
+                (radius - 1.25).max(1.0),
+                (radius - 1.25).max(1.0),
+            );
+            if is_listening {
+                let border_alpha = if speaking {
+                    0.96
+                } else {
+                    0.78 + pulse_wave * 0.18
+                };
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.32, 0.38, border_alpha)
+                    .setStroke();
+            } else {
+                let (r, g, b, a) = HUD_VOICE_BORDER_BLUE_RGBA;
+                NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).setStroke();
+            }
+            border_path.setLineWidth(2.2);
+            border_path.stroke();
+
+            // Left glowing beacon dot with RMS-reactive halo ring.
+            let center_y = bounds.size.height * 0.5;
+            let dot_cx = 22.0;
+            let halo_radius = if is_listening {
+                7.5 + f64::from(rms) * 4.5 + pulse_wave * 1.8
+            } else {
+                7.0 + pulse_wave * 2.2
+            };
+            let halo_rect = NSRect::new(
+                NSPoint::new(dot_cx - halo_radius, center_y - halo_radius),
+                NSSize::new(halo_radius * 2.0, halo_radius * 2.0),
+            );
+            let halo = NSBezierPath::bezierPathWithOvalInRect(halo_rect);
+            if is_listening {
+                let halo_alpha = 0.24 + f64::from(rms) * 0.28 + pulse_wave * 0.10;
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.26, 0.34, halo_alpha).setFill();
+            } else {
+                let halo_alpha = 0.22 + pulse_wave * 0.14;
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.36, 0.74, 1.0, halo_alpha).setFill();
+            }
+            halo.fill();
+
+            let core_r = 5.0;
+            let core_rect = NSRect::new(
+                NSPoint::new(dot_cx - core_r, center_y - core_r),
+                NSSize::new(core_r * 2.0, core_r * 2.0),
+            );
+            let core = NSBezierPath::bezierPathWithOvalInRect(core_rect);
+            if is_listening {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.30, 0.36, 1.0).setFill();
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.82, 1.0, 1.0).setFill();
+            }
+            core.fill();
+
+            // 5-bar live reactive capsule waveform right next to the beacon dot.
+            let bars = compute_voice_waveform_bars(phase, rms, pulse_step);
+            let bar_w = 3.5;
+            let bar_gap = 3.5;
+            let max_bar_h = 22.0;
+            let bars_start_x = 40.0;
+            for (idx, level) in bars.iter().enumerate() {
+                let bar_h = (max_bar_h * level).max(3.5);
+                let x = bars_start_x + (idx as f64) * (bar_w + bar_gap);
+                let y = center_y - bar_h * 0.5;
+                let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(bar_w, bar_h));
+                let capsule =
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 1.75, 1.75);
+                if is_listening {
+                    if speaking {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.92, 0.93, 0.98)
+                            .setFill();
+                    } else {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.52, 0.56, 0.95)
+                            .setFill();
+                    }
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.88, 1.0, 0.95).setFill();
+                }
+                capsule.fill();
+            }
+        }
+    }
+);
+
+impl HudVoicePillView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(VoicePillIvars {
+            stt_phase: Cell::new(HudSttPhase::Idle),
+            rms_pct: Cell::new(0),
+            pulse_step: Cell::new(0),
+            speaking: Cell::new(false),
+        });
+        // SAFETY: `initWithFrame:` is the designated `NSView` initializer on a freshly allocated
+        // `HudVoicePillView` whose ivars have been initialized above.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_voice_state(&self, phase: HudSttPhase, rms_pct: u8, pulse_step: u8, speaking: bool) {
+        let changed = self.ivars().stt_phase.replace(phase) != phase
+            || self.ivars().rms_pct.replace(rms_pct) != rms_pct
+            || self.ivars().pulse_step.replace(pulse_step) != pulse_step
+            || self.ivars().speaking.replace(speaking) != speaking;
+        if changed {
+            self.setNeedsDisplay(true);
         }
     }
 }
@@ -3549,6 +4005,9 @@ struct ChromeIvars {
     expanded: Cell<bool>,
     command_bar_height: Cell<f64>,
     permission_bar_height: Cell<f64>,
+    stt_phase: Cell<HudSttPhase>,
+    stt_rms_pct: Cell<u8>,
+    voice_pulse_step: Cell<u8>,
 }
 
 define_class!(
@@ -3588,8 +4047,51 @@ define_class!(
             srgb_color(HUD_SURFACE_SCRIM_RGBA).setFill();
             card_bg.fill();
 
+            let stt_phase = self.ivars().stt_phase.get();
+            let stt_rms = f64::from(self.ivars().stt_rms_pct.get()) / 100.0;
+            let pulse_wave = ((f64::from(self.ivars().voice_pulse_step.get()) * 0.45).sin() * 0.5
+                + 0.5)
+                .clamp(0.0, 1.0);
+
+            // Prominent command-bar edge tint while voice input is live so the active state is
+            // unmistakable even at a glance.
+            if matches!(stt_phase, HudSttPhase::Listening) {
+                let header_rect = NSRect::new(
+                    NSPoint::new(1.5, 1.5),
+                    NSSize::new(
+                        (bounds.size.width - 3.0).max(1.0),
+                        (bar_h - 1.5).min(bounds.size.height - 3.0).max(1.0),
+                    ),
+                );
+                let header_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    header_rect,
+                    (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+                    (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+                );
+                let glow_alpha = 0.13 + stt_rms * 0.14 + pulse_wave * 0.05;
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.16, 0.24, glow_alpha).setFill();
+                header_path.fill();
+            } else if matches!(stt_phase, HudSttPhase::Loading | HudSttPhase::Transcribing) {
+                let header_rect = NSRect::new(
+                    NSPoint::new(1.5, 1.5),
+                    NSSize::new(
+                        (bounds.size.width - 3.0).max(1.0),
+                        (bar_h - 1.5).min(bounds.size.height - 3.0).max(1.0),
+                    ),
+                );
+                let header_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    header_rect,
+                    (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+                    (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+                );
+                let glow_alpha = 0.10 + pulse_wave * 0.06;
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.52, 0.96, glow_alpha).setFill();
+                header_path.fill();
+            }
+
             // Dual-rim border: crisp dark outer edge separates the card cleanly from pure white
-            // backgrounds, paired with a subtle bright inner bevel for dark desktops.
+            // backgrounds, paired with a high-contrast crimson/blue glow while voice is active
+            // or a subtle bright inner bevel when idle.
             let outer_border_rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
                 NSSize::new(
@@ -3606,20 +4108,44 @@ define_class!(
             outer_border.setLineWidth(1.0);
             outer_border.stroke();
 
+            let inner_rim_inset = if matches!(stt_phase, HudSttPhase::Idle) {
+                1.5
+            } else {
+                2.0
+            };
             let inner_rim_rect = NSRect::new(
-                NSPoint::new(bounds.origin.x + 1.5, bounds.origin.y + 1.5),
+                NSPoint::new(
+                    bounds.origin.x + inner_rim_inset,
+                    bounds.origin.y + inner_rim_inset,
+                ),
                 NSSize::new(
-                    (bounds.size.width - 3.0).max(1.0),
-                    (bounds.size.height - 3.0).max(1.0),
+                    (bounds.size.width - inner_rim_inset * 2.0).max(1.0),
+                    (bounds.size.height - inner_rim_inset * 2.0).max(1.0),
                 ),
             );
             let inner_rim = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 inner_rim_rect,
-                (PANEL_CORNER_RADIUS - 1.5).max(1.0),
-                (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+                (PANEL_CORNER_RADIUS - inner_rim_inset).max(1.0),
+                (PANEL_CORNER_RADIUS - inner_rim_inset).max(1.0),
             );
-            srgb_color(HUD_INNER_RIM_RGBA).setStroke();
-            inner_rim.setLineWidth(1.0);
+            match stt_phase {
+                HudSttPhase::Listening => {
+                    let (r, g, b, _) = HUD_VOICE_BORDER_CRIMSON_RGBA;
+                    let alpha = (0.76 + stt_rms * 0.18 + pulse_wave * 0.06).clamp(0.74, 1.0);
+                    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha).setStroke();
+                    inner_rim.setLineWidth(2.5);
+                }
+                HudSttPhase::Loading | HudSttPhase::Transcribing => {
+                    let (r, g, b, _) = HUD_VOICE_BORDER_BLUE_RGBA;
+                    let alpha = (0.74 + pulse_wave * 0.18).clamp(0.72, 0.96);
+                    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha).setStroke();
+                    inner_rim.setLineWidth(2.0);
+                }
+                HudSttPhase::Idle => {
+                    srgb_color(HUD_INNER_RIM_RGBA).setStroke();
+                    inner_rim.setLineWidth(1.0);
+                }
+            }
             inner_rim.stroke();
 
             if self.ivars().expanded.get() {
@@ -3689,6 +4215,9 @@ impl HudChromeView {
             expanded: Cell::new(false),
             command_bar_height: Cell::new(COMMAND_BAR_HEIGHT),
             permission_bar_height: Cell::new(0.0),
+            stt_phase: Cell::new(HudSttPhase::Idle),
+            stt_rms_pct: Cell::new(0),
+            voice_pulse_step: Cell::new(0),
         });
         // SAFETY: `initWithFrame:` is the designated `NSView` initializer on a freshly allocated
         // `HudChromeView` whose ivars have been initialized above.
@@ -3711,6 +4240,15 @@ impl HudChromeView {
             || (prev_bar - command_bar_height).abs() > 0.25
             || (prev_perm - permission_bar_height).abs() > 0.25
         {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    fn set_voice_state(&self, stt_phase: HudSttPhase, stt_rms_pct: u8, voice_pulse_step: u8) {
+        let changed = self.ivars().stt_phase.replace(stt_phase) != stt_phase
+            || self.ivars().stt_rms_pct.replace(stt_rms_pct) != stt_rms_pct
+            || self.ivars().voice_pulse_step.replace(voice_pulse_step) != voice_pulse_step;
+        if changed {
             self.setNeedsDisplay(true);
         }
     }
@@ -3748,6 +4286,17 @@ impl PillStyle {
             fill: (0.76, 0.16, 0.20, 0.30),
             highlight_fill: (0.76, 0.16, 0.20, 0.42),
             border: (1.0, 0.48, 0.50, 0.54),
+            radius: 7.0,
+        }
+    }
+
+    /// High-contrast solid crimson pill used for active voice listening so users immediately see
+    /// the microphone is live against both light and dark backdrops.
+    const fn listening_crimson() -> Self {
+        Self {
+            fill: (0.78, 0.11, 0.19, 0.94),
+            highlight_fill: (0.88, 0.16, 0.24, 0.98),
+            border: (1.0, 0.62, 0.66, 0.96),
             radius: 7.0,
         }
     }
@@ -5113,6 +5662,14 @@ struct HudState {
     panel: Retained<HudPanel>,
     effect_view: Retained<NSVisualEffectView>,
     chrome: Retained<HudChromeView>,
+    voice_pill_panel: Retained<HudVoicePanel>,
+    voice_pill_view: Retained<HudVoicePillView>,
+    voice_pill_label: Retained<NSTextField>,
+    voice_pill_hint: Retained<NSTextField>,
+    voice_pill_visible: bool,
+    active_voice_pulse_gen: u64,
+    voice_pulse_step: u8,
+    voice_speaking_hold_ticks: u8,
     brand_icon: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
     input_placeholder: Retained<NSTextField>,
@@ -5247,6 +5804,63 @@ pub fn install_hud_on_main(
 
     let chrome = HudChromeView::new(mtm, content_rect);
     effect_view.addSubview(&chrome);
+
+    // Floating non-activating top-center Voice Pill shown whenever voice capture is active while
+    // the main HUD panel is hidden (0% idle CPU and hidden until voice starts).
+    let voice_pill_rect = current_voice_pill_frame_on_main(mtm);
+    let voice_pill_panel = HudVoicePanel::new(mtm, rect_to_ns_rect(voice_pill_rect));
+    voice_pill_panel.setLevel(VOICE_PILL_WINDOW_LEVEL);
+    voice_pill_panel.setFloatingPanel(true);
+    voice_pill_panel.setHidesOnDeactivate(false);
+    voice_pill_panel.setOpaque(false);
+    voice_pill_panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    voice_pill_panel.setHasShadow(true);
+    voice_pill_panel.setIgnoresMouseEvents(false);
+    voice_pill_panel.setMovable(false);
+    voice_pill_panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::MoveToActiveSpace
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    if let Some(dark) = NSAppearance::appearanceNamed(dark_name) {
+        voice_pill_panel.setAppearance(Some(&dark));
+    }
+    let voice_pill_bounds = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(voice_pill_rect.width, voice_pill_rect.height),
+    );
+    let voice_pill_view = HudVoicePillView::new(mtm, voice_pill_bounds);
+    voice_pill_view.setToolTip(Some(&NSString::from_str(
+        "Voice capture active · Click to stop & send · Option-click or Esc to cancel",
+    )));
+    let voice_pill_label = NSTextField::labelWithString(&NSString::from_str("Listening"), mtm);
+    // SAFETY: `NSFontWeightSemibold` is a valid AppKit font weight constant.
+    voice_pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(13.5, unsafe {
+        NSFontWeightSemibold
+    })));
+    voice_pill_label.setTextColor(Some(&srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA)));
+    voice_pill_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    voice_pill_label.setMaximumNumberOfLines(1);
+    voice_pill_label.setFrame(NSRect::new(
+        NSPoint::new(82.0, 12.0),
+        NSSize::new((voice_pill_rect.width - 134.0).max(80.0), 20.0),
+    ));
+    voice_pill_view.addSubview(&voice_pill_label);
+
+    let voice_pill_hint = NSTextField::labelWithString(&NSString::from_str("Esc"), mtm);
+    // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+    voice_pill_hint.setFont(Some(&NSFont::systemFontOfSize_weight(11.0, unsafe {
+        NSFontWeightMedium
+    })));
+    voice_pill_hint.setTextColor(Some(&srgb_color(HUD_SHORTCUT_HINT_RGBA)));
+    voice_pill_hint.setAlignment(NSTextAlignment::Right);
+    voice_pill_hint.setLineBreakMode(NSLineBreakMode::ByClipping);
+    voice_pill_hint.setMaximumNumberOfLines(1);
+    voice_pill_hint.setFrame(NSRect::new(
+        NSPoint::new((voice_pill_rect.width - 48.0).max(160.0), 14.0),
+        NSSize::new(34.0, 16.0),
+    ));
+    voice_pill_view.addSubview(&voice_pill_hint);
+    voice_pill_panel.setContentView(Some(&voice_pill_view));
 
     let target = HudActionTarget::new(mtm, command_tx.clone());
     let target_obj: &AnyObject = &target;
@@ -5938,6 +6552,14 @@ pub fn install_hud_on_main(
         panel,
         effect_view,
         chrome,
+        voice_pill_panel,
+        voice_pill_view,
+        voice_pill_label,
+        voice_pill_hint,
+        voice_pill_visible: false,
+        active_voice_pulse_gen: 0,
+        voice_pulse_step: 0,
+        voice_speaking_hold_ticks: 0,
         brand_icon,
         spinner,
         input_placeholder,
@@ -6209,6 +6831,23 @@ fn make_menu_item_with_key(
         unsafe { item.setTarget(Some(target_obj)) };
     }
     item
+}
+
+fn current_voice_pill_frame_on_main(mtm: MainThreadMarker) -> Rect {
+    let screens: Vec<ScreenRectPair> = NSScreen::screens(mtm)
+        .iter()
+        .map(|s| ScreenRectPair {
+            frame: ns_rect_to_rect(s.frame()),
+            visible_frame: ns_rect_to_rect(s.visibleFrame()),
+        })
+        .collect();
+    let fallback_visible = NSScreen::mainScreen(mtm).map(|s| ns_rect_to_rect(s.visibleFrame()));
+    let mouse_ns = NSEvent::mouseLocation();
+    let mouse = Point {
+        x: mouse_ns.x,
+        y: mouse_ns.y,
+    };
+    compute_voice_pill_frame_appkit(&screens, mouse, fallback_visible)
 }
 
 fn current_hud_frame_on_main(
@@ -6710,12 +7349,15 @@ fn update_tts_visuals(st: &HudState) {
 
 fn update_mic_visuals(mtm: MainThreadMarker, st: &HudState) {
     let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
+    let speaking = matches!(st.vm.stt_phase, HudSttPhase::Listening)
+        && (rms >= VOICE_SPEAKING_RMS_THRESHOLD || st.voice_speaking_hold_ticks > 0);
     let title = mic_pill_label(st.vm.stt_phase, rms);
     match st.vm.stt_phase {
         HudSttPhase::Listening => {
-            let crimson = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
-            st.bar_mic_button.set_pill_style(PillStyle::stop_crimson());
-            st.bar_mic_button.set_styled_title(title, 11.5, &crimson);
+            let white = srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA);
+            st.bar_mic_button
+                .set_pill_style(PillStyle::listening_crimson());
+            st.bar_mic_button.set_styled_title(title, 11.5, &white);
             st.bar_mic_button.setToolTip(Some(&NSString::from_str(
                 "Listening · Click to stop & send · Option-click or Esc to cancel",
             )));
@@ -6768,6 +7410,43 @@ fn update_mic_visuals(mtm: MainThreadMarker, st: &HudState) {
             st.menu_voice_item.setState(NSControlStateValueOff);
         }
     }
+
+    // Update prominent active voice glow on both the main HUD card and floating Voice Pill.
+    st.chrome
+        .set_voice_state(st.vm.stt_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
+    st.voice_pill_view.set_voice_state(
+        st.vm.stt_phase,
+        st.vm.stt_rms_pct,
+        st.voice_pulse_step,
+        speaking,
+    );
+    let pill_status = voice_pill_status_label(st.vm.stt_phase, speaking);
+    st.voice_pill_label
+        .setStringValue(&NSString::from_str(pill_status));
+    let hint_text = match st.vm.stt_phase {
+        HudSttPhase::Listening | HudSttPhase::Loading => "Esc",
+        HudSttPhase::Transcribing | HudSttPhase::Idle => "",
+    };
+    st.voice_pill_hint
+        .setStringValue(&NSString::from_str(hint_text));
+
+    // Update the HUD composer placeholder so live listening is immediately obvious inside the HUD.
+    let default_placeholder = if st.config.input_placeholder.trim().is_empty() {
+        "Ask Copilot…"
+    } else {
+        st.config.input_placeholder.as_str()
+    };
+    let active_placeholder =
+        voice_composer_placeholder(st.vm.stt_phase, speaking, default_placeholder);
+    st.input_placeholder
+        .setStringValue(&NSString::from_str(active_placeholder));
+    let placeholder_color = match st.vm.stt_phase {
+        HudSttPhase::Listening => srgb_color(HUD_VOICE_PLACEHOLDER_RGBA),
+        HudSttPhase::Loading | HudSttPhase::Transcribing => srgb_color(HUD_PINNED_TEXT_RGBA),
+        HudSttPhase::Idle => srgb_color(HUD_PLACEHOLDER_RGBA),
+    };
+    st.input_placeholder.setTextColor(Some(&placeholder_color));
+
     if let Some(button) = st.status_item.button(mtm) {
         let bar_title = format_menu_bar_title_with_voice(
             &st.config.menu_bar_title,
@@ -6776,6 +7455,91 @@ fn update_mic_visuals(mtm: MainThreadMarker, st: &HudState) {
             st.vm.stt_phase,
         );
         button.setTitle(&NSString::from_str(&bar_title));
+    }
+}
+
+fn sync_voice_pill_visibility_on_main(mtm: MainThreadMarker) {
+    enum VoicePillAction {
+        None,
+        Show(Retained<HudVoicePanel>, Rect),
+        Hide(Retained<HudVoicePanel>),
+    }
+
+    let action = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return VoicePillAction::None;
+        };
+        let want_visible = should_show_floating_voice_pill(st.vm.stt_phase, st.visible);
+        if want_visible && !st.voice_pill_visible {
+            st.voice_pill_visible = true;
+            let frame = current_voice_pill_frame_on_main(mtm);
+            VoicePillAction::Show(st.voice_pill_panel.clone(), frame)
+        } else if !want_visible && st.voice_pill_visible {
+            st.voice_pill_visible = false;
+            VoicePillAction::Hide(st.voice_pill_panel.clone())
+        } else {
+            VoicePillAction::None
+        }
+    });
+
+    match action {
+        VoicePillAction::None => {}
+        VoicePillAction::Show(panel, frame) => {
+            panel.setFrame_display(rect_to_ns_rect(frame), true);
+            panel.orderFrontRegardless();
+            panel.invalidateShadow();
+            publish_voice_pill_window_id(&panel);
+        }
+        VoicePillAction::Hide(panel) => {
+            panel.orderOut(None);
+            clear_voice_pill_window_id();
+        }
+    }
+}
+
+fn start_voice_pulse_on_main(st: &mut HudState) {
+    if st.active_voice_pulse_gen != 0 {
+        return;
+    }
+    let next_gen = VOICE_PULSE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    st.active_voice_pulse_gen = next_gen;
+    schedule_voice_pulse_at(next_gen, Instant::now() + VOICE_PULSE_INTERVAL);
+}
+
+fn stop_voice_pulse_on_main(st: &mut HudState) {
+    if st.active_voice_pulse_gen == 0
+        && st.voice_pulse_step == 0
+        && st.voice_speaking_hold_ticks == 0
+    {
+        return;
+    }
+    cancel_voice_pulse();
+    st.active_voice_pulse_gen = 0;
+    st.voice_pulse_step = 0;
+    st.voice_speaking_hold_ticks = 0;
+}
+
+fn on_voice_pulse_tick_on_main(mtm: MainThreadMarker, generation: u64) {
+    let next_schedule = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        if st.vm.stt_phase == HudSttPhase::Idle || st.active_voice_pulse_gen != generation {
+            return None;
+        }
+        st.voice_pulse_step = st.voice_pulse_step.wrapping_add(1);
+        let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
+        if matches!(st.vm.stt_phase, HudSttPhase::Listening) && rms >= VOICE_SPEAKING_RMS_THRESHOLD
+        {
+            st.voice_speaking_hold_ticks = VOICE_SPEAKING_HOLD_TICKS;
+        } else {
+            st.voice_speaking_hold_ticks = st.voice_speaking_hold_ticks.saturating_sub(1);
+        }
+        update_mic_visuals(mtm, st);
+        Some((generation, Instant::now() + VOICE_PULSE_INTERVAL))
+    });
+    if let Some((tick_gen, deadline)) = next_schedule {
+        schedule_voice_pulse_at(tick_gen, deadline);
     }
 }
 
@@ -7280,6 +8044,7 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         panel.makeFirstResponder(Some(&input_view));
         publish_hud_panel_window_id(&panel);
     }
+    sync_voice_pill_visibility_on_main(mtm);
 }
 
 fn hide_hud_on_main(mtm: MainThreadMarker, restore_previous_app: bool) {
@@ -7303,6 +8068,7 @@ fn hide_hud_on_main(mtm: MainThreadMarker, restore_previous_app: bool) {
     };
     panel.orderOut(None);
     clear_hud_panel_window_id();
+    sync_voice_pill_visibility_on_main(mtm);
 
     if restore_previous_app
         && let Some(prev) = prev_app
@@ -7556,22 +8322,35 @@ fn is_stt_active_on_main() -> bool {
 }
 
 fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f32) {
-    HUD_STATE.with(|slot| {
+    let changed = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(st) = guard.as_mut() else {
-            return;
+            return false;
         };
         let clamped_pct = (rms_level.clamp(0.0, 1.0) * 100.0).round() as u8;
         if st.vm.stt_phase == phase && st.vm.stt_rms_pct == clamped_pct {
-            return;
+            return false;
         }
         st.vm.stt_phase = phase;
         st.vm.stt_rms_pct = clamped_pct;
         if phase == HudSttPhase::Idle {
             st.voice_hotkey_machine.reset();
+            stop_voice_pulse_on_main(st);
+        } else {
+            if matches!(phase, HudSttPhase::Listening) && rms_level >= VOICE_SPEAKING_RMS_THRESHOLD
+            {
+                st.voice_speaking_hold_ticks = VOICE_SPEAKING_HOLD_TICKS;
+            } else if !matches!(phase, HudSttPhase::Listening) {
+                st.voice_speaking_hold_ticks = 0;
+            }
+            start_voice_pulse_on_main(st);
         }
         update_mic_visuals(mtm, st);
+        true
     });
+    if changed {
+        sync_voice_pill_visibility_on_main(mtm);
+    }
 }
 
 fn set_input_text_on_main(mtm: MainThreadMarker, text: &str, focus_hud: bool) {
@@ -8140,6 +8919,7 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
         publish_hud_panel_window_id(&panel);
         schedule_toast_auto_hide(next_gen, TOAST_AUTO_HIDE_DURATION);
     }
+    sync_voice_pill_visibility_on_main(mtm);
 }
 
 fn auto_hide_toast_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
@@ -8217,9 +8997,11 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
             }
         }
         st.status_item.setMenu(None);
+        st.voice_pill_panel.orderOut(None);
         st.panel.orderOut(None);
         NSStatusBar::systemStatusBar().removeStatusItem(&st.status_item);
     }
+    clear_voice_pill_window_id();
     clear_hud_panel_window_id();
     if let Some(cb) = pending_permission_cb {
         cb(false);
@@ -8778,6 +9560,25 @@ mod tests {
         clear_hud_panel_window_id();
         assert_eq!(hook_hits.load(Ordering::Relaxed), 2);
         assert_eq!(*wid_events.lock().unwrap(), vec![Some(98_765), None]);
+
+        // Floating voice pill window ID also registers into daemon_owned_window_ids and notifies
+        // the external exclusion hook cleanly when shown/hidden.
+        assert_eq!(hud_voice_pill_window_id(), None);
+        publish_voice_pill_window_id_raw(54_321);
+        assert_eq!(hud_voice_pill_window_id(), Some(54_321));
+        assert!(crate::overlay::daemon_owned_window_ids().contains(&54_321));
+        assert_eq!(
+            *wid_events.lock().unwrap(),
+            vec![Some(98_765), None, Some(54_321)]
+        );
+
+        clear_voice_pill_window_id();
+        assert_eq!(hud_voice_pill_window_id(), None);
+        assert!(!crate::overlay::daemon_owned_window_ids().contains(&54_321));
+        assert_eq!(
+            *wid_events.lock().unwrap(),
+            vec![Some(98_765), None, Some(54_321), None]
+        );
 
         clear_hud_window_id_hook();
     }
@@ -9387,6 +10188,7 @@ mod tests {
             ("archived reply", HUD_ARCHIVED_REPLY_RGBA, 5.0),
             ("notice text", HUD_NOTICE_RGBA, 5.5),
             ("placeholder", HUD_PLACEHOLDER_RGBA, 4.5),
+            ("voice placeholder", HUD_VOICE_PLACEHOLDER_RGBA, 4.5),
             ("shortcut hint", HUD_SHORTCUT_HINT_RGBA, 4.5),
             ("earlier label", HUD_EARLIER_LABEL_RGBA, 4.5),
             ("activity success", HUD_ACTIVITY_SUCCESS_RGBA, 4.5),
@@ -9419,6 +10221,18 @@ mod tests {
                     HUD_STOP_DENY_TEXT_RGBA,
                     &[HUD_SURFACE_SCRIM_RGBA, PillStyle::stop_crimson().fill],
                     4.5,
+                ),
+                (
+                    "listening mic button",
+                    HUD_VOICE_LISTENING_TEXT_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, PillStyle::listening_crimson().fill],
+                    4.5,
+                ),
+                (
+                    "floating voice pill label",
+                    HUD_VOICE_LISTENING_TEXT_RGBA,
+                    &[HUD_VOICE_PILL_BG_RGBA],
+                    7.0,
                 ),
                 (
                     "deny button (permission strip)",
@@ -9690,10 +10504,10 @@ mod tests {
         assert_eq!(mic_pill_label(HudSttPhase::Idle, 0.0), "Mic");
         assert_eq!(mic_pill_label(HudSttPhase::Loading, 0.5), "Mic…");
         assert_eq!(mic_pill_label(HudSttPhase::Transcribing, 0.5), "STT…");
-        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.02), "● ▁");
-        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.15), "● ▃");
-        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.40), "● ▅");
-        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.85), "● ▇");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.02), "● ▁▃▁");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.15), "● ▃▅▃");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.40), "● ▅▇▅");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.85), "● ▇█▇");
 
         // Menu-bar indicator shows live voice status even when HUD is hidden in background.
         assert_eq!(
@@ -10137,6 +10951,140 @@ mod tests {
                 t0 + Duration::from_millis(550),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn hud_voice_indicator_pill_geometry_waveform_labels_and_visibility() {
+        // Floating Voice Pill is shown strictly when voice capture is active and HUD is hidden.
+        assert!(!should_show_floating_voice_pill(HudSttPhase::Idle, false));
+        assert!(!should_show_floating_voice_pill(HudSttPhase::Idle, true));
+        assert!(should_show_floating_voice_pill(HudSttPhase::Loading, false));
+        assert!(should_show_floating_voice_pill(
+            HudSttPhase::Listening,
+            false
+        ));
+        assert!(should_show_floating_voice_pill(
+            HudSttPhase::Transcribing,
+            false
+        ));
+        assert!(!should_show_floating_voice_pill(
+            HudSttPhase::Listening,
+            true
+        ));
+
+        // Status labels & composer placeholder text reflect live speaking vs listening state.
+        assert_eq!(voice_pill_status_label(HudSttPhase::Idle, false), "");
+        assert_eq!(
+            voice_pill_status_label(HudSttPhase::Loading, false),
+            "Loading mic…"
+        );
+        assert_eq!(
+            voice_pill_status_label(HudSttPhase::Listening, false),
+            "Listening"
+        );
+        assert_eq!(
+            voice_pill_status_label(HudSttPhase::Listening, true),
+            "Speaking"
+        );
+        assert_eq!(
+            voice_pill_status_label(HudSttPhase::Transcribing, false),
+            "Transcribing…"
+        );
+
+        assert_eq!(
+            voice_composer_placeholder(HudSttPhase::Idle, false, "Ask Copilot…"),
+            "Ask Copilot…"
+        );
+        assert!(
+            voice_composer_placeholder(HudSttPhase::Listening, false, "Ask Copilot…")
+                .contains("Listening")
+        );
+        assert!(
+            voice_composer_placeholder(HudSttPhase::Listening, true, "Ask Copilot…")
+                .contains("Speaking")
+        );
+        assert!(
+            voice_composer_placeholder(HudSttPhase::Transcribing, false, "Ask Copilot…")
+                .contains("Transcribing")
+        );
+
+        // 5-bar waveform: flat baseline at idle, higher RMS drives taller center-weighted bars,
+        // and all bars stay bounded in [0.16, 1.0].
+        let idle_bars = compute_voice_waveform_bars(HudSttPhase::Idle, 0.8, 3);
+        assert_eq!(idle_bars, [0.16; 5]);
+
+        let quiet_bars = compute_voice_waveform_bars(HudSttPhase::Listening, 0.01, 4);
+        let loud_bars = compute_voice_waveform_bars(HudSttPhase::Listening, 0.80, 4);
+        for (&q, &l) in quiet_bars.iter().zip(loud_bars.iter()) {
+            assert!((0.16..=1.0).contains(&q));
+            assert!((0.16..=1.0).contains(&l));
+            assert!(
+                l > q + 0.2,
+                "active speech RMS should visibly surge waveform bars (quiet={q}, loud={l})"
+            );
+        }
+        assert!(
+            loud_bars[2] >= loud_bars[0],
+            "center waveform bar should be emphasized during speech: {loud_bars:?}"
+        );
+
+        let transcribing_a = compute_voice_waveform_bars(HudSttPhase::Transcribing, 0.0, 0);
+        let transcribing_b = compute_voice_waveform_bars(HudSttPhase::Transcribing, 0.0, 3);
+        assert_ne!(
+            transcribing_a, transcribing_b,
+            "transcribing waveform should animate across pulse ticks"
+        );
+        assert!(transcribing_b.iter().all(|v| (0.16..=1.0).contains(v)));
+
+        // Multi-monitor placement: centers horizontally near top of the display under the cursor.
+        let screens = [
+            ScreenRectPair {
+                frame: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                visible_frame: Rect {
+                    x: 0.0,
+                    y: 40.0,
+                    width: 1440.0,
+                    height: 835.0,
+                },
+            },
+            ScreenRectPair {
+                frame: Rect {
+                    x: 1440.0,
+                    y: 0.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                },
+                visible_frame: Rect {
+                    x: 1440.0,
+                    y: 0.0,
+                    width: 2560.0,
+                    height: 1415.0,
+                },
+            },
+        ];
+        let secondary_frame = compute_voice_pill_frame_appkit(
+            &screens,
+            Point {
+                x: 2000.0,
+                y: 500.0,
+            },
+            Some(screens[0].visible_frame),
+        );
+        assert_eq!(secondary_frame.width, VOICE_PILL_WIDTH);
+        assert_eq!(secondary_frame.height, VOICE_PILL_HEIGHT);
+        assert_eq!(
+            secondary_frame.x,
+            (1440.0 + (2560.0 - VOICE_PILL_WIDTH) * 0.5).round()
+        );
+        assert_eq!(
+            secondary_frame.y,
+            (1415.0 - VOICE_PILL_TOP_INSET - VOICE_PILL_HEIGHT).round()
         );
     }
 }
