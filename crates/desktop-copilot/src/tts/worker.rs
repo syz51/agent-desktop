@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::t3_runner::terminate_child_tree;
 use crate::tts::audio::{AudioOutputSink, RecordingAudioSink, TtsEchoGuard, default_audio_sink};
@@ -443,7 +443,17 @@ impl TtsWorkerProcess {
         cfg: &TtsConfig,
         launch_spec: Option<&TtsWorkerLaunchSpec>,
         verify_only: bool,
+        cancel_epoch: Option<(&AtomicU64, u64)>,
     ) -> Result<Self, CopilotError> {
+        let is_cancelled = || {
+            cancel_epoch.is_some_and(|(epoch, expected)| epoch.load(Ordering::Acquire) != expected)
+        };
+        if is_cancelled() {
+            return Err(CopilotError::Cancelled(
+                "OmniVoice worker startup cancelled".into(),
+            ));
+        }
+
         let spec = launch_spec
             .cloned()
             .unwrap_or_else(|| TtsWorkerLaunchSpec::from_config(cfg));
@@ -511,7 +521,11 @@ impl TtsWorkerProcess {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        tracing::debug!(target: "omnivoice_worker", "{trimmed}");
+                        if trimmed.starts_with("[omnivoice-worker]") {
+                            tracing::info!(target: "omnivoice_worker", "{trimmed}");
+                        } else {
+                            tracing::debug!(target: "omnivoice_worker", "{trimmed}");
+                        }
                         if let Ok(mut tail) = tail_ref.lock() {
                             if tail.len() >= 24 {
                                 tail.pop_front();
@@ -545,9 +559,16 @@ impl TtsWorkerProcess {
                 }
             });
 
-        // Wait for the `ready` handshake message.
+        // Wait for the `ready` handshake message (polling cancellation every 100 ms so
+        // mute / unload / HUD shutdown never stalls or orphans the child process group).
         let deadline = Instant::now() + WORKER_STARTUP_TIMEOUT;
         let ready_info = loop {
+            if is_cancelled() {
+                terminate_child_tree(&mut child);
+                return Err(CopilotError::Cancelled(
+                    "OmniVoice worker startup cancelled".into(),
+                ));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 terminate_child_tree(&mut child);
@@ -555,7 +576,7 @@ impl TtsWorkerProcess {
                     "OmniVoice worker timed out waiting for ready handshake".into(),
                 ));
             }
-            match line_rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+            match line_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(Ok(raw)) => {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -808,7 +829,21 @@ fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
     format!(" — stderr: {}", joined.join(" | "))
 }
 
+/// Observable runtime status published by [`TtsController::subscribe_status`] so UI
+/// surfaces can display `"Loading…"` while the OmniVoice MLX sidecar warms up and surface
+/// worker startup or synthesis failures instead of dropping speech silently.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TtsStatus {
+    /// True while the OmniVoice MLX sidecar worker is cold-starting (`uv` + model load + ref cache).
+    pub loading: bool,
+    /// Monotonic counter incremented on every new error so subscribers can deduplicate toasts.
+    pub error_seq: u64,
+    /// Most recent worker startup or synthesis error; cleared once the worker is ready or succeeds.
+    pub last_error: Option<String>,
+}
+
 enum ControllerMsg {
+    Prewarm,
     SpeakClause {
         clause: PreparedClause,
         generation: u64,
@@ -817,6 +852,13 @@ enum ControllerMsg {
     UpdateConfig(TtsConfig),
     UnloadWorker,
     Shutdown(oneshot::Sender<()>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlOutcome {
+    Continue,
+    Prewarm,
+    Shutdown,
 }
 
 /// Streaming turn handle returned by [`TtsController::begin_turn`].
@@ -895,11 +937,13 @@ impl TtsTurnStream {
 /// clause queue, [`TtsEchoGuard`], and instant `< 20 ms` barge-in.
 pub struct TtsController {
     config: RwLock<TtsConfig>,
-    enabled: AtomicBool,
+    enabled: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    spawn_epoch: Arc<AtomicU64>,
     echo_guard: Arc<TtsEchoGuard>,
     audio_sink: Arc<dyn AudioOutputSink>,
     worker_loaded: Arc<AtomicBool>,
+    status_tx: watch::Sender<TtsStatus>,
     cmd_tx: mpsc::UnboundedSender<ControllerMsg>,
     coordinator_started: AtomicBool,
     coordinator_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -907,10 +951,12 @@ pub struct TtsController {
 
 impl std::fmt::Debug for TtsController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.status_tx.borrow().clone();
         f.debug_struct("TtsController")
             .field("enabled", &self.enabled.load(Ordering::Relaxed))
             .field("generation", &self.generation.load(Ordering::Relaxed))
             .field("worker_loaded", &self.worker_loaded.load(Ordering::Relaxed))
+            .field("loading", &status.loading)
             .field("speaking", &self.echo_guard.is_speaking())
             .finish()
     }
@@ -920,7 +966,8 @@ impl TtsController {
     /// Create a lazy `TtsController` using the platform's default audio output sink
     /// (`CpalAudioSink` on macOS, `NullAudioSink` on Linux).
     ///
-    /// Performs **zero** process spawning or MLX loading until the first spoken clause.
+    /// Performs **zero** process spawning or MLX loading until [`Self::prewarm`] is called
+    /// or the first spoken clause arrives.
     #[must_use]
     pub fn new(config: TtsConfig) -> Arc<Self> {
         let echo_guard = Arc::new(TtsEchoGuard::new());
@@ -938,18 +985,22 @@ impl TtsController {
         audio_sink: Arc<dyn AudioOutputSink>,
         launch_spec: Option<TtsWorkerLaunchSpec>,
     ) -> Arc<Self> {
-        let enabled = AtomicBool::new(config.enabled);
+        let enabled = Arc::new(AtomicBool::new(config.enabled));
         let generation = Arc::new(AtomicU64::new(1));
+        let spawn_epoch = Arc::new(AtomicU64::new(1));
         let worker_loaded = Arc::new(AtomicBool::new(false));
+        let (status_tx, _status_rx) = watch::channel(TtsStatus::default());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         let controller = Arc::new(Self {
             config: RwLock::new(config.clone()),
-            enabled,
+            enabled: Arc::clone(&enabled),
             generation: Arc::clone(&generation),
+            spawn_epoch: Arc::clone(&spawn_epoch),
             echo_guard: Arc::clone(&echo_guard),
             audio_sink: Arc::clone(&audio_sink),
             worker_loaded: Arc::clone(&worker_loaded),
+            status_tx: status_tx.clone(),
             cmd_tx,
             coordinator_started: AtomicBool::new(false),
             coordinator_handle: Mutex::new(None),
@@ -961,9 +1012,12 @@ impl TtsController {
             let join = handle.spawn(run_tts_coordinator(
                 config,
                 cmd_rx,
+                enabled,
                 generation,
+                spawn_epoch,
                 audio_sink,
                 worker_loaded,
+                status_tx,
                 launch_spec,
             ));
             controller
@@ -984,6 +1038,18 @@ impl TtsController {
         Arc::clone(&self.echo_guard)
     }
 
+    /// Subscribe to runtime worker loading and error state transitions.
+    #[must_use]
+    pub fn subscribe_status(&self) -> watch::Receiver<TtsStatus> {
+        self.status_tx.subscribe()
+    }
+
+    /// True while the OmniVoice MLX sidecar worker is cold-starting.
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.status_tx.borrow().loading
+    }
+
     /// True if TTS talk-back is currently enabled (unmuted).
     #[must_use]
     pub fn is_enabled(&self) -> bool {
@@ -996,19 +1062,35 @@ impl TtsController {
         self.worker_loaded.load(Ordering::Acquire)
     }
 
+    /// Request non-blocking background pre-warming of the OmniVoice MLX worker so the first
+    /// spoken reply does not stall waiting on `uv`, model loading, and reference caching.
+    ///
+    /// No-ops immediately when TTS is muted. Always routes through the coordinator when
+    /// enabled so a queued `UpdateConfig` worker recycle or crashed idle worker is checked
+    /// and respawned cleanly. The pre-warmed worker still honors `idle_unload_secs` and
+    /// returns RSS to 0 MB if unused.
+    pub fn prewarm(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        let _ = self.cmd_tx.send(ControllerMsg::Prewarm);
+    }
+
     /// Current monotonic barge-in generation counter.
     #[must_use]
     pub fn current_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Toggle Speak / Mute state. Muting immediately triggers [`Self::barge_in`].
+    /// Toggle Speak / Mute state. Muting immediately triggers [`Self::barge_in`] and aborts
+    /// any in-flight cold worker startup.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
         if let Ok(mut cfg) = self.config.write() {
             cfg.enabled = enabled;
         }
         if !enabled {
+            self.spawn_epoch.fetch_add(1, Ordering::AcqRel);
             self.barge_in();
         }
     }
@@ -1021,6 +1103,7 @@ impl TtsController {
             *cfg = config.clone();
         }
         if !enabled {
+            self.spawn_epoch.fetch_add(1, Ordering::AcqRel);
             self.barge_in();
         }
         let _ = self.cmd_tx.send(ControllerMsg::UpdateConfig(config));
@@ -1054,13 +1137,16 @@ impl TtsController {
         let _ = self.cmd_tx.send(ControllerMsg::CancelPending);
     }
 
-    /// Request immediate unload of the OmniVoice MLX worker (reclaiming RSS to 0 MB).
+    /// Request immediate unload of the OmniVoice MLX worker (reclaiming RSS to 0 MB) and abort
+    /// any in-flight cold worker startup.
     pub fn unload_worker(&self) {
+        self.spawn_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.cmd_tx.send(ControllerMsg::UnloadWorker);
     }
 
     /// Gracefully shut down the OmniVoice MLX worker and audio playback sink.
     pub async fn shutdown(&self) {
+        self.spawn_epoch.fetch_add(1, Ordering::AcqRel);
         self.barge_in();
         if self.coordinator_started.load(Ordering::Acquire) {
             let (tx, rx) = oneshot::channel();
@@ -1089,21 +1175,26 @@ impl TtsController {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tts_coordinator(
     mut cfg: TtsConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<ControllerMsg>,
+    enabled: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    spawn_epoch: Arc<AtomicU64>,
     audio_sink: Arc<dyn AudioOutputSink>,
     worker_loaded: Arc<AtomicBool>,
+    status_tx: watch::Sender<TtsStatus>,
     launch_spec: Option<TtsWorkerLaunchSpec>,
 ) {
     let mut pending_clauses: VecDeque<(PreparedClause, u64)> = VecDeque::new();
     let mut worker: Option<TtsWorkerProcess> = None;
     let mut last_used: Option<Instant> = None;
+    let mut prewarm_requested = false;
 
     loop {
         // Compute remaining idle unload sleep if a worker is currently loaded and queue is empty.
-        let idle_sleep = if worker.is_some() && pending_clauses.is_empty() {
+        let idle_sleep = if worker.is_some() && pending_clauses.is_empty() && !prewarm_requested {
             let elapsed = last_used.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
             let limit = cfg.idle_unload_duration();
             Some(limit.saturating_sub(elapsed))
@@ -1111,20 +1202,24 @@ async fn run_tts_coordinator(
             None
         };
 
-        if pending_clauses.is_empty() {
+        if pending_clauses.is_empty() && !prewarm_requested {
             tokio::select! {
                 maybe_msg = cmd_rx.recv() => {
                     let Some(msg) = maybe_msg else {
                         break;
                     };
-                    if handle_control_msg(
+                    match handle_control_msg(
                         msg,
                         &mut cfg,
                         &mut pending_clauses,
                         &mut worker,
                         &worker_loaded,
                     ) {
-                        break;
+                        ControlOutcome::Shutdown => break,
+                        ControlOutcome::Prewarm => {
+                            prewarm_requested = true;
+                        }
+                        ControlOutcome::Continue => {}
                     }
                 }
                 () = async {
@@ -1148,22 +1243,61 @@ async fn run_tts_coordinator(
             continue;
         }
 
-        // Drain any pending control messages before synthesizing the next clause.
+        // Drain any pending control messages before spawning or synthesizing.
         while let Ok(msg) = cmd_rx.try_recv() {
-            if handle_control_msg(
+            match handle_control_msg(
                 msg,
                 &mut cfg,
                 &mut pending_clauses,
                 &mut worker,
                 &worker_loaded,
             ) {
-                if let Some(w) = worker.take() {
+                ControlOutcome::Shutdown => {
+                    if let Some(w) = worker.take() {
+                        worker_loaded.store(false, Ordering::Release);
+                        let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
+                    }
+                    return;
+                }
+                ControlOutcome::Prewarm => {
+                    prewarm_requested = true;
+                }
+                ControlOutcome::Continue => {}
+            }
+        }
+
+        if pending_clauses.is_empty() && prewarm_requested {
+            prewarm_requested = false;
+            if !enabled.load(Ordering::Acquire) {
+                continue;
+            }
+            let need_spawn = match worker.as_mut() {
+                Some(w) => !w.is_alive(),
+                None => true,
+            };
+            if need_spawn
+                && let Some(w) = spawn_worker_with_status(
+                    &cfg,
+                    &launch_spec,
+                    &spawn_epoch,
+                    &mut worker,
+                    &worker_loaded,
+                    &status_tx,
+                )
+                .await
+            {
+                if enabled.load(Ordering::Acquire) {
+                    worker = Some(w);
+                    last_used = Some(Instant::now());
+                } else {
+                    // User muted while pre-warm was still loading; reclaim immediately.
                     worker_loaded.store(false, Ordering::Release);
                     let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
                 }
-                return;
             }
+            continue;
         }
+        prewarm_requested = false;
 
         let Some((clause, clause_gen)) = pending_clauses.pop_front() else {
             continue;
@@ -1180,35 +1314,20 @@ async fn run_tts_coordinator(
             None => true,
         };
         if need_spawn {
-            if let Some(dead) = worker.take() {
-                worker_loaded.store(false, Ordering::Release);
-                let _ = tokio::task::spawn_blocking(move || dead.shutdown()).await;
-            }
-            let spawn_cfg = cfg.clone();
-            let spawn_spec = launch_spec.clone();
-            let spawn_res = tokio::task::spawn_blocking(move || {
-                TtsWorkerProcess::spawn(&spawn_cfg, spawn_spec.as_ref(), false)
-            })
-            .await;
-            match spawn_res {
-                Ok(Ok(w)) => {
-                    tracing::info!(
-                        model = %w.ready_info.model,
-                        mode = %w.ready_info.mode,
-                        refs = ?w.ready_info.refs_loaded,
-                        load_ms = w.ready_info.load_ms,
-                        "OmniVoice 4-bit MLX worker ready"
-                    );
-                    worker_loaded.store(true, Ordering::Release);
+            match spawn_worker_with_status(
+                &cfg,
+                &launch_spec,
+                &spawn_epoch,
+                &mut worker,
+                &worker_loaded,
+                &status_tx,
+            )
+            .await
+            {
+                Some(w) => {
                     worker = Some(w);
                 }
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "failed starting OmniVoice TTS worker");
-                    pending_clauses.clear();
-                    continue;
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "OmniVoice worker spawn task panicked");
+                None => {
                     pending_clauses.clear();
                     continue;
                 }
@@ -1249,15 +1368,24 @@ async fn run_tts_coordinator(
             Ok((returned_worker, Ok((_route, _samples, _ms)))) => {
                 worker = Some(returned_worker);
                 last_used = Some(Instant::now());
+                status_tx.send_if_modified(|s| s.last_error.take().is_some());
             }
             Ok((broken_worker, Err(err))) => {
                 tracing::warn!(error = %err, "OmniVoice clause synthesis failed; recycling worker");
                 worker_loaded.store(false, Ordering::Release);
+                status_tx.send_modify(|s| {
+                    s.error_seq = s.error_seq.saturating_add(1);
+                    s.last_error = Some(err.to_string());
+                });
                 let _ = tokio::task::spawn_blocking(move || broken_worker.shutdown()).await;
             }
             Err(err) => {
                 tracing::warn!(error = %err, "OmniVoice synthesis task failed");
                 worker_loaded.store(false, Ordering::Release);
+                status_tx.send_modify(|s| {
+                    s.error_seq = s.error_seq.saturating_add(1);
+                    s.last_error = Some(format!("OmniVoice synthesis task failed: {err}"));
+                });
             }
         }
     }
@@ -1268,24 +1396,97 @@ async fn run_tts_coordinator(
     }
 }
 
+async fn spawn_worker_with_status(
+    cfg: &TtsConfig,
+    launch_spec: &Option<TtsWorkerLaunchSpec>,
+    spawn_epoch: &Arc<AtomicU64>,
+    existing_worker: &mut Option<TtsWorkerProcess>,
+    worker_loaded: &Arc<AtomicBool>,
+    status_tx: &watch::Sender<TtsStatus>,
+) -> Option<TtsWorkerProcess> {
+    if let Some(dead) = existing_worker.take() {
+        worker_loaded.store(false, Ordering::Release);
+        let _ = tokio::task::spawn_blocking(move || dead.shutdown()).await;
+    }
+    let expected_epoch = spawn_epoch.load(Ordering::Acquire);
+    status_tx.send_modify(|s| {
+        s.loading = true;
+    });
+    let spawn_cfg = cfg.clone();
+    let spawn_spec = launch_spec.clone();
+    let epoch_ref = Arc::clone(spawn_epoch);
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        TtsWorkerProcess::spawn(
+            &spawn_cfg,
+            spawn_spec.as_ref(),
+            false,
+            Some((epoch_ref.as_ref(), expected_epoch)),
+        )
+    })
+    .await;
+    match spawn_res {
+        Ok(Ok(w)) => {
+            tracing::info!(
+                model = %w.ready_info.model,
+                mode = %w.ready_info.mode,
+                refs = ?w.ready_info.refs_loaded,
+                load_ms = w.ready_info.load_ms,
+                "OmniVoice 4-bit MLX worker ready"
+            );
+            worker_loaded.store(true, Ordering::Release);
+            status_tx.send_modify(|s| {
+                s.loading = false;
+                s.last_error = None;
+            });
+            Some(w)
+        }
+        Ok(Err(CopilotError::Cancelled(_))) => {
+            tracing::debug!("OmniVoice worker startup cancelled");
+            status_tx.send_modify(|s| {
+                s.loading = false;
+            });
+            None
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed starting OmniVoice TTS worker");
+            status_tx.send_modify(|s| {
+                s.loading = false;
+                s.error_seq = s.error_seq.saturating_add(1);
+                s.last_error = Some(err.to_string());
+            });
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "OmniVoice worker spawn task panicked");
+            status_tx.send_modify(|s| {
+                s.loading = false;
+                s.error_seq = s.error_seq.saturating_add(1);
+                s.last_error = Some(format!("OmniVoice worker spawn task panicked: {err}"));
+            });
+            None
+        }
+    }
+}
+
 fn handle_control_msg(
     msg: ControllerMsg,
     cfg: &mut TtsConfig,
     pending_clauses: &mut VecDeque<(PreparedClause, u64)>,
     worker: &mut Option<TtsWorkerProcess>,
     worker_loaded: &Arc<AtomicBool>,
-) -> bool {
+) -> ControlOutcome {
     match msg {
+        ControllerMsg::Prewarm => ControlOutcome::Prewarm,
         ControllerMsg::SpeakClause { clause, generation } => {
             if pending_clauses.len() >= MAX_QUEUED_CLAUSES {
                 pending_clauses.pop_front();
             }
             pending_clauses.push_back((clause, generation));
-            false
+            ControlOutcome::Continue
         }
         ControllerMsg::CancelPending => {
             pending_clauses.clear();
-            false
+            ControlOutcome::Continue
         }
         ControllerMsg::UpdateConfig(new_cfg) => {
             let needs_worker_recycle = new_cfg.model != cfg.model
@@ -1297,14 +1498,14 @@ fn handle_control_msg(
                 worker_loaded.store(false, Ordering::Release);
                 std::thread::spawn(move || old.shutdown());
             }
-            false
+            ControlOutcome::Continue
         }
         ControllerMsg::UnloadWorker => {
             if let Some(old) = worker.take() {
                 worker_loaded.store(false, Ordering::Release);
                 std::thread::spawn(move || old.shutdown());
             }
-            false
+            ControlOutcome::Continue
         }
         ControllerMsg::Shutdown(reply) => {
             pending_clauses.clear();
@@ -1313,7 +1514,7 @@ fn handle_control_msg(
                 old.shutdown();
             }
             let _ = reply.send(());
-            true
+            ControlOutcome::Shutdown
         }
     }
 }
@@ -1372,7 +1573,7 @@ pub fn setup_and_verify_tts(
         )));
     }
 
-    let worker = TtsWorkerProcess::spawn(cfg, launch_spec, true)?;
+    let worker = TtsWorkerProcess::spawn(cfg, launch_spec, true, None)?;
     let ready = worker.ready_info.clone();
     worker.shutdown();
 
@@ -1412,7 +1613,7 @@ pub fn synthesize_and_test_tts(
         ));
     }
 
-    let mut worker = TtsWorkerProcess::spawn(cfg, launch_spec, false)?;
+    let mut worker = TtsWorkerProcess::spawn(cfg, launch_spec, false, None)?;
     let ready = worker.ready_info.clone();
 
     let echo_guard = Arc::new(TtsEchoGuard::new());
@@ -1767,5 +1968,157 @@ done
         assert_eq!(report.clauses[1].route, "ref-zh");
         assert!(wav_out.is_file());
         assert_eq!(report.total_samples, 16);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_respects_enabled_flag_reclaims_on_idle_and_surfaces_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("prewarm.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+
+        // Starts disabled: prewarm() must remain a zero-RAM no-op.
+        let cfg = TtsConfig {
+            enabled: false,
+            idle_unload_secs: 1,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let ctrl =
+            TtsController::with_sink_and_launcher(cfg, Arc::clone(&echo_guard), sink, Some(launch));
+
+        ctrl.prewarm();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!ctrl.is_worker_loaded(), "muted prewarm must not spawn");
+
+        // Enabling + prewarm() spawns worker cleanly, settles loading=false, and still
+        // auto-unloads after `idle_unload_secs` when no turn speaks.
+        ctrl.set_enabled(true);
+        ctrl.prewarm();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ctrl.is_worker_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ctrl.is_worker_loaded(), "prewarm should load worker");
+        assert!(!ctrl.is_loading());
+        let status = ctrl.subscribe_status().borrow().clone();
+        assert_eq!(status.error_seq, 0);
+        assert!(status.last_error.is_none());
+
+        let unload_deadline = Instant::now() + Duration::from_secs(4);
+        while ctrl.is_worker_loaded() && Instant::now() < unload_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !ctrl.is_worker_loaded(),
+            "pre-warmed idle worker should unload after idle_unload_secs"
+        );
+        ctrl.shutdown().await;
+
+        // Slow startup cancelled by shutdown aborts promptly without surfacing an error.
+        let slow_script = dir.path().join("slow_worker.sh");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 30\n").expect("write slow worker");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod slow worker");
+        }
+        let slow_launch =
+            TtsWorkerLaunchSpec::custom("/bin/sh", vec![slow_script.to_string_lossy().into()]);
+        let slow_cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let slow_echo = Arc::new(TtsEchoGuard::new());
+        let slow_sink = Arc::new(RecordingAudioSink::new(Arc::clone(&slow_echo)));
+        let slow_ctrl = TtsController::with_sink_and_launcher(
+            slow_cfg,
+            slow_echo,
+            slow_sink,
+            Some(slow_launch),
+        );
+        let mut slow_status_rx = slow_ctrl.subscribe_status();
+        slow_ctrl.prewarm();
+        let load_deadline = Instant::now() + Duration::from_secs(3);
+        while !slow_status_rx.borrow().loading && Instant::now() < load_deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(50), slow_status_rx.changed()).await;
+        }
+        assert!(
+            slow_status_rx.borrow().loading,
+            "expected loading=true while slow worker starts"
+        );
+        let cancel_t0 = Instant::now();
+        slow_ctrl.shutdown().await;
+        assert!(
+            cancel_t0.elapsed() < Duration::from_secs(2),
+            "shutdown should abort cold-starting worker promptly, took {:?}",
+            cancel_t0.elapsed()
+        );
+        let slow_final = slow_status_rx.borrow().clone();
+        assert!(!slow_final.loading);
+        assert_eq!(slow_final.error_seq, 0);
+        assert!(slow_final.last_error.is_none());
+
+        // Failing worker must surface error_seq + last_error instead of failing silently.
+        let bad_script = dir.path().join("failing_worker.sh");
+        std::fs::write(
+            &bad_script,
+            "#!/bin/sh\necho '{\"type\":\"error\",\"fatal\":true,\"message\":\"mock startup boom\"}'\nexit 1\n",
+        )
+        .expect("write bad worker");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod bad worker");
+        }
+        let bad_launch =
+            TtsWorkerLaunchSpec::custom("/bin/sh", vec![bad_script.to_string_lossy().into()]);
+        let bad_cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let bad_echo = Arc::new(TtsEchoGuard::new());
+        let bad_sink = Arc::new(RecordingAudioSink::new(Arc::clone(&bad_echo)));
+        let bad_ctrl =
+            TtsController::with_sink_and_launcher(bad_cfg, bad_echo, bad_sink, Some(bad_launch));
+        let mut status_rx = bad_ctrl.subscribe_status();
+        bad_ctrl.prewarm();
+
+        let err_deadline = Instant::now() + Duration::from_secs(5);
+        while status_rx.borrow().error_seq == 0 && Instant::now() < err_deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(100), status_rx.changed()).await;
+        }
+        let st = status_rx.borrow().clone();
+        assert_eq!(st.error_seq, 1);
+        assert!(!st.loading);
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("mock startup boom")),
+            "expected startup error in status, got {st:?}"
+        );
+        bad_ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn embedded_worker_script_matches_pilot_ref_clone_signature() {
+        let ref_branch = OMNIVOICE_WORKER_SCRIPT
+            .split("if ref_slot is not None:")
+            .nth(1)
+            .and_then(|rest| rest.split("else:").next())
+            .expect("ref_slot branch");
+        assert!(ref_branch.contains("ref_tokens=ref_slot[\"tokens\"]"));
+        assert!(ref_branch.contains("ref_text=ref_slot[\"text\"]"));
+        assert!(
+            !ref_branch.contains("language="),
+            "cloned ref path should leave OmniVoice language unset (None) like tts-pilot"
+        );
     }
 }

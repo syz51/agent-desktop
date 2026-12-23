@@ -4054,19 +4054,50 @@ async fn run_hud_coordinator(
     };
 
     let mut session = make_session(&active_cfg);
-    // Lazy OmniVoice 4-bit MLX TTS controller (0 MB RAM until first spoken turn).
+    // OmniVoice 4-bit MLX TTS controller (0 MB RAM when muted; pre-warmed in background when
+    // enabled so Turn 1 speaks immediately without waiting on cold model load).
+    // Subscribe BEFORE triggering `prewarm()` so initial `loading` and fast-failure events
+    // cannot be missed.
     let tts = TtsController::new(active_cfg.tts.clone());
     let tts_echo_task = {
-        let mut rx = tts.echo_guard().subscribe();
+        let mut echo_rx = tts.echo_guard().subscribe();
+        let mut status_rx = tts.subscribe_status();
+        let mut last_error_seq = status_rx.borrow().error_seq;
         let hud_ref = hud.clone();
         let tts_ref = Arc::clone(&tts);
         tokio::spawn(async move {
-            while rx.changed().await.is_ok() {
-                let speaking = *rx.borrow_and_update();
-                hud_ref.set_tts_state(tts_ref.is_enabled(), speaking);
+            loop {
+                tokio::select! {
+                    res = echo_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let speaking = *echo_rx.borrow_and_update();
+                        let loading = status_rx.borrow().loading;
+                        hud_ref.set_tts_runtime_state(tts_ref.is_enabled(), loading, speaking);
+                    }
+                    res = status_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let status = status_rx.borrow_and_update().clone();
+                        let speaking = *echo_rx.borrow();
+                        let enabled = tts_ref.is_enabled();
+                        hud_ref.set_tts_runtime_state(enabled, status.loading, speaking);
+                        if status.error_seq > last_error_seq {
+                            last_error_seq = status.error_seq;
+                            if enabled && let Some(err) = status.last_error {
+                                hud_ref.show_toast("Voice TTS failed", &err);
+                            }
+                        }
+                    }
+                }
             }
         })
     };
+    if active_cfg.tts.enabled {
+        tts.prewarm();
+    }
     if let Some(saved_model) = persisted_model
         && let Err(err) = session.set_model(&saved_model)
     {
@@ -4477,7 +4508,10 @@ async fn run_hud_coordinator(
             active_cfg = next_cfg;
             tts.barge_in();
             tts.update_config(active_cfg.tts.clone());
-            hud.set_tts_state(active_cfg.tts.enabled, false);
+            if active_cfg.tts.enabled {
+                tts.prewarm();
+            }
+            hud.set_tts_runtime_state(active_cfg.tts.enabled, tts.is_loading(), false);
             if let Ok(mut guard) = active_model_shared.lock() {
                 *guard = session.model();
             }
@@ -4981,7 +5015,14 @@ async fn run_hud_coordinator(
                     MacHudCommand::SetTtsEnabled(enabled) => {
                         active_cfg.tts.enabled = enabled;
                         tts.set_enabled(enabled);
-                        hud.set_tts_state(enabled, tts.echo_guard().is_speaking());
+                        if enabled {
+                            tts.prewarm();
+                        }
+                        hud.set_tts_runtime_state(
+                            enabled,
+                            tts.is_loading(),
+                            tts.echo_guard().is_speaking(),
+                        );
                         if let Err(err) =
                             persist_tts_enabled(cli_overrides.memory_dir.as_deref(), enabled)
                         {
@@ -4994,7 +5035,7 @@ async fn run_hud_coordinator(
                     }
                     MacHudCommand::BargeInTts => {
                         tts.barge_in();
-                        hud.set_tts_state(tts.is_enabled(), false);
+                        hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                     }
                     MacHudCommand::StopActiveTurn => {
                         tts.barge_in();
