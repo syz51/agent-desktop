@@ -198,6 +198,11 @@ desktop copilot ask --model gemini-4-neon --effort high "Review the latest diff 
 desktop copilot hud
 desktop copilot hud --model gemini-4-hydrogen --hotkey cmd+shift+space
 
+# Manage the installed macOS Copilot HUD LaunchAgent (com.syz.agent-desktop-copilot; supports --json)
+desktop copilot start
+desktop copilot stop
+desktop copilot restart
+
 # Inspect DeskState (model, resolved binaries, tracked threads, recent actions) or clear transient pointers
 desktop copilot state
 desktop copilot reset
@@ -211,7 +216,8 @@ desktop copilot memory search "overlay" --app Xcode --limit 5
 
 To auto-start the macOS Copilot HUD at login as an Aqua LaunchAgent (logs in
 `~/.local/state/agent-desktop/copilot.{out,err}.log`), pass `--copilot` to
-`./packaging/macos/build-app.sh --copilot`.
+`./packaging/macos/build-app.sh --copilot`, then start, stop, or restart it anytime with
+`desktop copilot start`, `desktop copilot stop`, or `desktop copilot restart`.
 
 ## Legal, Compliance & Privacy
 

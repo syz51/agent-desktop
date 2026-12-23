@@ -104,7 +104,7 @@ agent-desktop/
 │   │                           #   zero-token `ThreadWatcher`
 │   └── desktop/                # Unified client binary: `desktop mcp` (14-tool rmcp stdio), CLI
 │                               #   (`stream`, `overlay`, `act --dry-run`, `resume`, `doctor`, ...),
-│                               #   and `desktop copilot` (`ask`, `hud`, `state`, `reset`, `memory`)
+│                               #   and `desktop copilot` (`ask`, `hud`, `start`, `stop`, `restart`, `state`, `reset`, `memory`)
 ├── packaging/
 │   ├── macos/                  # setup-signing.sh, build-app.sh [--copilot], Info.plist.tmpl,
 │   │                           #   desktopd + optional Copilot HUD LaunchAgent plists
@@ -339,7 +339,7 @@ Layered cleanly above `desktopd` without coupling LLM or memory logic into the d
 
 - **`desktop-copilot` (`#![forbid(unsafe_code)]`):** Owns the pure-Rust collaborator domain types (`types.rs`), warm persistent `AgyStreamSession` (`agy_session.rs`) over `agy acp --stdio`, 4-tier persistent memory (`memory.rs`), local `t3`/`board` runner & process-group termination (`t3_runner.rs`), and zero-token background `ThreadWatcher` (`watcher.rs`). Decoupled from `desktopd` transport via the mockable `DesktopTransport` trait and uses the injectable `Clock` trait for deterministic testing.
 - **`desktop-macos/src/hud.rs`:** Self-contained frosted-glass draggable AppKit Menu-Bar item (`◈`), global hotkey monitor (default `Option+Space`), and Spotlight/Raycast-style floating `NSPanel` HUD bridged over `std::sync::mpsc` + thread-safe `HudHandle` (`push_live_update` for live spinner, ordered step trace, streaming reply deltas, real context/cached tokens, live 1 Hz elapsed turn timer + step counter via `set_turn_step_count`, inline Allow / Deny approval bar via `show_permission_prompt` / `clear_permission_prompt`, model switcher chip, **Pin**, **Copy**, and **Reset**). Publishes its `CGWindowID` into `daemon_owned_window_ids()` for in-process `desktop-macos` ScreenCaptureKit self-exclusion and invokes `set_hud_window_id_hook` so standalone `desktop copilot hud` processes register/clear their window ID with local `desktopd` via `RpcMethod::SetExcludedWindows`. Remains strictly independent of `desktop-copilot`.
-- **`desktop/src/copilot.rs`:** Implements `DesktopTransport` for `DesktopClient`, CLI subcommands (`desktop copilot ask|hud|state|reset|memory`), and the macOS HUD + Tokio coordinator hosting a warm persistent `Arc<AgyStreamSession>` alongside a dedicated out-of-band control client so `Stop` and overlay clear never block behind an in-flight RPC. Runs a best-effort 0-token background `session.prewarm(...)` at HUD startup and after `Reset` (cancelled and awaited cleanly on `Quit`), bridges ACP `session/request_permission` to `HudHandle::show_permission_prompt`, forwards live `ToolStart` step counts to the HUD elapsed timer, preserves live token usage across hot ACP model switches, and runs passive WAL checkpointing on reset/shutdown.
+- **`desktop/src/copilot.rs`:** Implements `DesktopTransport` for `DesktopClient`, CLI subcommands (`desktop copilot ask|hud|start|stop|restart|state|reset|memory`), and the macOS HUD + Tokio coordinator hosting a warm persistent `Arc<AgyStreamSession>` alongside a dedicated out-of-band control client so `Stop` and overlay clear never block behind an in-flight RPC. Runs a best-effort 0-token background `session.prewarm(...)` at HUD startup and after `Reset` (cancelled and awaited cleanly on `Quit`), bridges ACP `session/request_permission` to `HudHandle::show_permission_prompt`, forwards live `ToolStart` step counts to the HUD elapsed timer, preserves live token usage across hot ACP model switches, and runs passive WAL checkpointing on reset/shutdown.
 
 ### 10.2 Warm Official `agy acp --stdio` Session & Interactive Permissions
 
@@ -402,6 +402,11 @@ desktop copilot memory search "overlay clamp" --app Xcode --limit 5
 # Optional: install & bootstrap ~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist
 # (LimitLoadToSessionType=Aqua, KeepAlive.SuccessfulExit=false, logs in ~/.local/state/agent-desktop/copilot.{out,err}.log)
 ./packaging/macos/build-app.sh --copilot
+
+# Manage the installed macOS Copilot HUD LaunchAgent cleanly via launchctl (supports --json)
+desktop copilot start
+desktop copilot stop
+desktop copilot restart
 ```
 
 ---
@@ -436,7 +441,7 @@ desktop copilot memory search "overlay clamp" --app Xcode --limit 5
   - Non-mutating `act(..., dry_run: true)` / `desktop act --dry-run` numbered live on-screen previews and per-step `confirm: true` non-blocking target highlight + `Allow | Cancel | Stop` pill.
 - **Tier 2 (Shipped, v0.4.2 → v0.4.7) — Always-On OS Collaborator (`desktop-copilot`, `desktop-macos/src/hud.rs`, `desktop copilot`)**
   - Pure-Rust `desktop-copilot` crate (`#![forbid(unsafe_code)]`) driving the official unmodified `agy` CLI over JSON-RPC 2.0 ACP (`agy acp --stdio` via `AgyStreamSession`) with `initialize` → `session/new` → `session/set_config_option`, zero-token background `prewarm` + bounded remote HTTP MCP readiness settle (`http_mcp_settle_ms = 2500`, 0 ms overhead once pre-warmed or when no HTTP MCP is configured), true in-band `session/cancel` preserving warm PID & KV cache, hot `Hydrogen` / `Helium` / `Neon` and effort switching without process restart, `AGENT_BOARD_HOOKS=off`, structured `session/request_permission` allowlist + interactive macOS HUD Allow/Deny approval bar, automatic `GEMINI.md` / `AGENTS.md` / skills / MCP (`desktop`, `t3-code`, `board`, `gemini-notebook`) inheritance, real `context_tokens` / `cache_read_tokens` and `spawn_ms`/`ttft_ms`/`total_ms` telemetry, zero-idle-token auto-reset (`turn_count > 0`), lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json` with pointer extraction + auto-registered `active_threads`, on-demand SQLite FTS5 `history.db` persisting completed/cancelled/failed turns with passive WAL checkpointing), and zero-token/zero-idle-CPU `ThreadWatcher`.
-  - Frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD (`desktop copilot hud`) with live spinner, live 1 Hz elapsed turn timer + step counter (`Working · 12s · step 4`), inline Allow/Deny permission prompt strip, ordered step trace, streaming reply deltas, Pin/Copy/Reset, `desktop copilot {ask,hud,state,reset,memory}` CLI, and opt-in macOS LaunchAgent packaging (`./packaging/macos/build-app.sh --copilot`).
+  - Frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD (`desktop copilot hud`) with live spinner, live 1 Hz elapsed turn timer + step counter (`Working · 12s · step 4`), inline Allow/Deny permission prompt strip, ordered step trace, streaming reply deltas, Pin/Copy/Reset, `desktop copilot {ask,hud,start,stop,restart,state,reset,memory}` CLI, and opt-in macOS LaunchAgent packaging (`./packaging/macos/build-app.sh --copilot`).
   - Core & desktop refinements (v0.4.6): native `open_url` action (`http://`/`https://` validated, macOS + Linux + policy/scope/focus-mode enforcement), strict `overlay` deserialization (`deny_unknown_fields`) + 15 s default TTL (`sticky: true` opt-in), Chrome/Electron AX `WalkBudget` ceiling fix (`max_nodes * 5`, up to `5,000` visits), and `find`-first MCP guidance.
 
 ---
