@@ -9,6 +9,8 @@ mod ffi;
 #[cfg(target_os = "macos")]
 pub mod hud;
 #[cfg(target_os = "macos")]
+mod hud_markdown;
+#[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
 mod overlay;
