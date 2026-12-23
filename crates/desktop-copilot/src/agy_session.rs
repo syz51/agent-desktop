@@ -37,7 +37,7 @@
 //!   passive SQLite WAL checkpointing on reset/drop, and `spawn_ms`/`ttft_ms`/
 //!   `total_ms` phase telemetry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write as _;
@@ -67,6 +67,14 @@ use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
     RuntimeIdentity, TrackedThread, display_model_name, resolve_default_agy, validate_gemini_model,
 };
+
+/// Maximum recursion depth when parsing JSON-encoded string payloads inside
+/// ACP tool inputs/outputs (e.g. `call_mcp_tool` `rawOutput.output`).
+const MAX_JSON_STRING_PARSE_DEPTH: usize = 4;
+
+/// Maximum character budget for rendering cached `known_t3_projects` in the
+/// Turn 1 preamble (keeps the line compact even at the 32-project cap).
+const MAX_PREAMBLE_KNOWN_PROJECTS_CHARS: usize = 600;
 
 /// Legacy scoped permissions JSON constant kept for API compatibility.
 ///
@@ -361,7 +369,7 @@ fn default_mcp_config_path() -> PathBuf {
 /// `session/request_permission` requests.
 ///
 /// Auto-allows:
-/// 1. Everything when `unsafe_skip_permissions == true`.
+/// 1. Everything except blocking `schedule` timers when `unsafe_skip_permissions == true`.
 /// 2. Trusted MCP tools (`mcp_desktop_*`, `mcp_t3-code_*`, `mcp_board_*`,
 ///    `mcp_gemini-notebook_*`, or `call_mcp_tool` targeting one of those servers).
 /// 3. Read-only inspection tools (`read_file`, `find_by_name`, `grep_search`,
@@ -369,9 +377,9 @@ fn default_mcp_config_path() -> PathBuf {
 /// 4. File write/edit tools whose target path resolves strictly inside
 ///    `memory_dir` (canonicalized with symlink & `..` traversal protection).
 ///
-/// Everything else (arbitrary `run_command`, sandbox bypasses, writes outside
-/// `memory_dir`, unknown tools) returns `false` so it is routed to the
-/// [`PermissionPromptHandler`] or safely denied when headless.
+/// Everything else (blocking `schedule` timers, arbitrary `run_command`,
+/// sandbox bypasses, writes outside `memory_dir`, unknown tools) returns `false`
+/// so it is routed to the [`PermissionPromptHandler`] or safely denied when headless.
 #[must_use]
 pub fn is_auto_allowed_permission(
     tool_name: &str,
@@ -379,13 +387,23 @@ pub fn is_auto_allowed_permission(
     memory_dir: &Path,
     unsafe_skip_permissions: bool,
 ) -> bool {
-    if unsafe_skip_permissions {
-        return true;
-    }
-
     let name = tool_name.trim();
     if name.is_empty() {
         return false;
+    }
+
+    // Blocking `schedule` timers wedge `session/prompt` open until the timer
+    // fires (leaving HUD turns stuck in `Working…` until cancelled). Never
+    // auto-allow `schedule` silently, even via `call_mcp_tool` or with
+    // `unsafe_skip_permissions == true`.
+    if name.eq_ignore_ascii_case("schedule")
+        || (name == "call_mcp_tool" && extract_mcp_tool_name(args).as_deref() == Some("schedule"))
+    {
+        return false;
+    }
+
+    if unsafe_skip_permissions {
+        return true;
     }
 
     // 1. Trusted MCP servers (direct prefixes).
@@ -794,7 +812,14 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Keep replies concise, direct, and HUD-friendly.\n\
 - Avoid printing \"Open items:\" footers unless actually managing work-board tasks.\n\
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
-- Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas before calling unfamiliar MCP tools.\n\
+- Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
+- Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
+  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?,auto?}`, `task_note{id,text,kind?}`\n\
+  - `t3-code`: `t3_project_list{limit?}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}`\n\
+- Inspect large offloaded tool outputs (`steps/*/output.txt`) with built-in `grep_search` or `read_file` — NEVER shell out to `python3` or `uv run` to parse them.\n\
+- Avoid speculative broad calls (such as `t3_thread_list(allProjects: true)` or `task_list(all_boards: true)`) when the user only asked about one repo or board.\n\
+- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); rely on `t3_thread_launch` (auto-tracked by `ThreadWatcher`) or direct follow-up.\n\
+- The HUD's **Reset Session** control cleanly restarts `agy acp` (reloading updated MCP binaries like `board` and edited `profile.md`) without quitting the HUD.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
 - To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), or read `desk_state_path` / query `history_db_path`.\n\
 - For T3 Code threads (local or linked remote Macs): prefer `mcp_t3-code_*` tools (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_environment_links`) when available. If `t3-code` MCP tools are not connected, do NOT run bare `t3 thread list --json` from `$HOME` (it requires `--project <path>`); instead use `t3 environment list`, pass `--project <path>` for known repos, or inspect the visible `T3 Code` window directly with `desktop` tools (`find`/`snapshot`/`read_text`).\n\
@@ -882,8 +907,32 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
     }
 
     let ds = &memory.desk_state;
-    if !ds.active_threads.is_empty() || !ds.recent_actions.is_empty() {
+    if !ds.active_threads.is_empty()
+        || !ds.recent_actions.is_empty()
+        || !ds.known_t3_projects.is_empty()
+    {
         out.push_str("\n\n## Desk State");
+        if !ds.known_t3_projects.is_empty() {
+            let mut pairs = String::new();
+            for (idx, (name, id)) in ds.known_t3_projects.iter().enumerate() {
+                let entry = format!(
+                    "{}={}",
+                    sanitize_single_line(name),
+                    sanitize_single_line(id),
+                );
+                if idx > 0 {
+                    if pairs.len() + 2 + entry.len() > MAX_PREAMBLE_KNOWN_PROJECTS_CHARS {
+                        pairs.push_str(", …");
+                        break;
+                    }
+                    pairs.push_str(", ");
+                }
+                pairs.push_str(&entry);
+            }
+            if !pairs.is_empty() {
+                let _ = write!(out, "\nKnown T3 Projects: {pairs}");
+            }
+        }
         if !ds.active_threads.is_empty() {
             out.push_str("\nTracked T3 Threads:");
             for t in &ds.active_threads {
@@ -1321,17 +1370,18 @@ pub(crate) struct ExtractedMemoryPointers {
     pub pr_url: Option<String>,
     pub board_id: Option<String>,
     pub observed_threads: Vec<ObservedT3Thread>,
+    pub observed_projects: BTreeMap<String, String>,
 }
 
 /// Derive an accurate [`ExecutionRung`] from the actual tools invoked during a turn.
 ///
 /// Priority (highest visibility / specificity first):
 /// 1. `desktop` screenshot or overlay -> [`ExecutionRung::VisualGuide`]
-/// 2. `t3-code` MCP tools or `run_command` executing `t3` -> [`ExecutionRung::AsyncAgent`]
-/// 3. `desktop` AX/window/action tools -> [`ExecutionRung::BackgroundAx`]
-/// 4. File tools strictly touching `memory_dir` -> [`ExecutionRung::Memory`]
-/// 5. Any other tool (`run_command`, `board`, file tools, etc.) -> [`ExecutionRung::Cli`]
-/// 6. No tools invoked -> [`ExecutionRung::DirectReply`]
+/// 2. `t3-code` MCP tools, `run_command` executing `t3`, or reading `t3-code` MCP schemas -> [`ExecutionRung::AsyncAgent`]
+/// 3. `desktop` AX/window/action tools or reading `desktop` MCP schemas -> [`ExecutionRung::BackgroundAx`]
+/// 4. Shell commands (`run_command`), non-desktop/t3 MCP tools (`board`), or file writes outside `memory_dir` -> [`ExecutionRung::Cli`]
+/// 5. File reads/writes touching `memory_dir` (without higher rungs or CLI) -> [`ExecutionRung::Memory`]
+/// 6. No tools invoked or pure read-only file/search inspection outside `memory_dir` -> [`ExecutionRung::DirectReply`]
 #[must_use]
 pub(crate) fn classify_execution_rung(
     tools: &[ToolInvocationRecord],
@@ -1344,29 +1394,44 @@ pub(crate) fn classify_execution_rung(
     let mut has_visual_guide = false;
     let mut has_async_agent = false;
     let mut has_background_ax = false;
-    let mut all_memory_only = true;
+    let mut has_cli = false;
+    let mut has_memory = false;
 
     for tool in tools {
         let lower = tool.name.trim().to_ascii_lowercase();
 
         if is_visual_guide_tool(&lower, &tool.inputs) {
             has_visual_guide = true;
-            all_memory_only = false;
             continue;
         }
         if is_async_agent_tool(&lower, &tool.inputs) {
             has_async_agent = true;
-            all_memory_only = false;
             continue;
         }
         if is_background_ax_tool(&lower, &tool.inputs) {
             has_background_ax = true;
-            all_memory_only = false;
             continue;
         }
-        if !is_memory_dir_tool(&lower, &tool.inputs, memory_dir) {
-            all_memory_only = false;
+        if is_readonly_file_tool(&lower) {
+            for input in &tool.inputs {
+                if let Some(path) = extract_read_target_path(Some(input)) {
+                    match classify_mcp_schema_path(&path) {
+                        Some(ExecutionRung::AsyncAgent) => has_async_agent = true,
+                        Some(ExecutionRung::BackgroundAx) => has_background_ax = true,
+                        _ if is_path_strictly_inside_dir(&path, memory_dir) => has_memory = true,
+                        _ => {}
+                    }
+                }
+            }
+            // Pure read-only file/search turns outside `memory_dir` and outside
+            // `t3-code`/`desktop` MCP schemas never escalate to `ExecutionRung::Cli`.
+            continue;
         }
+        if is_memory_dir_tool(&lower, &tool.inputs, memory_dir) {
+            has_memory = true;
+            continue;
+        }
+        has_cli = true;
     }
 
     if has_visual_guide {
@@ -1375,10 +1440,12 @@ pub(crate) fn classify_execution_rung(
         ExecutionRung::AsyncAgent
     } else if has_background_ax {
         ExecutionRung::BackgroundAx
-    } else if all_memory_only {
+    } else if has_cli {
+        ExecutionRung::Cli
+    } else if has_memory {
         ExecutionRung::Memory
     } else {
-        ExecutionRung::Cli
+        ExecutionRung::DirectReply
     }
 }
 
@@ -1430,8 +1497,54 @@ fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
     false
 }
 
+fn is_readonly_file_tool(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "read_file" | "grep_search" | "find_by_name" | "list_dir" | "view_file_outline"
+    )
+}
+
+fn extract_read_target_path(args: Option<&Value>) -> Option<PathBuf> {
+    if let Some(path) = extract_file_target_path(args) {
+        return Some(path);
+    }
+    let map = args?.as_object()?;
+    for key in [
+        "SearchPath",
+        "search_path",
+        "SearchDirectory",
+        "search_directory",
+        "DirectoryPath",
+        "directory_path",
+        "AbsolutePath",
+        "absolute_path",
+    ] {
+        if let Some(raw) = map.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn classify_mcp_schema_path(path: &Path) -> Option<ExecutionRung> {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if normalized.contains("/mcp/t3-code/") || normalized.ends_with("/mcp/t3-code") {
+        return Some(ExecutionRung::AsyncAgent);
+    }
+    if normalized.contains("/mcp/desktop/") || normalized.ends_with("/mcp/desktop") {
+        return Some(ExecutionRung::BackgroundAx);
+    }
+    None
+}
+
 fn is_memory_dir_tool(lower_name: &str, inputs: &[Value], memory_dir: &Path) -> bool {
-    if !(is_file_write_tool(lower_name) || lower_name == "read_file") {
+    if !is_file_write_tool(lower_name) {
         return false;
     }
     inputs.iter().any(|input| {
@@ -1474,8 +1587,9 @@ fn command_invokes_binary(cmd: &str, bin: &str) -> bool {
     false
 }
 
-/// Extract structured memory pointers (`thread_id`, `pr_url`, `board_id`) and
-/// observed T3 threads from tool inputs/outputs, the user prompt, and reply text.
+/// Extract structured memory pointers (`thread_id`, `pr_url`, `board_id`),
+/// observed T3 threads, and observed T3 project mappings from tool inputs/outputs,
+/// the user prompt, and reply text.
 #[must_use]
 pub(crate) fn extract_memory_pointers(
     tools: &[ToolInvocationRecord],
@@ -1483,7 +1597,7 @@ pub(crate) fn extract_memory_pointers(
     reply: &str,
 ) -> ExtractedMemoryPointers {
     let mut out = ExtractedMemoryPointers::default();
-    let mut seen_threads: HashSet<String> = HashSet::new();
+    let mut thread_index_by_id: HashMap<String, usize> = HashMap::new();
     let mut tool_text_corpus: Vec<String> = Vec::new();
 
     for tool in tools {
@@ -1501,15 +1615,73 @@ pub(crate) fn extract_memory_pointers(
                         .is_some_and(|c| command_invokes_binary(&c, "board"))
                 }));
 
-        for val in tool.inputs.iter().chain(tool.outputs.iter()) {
-            if is_t3 {
+        if is_t3 {
+            let effective_name = effective_t3_tool_name(&lower, &tool.inputs);
+            let input_hints = extract_t3_input_hints(&tool.inputs);
+
+            // Collect threads from outputs first so richer server fields take
+            // precedence, and merge input metadata (e.g. `t3_thread_launch`
+            // `Arguments.title` / `projectId`) onto threads produced by this tool.
+            let mut tool_output_threads: Vec<ObservedT3Thread> = Vec::new();
+            let mut tool_output_index: HashMap<String, usize> = HashMap::new();
+            for val in &tool.outputs {
                 collect_t3_threads_from_value(
                     val,
-                    &lower,
-                    &mut out.observed_threads,
-                    &mut seen_threads,
+                    &effective_name,
+                    &mut tool_output_threads,
+                    &mut tool_output_index,
+                    true,
+                    0,
                 );
             }
+            let single_thread_output = tool_output_threads.len() == 1;
+            for thread in &mut tool_output_threads {
+                if single_thread_output && thread.topic.is_none() {
+                    thread.topic.clone_from(&input_hints.title);
+                }
+                if thread.project.is_none() {
+                    thread.project.clone_from(&input_hints.project);
+                }
+                if thread.host.is_none() {
+                    thread.host.clone_from(&input_hints.host);
+                }
+            }
+            for thread in tool_output_threads {
+                merge_observed_t3_thread(
+                    &mut out.observed_threads,
+                    &mut thread_index_by_id,
+                    thread,
+                    true,
+                );
+            }
+
+            // Also inspect tool inputs in case a tool (such as `t3_thread_send`)
+            // carries `threadId` in inputs without echoing it in outputs.
+            for val in &tool.inputs {
+                collect_t3_threads_from_value(
+                    val,
+                    &effective_name,
+                    &mut out.observed_threads,
+                    &mut thread_index_by_id,
+                    false,
+                    0,
+                );
+            }
+
+            let is_project_tool = effective_name.contains("project");
+            let default_env_label = extract_t3_remote_env_label(&tool.inputs);
+            for val in tool.inputs.iter().chain(tool.outputs.iter()) {
+                collect_t3_projects_from_value(
+                    val,
+                    &mut out.observed_projects,
+                    is_project_tool,
+                    default_env_label.as_deref(),
+                    0,
+                );
+            }
+        }
+
+        for val in tool.inputs.iter().chain(tool.outputs.iter()) {
             if is_board && out.board_id.is_none() {
                 out.board_id = find_board_id_in_value(val);
             }
@@ -1548,6 +1720,128 @@ pub(crate) fn extract_memory_pointers(
     out
 }
 
+fn effective_t3_tool_name(lower_name: &str, inputs: &[Value]) -> String {
+    if lower_name == "call_mcp_tool"
+        && let Some(mcp_tool) = inputs
+            .iter()
+            .find_map(|input| extract_mcp_tool_name(Some(input)))
+    {
+        return mcp_tool;
+    }
+    lower_name.to_string()
+}
+
+#[derive(Debug, Default)]
+struct T3InputHints {
+    title: Option<String>,
+    project: Option<String>,
+    host: Option<String>,
+}
+
+fn extract_t3_input_hints(inputs: &[Value]) -> T3InputHints {
+    let mut hints = T3InputHints::default();
+    for val in inputs {
+        collect_t3_input_hints(val, &mut hints, 0);
+    }
+    hints
+}
+
+fn collect_t3_input_hints(val: &Value, hints: &mut T3InputHints, parse_depth: usize) {
+    match val {
+        Value::Object(map) => {
+            // Prioritize nested `Arguments` / `arguments` payloads (from `call_mcp_tool`)
+            // before outer wrapper fields.
+            for key in ["Arguments", "arguments"] {
+                if let Some(nested) = map.get(key) {
+                    collect_t3_input_hints(nested, hints, parse_depth);
+                }
+            }
+            if hints.title.is_none() {
+                hints.title = map
+                    .get("title")
+                    .or_else(|| map.get("topic"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+            if hints.project.is_none() {
+                hints.project = map
+                    .get("projectName")
+                    .or_else(|| map.get("project"))
+                    .or_else(|| map.get("projectId"))
+                    .or_else(|| map.get("project_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+            if hints.host.is_none() {
+                hints.host = extract_normalized_t3_host(map);
+            }
+        }
+        Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                collect_t3_input_hints(&parsed, hints, parse_depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_normalized_t3_host(map: &serde_json::Map<String, Value>) -> Option<String> {
+    map.get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            if raw.eq_ignore_ascii_case("environment-local") {
+                "local".to_string()
+            } else {
+                raw.to_string()
+            }
+        })
+        .or_else(|| {
+            map.get("environmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    s.eq_ignore_ascii_case("environment-local") || s.eq_ignore_ascii_case("local")
+                })
+                .map(|_| "local".to_string())
+        })
+}
+
+fn merge_observed_t3_thread(
+    out: &mut Vec<ObservedT3Thread>,
+    index_by_id: &mut HashMap<String, usize>,
+    incoming: ObservedT3Thread,
+    overwrite_status: bool,
+) {
+    if let Some(&idx) = index_by_id.get(&incoming.thread_id) {
+        let existing = &mut out[idx];
+        if existing.host.is_none() {
+            existing.host = incoming.host;
+        }
+        if existing.project.is_none() {
+            existing.project = incoming.project;
+        }
+        if existing.topic.is_none() {
+            existing.topic = incoming.topic;
+        }
+        if incoming.status.is_some() && (overwrite_status || existing.status.is_none()) {
+            existing.status = incoming.status;
+        }
+    } else {
+        let idx = out.len();
+        index_by_id.insert(incoming.thread_id.clone(), idx);
+        out.push(incoming);
+    }
+}
+
 fn collect_strings_from_value(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
@@ -1569,7 +1863,9 @@ fn collect_t3_threads_from_value(
     val: &Value,
     tool_name: &str,
     out: &mut Vec<ObservedT3Thread>,
-    seen: &mut HashSet<String>,
+    index_by_id: &mut HashMap<String, usize>,
+    overwrite_status: bool,
+    parse_depth: usize,
 ) {
     match val {
         Value::Object(map) => {
@@ -1596,6 +1892,7 @@ fn collect_t3_threads_from_value(
             let status = map
                 .get("status")
                 .or_else(|| map.get("workState"))
+                .or_else(|| map.get("work_state"))
                 .or_else(|| map.get("state"))
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -1613,65 +1910,263 @@ fn collect_t3_threads_from_value(
                     }
                 });
             let project = map
-                .get("project")
-                .or_else(|| map.get("projectName"))
+                .get("projectName")
+                .or_else(|| map.get("project"))
                 .or_else(|| map.get("projectId"))
+                .or_else(|| map.get("project_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let host = map
-                .get("host")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|raw| {
-                    if raw.eq_ignore_ascii_case("environment-local") {
-                        "local".to_string()
-                    } else {
-                        raw.to_string()
-                    }
-                })
-                .or_else(|| {
-                    map.get("environmentId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| {
-                            s.eq_ignore_ascii_case("environment-local")
-                                || s.eq_ignore_ascii_case("local")
-                        })
-                        .map(|_| "local".to_string())
-                });
+            let host = extract_normalized_t3_host(map);
 
             if let Some(tid) = direct_id
                 && (title.is_some() || status.is_some())
-                && seen.insert(tid.clone())
             {
-                out.push(ObservedT3Thread {
-                    thread_id: tid,
-                    host,
-                    project,
-                    topic: title,
-                    status,
-                });
+                merge_observed_t3_thread(
+                    out,
+                    index_by_id,
+                    ObservedT3Thread {
+                        thread_id: tid,
+                        host,
+                        project,
+                        topic: title,
+                        status,
+                    },
+                    overwrite_status,
+                );
             }
 
             for v in map.values() {
-                collect_t3_threads_from_value(v, tool_name, out, seen);
+                collect_t3_threads_from_value(
+                    v,
+                    tool_name,
+                    out,
+                    index_by_id,
+                    overwrite_status,
+                    parse_depth,
+                );
             }
         }
         Value::Array(items) => {
             for item in items.iter().take(64) {
-                collect_t3_threads_from_value(item, tool_name, out, seen);
+                collect_t3_threads_from_value(
+                    item,
+                    tool_name,
+                    out,
+                    index_by_id,
+                    overwrite_status,
+                    parse_depth,
+                );
             }
         }
-        Value::String(s) => {
-            // Tool outputs often wrap JSON payloads as a serialized string.
+        Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
+            // `agy acp` `call_mcp_tool` often wraps JSON payloads as a serialized string.
             let trimmed = s.trim();
             if (trimmed.starts_with('{') || trimmed.starts_with('['))
                 && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
             {
-                collect_t3_threads_from_value(&parsed, tool_name, out, seen);
+                collect_t3_threads_from_value(
+                    &parsed,
+                    tool_name,
+                    out,
+                    index_by_id,
+                    overwrite_status,
+                    parse_depth + 1,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_local_t3_env(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.is_empty() || matches!(lower.as_str(), "local" | "environment-local")
+}
+
+fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(env_obj) = map.get("environment").and_then(Value::as_object) {
+        let env_id = env_obj
+            .get("id")
+            .or_else(|| env_obj.get("environmentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if is_local_t3_env(env_id) && !env_id.is_empty() {
+            return None;
+        }
+        let label = env_obj
+            .get("name")
+            .or_else(|| env_obj.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!env_id.is_empty()).then_some(env_id));
+        if let Some(l) = label
+            && !is_local_t3_env(l)
+        {
+            return Some(l.to_string());
+        }
+    }
+    for key in ["environmentName", "host", "environmentId"] {
+        if let Some(raw) = map
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (!is_local_t3_env(raw)).then(|| raw.to_string());
+        }
+    }
+    None
+}
+
+fn extract_t3_remote_env_label(inputs: &[Value]) -> Option<String> {
+    for val in inputs {
+        if let Some(map) = val.as_object() {
+            for key in ["Arguments", "arguments"] {
+                if let Some(nested) = map.get(key).and_then(Value::as_object)
+                    && let Some(label) = extract_remote_env_label_from_map(nested)
+                {
+                    return Some(label);
+                }
+            }
+            if let Some(label) = extract_remote_env_label_from_map(map) {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn qualify_project_cache_key(name: &str, remote_env: Option<&str>) -> String {
+    match remote_env.map(str::trim).filter(|s| !is_local_t3_env(s)) {
+        Some(env) => format!("{name}@{env}"),
+        None => name.to_string(),
+    }
+}
+
+fn collect_t3_projects_from_value(
+    val: &Value,
+    out: &mut BTreeMap<String, String>,
+    in_projects_context: bool,
+    inherited_remote_env: Option<&str>,
+    parse_depth: usize,
+) {
+    match val {
+        Value::Object(map) => {
+            let local_remote_env = extract_remote_env_label_from_map(map);
+            let effective_remote_env = local_remote_env.as_deref().or(inherited_remote_env);
+
+            let explicit_project_id = map
+                .get("projectId")
+                .or_else(|| map.get("project_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_project_name = map
+                .get("projectName")
+                .or_else(|| map.get("project_name"))
+                .or_else(|| map.get("project"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut matched_project = false;
+            if let (Some(pid), Some(pname)) = (explicit_project_id, explicit_project_name)
+                && pname != pid
+            {
+                out.insert(
+                    qualify_project_cache_key(pname, effective_remote_env),
+                    pid.to_string(),
+                );
+                matched_project = true;
+            } else if in_projects_context
+                && !map.contains_key("projects")
+                && !map.contains_key("threadId")
+                && !map.contains_key("thread_id")
+                && !map.contains_key("runId")
+            {
+                let pid = explicit_project_id.or_else(|| {
+                    map.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+                let pname = explicit_project_name
+                    .or_else(|| {
+                        map.get("name")
+                            .or_else(|| map.get("title"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        ["cwd", "workspaceRoot", "repoPath", "path"]
+                            .into_iter()
+                            .find_map(|key| {
+                                map.get(key)
+                                    .and_then(Value::as_str)
+                                    .and_then(|p| Path::new(p.trim()).file_name())
+                                    .and_then(|s| s.to_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                    });
+                if let (Some(pid), Some(pname)) = (pid, pname) {
+                    out.insert(
+                        qualify_project_cache_key(pname, effective_remote_env),
+                        pid.to_string(),
+                    );
+                    matched_project = true;
+                }
+            }
+
+            for (k, v) in map {
+                let child_in_projects = if k == "projects" {
+                    true
+                } else if matched_project {
+                    false
+                } else {
+                    in_projects_context
+                        && matches!(
+                            k.as_str(),
+                            "output" | "result" | "content" | "text" | "data" | "items"
+                        )
+                };
+                collect_t3_projects_from_value(
+                    v,
+                    out,
+                    child_in_projects,
+                    effective_remote_env,
+                    parse_depth,
+                );
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                collect_t3_projects_from_value(
+                    item,
+                    out,
+                    in_projects_context,
+                    inherited_remote_env,
+                    parse_depth,
+                );
+            }
+        }
+        Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                collect_t3_projects_from_value(
+                    &parsed,
+                    out,
+                    in_projects_context,
+                    inherited_remote_env,
+                    parse_depth + 1,
+                );
             }
         }
         _ => {}
@@ -1748,11 +2243,16 @@ fn extract_t3_thread_uri(text: &str) -> Option<String> {
     const SCHEME: &str = "t3-thread://";
     let pos = text.find(SCHEME)?;
     let rest = &text[pos + SCHEME.len()..];
-    let id: String = rest
+    let raw: String = rest
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
         .collect();
-    if id.len() >= 4 { Some(id) } else { None }
+    let id = raw.trim_end_matches(':');
+    if id.len() >= 4 {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 fn extract_t3_thread_id_from_text(text: &str) -> Option<String> {
@@ -1760,7 +2260,7 @@ fn extract_t3_thread_id_from_text(text: &str) -> Option<String> {
         return Some(id);
     }
 
-    // Look for explicit `t3-<id>` slugs or UUIDs mentioned alongside `thread`/`t3`.
+    // Look for explicit `mcp:<uuid>`, `t3-<id>` slugs, or UUIDs mentioned alongside `thread`/`t3`.
     let lower = text.to_ascii_lowercase();
     let mentions_t3 = lower.contains("t3") || lower.contains("thread");
     for raw_tok in text.split(|c: char| {
@@ -1773,6 +2273,11 @@ fn extract_t3_thread_id_from_text(text: &str) -> Option<String> {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '`'));
         if tok.is_empty() {
             continue;
+        }
+        if let Some(rest) = tok.strip_prefix("mcp:")
+            && is_uuid_v4_like(rest)
+        {
+            return Some(tok.to_string());
         }
         if let Some(rest) = tok.strip_prefix("t3-")
             && rest.len() >= 2
@@ -4223,14 +4728,22 @@ impl AgyStreamSession {
     ) {
         let pointers = extract_memory_pointers(tool_records, prompt, outcome_text);
 
+        // Persist observed T3 project name -> projectId mappings into
+        // `desk_state.json::known_t3_projects` before resolving tracked threads.
+        if !pointers.observed_projects.is_empty()
+            && let Err(err) = self
+                .memory
+                .upsert_known_t3_projects(&pointers.observed_projects)
+        {
+            tracing::warn!(error = %err, "failed persisting observed T3 project mappings");
+        }
+
         // Auto-register actively running observed T3 threads (or update status of
         // already-tracked threads) in `desk_state.json::active_threads`.
         if !pointers.observed_threads.is_empty() {
-            let existing_threads = self
-                .memory
-                .load_desk_state()
-                .map(|ds| ds.active_threads)
-                .unwrap_or_default();
+            let desk_state = self.memory.load_desk_state().unwrap_or_default();
+            let existing_threads = desk_state.active_threads;
+            let known_projects = desk_state.known_t3_projects;
             for obs in &pointers.observed_threads {
                 let prev = existing_threads
                     .iter()
@@ -4245,6 +4758,17 @@ impl AgyStreamSession {
                 if prev.is_none() && !is_actively_running_t3_status(&effective_status) {
                     continue;
                 }
+                let resolved_project = obs
+                    .project
+                    .as_deref()
+                    .map(|raw| {
+                        known_projects
+                            .iter()
+                            .find_map(|(name, id)| (id == raw).then(|| name.clone()))
+                            .unwrap_or_else(|| raw.to_string())
+                    })
+                    .or_else(|| prev.map(|p| p.project.clone()))
+                    .unwrap_or_else(|| "unknown".to_string());
                 let tracked = TrackedThread {
                     thread_id: obs.thread_id.clone(),
                     host: obs
@@ -4252,11 +4776,7 @@ impl AgyStreamSession {
                         .clone()
                         .or_else(|| prev.map(|p| p.host.clone()))
                         .unwrap_or_else(|| host.to_string()),
-                    project: obs
-                        .project
-                        .clone()
-                        .or_else(|| prev.map(|p| p.project.clone()))
-                        .unwrap_or_else(|| "unknown".to_string()),
+                    project: resolved_project,
                     topic: obs
                         .topic
                         .clone()
@@ -4834,7 +5354,10 @@ fn partial_or_default<'a>(streamed: &'a str, fallback: &'a str) -> &'a str {
 fn is_actively_running_t3_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "running"
+        "preparing"
+            | "starting"
+            | "queued"
+            | "running"
             | "working"
             | "waiting_for_children"
             | "in_progress"
@@ -7122,6 +7645,366 @@ done
 
         prewarm_stop.store(true, Ordering::Release);
         let _ = prewarm_handle.await;
+    }
+
+    #[test]
+    fn t3_thread_launch_json_string_output_merges_input_title_and_caches_projects() {
+        let mcp_tid = "mcp:7cf0a061-1111-2222-3333-444444444444";
+        let launch_raw_output = json!({
+            "output": format!(
+                r#"{{"threadId":"{mcp_tid}","link":"t3-thread://{mcp_tid}","projectId":"proj-desk","runId":"run-1","status":"preparing"}}"#
+            )
+        });
+        let project_list_output = json!({
+            "output": r#"{"projects":[{"id":"proj-desk","name":"agent-desktop","environment":{"id":"env-local","name":"Local"}},{"projectId":"proj-board","name":"agent-board"}]}"#
+        });
+
+        let tools = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_project_list",
+                    "Arguments": { "limit": 20 }
+                })],
+                outputs: vec![project_list_output],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![
+                    json!({}),
+                    json!({
+                        "ServerName": "t3-code",
+                        "ToolName": "t3_thread_launch",
+                        "Arguments": {
+                            "projectId": "proj-desk",
+                            "title": "Fix HUD auto-registration",
+                            "message": "Implement fixes",
+                            "environmentId": "environment-local"
+                        }
+                    }),
+                ],
+                outputs: vec![launch_raw_output],
+            },
+        ];
+
+        let ptrs = extract_memory_pointers(&tools, "Launch copilot fix", "Started thread.");
+        assert_eq!(ptrs.thread_id.as_deref(), Some(mcp_tid));
+        assert_eq!(ptrs.observed_threads.len(), 1);
+        assert_eq!(ptrs.observed_threads[0].thread_id, mcp_tid);
+        assert_eq!(
+            ptrs.observed_threads[0].status.as_deref(),
+            Some("preparing")
+        );
+        assert_eq!(
+            ptrs.observed_threads[0].topic.as_deref(),
+            Some("Fix HUD auto-registration")
+        );
+        assert_eq!(
+            ptrs.observed_threads[0].project.as_deref(),
+            Some("proj-desk")
+        );
+        assert_eq!(ptrs.observed_threads[0].host.as_deref(), Some("local"));
+
+        // Project list cached cleanly without polluting with nested `environment` objects.
+        assert_eq!(
+            ptrs.observed_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-desk")
+        );
+        assert_eq!(
+            ptrs.observed_projects
+                .get("agent-board")
+                .map(String::as_str),
+            Some("proj-board")
+        );
+        assert!(!ptrs.observed_projects.contains_key("Local"));
+
+        // `t3-thread://mcp:<uuid>` URI and plain text extraction preserve full `mcp:<uuid>`.
+        assert_eq!(
+            extract_t3_thread_uri(&format!("See t3-thread://{mcp_tid} now")),
+            Some(mcp_tid.to_string())
+        );
+        assert_eq!(
+            extract_t3_thread_id_from_text(&format!("Launched {mcp_tid}.")),
+            Some(mcp_tid.to_string())
+        );
+
+        // `is_actively_running_t3_status` includes preparing/starting/queued alongside running states.
+        for active in [
+            "preparing",
+            "starting",
+            "queued",
+            "running",
+            "working",
+            "in_progress",
+            "PREPARING",
+        ] {
+            assert!(
+                is_actively_running_t3_status(active),
+                "expected active status: {active}"
+            );
+        }
+        for inactive in [
+            "completed",
+            "done",
+            "idle",
+            "failed",
+            "archived",
+            "cancelled",
+        ] {
+            assert!(
+                !is_actively_running_t3_status(inactive),
+                "expected non-active status: {inactive}"
+            );
+        }
+
+        // Bounded JSON string recursion: > 4 layers of escaping stops cleanly without panicking.
+        let mut deeply_encoded =
+            r#"{"threadId":"mcp:99999999-1111-2222-3333-444444444444","status":"preparing"}"#
+                .to_string();
+        for _ in 0..5 {
+            deeply_encoded = serde_json::to_string(&deeply_encoded).expect("encode layer");
+        }
+        let deep_tools = vec![ToolInvocationRecord {
+            name: "mcp_t3-code_t3_thread_read".into(),
+            inputs: vec![],
+            outputs: vec![Value::String(deeply_encoded)],
+        }];
+        let deep_ptrs = extract_memory_pointers(&deep_tools, "deep", "done");
+        assert!(
+            deep_ptrs.observed_threads.is_empty(),
+            "recursion beyond MAX_JSON_STRING_PARSE_DEPTH must stop cleanly"
+        );
+
+        // Later tool output updates status on the same thread (e.g. preparing -> completed),
+        // and snake_case `work_state` is recognized alongside `status`/`workState`.
+        let status_transition_tools = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_launch",
+                    "Arguments": { "projectId": "proj-desk", "title": "Quick run" }
+                })],
+                outputs: vec![json!({
+                    "output": format!(r#"{{"threadId":"{mcp_tid}","work_state":"preparing"}}"#)
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_read",
+                    "Arguments": { "threadId": mcp_tid }
+                })],
+                outputs: vec![json!({
+                    "output": format!(r#"{{"threadId":"{mcp_tid}","work_state":"completed"}}"#)
+                })],
+            },
+        ];
+        let trans_ptrs = extract_memory_pointers(&status_transition_tools, "run", "done");
+        assert_eq!(trans_ptrs.observed_threads.len(), 1);
+        assert_eq!(
+            trans_ptrs.observed_threads[0].status.as_deref(),
+            Some("completed"),
+            "later tool output must overwrite earlier preparing status"
+        );
+        assert_eq!(
+            trans_ptrs.observed_threads[0].topic.as_deref(),
+            Some("Quick run")
+        );
+
+        // Same-named projects across local and remote linked T3 environments do not collide.
+        let multi_env_projects = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_project_list",
+                "Arguments": { "limit": 20 }
+            })],
+            outputs: vec![json!({
+                "output": r#"{"projects":[{"id":"proj-local","name":"agent-desktop","environment":{"id":"environment-local","name":"Local"}},{"id":"proj-air","name":"agent-desktop","environment":{"id":"env-air-1","name":"Air"}}]}"#
+            })],
+        }];
+        let multi_ptrs = extract_memory_pointers(&multi_env_projects, "projects", "done");
+        assert_eq!(
+            multi_ptrs
+                .observed_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-local")
+        );
+        assert_eq!(
+            multi_ptrs
+                .observed_projects
+                .get("agent-desktop@Air")
+                .map(String::as_str),
+            Some("proj-air")
+        );
+    }
+
+    #[test]
+    fn classify_execution_rung_read_only_and_mcp_schemas_not_cli() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("copilot-mem");
+        fs::create_dir_all(&mem_dir).expect("create mem dir");
+
+        // Reading t3-code MCP schema -> AsyncAgent (NOT Cli).
+        assert_eq!(
+            classify_execution_rung(
+                &[
+                    ToolInvocationRecord {
+                        name: "read_file".into(),
+                        inputs: vec![json!({
+                            "Path": "/Users/alice/.gemini/antigravity-cli/mcp/t3-code/t3_thread_update.json"
+                        })],
+                        outputs: vec![],
+                    },
+                    ToolInvocationRecord {
+                        name: "read_file".into(),
+                        inputs: vec![json!({
+                            "Path": "/Users/alice/.gemini/antigravity-cli/mcp/t3-code/t3_thread_configure.json"
+                        })],
+                        outputs: vec![],
+                    },
+                ],
+                &mem_dir
+            ),
+            ExecutionRung::AsyncAgent
+        );
+
+        // Reading desktop MCP schema -> BackgroundAx (NOT Cli).
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "read_file".into(),
+                    inputs: vec![json!({
+                        "Path": "/Users/alice/.gemini/antigravity-cli/mcp/desktop/snapshot.json"
+                    })],
+                    outputs: vec![],
+                }],
+                &mem_dir
+            ),
+            ExecutionRung::BackgroundAx
+        );
+
+        // Pure read-only file/search tools outside memory_dir -> DirectReply (NOT Cli).
+        for tool in [
+            ToolInvocationRecord {
+                name: "read_file".into(),
+                inputs: vec![json!({
+                    "Path": "/Users/alice/.gemini/antigravity-cli/mcp/board/task_list.json"
+                })],
+                outputs: vec![],
+            },
+            ToolInvocationRecord {
+                name: "grep_search".into(),
+                inputs: vec![
+                    json!({ "SearchPath": "/tmp/steps/43/output.txt", "Query": "agent-desktop" }),
+                ],
+                outputs: vec![],
+            },
+            ToolInvocationRecord {
+                name: "find_by_name".into(),
+                inputs: vec![json!({ "SearchDirectory": "/tmp/repo", "Pattern": "*.rs" })],
+                outputs: vec![],
+            },
+            ToolInvocationRecord {
+                name: "list_dir".into(),
+                inputs: vec![json!({ "DirectoryPath": "/tmp/repo" })],
+                outputs: vec![],
+            },
+        ] {
+            assert_eq!(
+                classify_execution_rung(&[tool], &mem_dir),
+                ExecutionRung::DirectReply
+            );
+        }
+
+        // Reading inside memory_dir -> Memory.
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "read_file".into(),
+                    inputs: vec![json!({ "Path": mem_dir.join("profile.md").to_string_lossy() })],
+                    outputs: vec![],
+                }],
+                &mem_dir
+            ),
+            ExecutionRung::Memory
+        );
+
+        // Actual shell run_command remains Cli.
+        assert_eq!(
+            classify_execution_rung(
+                &[ToolInvocationRecord {
+                    name: "run_command".into(),
+                    inputs: vec![json!({ "CommandLine": "git status -sb" })],
+                    outputs: vec![],
+                }],
+                &mem_dir
+            ),
+            ExecutionRung::Cli
+        );
+    }
+
+    #[test]
+    fn schedule_is_never_auto_allowed_and_preamble_covers_efficiency_and_reset_hints() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("copilot-mem");
+        fs::create_dir_all(&mem_dir).expect("create mem dir");
+
+        // `schedule` is NEVER auto-allowed silently (even with unsafe_skip_permissions or case variations).
+        assert!(!is_auto_allowed_permission(
+            "schedule", None, &mem_dir, false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "schedule", None, &mem_dir, true
+        ));
+        assert!(!is_auto_allowed_permission(
+            "SCHEDULE", None, &mem_dir, false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "t3-code", "ToolName": "schedule"})),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "t3-code", "ToolName": "schedule"})),
+            &mem_dir,
+            true
+        ));
+
+        let cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        let bundle = MemoryBundle {
+            profile: String::new(),
+            playbooks: vec![],
+            desk_state: DeskState {
+                known_t3_projects: BTreeMap::from([
+                    ("agent-board".into(), "proj-board".into()),
+                    ("agent-desktop".into(), "proj-desk".into()),
+                ]),
+                ..DeskState::default()
+            },
+        };
+        let preamble = build_turn1_preamble(&bundle, &cfg, None);
+        assert!(preamble.contains("NEVER call blocking `schedule` timers"));
+        assert!(preamble.contains("steps/*/output.txt"));
+        assert!(preamble.contains("grep_search"));
+        assert!(preamble.contains("python3"));
+        assert!(preamble.contains("t3_thread_list(allProjects: true)"));
+        assert!(preamble.contains("task_note{id,text,kind?}"));
+        assert!(preamble.contains(
+            "t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}"
+        ));
+        assert!(preamble.contains("Reset Session"));
+        assert!(
+            preamble.contains("Known T3 Projects: agent-board=proj-board, agent-desktop=proj-desk")
+        );
     }
 
     #[test]
