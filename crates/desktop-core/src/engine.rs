@@ -1814,6 +1814,19 @@ impl DesktopEngine {
         Ok(())
     }
 
+    fn synthetic_app_for_query(query: &str) -> AppInfo {
+        let trimmed = query.trim();
+        let bundle_id =
+            (trimmed.contains('.') && !trimmed.ends_with(".app")).then(|| trimmed.to_string());
+        AppInfo {
+            name: trimmed.to_string(),
+            bundle_id,
+            pid: None,
+            path: None,
+            running: false,
+        }
+    }
+
     fn check_open_file_policy_read_only(
         &self,
         path: &str,
@@ -1821,16 +1834,16 @@ impl DesktopEngine {
         reveal: bool,
         policy: &PolicyConfig,
     ) -> Result<bool, RpcError> {
-        if let Some(explicit_app) = app {
-            return match self.backend.find_app(explicit_app)? {
-                Some(info) => self.check_app_policy_read_only(&info, policy, false),
-                None => Ok(false),
-            };
-        }
         if reveal {
             if let Some(finder) = self.backend.find_app("Finder")? {
                 return self.check_app_policy_read_only(&finder, policy, false);
             }
+        } else if let Some(explicit_app) = app {
+            let info = match self.backend.find_app(explicit_app)? {
+                Some(found) => found,
+                None => Self::synthetic_app_for_query(explicit_app),
+            };
+            return self.check_app_policy_read_only(&info, policy, false);
         } else if let Some(info) = self.backend.default_file_app(path)? {
             return self.check_app_policy_read_only(&info, policy, false);
         }
@@ -1858,10 +1871,6 @@ impl DesktopEngine {
         policy: &PolicyConfig,
         already_confirmed: bool,
     ) -> Result<(), RpcError> {
-        if let Some(explicit_app) = app {
-            self.ensure_app_allowed_by_query_with_options(explicit_app, policy, already_confirmed)?;
-            return Ok(());
-        }
         if reveal {
             if let Some(finder) = self.backend.find_app("Finder")? {
                 return self.ensure_app_allowed_with_options(
@@ -1871,6 +1880,12 @@ impl DesktopEngine {
                     already_confirmed,
                 );
             }
+        } else if let Some(explicit_app) = app {
+            let info = match self.backend.find_app(explicit_app)? {
+                Some(found) => found,
+                None => Self::synthetic_app_for_query(explicit_app),
+            };
+            return self.ensure_app_allowed_with_options(&info, policy, false, already_confirmed);
         } else if let Some(info) = self.backend.default_file_app(path)? {
             return self.ensure_app_allowed_with_options(&info, policy, false, already_confirmed);
         }
@@ -3373,9 +3388,12 @@ impl DesktopEngine {
                 })
             }
             ActionStep::OpenFile {
-                path, app, reveal, ..
+                file_path,
+                app,
+                reveal,
+                ..
             } => {
-                let trimmed = validate_open_file_path(path)?;
+                let trimmed = validate_open_file_path(file_path)?;
                 let policy_confirm = self.check_open_file_policy_read_only(
                     trimmed,
                     app.as_deref(),
@@ -3903,9 +3921,12 @@ impl DesktopEngine {
                 Ok(run)
             }
             ActionStep::OpenFile {
-                path, app, reveal, ..
+                file_path,
+                app,
+                reveal,
+                ..
             } => {
-                let trimmed = validate_open_file_path(&path)?;
+                let trimmed = validate_open_file_path(&file_path)?;
                 self.ensure_open_file_allowed(
                     trimmed,
                     app.as_deref(),

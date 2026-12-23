@@ -408,19 +408,31 @@ fn validate_step(
                 next: err.next,
             })?;
         }
-        ActionStep::OpenFile { path, app, .. } => {
-            validate_open_file_path(path).map_err(|err| RpcError {
+        ActionStep::OpenFile {
+            file_path,
+            app,
+            reveal,
+            ..
+        } => {
+            validate_open_file_path(file_path).map_err(|err| RpcError {
                 code: err.code,
                 message: format!("step {idx}: {}", err.message),
                 next: err.next,
             })?;
-            if let Some(app_name) = app
-                && app_name.trim().is_empty()
-            {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidInput,
-                    format!("step {idx}: open_file app must not be empty when provided"),
-                ));
+            if let Some(app_name) = app {
+                if app_name.trim().is_empty() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidInput,
+                        format!("step {idx}: open_file app must not be empty when provided"),
+                    ));
+                }
+                if *reveal {
+                    return Err(RpcError::with_next(
+                        ErrorCode::InvalidInput,
+                        format!("step {idx}: open_file cannot combine reveal: true with app"),
+                        "Pass either reveal: true (to reveal in Finder/file manager) or app (to open with a specific app).",
+                    ));
+                }
             }
         }
         ActionStep::SetClipboard { text, .. } => {
@@ -1422,6 +1434,93 @@ mod tests {
         let err = bad_act.validate(true).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("step 0:"));
+    }
+
+    #[test]
+    fn validates_open_file_and_set_clipboard_v1_wire_contract() {
+        // Valid open_file (absolute and ~/ paths) and skip_serializing_if wire compaction.
+        let open_abs: ActParams =
+            serde_json::from_str(r#"{"steps":[{"op":"open_file","file_path":"/tmp/report.pdf"}]}"#)
+                .unwrap();
+        open_abs.validate(true).unwrap();
+        let encoded = serde_json::to_value(&open_abs.steps[0]).unwrap();
+        assert_eq!(encoded["op"], "open_file");
+        assert_eq!(encoded["file_path"], "/tmp/report.pdf");
+        assert!(encoded.get("app").is_none());
+        assert!(encoded.get("reveal").is_none());
+        assert!(encoded.get("confirm").is_none());
+
+        let open_tilde: ActParams = serde_json::from_str(
+            r#"{"steps":[{"op":"open_file","file_path":"~/Desktop/notes.txt","app":"TextEdit"}]}"#,
+        )
+        .unwrap();
+        open_tilde.validate(true).unwrap();
+
+        let open_reveal: ActParams = serde_json::from_str(
+            r#"{"steps":[{"op":"open_file","file_path":"~","reveal":true,"confirm":true}]}"#,
+        )
+        .unwrap();
+        open_reveal.validate(true).unwrap();
+
+        // Reject invalid paths, control characters, overlong paths, empty app, and reveal+app.
+        for bad_path in [
+            "",
+            "   ",
+            "relative/file.txt",
+            "~other/file",
+            "/tmp/a\0b",
+            "/tmp/a\nb",
+        ] {
+            assert_eq!(
+                validate_open_file_path(bad_path).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for {bad_path:?}"
+            );
+        }
+        let too_long = format!("/{}", "a".repeat(MAX_OPEN_FILE_PATH_CHARS));
+        assert_eq!(
+            validate_open_file_path(&too_long).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let empty_app: ActParams = serde_json::from_str(
+            r#"{"steps":[{"op":"open_file","file_path":"/tmp/a.txt","app":"   "}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            empty_app.validate(true).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let reveal_and_app: ActParams = serde_json::from_str(
+            r#"{"steps":[{"op":"open_file","file_path":"/tmp/a.txt","app":"Preview","reveal":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reveal_and_app.validate(true).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // SetClipboard validates MAX_TEXT_CHARS and round-trips cleanly.
+        let set_cb: ActParams =
+            serde_json::from_str(r#"{"steps":[{"op":"set_clipboard","text":"hello clipboard"}]}"#)
+                .unwrap();
+        set_cb.validate(true).unwrap();
+        let cb_json = serde_json::to_value(&set_cb.steps[0]).unwrap();
+        assert_eq!(cb_json["op"], "set_clipboard");
+        assert!(cb_json.get("confirm").is_none());
+
+        let oversized_cb = ActParams {
+            steps: vec![ActionStep::SetClipboard {
+                text: "x".repeat(MAX_TEXT_CHARS + 1),
+                confirm: false,
+            }],
+            ..ActParams::default()
+        };
+        assert_eq!(
+            oversized_cb.validate(true).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]

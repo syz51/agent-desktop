@@ -2864,7 +2864,7 @@ pub async fn run_threads_watch(
 }
 
 /// Pin or unpin a tracked T3 thread in `desk_state.json`.
-pub fn run_threads_pin(
+pub async fn run_threads_pin(
     cfg: &CopilotConfig,
     thread_id: &str,
     pinned: bool,
@@ -2872,6 +2872,14 @@ pub fn run_threads_pin(
 ) -> Result<()> {
     let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
     let updated = memory.set_thread_pinned(thread_id, pinned)?;
+    if updated.is_some() {
+        #[cfg(unix)]
+        let _ = send_hud_control(
+            &default_hud_control_socket_path(),
+            HudControlAction::ThreadsChanged,
+        )
+        .await;
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&updated)?);
     } else if let Some(t) = updated {
@@ -3461,6 +3469,7 @@ async fn run_hud_coordinator(
             let wake: WakeupTurn = $wakeup;
             prompt_gate.clear_any(|| hud.clear_permission_prompt());
             hud.set_turn_step_count(0);
+            hud.begin_background_turn(&format!("Auto: {}", wake.title));
 
             let turn_stop = Arc::new(AtomicBool::new(false));
             active_turn_stop = Some(turn_stop.clone());
@@ -3704,6 +3713,7 @@ async fn run_hud_coordinator(
 
     macro_rules! perform_soft_reload {
         ($clear_reply:expr, $phase_after:expr) => {{
+            pending_wakeups.clear();
             stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
             let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
             if let Some(stop) = active_turn_stop.take()
@@ -4237,6 +4247,7 @@ async fn run_hud_coordinator(
                         }
                     }
                     MacHudCommand::StopActiveTurn => {
+                        pending_wakeups.clear();
                         if prewarm_task.as_ref().is_some_and(|t| !t.is_finished()) {
                             prewarm_stop.store(true, Ordering::Release);
                         }
@@ -4248,10 +4259,12 @@ async fn run_hud_coordinator(
                     }
                     MacHudCommand::ResetContext => {
                         pending_control = None;
+                        pending_wakeups.clear();
                         perform_soft_reload!(true, "Idle");
                     }
                     MacHudCommand::RestartHud => {
                         restart_requested = true;
+                        pending_wakeups.clear();
                         prewarm_stop.store(true, Ordering::Release);
                         let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                         if let Some(stop) = active_turn_stop.take()
@@ -4269,6 +4282,7 @@ async fn run_hud_coordinator(
                         break;
                     }
                     MacHudCommand::Quit => {
+                        pending_wakeups.clear();
                         prewarm_stop.store(true, Ordering::Release);
                         let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                         if let Some(stop) = active_turn_stop.take()
@@ -4497,8 +4511,9 @@ async fn run_hud_coordinator(
                             ev.reminder.id, ev.reminder.title, ev.reminder.message, wake_prompt
                         ),
                     };
-                    let turn_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
-                    if turn_running {
+                    // Queue whenever an active_turn_task handle exists (even if just finished)
+                    // so the completion arm always reaps it and drains pending_control first.
+                    if active_turn_task.is_some() {
                         if pending_wakeups.len() >= MAX_PENDING_WAKEUPS {
                             pending_wakeups.pop_front();
                         }
@@ -4569,7 +4584,9 @@ async fn run_hud_coordinator(
                             wake_prompt
                         ),
                     };
-                    if is_working {
+                    // Queue whenever an active_turn_task handle exists (even if just finished)
+                    // so the completion arm always reaps it and drains pending_control first.
+                    if active_turn_task.is_some() {
                         if pending_wakeups.len() >= MAX_PENDING_WAKEUPS {
                             pending_wakeups.pop_front();
                         }

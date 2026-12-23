@@ -524,6 +524,20 @@ impl HudHandle {
         });
     }
 
+    /// Archive any prior HUD turn into the rolling transcript and start a labeled
+    /// background wakeup turn without stealing focus or revealing a hidden HUD.
+    pub fn begin_background_turn(&self, label: &str) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let label = label.to_string();
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                begin_background_turn_on_main(mtm, label);
+            }
+        });
+    }
+
     /// Increment the subtle menu-bar unread notification badge (`◈•1`, `◈•2`, ...) when the
     /// HUD is hidden without stealing focus or disrupting chat state. Automatically cleared when
     /// the user opens the HUD.
@@ -6740,6 +6754,20 @@ fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
         );
         sync_working_timer_on_main(st, was_working, false);
         refresh_hud_visuals_on_main(mtm, st, scroll_to_top);
+    });
+}
+
+fn begin_background_turn_on_main(mtm: MainThreadMarker, label: String) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let was_working = st.vm.working;
+        st.vm.begin_user_turn(label);
+        st.step_count_preset = false;
+        sync_working_timer_on_main(st, was_working, true);
+        refresh_hud_visuals_on_main(mtm, st, true);
     });
 }
 

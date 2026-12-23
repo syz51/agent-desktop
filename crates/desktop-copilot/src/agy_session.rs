@@ -4811,10 +4811,11 @@ impl AgyStreamSession {
                         .clone()
                         .or_else(|| prev.map(|p| p.topic.clone()))
                         .unwrap_or_else(|| sanitize_text(prompt, 64)),
-                    status: effective_status,
+                    status: effective_status.clone(),
                     updated_at: self.clock.now(),
                     pinned: prev.is_some_and(|p| p.pinned),
-                    archived: prev.is_some_and(|p| p.archived),
+                    archived: prev.is_some_and(|p| p.archived)
+                        && crate::watcher::is_attention_status(&effective_status),
                     notify_on_settle: prev.is_some_and(|p| p.notify_on_settle),
                     wake_prompt: prev.and_then(|p| p.wake_prompt.clone()),
                 };

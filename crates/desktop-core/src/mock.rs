@@ -5758,7 +5758,7 @@ mod tests {
                 Some("agent"),
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenFile {
-                        path: "relative/path.txt".into(),
+                        file_path: "relative/path.txt".into(),
                         app: None,
                         reveal: false,
                         confirm: false,
@@ -5776,7 +5776,7 @@ mod tests {
                 Some("agent"),
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenFile {
-                        path: "/tmp/report.pdf".into(),
+                        file_path: "/tmp/report.pdf".into(),
                         app: Some("Preview".into()),
                         reveal: false,
                         confirm: false,
@@ -5803,7 +5803,8 @@ mod tests {
             )]
         );
 
-        // 3. deny_apps blocks open_file when default_file_app matches denied app.
+        // 3. deny_apps blocks open_file when default_file_app matches denied app, and even
+        //    when an explicit app is unknown to find_app (synthetic policy check).
         backend.state.lock().unwrap().default_file_app = Some(AppInfo {
             name: "Preview".into(),
             bundle_id: Some("com.apple.Preview".into()),
@@ -5817,7 +5818,7 @@ mod tests {
                 None,
                 Some("agent"),
                 RpcMethod::PolicySet(PolicyConfig {
-                    deny_apps: vec!["Preview".into()],
+                    deny_apps: vec!["Preview".into(), "SecretApp".into()],
                     ..PolicyConfig::default()
                 }),
             )
@@ -5829,7 +5830,7 @@ mod tests {
                 Some("agent"),
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::OpenFile {
-                        path: "/tmp/report.pdf".into(),
+                        file_path: "/tmp/report.pdf".into(),
                         app: None,
                         reveal: false,
                         confirm: false,
@@ -5844,5 +5845,31 @@ mod tests {
         };
         assert_eq!(denied.completed, 0);
         assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+
+        let denied_unfound_explicit = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/report.pdf".into(),
+                        app: Some("SecretApp".into()),
+                        reveal: false,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(denied_unfound_explicit.completed, 0);
+        assert_eq!(
+            denied_unfound_explicit.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
     }
 }

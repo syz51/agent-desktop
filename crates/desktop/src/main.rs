@@ -1767,10 +1767,11 @@ async fn run_cli_command(
                         .await?;
                     }
                     CopilotThreadsSubcommand::Pin { thread_id } => {
-                        desktop::copilot::run_threads_pin(&cfg, &thread_id, true, json_out)?;
+                        desktop::copilot::run_threads_pin(&cfg, &thread_id, true, json_out).await?;
                     }
                     CopilotThreadsSubcommand::Unpin { thread_id } => {
-                        desktop::copilot::run_threads_pin(&cfg, &thread_id, false, json_out)?;
+                        desktop::copilot::run_threads_pin(&cfg, &thread_id, false, json_out)
+                            .await?;
                     }
                     CopilotThreadsSubcommand::Archive { thread_id } => {
                         desktop::copilot::run_threads_archive(&cfg, &thread_id, true, json_out)

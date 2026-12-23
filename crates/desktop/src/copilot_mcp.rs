@@ -447,6 +447,11 @@ impl CopilotMcp {
                     .memory
                     .set_thread_pinned(tid, pinned)
                     .map_err(|e| e.to_string())?;
+                if updated.is_some() {
+                    let _ = self
+                        .ping_hud(HudControlRequest::simple(HudControlAction::ThreadsChanged))
+                        .await;
+                }
                 match updated {
                     Some(t) => Ok(vec![ContentBlock::text(format!(
                         "threads: {} {} ({})",

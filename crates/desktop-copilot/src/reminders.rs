@@ -31,6 +31,11 @@ use crate::types::{BackgroundEventRecord, CopilotError, ReminderRecord};
 /// Maximum single sleep slice while waiting for a future reminder deadline so
 /// system sleep/clock adjustments are picked up cleanly without polling churn.
 const MAX_SLEEP_SLICE: Duration = Duration::from_secs(60);
+/// Initial backoff delay after an error or non-advancing due-reminder tick to
+/// guarantee the scheduler can never enter a 100% CPU spin loop.
+const INITIAL_ERROR_BACKOFF: Duration = Duration::from_millis(250);
+/// Maximum backoff delay after repeated errors.
+const MAX_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Event emitted by [`ReminderScheduler`] whenever a persisted reminder fires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,13 +173,17 @@ impl ReminderScheduler {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let task = tokio::spawn(async move {
+            let mut consecutive_stalls: u32 = 0;
             loop {
                 if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
                     break;
                 }
 
+                let mut had_error = false;
+                let mut fired_any = false;
                 match self.fire_due_once() {
                     Ok(events) => {
+                        fired_any = !events.is_empty();
                         for ev in events {
                             if event_tx.send(ev).is_err() {
                                 return;
@@ -182,6 +191,7 @@ impl ReminderScheduler {
                         }
                     }
                     Err(err) => {
+                        had_error = true;
                         tracing::warn!(error = %err, "reminder scheduler fire_due_once failed");
                     }
                 }
@@ -189,13 +199,35 @@ impl ReminderScheduler {
                 let next_fire_at = match self.memory.next_pending_reminder_at() {
                     Ok(ts) => ts,
                     Err(err) => {
+                        had_error = true;
                         tracing::warn!(error = %err, "reminder scheduler failed reading next deadline");
                         None
                     }
                 };
 
+                if had_error {
+                    let shift = consecutive_stalls.min(5);
+                    consecutive_stalls = consecutive_stalls.saturating_add(1);
+                    let backoff = INITIAL_ERROR_BACKOFF
+                        .saturating_mul(1u32 << shift)
+                        .min(MAX_ERROR_BACKOFF);
+                    let timer = tokio::time::sleep(backoff);
+                    tokio::pin!(timer);
+                    tokio::select! {
+                        () = &mut timer => {}
+                        () = self.notifier.notified() => {}
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 match next_fire_at {
                     None => {
+                        consecutive_stalls = 0;
                         // Zero pending reminders: park indefinitely with 0 timers / 0 CPU.
                         tokio::select! {
                             () = self.notifier.notified() => {}
@@ -212,12 +244,22 @@ impl ReminderScheduler {
                             Ok(dur) => dur.min(MAX_SLEEP_SLICE),
                             Err(_) => Duration::ZERO,
                         };
-                        if wait.is_zero() {
-                            // Yield briefly so tight clock tests never starve the executor.
-                            tokio::task::yield_now().await;
-                            continue;
-                        }
-                        let timer = tokio::time::sleep(wait);
+                        let sleep_dur = if wait.is_zero() {
+                            if fired_any {
+                                consecutive_stalls = 0;
+                                tokio::task::yield_now().await;
+                                continue;
+                            }
+                            let shift = consecutive_stalls.min(5);
+                            consecutive_stalls = consecutive_stalls.saturating_add(1);
+                            INITIAL_ERROR_BACKOFF
+                                .saturating_mul(1u32 << shift)
+                                .min(MAX_ERROR_BACKOFF)
+                        } else {
+                            consecutive_stalls = 0;
+                            wait
+                        };
+                        let timer = tokio::time::sleep(sleep_dur);
                         tokio::pin!(timer);
                         tokio::select! {
                             () = &mut timer => {}

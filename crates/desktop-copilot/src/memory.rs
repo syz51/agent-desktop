@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use desktop_core::Clock;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
@@ -380,25 +380,61 @@ impl MemoryStore {
         self.load_desk_state_unlocked()
     }
 
+    /// Acquire both the in-process `desk_state_lock` mutex and an exclusive
+    /// cross-process advisory file lock (`desk_state.lock`) so concurrent
+    /// read-modify-write operations across `desktop copilot hud`,
+    /// `desktop copilot mcp`, and CLI commands never lose updates.
+    fn with_desk_state_write_lock<R>(
+        &self,
+        f: impl FnOnce() -> Result<R, CopilotError>,
+    ) -> Result<R, CopilotError> {
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let lock_path = desk_state_lock_path(&self.config.desk_state_path);
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_dir_all_private(parent)?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock_file = opts.open(&lock_path).map_err(|err| {
+            CopilotError::Memory(format!(
+                "open desk_state lock {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+        let _ = set_file_mode_0600(&lock_file);
+        lock_file.lock().map_err(|err| {
+            CopilotError::Memory(format!("lock desk_state {}: {err}", lock_path.display()))
+        })?;
+        let res = f();
+        let _ = lock_file.unlock();
+        res
+    }
+
     /// Persist `DeskState` atomically (`0600` on Unix).
     ///
     /// Enforces `config.max_action_log` on `recent_actions` and
     /// [`MAX_KNOWN_T3_PROJECTS`] on `known_t3_projects` if needed.
     pub fn save_desk_state(&self, state: &DeskState) -> Result<(), CopilotError> {
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        if state.recent_actions.len() > self.config.max_action_log
-            || state.known_t3_projects.len() > MAX_KNOWN_T3_PROJECTS
-        {
-            let mut capped = state.clone();
-            cap_action_log(&mut capped.recent_actions, self.config.max_action_log);
-            cap_known_t3_projects(&mut capped.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
-            self.save_desk_state_unlocked(&capped)
-        } else {
-            self.save_desk_state_unlocked(state)
-        }
+        self.with_desk_state_write_lock(|| {
+            if state.recent_actions.len() > self.config.max_action_log
+                || state.known_t3_projects.len() > MAX_KNOWN_T3_PROJECTS
+            {
+                let mut capped = state.clone();
+                cap_action_log(&mut capped.recent_actions, self.config.max_action_log);
+                cap_known_t3_projects(&mut capped.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
+                self.save_desk_state_unlocked(&capped)
+            } else {
+                self.save_desk_state_unlocked(state)
+            }
+        })
     }
 
     /// Insert or update a tracked async coding thread by `thread_id`.
@@ -414,37 +450,37 @@ impl MemoryStore {
         }
         thread.thread_id = trimmed_id.to_string();
 
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
 
-        if let Some(existing) = state
-            .active_threads
-            .iter_mut()
-            .find(|t| t.thread_id == thread.thread_id)
-        {
-            if !thread.pinned {
-                thread.pinned = existing.pinned;
+            if let Some(existing) = state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread.thread_id)
+            {
+                if !thread.pinned {
+                    thread.pinned = existing.pinned;
+                }
+                // Preserve archived status only while the thread stays terminal/settled;
+                // if an archived thread resumes running, automatically unarchive it.
+                if !thread.archived && is_attention_status(&thread.status) {
+                    thread.archived = existing.archived;
+                }
+                if !thread.notify_on_settle {
+                    thread.notify_on_settle = existing.notify_on_settle;
+                }
+                if thread.wake_prompt.is_none() {
+                    thread.wake_prompt = existing.wake_prompt.clone();
+                }
+                *existing = thread;
+            } else {
+                state.active_threads.push(thread);
             }
-            if !thread.archived {
-                thread.archived = existing.archived;
-            }
-            if !thread.notify_on_settle {
-                thread.notify_on_settle = existing.notify_on_settle;
-            }
-            if thread.wake_prompt.is_none() {
-                thread.wake_prompt = existing.wake_prompt.clone();
-            }
-            *existing = thread;
-        } else {
-            state.active_threads.push(thread);
-        }
 
-        state.updated_at = Some(self.clock.now());
-        self.save_desk_state_unlocked(&state)?;
-        Ok(state)
+            state.updated_at = Some(self.clock.now());
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
     }
 
     /// Update the `status` and `updated_at` timestamp of an existing tracked thread.
@@ -468,29 +504,27 @@ impl MemoryStore {
             ));
         }
 
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let now = self.clock.now();
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
 
-        let updated = match state
-            .active_threads
-            .iter_mut()
-            .find(|t| t.thread_id == thread_id)
-        {
-            Some(entry) => {
-                entry.status = status.to_string();
-                entry.updated_at = now;
-                entry.clone()
-            }
-            None => return Ok(None),
-        };
+            let updated = match state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            {
+                Some(entry) => {
+                    entry.status = status.to_string();
+                    entry.updated_at = now;
+                    entry.clone()
+                }
+                None => return Ok(None),
+            };
 
-        state.updated_at = Some(now);
-        self.save_desk_state_unlocked(&state)?;
-        Ok(Some(updated))
+            state.updated_at = Some(now);
+            self.save_desk_state_unlocked(&state)?;
+            Ok(Some(updated))
+        })
     }
 
     /// Pin or unpin a tracked T3 thread so pruning preserves pinned entries.
@@ -505,30 +539,28 @@ impl MemoryStore {
                 "thread_id must not be empty".into(),
             ));
         }
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let now = self.clock.now();
-        let updated = match state
-            .active_threads
-            .iter_mut()
-            .find(|t| t.thread_id == thread_id)
-        {
-            Some(entry) => {
-                entry.pinned = pinned;
-                if pinned {
-                    entry.archived = false;
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
+            let updated = match state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            {
+                Some(entry) => {
+                    entry.pinned = pinned;
+                    if pinned {
+                        entry.archived = false;
+                    }
+                    entry.updated_at = now;
+                    entry.clone()
                 }
-                entry.updated_at = now;
-                entry.clone()
-            }
-            None => return Ok(None),
-        };
-        state.updated_at = Some(now);
-        self.save_desk_state_unlocked(&state)?;
-        Ok(Some(updated))
+                None => return Ok(None),
+            };
+            state.updated_at = Some(now);
+            self.save_desk_state_unlocked(&state)?;
+            Ok(Some(updated))
+        })
     }
 
     /// Archive or unarchive a tracked T3 thread. Archived threads are omitted from
@@ -544,31 +576,29 @@ impl MemoryStore {
                 "thread_id must not be empty".into(),
             ));
         }
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let now = self.clock.now();
-        let updated = match state
-            .active_threads
-            .iter_mut()
-            .find(|t| t.thread_id == thread_id)
-        {
-            Some(entry) => {
-                entry.archived = archived;
-                if archived {
-                    entry.pinned = false;
-                    entry.wake_prompt = None;
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
+            let updated = match state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            {
+                Some(entry) => {
+                    entry.archived = archived;
+                    if archived {
+                        entry.pinned = false;
+                        entry.wake_prompt = None;
+                    }
+                    entry.updated_at = now;
+                    entry.clone()
                 }
-                entry.updated_at = now;
-                entry.clone()
-            }
-            None => return Ok(None),
-        };
-        state.updated_at = Some(now);
-        self.save_desk_state_unlocked(&state)?;
-        Ok(Some(updated))
+                None => return Ok(None),
+            };
+            state.updated_at = Some(now);
+            self.save_desk_state_unlocked(&state)?;
+            Ok(Some(updated))
+        })
     }
 
     /// Register or update a tracked T3 thread with explicit settle-notification
@@ -591,65 +621,63 @@ impl MemoryStore {
             ));
         }
         let clean_wake = wake_prompt.and_then(non_empty_trimmed);
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let now = self.clock.now();
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
 
-        let result = if let Some(entry) = state
-            .active_threads
-            .iter_mut()
-            .find(|t| t.thread_id == thread_id)
-        {
-            if let Some(h) = host.and_then(non_empty_trimmed) {
-                entry.host = h;
-            }
-            if let Some(p) = project.and_then(non_empty_trimmed) {
-                entry.project = p;
-            }
-            if let Some(t) = topic.and_then(non_empty_trimmed) {
-                entry.topic = t;
-            }
-            if let Some(s) = status.and_then(non_empty_trimmed) {
-                entry.status = s;
-            } else if is_attention_status(&entry.status) {
-                entry.status = "running".to_string();
-            }
-            entry.archived = false;
-            entry.notify_on_settle = notify_on_settle;
-            entry.wake_prompt = clean_wake;
-            entry.updated_at = now;
-            entry.clone()
-        } else {
-            let entry = TrackedThread {
-                thread_id: thread_id.to_string(),
-                host: host
-                    .and_then(non_empty_trimmed)
-                    .unwrap_or_else(|| self.config.default_host.clone()),
-                project: project
-                    .and_then(non_empty_trimmed)
-                    .unwrap_or_else(|| "unknown".to_string()),
-                topic: topic
-                    .and_then(non_empty_trimmed)
-                    .unwrap_or_else(|| thread_id.to_string()),
-                status: status
-                    .and_then(non_empty_trimmed)
-                    .unwrap_or_else(|| "running".to_string()),
-                updated_at: now,
-                pinned: false,
-                archived: false,
-                notify_on_settle,
-                wake_prompt: clean_wake,
+            let result = if let Some(entry) = state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            {
+                if let Some(h) = host.and_then(non_empty_trimmed) {
+                    entry.host = h;
+                }
+                if let Some(p) = project.and_then(non_empty_trimmed) {
+                    entry.project = p;
+                }
+                if let Some(t) = topic.and_then(non_empty_trimmed) {
+                    entry.topic = t;
+                }
+                if let Some(s) = status.and_then(non_empty_trimmed) {
+                    entry.status = s;
+                } else if is_attention_status(&entry.status) {
+                    entry.status = "running".to_string();
+                }
+                entry.archived = false;
+                entry.notify_on_settle = notify_on_settle;
+                entry.wake_prompt = clean_wake;
+                entry.updated_at = now;
+                entry.clone()
+            } else {
+                let entry = TrackedThread {
+                    thread_id: thread_id.to_string(),
+                    host: host
+                        .and_then(non_empty_trimmed)
+                        .unwrap_or_else(|| self.config.default_host.clone()),
+                    project: project
+                        .and_then(non_empty_trimmed)
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    topic: topic
+                        .and_then(non_empty_trimmed)
+                        .unwrap_or_else(|| thread_id.to_string()),
+                    status: status
+                        .and_then(non_empty_trimmed)
+                        .unwrap_or_else(|| "running".to_string()),
+                    updated_at: now,
+                    pinned: false,
+                    archived: false,
+                    notify_on_settle,
+                    wake_prompt: clean_wake,
+                };
+                state.active_threads.push(entry.clone());
+                entry
             };
-            state.active_threads.push(entry.clone());
-            entry
-        };
 
-        state.updated_at = Some(now);
-        self.save_desk_state_unlocked(&state)?;
-        Ok(result)
+            state.updated_at = Some(now);
+            self.save_desk_state_unlocked(&state)?;
+            Ok(result)
+        })
     }
 
     /// Clear a consumed `wake_prompt` on an existing tracked thread without changing
@@ -662,26 +690,24 @@ impl MemoryStore {
         if thread_id.is_empty() {
             return Ok(None);
         }
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let Some(entry) = state
-            .active_threads
-            .iter_mut()
-            .find(|t| t.thread_id == thread_id)
-        else {
-            return Ok(None);
-        };
-        if entry.wake_prompt.is_none() {
-            return Ok(Some(entry.clone()));
-        }
-        entry.wake_prompt = None;
-        let updated = entry.clone();
-        state.updated_at = Some(self.clock.now());
-        self.save_desk_state_unlocked(&state)?;
-        Ok(Some(updated))
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let Some(entry) = state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            else {
+                return Ok(None);
+            };
+            if entry.wake_prompt.is_none() {
+                return Ok(Some(entry.clone()));
+            }
+            entry.wake_prompt = None;
+            let updated = entry.clone();
+            state.updated_at = Some(self.clock.now());
+            self.save_desk_state_unlocked(&state)?;
+            Ok(Some(updated))
+        })
     }
 
     /// Prune stale/settled tracked threads in `desk_state.json`.
@@ -696,56 +722,54 @@ impl MemoryStore {
         max_age_secs: Option<u64>,
         remove_archived: bool,
     ) -> Result<PruneThreadsReport, CopilotError> {
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let now = self.clock.now();
-        let cutoff = max_age_secs
-            .and_then(|s| i64::try_from(s).ok())
-            .map(|secs| now - chrono::Duration::seconds(secs));
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
+            let cutoff = max_age_secs
+                .and_then(|s| i64::try_from(s).ok())
+                .map(|secs| now - chrono::Duration::seconds(secs));
 
-        let mut archived_ids = Vec::new();
-        for entry in &mut state.active_threads {
-            if entry.pinned || entry.archived {
-                continue;
-            }
-            if !is_attention_status(&entry.status) {
-                continue;
-            }
-            let old_enough = cutoff.is_none_or(|c| entry.updated_at <= c);
-            if old_enough {
-                entry.archived = true;
-                entry.wake_prompt = None;
-                archived_ids.push(entry.thread_id.clone());
-            }
-        }
-
-        let mut removed_ids = Vec::new();
-        if remove_archived {
-            state.active_threads.retain(|entry| {
-                if entry.archived && !entry.pinned {
-                    removed_ids.push(entry.thread_id.clone());
-                    false
-                } else {
-                    true
+            let mut archived_ids = Vec::new();
+            for entry in &mut state.active_threads {
+                if entry.pinned || entry.archived {
+                    continue;
                 }
-            });
-        }
+                if !is_attention_status(&entry.status) {
+                    continue;
+                }
+                let old_enough = cutoff.is_none_or(|c| entry.updated_at <= c);
+                if old_enough {
+                    entry.archived = true;
+                    entry.wake_prompt = None;
+                    archived_ids.push(entry.thread_id.clone());
+                }
+            }
 
-        if !archived_ids.is_empty() || !removed_ids.is_empty() {
-            state.updated_at = Some(now);
-            self.save_desk_state_unlocked(&state)?;
-        }
+            let mut removed_ids = Vec::new();
+            if remove_archived {
+                state.active_threads.retain(|entry| {
+                    if entry.archived && !entry.pinned {
+                        removed_ids.push(entry.thread_id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
 
-        let remaining_archived = state.active_threads.iter().filter(|t| t.archived).count();
-        let remaining_active = state.active_threads.len() - remaining_archived;
-        Ok(PruneThreadsReport {
-            archived_ids,
-            removed_ids,
-            remaining_active,
-            remaining_archived,
+            if !archived_ids.is_empty() || !removed_ids.is_empty() {
+                state.updated_at = Some(now);
+                self.save_desk_state_unlocked(&state)?;
+            }
+
+            let remaining_archived = state.active_threads.iter().filter(|t| t.archived).count();
+            let remaining_active = state.active_threads.len() - remaining_archived;
+            Ok(PruneThreadsReport {
+                archived_ids,
+                removed_ids,
+                remaining_active,
+                remaining_archived,
+            })
         })
     }
 
@@ -764,24 +788,22 @@ impl MemoryStore {
             ));
         }
 
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        let now = self.clock.now();
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
 
-        state.recent_actions.push(ActionLogEntry {
-            timestamp: now,
-            rung,
-            summary,
-            ok,
-        });
-        cap_action_log(&mut state.recent_actions, self.config.max_action_log);
-        state.updated_at = Some(now);
+            state.recent_actions.push(ActionLogEntry {
+                timestamp: now,
+                rung,
+                summary,
+                ok,
+            });
+            cap_action_log(&mut state.recent_actions, self.config.max_action_log);
+            state.updated_at = Some(now);
 
-        self.save_desk_state_unlocked(&state)?;
-        Ok(state)
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
     }
 
     /// Update any provided transient pointers (`host`, `window`, `pr`, `file`).
@@ -795,28 +817,26 @@ impl MemoryStore {
         pr: Option<&str>,
         file: Option<&str>,
     ) -> Result<DeskState, CopilotError> {
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
 
-        if let Some(v) = host {
-            state.last_host = non_empty_trimmed(v);
-        }
-        if let Some(v) = window {
-            state.last_window = non_empty_trimmed(v);
-        }
-        if let Some(v) = pr {
-            state.last_pr = non_empty_trimmed(v);
-        }
-        if let Some(v) = file {
-            state.last_file = non_empty_trimmed(v);
-        }
-        state.updated_at = Some(self.clock.now());
+            if let Some(v) = host {
+                state.last_host = non_empty_trimmed(v);
+            }
+            if let Some(v) = window {
+                state.last_window = non_empty_trimmed(v);
+            }
+            if let Some(v) = pr {
+                state.last_pr = non_empty_trimmed(v);
+            }
+            if let Some(v) = file {
+                state.last_file = non_empty_trimmed(v);
+            }
+            state.updated_at = Some(self.clock.now());
 
-        self.save_desk_state_unlocked(&state)?;
-        Ok(state)
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
     }
 
     /// Persist or clear the user's preferred Gemini model slug in `desk_state.json`.
@@ -828,15 +848,13 @@ impl MemoryStore {
             Some(raw) => Some(validate_gemini_model("preferred_model", raw)?),
             None => None,
         };
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
-        state.preferred_model = validated;
-        state.updated_at = Some(self.clock.now());
-        self.save_desk_state_unlocked(&state)?;
-        Ok(state)
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            state.preferred_model = validated;
+            state.updated_at = Some(self.clock.now());
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
     }
 
     /// Merge observed T3 project name -> project ID entries into `desk_state.json`,
@@ -859,54 +877,51 @@ impl MemoryStore {
             incoming.push((name, id));
         }
 
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
         if incoming.is_empty() {
-            return Ok(state);
+            return self.load_desk_state();
         }
 
-        let before = state.known_t3_projects.clone();
-        let mut preferred_keys: HashSet<String> = HashSet::with_capacity(incoming.len());
-        for (name, id) in incoming {
-            preferred_keys.insert(name.clone());
-            state.known_t3_projects.insert(name, id);
-        }
-        cap_known_t3_projects(
-            &mut state.known_t3_projects,
-            Some(&preferred_keys),
-            MAX_KNOWN_T3_PROJECTS,
-        );
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
 
-        if state.known_t3_projects == before {
-            return Ok(state);
-        }
+            let before = state.known_t3_projects.clone();
+            let mut preferred_keys: HashSet<String> = HashSet::with_capacity(incoming.len());
+            for (name, id) in incoming {
+                preferred_keys.insert(name.clone());
+                state.known_t3_projects.insert(name, id);
+            }
+            cap_known_t3_projects(
+                &mut state.known_t3_projects,
+                Some(&preferred_keys),
+                MAX_KNOWN_T3_PROJECTS,
+            );
 
-        state.updated_at = Some(self.clock.now());
-        self.save_desk_state_unlocked(&state)?;
-        Ok(state)
+            if state.known_t3_projects == before {
+                return Ok(state);
+            }
+
+            state.updated_at = Some(self.clock.now());
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
     }
 
     /// Clear transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`)
     /// while preserving `active_threads`, `recent_actions`, `preferred_model`,
     /// and `known_t3_projects`.
     pub fn clear_transient_pointers(&self) -> Result<DeskState, CopilotError> {
-        let _guard = self
-            .desk_state_lock
-            .lock()
-            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        let mut state = self.load_desk_state_unlocked()?;
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
 
-        state.last_host = None;
-        state.last_window = None;
-        state.last_pr = None;
-        state.last_file = None;
-        state.updated_at = Some(self.clock.now());
+            state.last_host = None;
+            state.last_window = None;
+            state.last_pr = None;
+            state.last_file = None;
+            state.updated_at = Some(self.clock.now());
 
-        self.save_desk_state_unlocked(&state)?;
-        Ok(state)
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
     }
 
     fn load_desk_state_unlocked(&self) -> Result<DeskState, CopilotError> {
@@ -1439,49 +1454,37 @@ impl MemoryStore {
         {
             return Ok(Vec::new());
         }
-        let conn = self.ensure_db_open(&mut guard)?;
+        let conn = self.ensure_db_open_mut(&mut guard)?;
         let now_str = format_utc_sortable(now);
 
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let claim_res = (|| -> Result<Vec<ReminderRecord>, CopilotError> {
-            let mut stmt = conn.prepare_cached(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw_rows: Vec<RawReminderRow> = {
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
                  FROM reminders
                  WHERE status = 'pending' AND fire_at <= ?1
                  ORDER BY fire_at ASC, id ASC",
             )?;
-            let raw_rows: Vec<RawReminderRow> = stmt
-                .query_map(params![&now_str], parse_reminder_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
+            stmt.query_map(params![&now_str], parse_reminder_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
-            let mut claimed = Vec::with_capacity(raw_rows.len());
-            for raw in raw_rows {
-                let mut rec = decode_reminder_row(raw)?;
-                conn.execute(
-                    "UPDATE reminders SET status = 'fired', fired_at = ?1 WHERE id = ?2 AND status = 'pending'",
-                    params![&now_str, rec.id],
-                )?;
-                rec.status = ReminderStatus::Fired;
-                rec.fired_at = Some(now);
-                claimed.push(rec);
-            }
-            Ok(claimed)
-        })();
-
-        match claim_res {
-            Ok(claimed) => {
-                conn.execute_batch("COMMIT")?;
-                if !claimed.is_empty() {
-                    tighten_sqlite_permissions(&self.config.history_db_path);
-                }
-                Ok(claimed)
-            }
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(err)
-            }
+        let mut claimed = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            let mut rec = decode_reminder_row(raw)?;
+            tx.execute(
+                "UPDATE reminders SET status = 'fired', fired_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                params![&now_str, rec.id],
+            )?;
+            rec.status = ReminderStatus::Fired;
+            rec.fired_at = Some(now);
+            claimed.push(rec);
         }
+        tx.commit()?;
+        if !claimed.is_empty() {
+            tighten_sqlite_permissions(&self.config.history_db_path);
+        }
+        Ok(claimed)
     }
 
     /// Run a passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
@@ -1525,6 +1528,18 @@ impl MemoryStore {
             *slot = Some(conn);
         }
         slot.as_ref()
+            .ok_or_else(|| CopilotError::Memory("failed to initialize history db".into()))
+    }
+
+    fn ensure_db_open_mut<'a>(
+        &self,
+        slot: &'a mut Option<Connection>,
+    ) -> Result<&'a mut Connection, CopilotError> {
+        if slot.is_none() {
+            let conn = open_and_init_history_db(&self.config.history_db_path)?;
+            *slot = Some(conn);
+        }
+        slot.as_mut()
             .ok_or_else(|| CopilotError::Memory("failed to initialize history db".into()))
     }
 
@@ -2040,6 +2055,15 @@ fn truncate_utf8_to_budget(content: &str, max_bytes: usize) -> String {
 // ---------------------------------------------------------------------------
 // DeskState helpers
 // ---------------------------------------------------------------------------
+
+fn desk_state_lock_path(desk_state_path: &Path) -> PathBuf {
+    let mut name = desk_state_path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("desk_state.json"));
+    name.push(".lock");
+    desk_state_path.with_file_name(name)
+}
 
 fn cap_action_log(actions: &mut Vec<ActionLogEntry>, max_len: usize) {
     if max_len == 0 {
@@ -3797,5 +3821,29 @@ mod tests {
                 .iter()
                 .any(|t| t.thread_id == "t3-running" && t.wake_prompt.is_some())
         );
+
+        // Resuming an archived thread via upsert_tracked_thread automatically unarchives it.
+        store.set_thread_archived("t3-pinned-done", true).unwrap();
+        let resumed = store
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-pinned-done".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "reference".into(),
+                status: "running".into(),
+                updated_at: clock.now(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+        let entry = resumed
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-pinned-done")
+            .unwrap();
+        assert!(!entry.archived, "resumed running thread must unarchive");
+        assert_eq!(entry.status, "running");
     }
 }
