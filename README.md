@@ -255,8 +255,9 @@ desktop copilot voice stop
 compiles `desktop` with `--features local-stt` and adds `NSMicrophoneUsageDescription` to the signed
 `/Applications/AgentDesktop.app` bundle. **Double-tap `Option` (`⌥⌥`)** from any app (even with the
 HUD hidden, without stealing focus) or click the **Mic** pill in the HUD bar: a quick double-tap
-(`< 350 ms` on the second press) toggles hands-free listening until a natural pause or another `⌥⌥`,
-while tapping and holding the second `Option` (`>= 350 ms`) acts as push-to-talk (configurable via
+(`< 350 ms` on the second press) toggles hands-free listening until a natural pause or a single clean
+tap of `⌥` (early-send immediately without waiting for VAD silence), while tapping and holding the
+second `Option` (`>= 350 ms`) acts as push-to-talk (configurable via
 `[stt]` in `~/.config/agent-desktop/copilot.toml`). The microphone opens
 strictly while recording (`0%` idle CPU), SenseVoice + Silero VAD models load lazily on first use and
 unload after 10 min idle, and starting the mic automatically barges in on active TTS and gates playback
