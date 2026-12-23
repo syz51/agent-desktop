@@ -79,6 +79,9 @@ pub struct DualTrackStep {
     pub spoken_delta: String,
     /// True when the spoken track for this segment just finished (`</spoken>` or fallback cutoff).
     pub spoken_done: bool,
+    /// Transient pre-tool spoken acknowledgement captured at a tool boundary without
+    /// appending to `display_accum`.
+    pub ephemeral_ack: Option<String>,
 }
 
 /// Finalized output emitted by [`DualTrackDemuxer::finish`] at turn completion.
@@ -330,9 +333,16 @@ pub struct DualTrackDemuxer {
     config: DualTrackConfig,
     state: DemuxState,
     display_accum: String,
+    /// Cumulative spoken text across all segments (used for CJK detection and fallback).
     spoken_accum: String,
+    /// Non-ephemeral spoken text (excludes pre-tool spoken-only acks so `finish()`
+    /// never replays an earlier ack when a final answer exists).
+    final_spoken_accum: String,
+    /// Most recent pre-tool spoken-only acknowledgement kept out of `display_accum`
+    /// unless the entire turn ends with no display reply (fire-and-forget tool).
+    last_ephemeral_ack: Option<String>,
     /// Per-segment spoken buffer used to promote spoken-only `<spoken>...</spoken>`
-    /// segments into display output even when an earlier pre-tool segment emitted display text.
+    /// segments into display output or capture them as an ephemeral ack on tool boundaries.
     segment_spoken_accum: String,
     segment_display_emitted: bool,
     segment_saw_explicit_spoken: bool,
@@ -353,6 +363,8 @@ impl DualTrackDemuxer {
             },
             display_accum: String::new(),
             spoken_accum: String::new(),
+            final_spoken_accum: String::new(),
+            last_ephemeral_ack: None,
             segment_spoken_accum: String::new(),
             segment_display_emitted: false,
             segment_saw_explicit_spoken: false,
@@ -374,6 +386,16 @@ impl DualTrackDemuxer {
             let p = pending.trim();
             if !p.is_empty() && !is_open_tag_prefix(p) {
                 return p.to_string();
+            }
+        }
+        let final_spoken = self.final_spoken_accum.trim();
+        if !final_spoken.is_empty() {
+            return final_spoken.to_string();
+        }
+        if let Some(ref ack) = self.last_ephemeral_ack {
+            let a = ack.trim();
+            if !a.is_empty() {
+                return a.to_string();
             }
         }
         self.spoken_accum.trim().to_string()
@@ -415,12 +437,17 @@ impl DualTrackDemuxer {
             }
             DemuxState::FallbackMirror => {
                 if self.config.mode == DualTrackMode::Summary {
+                    let prev_len = self.spoken_accum.len();
                     self.fallback.finish_segment(
                         self.config.max_fallback_chars,
                         &mut self.spoken_accum,
                         &mut step.spoken_delta,
                         &mut step.spoken_done,
                     );
+                    if self.spoken_accum.len() > prev_len {
+                        self.segment_spoken_accum
+                            .push_str(&self.spoken_accum[prev_len..]);
+                    }
                     if self.fallback.truncated {
                         self.any_fallback_truncated = true;
                     }
@@ -429,9 +456,21 @@ impl DualTrackDemuxer {
             DemuxState::AfterSpokenLeadingWs | DemuxState::InDisplay => {}
         }
 
-        // If this segment emitted only `<spoken>...</spoken>` with no separate display body,
-        // promote it into the display stream before moving past the tool boundary.
-        self.promote_segment_spoken_if_display_empty(&mut step);
+        // Pre-tool spoken-only `<spoken>...</spoken>` segments are ephemeral acknowledgements:
+        // keep them out of `display_accum` and `final_spoken_accum` so the final HUD Markdown
+        // card, Copy clipboard, and `history.db` stay clean, while saving the latest ack in case
+        // the turn finishes with no post-tool reply (fire-and-forget tool).
+        if self.segment_saw_explicit_spoken && !self.segment_display_emitted {
+            let ack = self.segment_spoken_accum.trim().to_string();
+            if !ack.is_empty() {
+                self.last_ephemeral_ack = Some(ack.clone());
+                if self.config.mode != DualTrackMode::DisplayOnly {
+                    step.ephemeral_ack = Some(ack);
+                }
+            }
+        } else {
+            self.commit_segment_spoken_to_final();
+        }
 
         // Preserve a clean paragraph break if another display segment follows later.
         if !self.display_accum.is_empty() && !self.display_accum.ends_with('\n') {
@@ -474,12 +513,17 @@ impl DualTrackDemuxer {
             }
             DemuxState::FallbackMirror => {
                 if self.config.mode == DualTrackMode::Summary {
+                    let prev_len = self.spoken_accum.len();
                     self.fallback.finish_segment(
                         self.config.max_fallback_chars,
                         &mut self.spoken_accum,
                         &mut step.spoken_delta,
                         &mut step.spoken_done,
                     );
+                    if self.spoken_accum.len() > prev_len {
+                        self.segment_spoken_accum
+                            .push_str(&self.spoken_accum[prev_len..]);
+                    }
                     if self.fallback.truncated {
                         self.any_fallback_truncated = true;
                     }
@@ -489,12 +533,20 @@ impl DualTrackDemuxer {
         }
 
         self.state = DemuxState::InDisplay;
+        self.commit_segment_spoken_to_final();
         self.promote_segment_spoken_if_display_empty(&mut step);
 
-        // Final safety net if display is still empty while spoken text exists.
+        // Final safety net if display is still empty (e.g. fire-and-forget pre-tool ack only):
+        // promote the latest ephemeral ack first, else fall back to accumulated spoken text.
         let mut display_reply = self.display_accum.trim().to_string();
         if display_reply.is_empty() {
-            let promoted = self.spoken_accum.trim().to_string();
+            let promoted = self
+                .last_ephemeral_ack
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.spoken_accum.trim())
+                .to_string();
             if !promoted.is_empty() {
                 display_reply = promoted.clone();
                 if step.display_delta.is_empty() {
@@ -506,8 +558,20 @@ impl DualTrackDemuxer {
         let spoken_reply = if self.config.mode == DualTrackMode::DisplayOnly {
             None
         } else {
-            let trimmed = self.spoken_accum.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
+            let final_trimmed = self.final_spoken_accum.trim();
+            if !final_trimmed.is_empty() {
+                Some(final_trimmed.to_string())
+            } else {
+                self.last_ephemeral_ack
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        let trimmed = self.spoken_accum.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    })
+            }
         };
 
         DualTrackFinish {
@@ -644,6 +708,22 @@ impl DualTrackDemuxer {
         }
     }
 
+    fn commit_segment_spoken_to_final(&mut self) {
+        let trimmed = self.segment_spoken_accum.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let need_space = !self.final_spoken_accum.is_empty()
+            && !self.final_spoken_accum.ends_with(char::is_whitespace)
+            && !self
+                .final_spoken_accum
+                .ends_with(['。', '！', '？', '，', '；']);
+        if need_space {
+            self.final_spoken_accum.push(' ');
+        }
+        self.final_spoken_accum.push_str(trimmed);
+    }
+
     fn promote_segment_spoken_if_display_empty(&mut self, step: &mut DualTrackStep) {
         if !self.segment_saw_explicit_spoken || self.segment_display_emitted {
             return;
@@ -678,10 +758,12 @@ impl DualTrackDemuxer {
                     }
                 }
                 self.spoken_accum.push_str(text);
+                self.segment_spoken_accum.push_str(text);
                 step.spoken_delta.push_str(text);
             }
             DualTrackMode::Summary => {
                 self.need_spoken_separator = false;
+                let prev_len = self.spoken_accum.len();
                 self.fallback.push(
                     text,
                     self.config.max_fallback_chars,
@@ -689,6 +771,10 @@ impl DualTrackDemuxer {
                     &mut step.spoken_delta,
                     &mut step.spoken_done,
                 );
+                if self.spoken_accum.len() > prev_len {
+                    self.segment_spoken_accum
+                        .push_str(&self.spoken_accum[prev_len..]);
+                }
             }
         }
     }
@@ -1039,8 +1125,14 @@ mod tests {
         let s1 = demux.push_delta("<spoken>Checking Air now.</spoken>");
         assert_eq!(s1.spoken_delta, "Checking Air now.");
         assert!(s1.spoken_done);
+        assert!(s1.display_delta.is_empty());
 
-        let _ = demux.on_tool_boundary();
+        let boundary = demux.on_tool_boundary();
+        assert_eq!(boundary.ephemeral_ack.as_deref(), Some("Checking Air now."));
+        assert!(
+            boundary.display_delta.is_empty(),
+            "pre-tool spoken-only ack must not leak into display_delta"
+        );
 
         let s2 = demux.push_delta("<spoken>Air is online.</spoken>\n**Air**: online (v0.4.11)");
         assert_eq!(s2.spoken_delta, "Air is online.");
@@ -1048,14 +1140,90 @@ mod tests {
         assert_eq!(s2.display_delta, "**Air**: online (v0.4.11)");
 
         let fin = demux.finish();
+        assert_eq!(fin.display_reply, "**Air**: online (v0.4.11)");
+        assert_eq!(fin.spoken_reply.as_deref(), Some("Air is online."));
+    }
+
+    #[test]
+    fn demuxer_promotes_fire_and_forget_pre_tool_ack_when_no_post_tool_reply() {
+        let mut demux = DualTrackDemuxer::new(DualTrackConfig {
+            mode: DualTrackMode::Summary,
+            max_fallback_chars: 220,
+        });
+
+        let s1 = demux.push_delta("<spoken>Opening Safari now.</spoken>");
+        assert_eq!(s1.spoken_delta, "Opening Safari now.");
+        assert!(s1.spoken_done);
+
+        let boundary = demux.on_tool_boundary();
         assert_eq!(
-            fin.display_reply,
-            "Checking Air now.\n**Air**: online (v0.4.11)"
+            boundary.ephemeral_ack.as_deref(),
+            Some("Opening Safari now.")
         );
+        assert!(boundary.display_delta.is_empty());
+
+        let fin = demux.finish();
+        assert_eq!(fin.display_reply, "Opening Safari now.");
+        assert_eq!(fin.display_delta, "Opening Safari now.");
+        assert_eq!(fin.spoken_reply.as_deref(), Some("Opening Safari now."));
+    }
+
+    #[test]
+    fn demuxer_multi_tool_chain_keeps_two_acks_out_of_final_display_and_spoken() {
+        let mut demux = DualTrackDemuxer::new(DualTrackConfig {
+            mode: DualTrackMode::Summary,
+            max_fallback_chars: 220,
+        });
+
+        let _ = demux.push_delta("<spoken>Checking Air now.</spoken>");
+        let b1 = demux.on_tool_boundary();
+        assert_eq!(b1.ephemeral_ack.as_deref(), Some("Checking Air now."));
+        assert!(b1.display_delta.is_empty());
+
+        let _ = demux.push_delta("<spoken>Air is up, checking Pro next.</spoken>");
+        let b2 = demux.on_tool_boundary();
+        assert_eq!(
+            b2.ephemeral_ack.as_deref(),
+            Some("Air is up, checking Pro next.")
+        );
+        assert!(b2.display_delta.is_empty());
+
+        let s3 = demux.push_delta(
+            "<spoken>Both Air and Pro are online.</spoken>\n- **Air**: online\n- **Pro**: online",
+        );
+        assert_eq!(s3.spoken_delta, "Both Air and Pro are online.");
+        assert_eq!(s3.display_delta, "- **Air**: online\n- **Pro**: online");
+
+        let fin = demux.finish();
+        assert_eq!(fin.display_reply, "- **Air**: online\n- **Pro**: online");
         assert_eq!(
             fin.spoken_reply.as_deref(),
-            Some("Checking Air now. Air is online.")
+            Some("Both Air and Pro are online.")
         );
+    }
+
+    #[test]
+    fn demuxer_display_only_strips_pre_tool_stray_spoken_without_leaking_into_display() {
+        let mut demux = DualTrackDemuxer::new(DualTrackConfig {
+            mode: DualTrackMode::DisplayOnly,
+            max_fallback_chars: 220,
+        });
+
+        let s1 = demux.push_delta("<spoken>Checking Air now.</spoken>");
+        assert!(s1.spoken_delta.is_empty());
+        assert!(s1.display_delta.is_empty());
+
+        let b1 = demux.on_tool_boundary();
+        assert!(b1.ephemeral_ack.is_none());
+        assert!(b1.display_delta.is_empty());
+
+        let s2 = demux.push_delta("<spoken>Done.</spoken>\n**Air**: online");
+        assert!(s2.spoken_delta.is_empty());
+        assert_eq!(s2.display_delta, "**Air**: online");
+
+        let fin = demux.finish();
+        assert_eq!(fin.display_reply, "**Air**: online");
+        assert_eq!(fin.spoken_reply, None);
     }
 
     #[test]
