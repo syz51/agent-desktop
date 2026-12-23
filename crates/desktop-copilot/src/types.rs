@@ -22,6 +22,14 @@ pub const DEFAULT_IDLE_RESET_SECS: u64 = 600;
 pub const DEFAULT_MAX_ACTION_LOG: usize = 10;
 /// Maximum number of cached T3 project name -> project ID entries retained in desk state.
 pub const MAX_KNOWN_T3_PROJECTS: usize = 32;
+/// Maximum number of tracked T3 threads retained in `DeskState::active_threads`.
+pub const MAX_ACTIVE_THREADS: usize = 8;
+/// Retention window (seconds) for terminal threads in `DeskState::active_threads` (10 minutes).
+pub const TERMINAL_THREAD_RETENTION_SECS: u64 = 10 * 60;
+/// Maximum number of recently touched working files retained in `DeskState::recent_files`.
+pub const MAX_RECENT_FILES: usize = 5;
+/// Maximum number of extra `--add-dir` paths permitted in [`CopilotConfig::extra_add_dirs`].
+pub const MAX_EXTRA_ADD_DIRS: usize = 16;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
 /// Default global activation hotkey for the copilot HUD.
@@ -166,6 +174,10 @@ pub struct CopilotConfig {
     /// Emit non-blocking native OS notifications + HUD unread badge when tracked T3 threads
     /// settle or require user input (never steals focus or interrupts HUD chat).
     pub notify_on_thread_events: bool,
+    /// Optional additional directories passed via `--add-dir` to `agy acp --stdio`
+    /// (deduplicated against `memory_dir`; non-existent directories are skipped gracefully).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_add_dirs: Vec<PathBuf>,
 }
 
 const fn is_false_bool(v: &bool) -> bool {
@@ -205,6 +217,7 @@ impl Default for CopilotConfig {
             cli_timeout_secs: DEFAULT_CLI_TIMEOUT_SECS,
             cli_max_output_bytes: DEFAULT_CLI_MAX_OUTPUT_BYTES,
             notify_on_thread_events: true,
+            extra_add_dirs: Vec::new(),
         }
     }
 }
@@ -284,6 +297,14 @@ impl CopilotConfig {
                 "cli_max_output_bytes must be greater than 0".into(),
             ));
         }
+        if self.extra_add_dirs.len() > MAX_EXTRA_ADD_DIRS {
+            return Err(CopilotError::Config(format!(
+                "extra_add_dirs may contain at most {MAX_EXTRA_ADD_DIRS} entries"
+            )));
+        }
+        for (idx, dir) in self.extra_add_dirs.iter().enumerate() {
+            validate_non_empty_path(&format!("extra_add_dirs[{idx}]"), dir)?;
+        }
         Ok(())
     }
 }
@@ -341,6 +362,8 @@ struct CopilotConfigDef {
     cli_max_output_bytes: Option<usize>,
     #[serde(default)]
     notify_on_thread_events: Option<bool>,
+    #[serde(default)]
+    extra_add_dirs: Option<Vec<PathBuf>>,
 }
 
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -416,6 +439,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(notify_on_thread_events) = raw.notify_on_thread_events {
             cfg.notify_on_thread_events = notify_on_thread_events;
+        }
+        if let Some(extra_add_dirs) = raw.extra_add_dirs {
+            cfg.extra_add_dirs = extra_add_dirs;
         }
         cfg
     }
@@ -690,6 +716,13 @@ pub struct DeskState {
     /// Cached mapping of T3 project name -> project ID (capped at [`MAX_KNOWN_T3_PROJECTS`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_t3_projects: BTreeMap<String, String>,
+    /// Rolling list of recently read/edited working files (most-recent-first,
+    /// capped at [`MAX_RECENT_FILES`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_files: Vec<String>,
+    /// Most recently observed or interacted T3 thread ID across turns/reloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }

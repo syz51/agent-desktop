@@ -33,9 +33,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{
     ActionLogEntry, BackgroundEventRecord, CopilotConfig, CopilotError, DeskState, EpisodicRecord,
-    ExecutionRung, LoadedPlaybook, MAX_KNOWN_T3_PROJECTS, MemoryBundle, MemorySearchHit,
-    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, TrackedThread,
-    validate_gemini_model,
+    ExecutionRung, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
+    MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord,
+    ReminderStatus, TERMINAL_THREAD_RETENTION_SECS, TrackedThread, validate_gemini_model,
 };
 use crate::watcher::is_attention_status;
 
@@ -420,24 +420,36 @@ impl MemoryStore {
 
     /// Persist `DeskState` atomically (`0600` on Unix).
     ///
-    /// Enforces `config.max_action_log` on `recent_actions` and
-    /// [`MAX_KNOWN_T3_PROJECTS`] on `known_t3_projects` if needed.
+    /// Prunes stale/subagent `active_threads` (capped at [`MAX_ACTIVE_THREADS`]),
+    /// enforces `config.max_action_log` on `recent_actions`,
+    /// [`MAX_KNOWN_T3_PROJECTS`] on `known_t3_projects`, and [`MAX_RECENT_FILES`]
+    /// on `recent_files`.
     pub fn save_desk_state(&self, state: &DeskState) -> Result<(), CopilotError> {
         self.with_desk_state_write_lock(|| {
-            if state.recent_actions.len() > self.config.max_action_log
-                || state.known_t3_projects.len() > MAX_KNOWN_T3_PROJECTS
+            let mut normalized = state.clone();
+            prune_stale_active_threads(&mut normalized.active_threads, self.clock.now());
+            cap_action_log(&mut normalized.recent_actions, self.config.max_action_log);
+            cap_known_t3_projects(
+                &mut normalized.known_t3_projects,
+                None,
+                MAX_KNOWN_T3_PROJECTS,
+            );
+            cap_recent_files(&mut normalized.recent_files, &self.config.memory_dir);
+            if normalized
+                .last_thread_id
+                .as_deref()
+                .is_some_and(is_subagent_thread_id)
             {
-                let mut capped = state.clone();
-                cap_action_log(&mut capped.recent_actions, self.config.max_action_log);
-                cap_known_t3_projects(&mut capped.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
-                self.save_desk_state_unlocked(&capped)
-            } else {
-                self.save_desk_state_unlocked(state)
+                normalized.last_thread_id = None;
             }
+            self.save_desk_state_unlocked(&normalized)
         })
     }
 
     /// Insert or update a tracked async coding thread by `thread_id`.
+    ///
+    /// Ephemeral `thread:subagent:*` IDs are ignored and never persisted into
+    /// `active_threads`. Existing stale/terminal entries are pruned automatically.
     pub fn upsert_tracked_thread(
         &self,
         mut thread: TrackedThread,
@@ -452,6 +464,17 @@ impl MemoryStore {
 
         self.with_desk_state_write_lock(|| {
             let mut state = self.load_desk_state_unlocked()?;
+            let now = self.clock.now();
+
+            if is_subagent_thread_id(&thread.thread_id) {
+                let before_len = state.active_threads.len();
+                prune_stale_active_threads(&mut state.active_threads, now);
+                if state.active_threads.len() != before_len {
+                    state.updated_at = Some(now);
+                    self.save_desk_state_unlocked(&state)?;
+                }
+                return Ok(state);
+            }
 
             if let Some(existing) = state
                 .active_threads
@@ -477,7 +500,8 @@ impl MemoryStore {
                 state.active_threads.push(thread);
             }
 
-            state.updated_at = Some(self.clock.now());
+            prune_stale_active_threads(&mut state.active_threads, now);
+            state.updated_at = Some(now);
             self.save_desk_state_unlocked(&state)?;
             Ok(state)
         })
@@ -521,6 +545,7 @@ impl MemoryStore {
                 None => return Ok(None),
             };
 
+            prune_stale_active_threads(&mut state.active_threads, now);
             state.updated_at = Some(now);
             self.save_desk_state_unlocked(&state)?;
             Ok(Some(updated))
@@ -799,8 +824,66 @@ impl MemoryStore {
                 ok,
             });
             cap_action_log(&mut state.recent_actions, self.config.max_action_log);
+            prune_stale_active_threads(&mut state.active_threads, now);
             state.updated_at = Some(now);
 
+            self.save_desk_state_unlocked(&state)?;
+            Ok(state)
+        })
+    }
+
+    /// Update cross-session working context (`recent_files` and `last_thread_id`)
+    /// in `desk_state.json`.
+    ///
+    /// Files matching internal MCP schemas (`~/.gemini/antigravity-cli/mcp/*`),
+    /// offloaded step outputs (`steps/*/output.txt`), or `desk_state.json` /
+    /// `history.db` internals are automatically excluded. `recent_files` is
+    /// maintained most-recent-first and capped at [`MAX_RECENT_FILES`].
+    pub fn record_working_context(
+        &self,
+        recent_files: &[String],
+        last_thread_id: Option<&str>,
+    ) -> Result<DeskState, CopilotError> {
+        let valid_files: Vec<String> = recent_files
+            .iter()
+            .map(|raw| collapse_to_one_line(raw))
+            .filter(|p| !is_excluded_recent_file_path(p, &self.config.memory_dir))
+            .collect();
+        let valid_thread = last_thread_id
+            .and_then(non_empty_trimmed)
+            .filter(|tid| !is_subagent_thread_id(tid));
+
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            if valid_files.is_empty() && valid_thread.is_none() {
+                return Ok(state);
+            }
+
+            let before_files = state.recent_files.clone();
+            let before_thread = state.last_thread_id.clone();
+            let before_threads_len = state.active_threads.len();
+
+            for path in valid_files {
+                state.recent_files.retain(|existing| existing != &path);
+                state.recent_files.insert(0, path);
+            }
+            cap_recent_files(&mut state.recent_files, &self.config.memory_dir);
+
+            if let Some(tid) = valid_thread {
+                state.last_thread_id = Some(tid);
+            }
+
+            let now = self.clock.now();
+            prune_stale_active_threads(&mut state.active_threads, now);
+
+            if state.recent_files == before_files
+                && state.last_thread_id == before_thread
+                && state.active_threads.len() == before_threads_len
+            {
+                return Ok(state);
+            }
+
+            state.updated_at = Some(now);
             self.save_desk_state_unlocked(&state)?;
             Ok(state)
         })
@@ -1087,6 +1170,112 @@ impl MemoryStore {
         }
 
         Ok(hits)
+    }
+
+    /// Return recent episodic records cleanly ordered oldest-to-newest.
+    ///
+    /// - When `since_id` is `None`, returns up to the last `limit` rows in
+    ///   ascending `id` order.
+    /// - When `since_id` is `Some(id)`, returns up to `limit` rows with
+    ///   `row.id > id` in ascending `id` order.
+    /// - Returns an empty `Vec` without touching disk if `limit == 0` or
+    ///   `history.db` does not exist yet.
+    pub fn recent_episodes(
+        &self,
+        since_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<EpisodicRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        struct RawEpisodeRow {
+            id: i64,
+            ts_raw: String,
+            app: Option<String>,
+            host: String,
+            summary: String,
+            thread_id: Option<String>,
+            pr_url: Option<String>,
+            board_id: Option<String>,
+        }
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawEpisodeRow> {
+            Ok(RawEpisodeRow {
+                id: row.get(0)?,
+                ts_raw: row.get(1)?,
+                app: row.get(2)?,
+                host: row.get(3)?,
+                summary: row.get(4)?,
+                thread_id: row.get(5)?,
+                pr_url: row.get(6)?,
+                board_id: row.get(7)?,
+            })
+        };
+
+        let raw_rows: Vec<RawEpisodeRow> = if let Some(after_id) = since_id {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+                 FROM episodes
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![after_id, limit_i64], map_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+                 FROM (
+                     SELECT id, timestamp, app, host, summary, thread_id, pr_url, board_id
+                     FROM episodes
+                     ORDER BY id DESC
+                     LIMIT ?1
+                 )
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map(params![limit_i64], map_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let timestamp = DateTime::parse_from_rfc3339(&row.ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid episode timestamp {:?} for row {}: {err}",
+                        row.ts_raw, row.id
+                    ))
+                })?;
+            out.push(EpisodicRecord {
+                id: row.id,
+                timestamp,
+                app: row.app,
+                host: row.host,
+                summary: row.summary,
+                thread_id: row.thread_id,
+                pr_url: row.pr_url,
+                board_id: row.board_id,
+            });
+        }
+
+        Ok(out)
     }
 
     /// Persist a structured background event into `history.db` (`events` table)
@@ -2063,6 +2252,131 @@ fn desk_state_lock_path(desk_state_path: &Path) -> PathBuf {
         .unwrap_or_else(|| OsString::from("desk_state.json"));
     name.push(".lock");
     desk_state_path.with_file_name(name)
+}
+
+/// Returns `true` if `thread_id` identifies an ephemeral child subagent
+/// (`thread:subagent:*`) that should never be tracked in `DeskState::active_threads`.
+#[must_use]
+pub fn is_subagent_thread_id(thread_id: &str) -> bool {
+    thread_id
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("thread:subagent:")
+}
+
+/// Returns `true` if a tracked T3 thread status represents a terminal state
+/// eligible for automatic retention pruning (unlike `blocked`/`waiting`, which
+/// still need user attention).
+#[must_use]
+pub fn is_terminal_thread_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "done"
+            | "completed"
+            | "complete"
+            | "finished"
+            | "idle"
+            | "failed"
+            | "error"
+            | "errored"
+            | "cancelled"
+            | "canceled"
+            | "interrupted"
+            | "stopped"
+    )
+}
+
+/// Prune ephemeral subagent threads, expired non-pinned terminal threads, and excess
+/// entries from `DeskState::active_threads`.
+///
+/// 1. Removes all `thread:subagent:*` entries.
+/// 2. Preserves all `pinned == true` threads regardless of age/status.
+/// 3. Removes non-pinned terminal entries (`completed`, `done`, `idle`, `failed`,
+///    `error`, `cancelled`, `stopped`, etc.) older than [`TERMINAL_THREAD_RETENTION_SECS`]
+///    (10 minutes) relative to `now`.
+/// 4. Caps the list to [`MAX_ACTIVE_THREADS`] (8), preferring pinned threads,
+///    then active non-terminal non-archived threads, then newest `updated_at` first.
+pub fn prune_stale_active_threads(threads: &mut Vec<TrackedThread>, now: DateTime<Utc>) {
+    let retention =
+        chrono::Duration::seconds(i64::try_from(TERMINAL_THREAD_RETENTION_SECS).unwrap_or(600));
+    threads.retain(|t| {
+        if is_subagent_thread_id(&t.thread_id) {
+            return false;
+        }
+        if t.pinned {
+            return true;
+        }
+        if is_terminal_thread_status(&t.status)
+            && now.signed_duration_since(t.updated_at) >= retention
+        {
+            return false;
+        }
+        true
+    });
+
+    if threads.len() > MAX_ACTIVE_THREADS {
+        threads.sort_by(|a, b| {
+            let a_term = is_terminal_thread_status(&a.status);
+            let b_term = is_terminal_thread_status(&b.status);
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.archived.cmp(&b.archived))
+                .then_with(|| a_term.cmp(&b_term))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        threads.truncate(MAX_ACTIVE_THREADS);
+    }
+}
+
+/// Returns `true` when `path` points to internal MCP schemas
+/// (`~/.gemini/antigravity-cli/mcp/*`), offloaded step outputs
+/// (`steps/*/output.txt`), or Copilot state/DB internals (`desk_state.json`,
+/// `history.db*`) that should not pollute `DeskState::recent_files`.
+#[must_use]
+pub fn is_excluded_recent_file_path(path: &str, _memory_dir: &Path) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.contains("/.gemini/antigravity-cli/mcp/")
+        || lower.contains("/antigravity-cli/mcp/")
+        || lower.ends_with("/.gemini/antigravity-cli/mcp")
+    {
+        return true;
+    }
+
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments
+        .windows(3)
+        .any(|w| w[0] == "steps" && !w[1].is_empty() && w[2] == "output.txt")
+    {
+        return true;
+    }
+
+    if let Some(last) = segments.last().copied()
+        && matches!(
+            last,
+            "desk_state.json" | "history.db" | "history.db-wal" | "history.db-shm"
+        )
+    {
+        return true;
+    }
+
+    false
+}
+
+fn cap_recent_files(files: &mut Vec<String>, memory_dir: &Path) {
+    let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
+    files.retain(|entry| {
+        !is_excluded_recent_file_path(entry, memory_dir) && seen.insert(entry.clone())
+    });
+    if files.len() > MAX_RECENT_FILES {
+        files.truncate(MAX_RECENT_FILES);
+    }
 }
 
 fn cap_action_log(actions: &mut Vec<ActionLogEntry>, max_len: usize) {
@@ -3845,5 +4159,234 @@ mod tests {
             .unwrap();
         assert!(!entry.archived, "resumed running thread must unarchive");
         assert_eq!(entry.status, "running");
+    }
+
+    #[test]
+    fn prune_stale_active_threads_drops_subagents_expired_terminal_and_caps_at_limit() {
+        let (_dir, clock, store) = make_store();
+        let now = clock.now();
+
+        let mk = |id: &str, status: &str, age_secs: i64| TrackedThread {
+            thread_id: id.into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: format!("topic {id}"),
+            status: status.into(),
+            updated_at: now - chrono::Duration::seconds(age_secs),
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
+        };
+
+        // Pure helper checks: removes subagents, removes terminal >= 10 min (unless pinned),
+        // keeps blocked & active, caps at MAX_ACTIVE_THREADS (8) prioritizing pinned > non-terminal > terminal, newest first.
+        let mut threads = vec![
+            mk("thread:subagent:1", "running", 1),
+            mk("THREAD:SUBAGENT:2", "preparing", 1),
+            mk("t3-expired-done", "completed", 600),
+            mk("t3-expired-failed", "failed", 900),
+            mk("t3-expired-stopped", "stopped", 700),
+            mk("t3-old-blocked", "blocked", 3600),
+            mk("t3-active-1", "running", 30),
+            mk("t3-active-2", "preparing", 10),
+            mk("t3-active-3", "running", 20),
+            mk("t3-active-4", "running", 40),
+            mk("t3-active-5", "running", 50),
+            mk("t3-fresh-done-old", "done", 300),
+            mk("t3-fresh-done-mid", "idle", 120),
+            mk("t3-fresh-done-new", "completed", 5),
+            mk("t3-fresh-cancel", "cancelled", 60),
+        ];
+        prune_stale_active_threads(&mut threads, now);
+
+        assert_eq!(threads.len(), MAX_ACTIVE_THREADS);
+        assert!(!threads.iter().any(|t| is_subagent_thread_id(&t.thread_id)));
+        assert!(!threads.iter().any(|t| t.thread_id == "t3-expired-done"));
+        assert!(!threads.iter().any(|t| t.thread_id == "t3-expired-failed"));
+        assert!(!threads.iter().any(|t| t.thread_id == "t3-expired-stopped"));
+        // All 6 non-terminal threads (5 active + 1 blocked) must survive ahead of terminal ones.
+        for must_keep in [
+            "t3-active-2",
+            "t3-active-3",
+            "t3-active-1",
+            "t3-active-4",
+            "t3-active-5",
+            "t3-old-blocked",
+        ] {
+            assert!(
+                threads.iter().any(|t| t.thread_id == must_keep),
+                "expected non-terminal thread {must_keep} to survive cap"
+            );
+        }
+        // Remaining 2 slots go to the 2 newest recent terminal threads (5s and 60s old).
+        assert!(threads.iter().any(|t| t.thread_id == "t3-fresh-done-new"));
+        assert!(threads.iter().any(|t| t.thread_id == "t3-fresh-cancel"));
+        assert!(!threads.iter().any(|t| t.thread_id == "t3-fresh-done-old"));
+
+        // Pinned old completed threads always survive retention and capping.
+        let mut pinned_old = mk("t3-pinned-old", "completed", 86_400);
+        pinned_old.pinned = true;
+        let mut pinned_test = vec![pinned_old];
+        for i in 0..10 {
+            pinned_test.push(mk(&format!("t3-run-{i}"), "running", i));
+        }
+        prune_stale_active_threads(&mut pinned_test, now);
+        assert_eq!(pinned_test.len(), MAX_ACTIVE_THREADS);
+        assert!(
+            pinned_test
+                .iter()
+                .any(|t| t.thread_id == "t3-pinned-old" && t.pinned),
+            "pinned completed thread must survive automatic stale pruning"
+        );
+
+        // Store methods self-heal bloated state & ignore subagent upserts.
+        let mut bloated = DeskState::default();
+        for i in 0..19 {
+            bloated.active_threads.push(mk(
+                &format!("t3-hist-{i}"),
+                if i == 0 { "running" } else { "completed" },
+                if i < 10 { 50 + i } else { 700 + i },
+            ));
+        }
+        bloated
+            .active_threads
+            .push(mk("thread:subagent:ephemeral", "running", 1));
+        store.save_desk_state(&bloated).expect("save bloated");
+        let healed = store.load_desk_state().expect("load healed");
+        assert_eq!(healed.active_threads.len(), MAX_ACTIVE_THREADS);
+        assert!(
+            healed
+                .active_threads
+                .iter()
+                .any(|t| t.thread_id == "t3-hist-0")
+        );
+        assert!(
+            !healed
+                .active_threads
+                .iter()
+                .any(|t| is_subagent_thread_id(&t.thread_id))
+        );
+
+        let after_subagent = store
+            .upsert_tracked_thread(mk("thread:subagent:new", "running", 0))
+            .expect("upsert subagent ignored");
+        assert!(
+            !after_subagent
+                .active_threads
+                .iter()
+                .any(|t| is_subagent_thread_id(&t.thread_id))
+        );
+    }
+
+    #[test]
+    fn record_working_context_caps_recent_files_excludes_internals_and_persists_last_thread() {
+        let (_dir, _clock, store) = make_store();
+        let mem_dir = store.config().memory_dir.clone();
+
+        let state = store
+            .record_working_context(
+                &[
+                    "/Users/alice/.gemini/antigravity-cli/mcp/t3-code/t3_thread_read.json".into(),
+                    "/Users/alice/.gemini/antigravity/brain/abc/steps/42/output.txt".into(),
+                    mem_dir
+                        .join("desk_state.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                    mem_dir.join("history.db").to_string_lossy().into_owned(),
+                    "/Users/alice/docs/f1.md".into(),
+                    "/Users/alice/docs/f2.md".into(),
+                    "/Users/alice/docs/f3.md".into(),
+                    "/Users/alice/docs/f4.md".into(),
+                    "/Users/alice/docs/f5.md".into(),
+                    "/Users/alice/docs/f6.md".into(),
+                    "/Users/alice/docs/f2.md".into(),
+                ],
+                Some("t3-ctx-1"),
+            )
+            .expect("record working context");
+
+        assert_eq!(state.last_thread_id.as_deref(), Some("t3-ctx-1"));
+        assert_eq!(
+            state.recent_files,
+            vec![
+                "/Users/alice/docs/f2.md",
+                "/Users/alice/docs/f6.md",
+                "/Users/alice/docs/f5.md",
+                "/Users/alice/docs/f4.md",
+                "/Users/alice/docs/f3.md",
+            ]
+        );
+
+        // Subagent thread IDs never overwrite last_thread_id.
+        let state2 = store
+            .record_working_context(&[], Some("thread:subagent:xyz"))
+            .expect("subagent ignored");
+        assert_eq!(state2.last_thread_id.as_deref(), Some("t3-ctx-1"));
+    }
+
+    #[test]
+    fn recent_episodes_returns_empty_without_creating_db_and_supports_since_id_and_limit() {
+        let (_dir, clock, store) = make_store();
+
+        // Missing history.db -> empty Vec and does NOT create file on disk.
+        assert!(
+            store
+                .recent_episodes(None, 10)
+                .expect("empty recent_episodes")
+                .is_empty()
+        );
+        assert!(!store.config().history_db_path.exists());
+
+        for i in 1..=5 {
+            clock.advance(chrono::Duration::seconds(10));
+            store
+                .record_episode(&EpisodicRecord {
+                    id: 0,
+                    timestamp: clock.now(),
+                    app: Some("Terminal".into()),
+                    host: "local".into(),
+                    summary: format!("Episode {i}"),
+                    thread_id: Some(format!("t3-{i}")),
+                    pr_url: None,
+                    board_id: None,
+                })
+                .expect("record episode");
+        }
+
+        // limit == 0 -> empty.
+        assert!(store.recent_episodes(None, 0).unwrap().is_empty());
+
+        // since_id == None -> last `limit` rows, ordered oldest-to-newest.
+        let last3 = store.recent_episodes(None, 3).expect("last 3 episodes");
+        assert_eq!(
+            last3.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(),
+            vec!["Episode 3", "Episode 4", "Episode 5"]
+        );
+        assert!(last3[0].id < last3[1].id && last3[1].id < last3[2].id);
+
+        // since_id == Some(id) -> rows with id > since_id capped to limit, oldest-to-newest.
+        let second_id = last3[0].id - 1;
+        let after_second = store
+            .recent_episodes(Some(second_id), 2)
+            .expect("episodes after second");
+        assert_eq!(
+            after_second
+                .iter()
+                .map(|e| e.summary.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Episode 3", "Episode 4"]
+        );
+
+        let all_after_second = store
+            .recent_episodes(Some(second_id), 10)
+            .expect("all episodes after second");
+        assert_eq!(
+            all_after_second
+                .iter()
+                .map(|e| e.summary.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Episode 3", "Episode 4", "Episode 5"]
+        );
     }
 }

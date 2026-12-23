@@ -5,12 +5,18 @@
 //! ping the user cleanly without stealing keyboard focus or disrupting HUD chat.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use desktop_proto::sanitize_text;
 use serde::{Deserialize, Serialize};
 
 use crate::types::CopilotError;
+
+const NOTIFY_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const NOTIFY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum sanitized character length for a notification title.
 pub const MAX_NOTIFY_TITLE_CHARS: usize = 120;
@@ -122,12 +128,30 @@ pub fn build_macos_osascript_args(notif: &SanitizedNotification) -> Vec<OsString
     args
 }
 
-/// Build strict argv arguments for Linux `notify-send` (`--` stops option parsing).
+fn escape_pango_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build strict argv arguments for Linux `notify-send` (`--` stops option parsing
+/// and Pango/XML markup characters in body/subtitle are escaped).
 #[must_use]
 pub fn build_linux_notify_send_args(notif: &SanitizedNotification) -> Vec<OsString> {
     let body = match &notif.subtitle {
-        Some(sub) => format!("{sub}\n{}", notif.body),
-        None => notif.body.clone(),
+        Some(sub) => format!(
+            "{}\n{}",
+            escape_pango_markup(sub),
+            escape_pango_markup(&notif.body)
+        ),
+        None => escape_pango_markup(&notif.body),
     };
     vec![
         OsString::from("--app-name=AgentDesktop Copilot"),
@@ -137,76 +161,177 @@ pub fn build_linux_notify_send_args(notif: &SanitizedNotification) -> Vec<OsStri
     ]
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum NotifySubprocessOutcome {
+    Success,
+    Failed {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    TimedOut,
+    Cancelled,
+    Spawn(std::io::Error),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_bounded_notify_subprocess(
+    program: &str,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> NotifySubprocessOutcome {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return NotifySubprocessOutcome::Spawn(err),
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return NotifySubprocessOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return NotifySubprocessOutcome::TimedOut;
+                }
+                std::thread::sleep(
+                    NOTIFY_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return NotifySubprocessOutcome::Spawn(err);
+            }
+        }
+    };
+
+    if status.success() {
+        return NotifySubprocessOutcome::Success;
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+    }
+    NotifySubprocessOutcome::Failed {
+        exit_code: status.code(),
+        stderr: sanitize_text(&String::from_utf8_lossy(&stderr_buf), 200),
+    }
+}
+
 /// Send a non-blocking native OS notification banner using safe argv-only invocation.
 ///
 /// On macOS uses `/usr/bin/osascript` with `on run argv`; on Linux attempts
-/// `notify-send` cleanly; returns a structured [`OsNotificationResult`] without
-/// ever executing a shell.
+/// `notify-send` cleanly with bounded subprocess timeout; returns a structured
+/// [`OsNotificationResult`] without ever executing a shell.
 pub fn send_os_notification(
     req: &NotificationRequest,
+) -> Result<OsNotificationResult, CopilotError> {
+    send_os_notification_with_cancel(req, None)
+}
+
+/// Variant of [`send_os_notification`] supporting cooperative cancellation during
+/// HUD daemon shutdown.
+pub fn send_os_notification_with_cancel(
+    req: &NotificationRequest,
+    cancel: Option<&AtomicBool>,
 ) -> Result<OsNotificationResult, CopilotError> {
     let clean = sanitize_notification(req)?;
 
     #[cfg(target_os = "macos")]
     {
         let args = build_macos_osascript_args(&clean);
-        let output = Command::new("/usr/bin/osascript")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| {
-                CopilotError::Cli(format!("failed running /usr/bin/osascript: {err}"))
-            })?;
-        if output.status.success() {
-            Ok(OsNotificationResult {
+        match run_bounded_notify_subprocess(
+            "/usr/bin/osascript",
+            &args,
+            NOTIFY_COMMAND_TIMEOUT,
+            cancel,
+        ) {
+            NotifySubprocessOutcome::Success => Ok(OsNotificationResult {
                 delivered: true,
                 backend: "macos_osascript".to_string(),
                 warning: None,
-            })
-        } else {
-            let stderr = sanitize_text(&String::from_utf8_lossy(&output.stderr), 200);
-            Ok(OsNotificationResult {
+            }),
+            NotifySubprocessOutcome::TimedOut => Ok(OsNotificationResult {
                 delivered: false,
                 backend: "macos_osascript".to_string(),
-                warning: Some(if stderr.is_empty() {
-                    format!("osascript exited with {}", output.status)
-                } else {
-                    format!("osascript exited with {}: {stderr}", output.status)
-                }),
-            })
+                warning: Some(format!(
+                    "osascript timed out after {}s",
+                    NOTIFY_COMMAND_TIMEOUT.as_secs()
+                )),
+            }),
+            NotifySubprocessOutcome::Cancelled => Ok(OsNotificationResult {
+                delivered: false,
+                backend: "macos_osascript".to_string(),
+                warning: Some("osascript notification cancelled".to_string()),
+            }),
+            NotifySubprocessOutcome::Failed { exit_code, stderr } => {
+                let code = exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+                Ok(OsNotificationResult {
+                    delivered: false,
+                    backend: "macos_osascript".to_string(),
+                    warning: Some(if stderr.is_empty() {
+                        format!("osascript exited with {code}")
+                    } else {
+                        format!("osascript exited with {code}: {stderr}")
+                    }),
+                })
+            }
+            NotifySubprocessOutcome::Spawn(err) => Err(CopilotError::Cli(format!(
+                "failed running /usr/bin/osascript: {err}"
+            ))),
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         let args = build_linux_notify_send_args(&clean);
-        match Command::new("notify-send")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        {
-            Ok(output) if output.status.success() => Ok(OsNotificationResult {
+        match run_bounded_notify_subprocess("notify-send", &args, NOTIFY_COMMAND_TIMEOUT, cancel) {
+            NotifySubprocessOutcome::Success => Ok(OsNotificationResult {
                 delivered: true,
                 backend: "linux_notify_send".to_string(),
                 warning: None,
             }),
-            Ok(output) => {
-                let stderr = sanitize_text(&String::from_utf8_lossy(&output.stderr), 200);
+            NotifySubprocessOutcome::TimedOut => Ok(OsNotificationResult {
+                delivered: false,
+                backend: "linux_notify_send".to_string(),
+                warning: Some(format!(
+                    "notify-send timed out after {}s",
+                    NOTIFY_COMMAND_TIMEOUT.as_secs()
+                )),
+            }),
+            NotifySubprocessOutcome::Cancelled => Ok(OsNotificationResult {
+                delivered: false,
+                backend: "linux_notify_send".to_string(),
+                warning: Some("notify-send notification cancelled".to_string()),
+            }),
+            NotifySubprocessOutcome::Failed { exit_code, stderr } => {
+                let code = exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string());
                 Ok(OsNotificationResult {
                     delivered: false,
                     backend: "linux_notify_send".to_string(),
                     warning: Some(if stderr.is_empty() {
-                        format!("notify-send exited with {}", output.status)
+                        format!("notify-send exited with {code}")
                     } else {
-                        format!("notify-send exited with {}: {stderr}", output.status)
+                        format!("notify-send exited with {code}: {stderr}")
                     }),
                 })
             }
-            Err(err) => Ok(OsNotificationResult {
+            NotifySubprocessOutcome::Spawn(err) => Ok(OsNotificationResult {
                 delivered: false,
                 backend: "linux_notify_send".to_string(),
                 warning: Some(format!("notify-send unavailable: {err}")),
@@ -216,7 +341,7 @@ pub fn send_os_notification(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = clean;
+        let _ = (clean, cancel);
         Ok(OsNotificationResult {
             delivered: false,
             backend: "unsupported".to_string(),

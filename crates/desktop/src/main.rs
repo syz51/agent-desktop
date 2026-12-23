@@ -12,10 +12,11 @@ use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
 use desktop_copilot::{LlmEffort, StreamTurnOptions};
 use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
-    FindParams, FocusMode, ImageFormat, ListWindowsParams, MenuParams, OverlayItem, OverlayParams,
-    OverlayStyle, OverlayTarget, PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod,
-    RpcResult, ScreenshotParams, ScreenshotTarget, SnapshotParams, SnapshotRenderOptions,
-    StreamEvent, StreamParams, WaitCondition, WaitParams,
+    FindParams, FocusMode, ImageFormat, ListWindowsParams, MAX_SCREENSHOT_MAX_WIDTH,
+    MIN_SCREENSHOT_MAX_WIDTH, MenuParams, OverlayItem, OverlayParams, OverlayStyle, OverlayTarget,
+    PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod, RpcResult, ScreenshotParams,
+    ScreenshotTarget, SnapshotParams, SnapshotRenderOptions, StreamEvent, StreamParams,
+    WaitCondition, WaitParams,
 };
 use rand::RngExt as _;
 use tracing_subscriber::EnvFilter;
@@ -107,6 +108,9 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "auto")]
         focus: CliFocusMode,
+        /// Optional maximum output width in pixels (0 = full native resolution, 64..=8192 = cap width; omit for 1280px JPEG default).
+        #[arg(long, value_parser = parse_screenshot_max_width)]
+        max_width: Option<u32>,
     },
     /// Stream live change-gated screen frames and UI events as NDJSON (or write frames to --out-dir).
     Stream {
@@ -367,16 +371,16 @@ enum CopilotSubcommand {
     },
     /// Send a non-blocking macOS/OS notification and update the HUD unread badge/optional toast.
     Notify {
-        /// Short notification title.
+        /// Short notification title (sanitized, required non-empty).
         #[arg(long)]
         title: String,
-        /// Notification message body.
+        /// Notification message body (sanitized, required non-empty).
         #[arg(long)]
         body: String,
-        /// Optional subtitle.
+        /// Optional subtitle (sanitized).
         #[arg(long)]
         subtitle: Option<String>,
-        /// Play the default macOS notification chime.
+        /// Play the default macOS notification chime (`Glass`).
         #[arg(long)]
         sound: bool,
         /// Also show a brief non-activating HUD toast banner if the HUD daemon is running.
@@ -517,6 +521,15 @@ enum CopilotMemorySubcommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Show recent episodic history in compact 1-line-per-episode format.
+    Recent {
+        /// Return only episodes with ID strictly greater than this value (>= 0).
+        #[arg(long, allow_hyphen_values = true)]
+        since_id: Option<i64>,
+        /// Maximum number of recent episodes to return (1..=200).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -585,6 +598,19 @@ enum WaitAction {
         )]
         region: Option<(f64, f64, f64, f64)>,
     },
+}
+
+fn parse_screenshot_max_width(raw: &str) -> std::result::Result<u32, String> {
+    let value: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --max-width {raw:?}; expected an integer"))?;
+    if value != 0 && !(MIN_SCREENSHOT_MAX_WIDTH..=MAX_SCREENSHOT_MAX_WIDTH).contains(&value) {
+        return Err(format!(
+            "--max-width must be 0 (native) or between {MIN_SCREENSHOT_MAX_WIDTH} and {MAX_SCREENSHOT_MAX_WIDTH}"
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_stream_target(raw: &str) -> std::result::Result<ScreenshotTarget, String> {
@@ -1095,6 +1121,7 @@ async fn run_cli_command(
             format,
             out,
             focus,
+            max_width,
         } => {
             let target = if let Some(window_id) = window {
                 ScreenshotTarget::Window { window_id }
@@ -1112,6 +1139,7 @@ async fn run_cli_command(
                         format: format.into(),
                         if_changed_since: None,
                         focus_mode: focus.into(),
+                        max_width,
                     }),
                 )
                 .await?;
@@ -1696,6 +1724,7 @@ async fn run_cli_command(
                         toast,
                         badge: !no_badge,
                     },
+                    explicit_host,
                     json_out,
                 )
                 .await?;
@@ -1830,6 +1859,9 @@ async fn run_cli_command(
                             json_out,
                         )?;
                     }
+                    CopilotMemorySubcommand::Recent { since_id, limit } => {
+                        desktop::copilot::run_memory_recent(&cfg, since_id, limit, json_out)?;
+                    }
                 }
             }
         },
@@ -1953,6 +1985,7 @@ async fn run_bench(
                 format: ImageFormat::Jpeg,
                 if_changed_since: None,
                 focus_mode: FocusMode::Background,
+                max_width: None,
             }),
         )
         .await?;
@@ -1977,6 +2010,7 @@ async fn run_bench(
                     format: ImageFormat::Jpeg,
                     if_changed_since: None,
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await?;
@@ -2002,6 +2036,7 @@ async fn run_bench(
                     format: ImageFormat::Jpeg,
                     if_changed_since: Some(last_hash.clone()),
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await?
@@ -2033,6 +2068,7 @@ async fn run_bench(
                     format: ImageFormat::Jpeg,
                     if_changed_since: None,
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await?;
@@ -2590,6 +2626,67 @@ mod tests {
             }
         ));
 
+        let notify = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "notify",
+            "--title",
+            "Build finished",
+            "--body",
+            "All checks passed",
+            "--subtitle",
+            "agent-desktop",
+            "--sound",
+            "--json",
+        ])
+        .unwrap();
+        assert!(notify.json);
+        assert!(matches!(
+            notify.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Notify {
+                    ref title,
+                    ref body,
+                    subtitle: Some(ref subtitle),
+                    sound: true,
+                    toast: false,
+                    no_badge: false,
+                },
+                ..
+            } if title == "Build finished"
+                && body == "All checks passed"
+                && subtitle == "agent-desktop"
+        ));
+
+        let notify_minimal = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "notify",
+            "--title",
+            "Ping",
+            "--body",
+            "Ready for review",
+        ])
+        .unwrap();
+        assert!(matches!(
+            notify_minimal.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Notify {
+                    ref title,
+                    ref body,
+                    subtitle: None,
+                    sound: false,
+                    toast: false,
+                    no_badge: false,
+                },
+                ..
+            } if title == "Ping" && body == "Ready for review"
+        ));
+
+        // Missing required --title or --body must fail parsing.
+        assert!(Cli::try_parse_from(["desktop", "copilot", "notify", "--title", "Only"]).is_err());
+        assert!(Cli::try_parse_from(["desktop", "copilot", "notify", "--body", "Only"]).is_err());
+
         let mem_show = Cli::try_parse_from(["desktop", "copilot", "memory", "show"]).unwrap();
         assert!(matches!(
             mem_show.command,
@@ -2691,5 +2788,95 @@ mod tests {
                 ..
             } if kind == "t3_thread_status" && thread_id == "t3-123"
         ));
+
+        let mem_recent_default =
+            Cli::try_parse_from(["desktop", "copilot", "memory", "recent"]).unwrap();
+        assert!(matches!(
+            mem_recent_default.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Recent {
+                        since_id: None,
+                        limit: 20,
+                    }
+                },
+                ..
+            }
+        ));
+
+        let mem_recent_custom = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "memory",
+            "recent",
+            "--since-id",
+            "42",
+            "--limit",
+            "50",
+            "--json",
+        ])
+        .unwrap();
+        assert!(mem_recent_custom.json);
+        assert!(matches!(
+            mem_recent_custom.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Recent {
+                        since_id: Some(42),
+                        limit: 50,
+                    }
+                },
+                ..
+            }
+        ));
+
+        // Negative --since-id parses so runtime validation can emit an actionable error.
+        let mem_recent_neg =
+            Cli::try_parse_from(["desktop", "copilot", "memory", "recent", "--since-id", "-1"])
+                .unwrap();
+        assert!(matches!(
+            mem_recent_neg.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Recent {
+                        since_id: Some(-1),
+                        limit: 20,
+                    }
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_screenshot_max_width_cli_flag() {
+        let omitted = Cli::try_parse_from(["desktop", "screenshot"]).unwrap();
+        assert!(matches!(
+            omitted.command,
+            Command::Screenshot {
+                max_width: None,
+                ..
+            }
+        ));
+
+        for valid in [0u32, 64, 1280, 8192] {
+            let parsed =
+                Cli::try_parse_from(["desktop", "screenshot", "--max-width", &valid.to_string()])
+                    .unwrap_or_else(|e| panic!("expected --max-width {valid} to parse: {e}"));
+            assert!(matches!(
+                parsed.command,
+                Command::Screenshot {
+                    max_width: Some(w),
+                    ..
+                } if w == valid
+            ));
+        }
+
+        for invalid in ["1", "63", "8193", "abc", "-1"] {
+            assert!(
+                Cli::try_parse_from(["desktop", "screenshot", "--max-width", invalid]).is_err(),
+                "--max-width {invalid} should be rejected"
+            );
+        }
     }
 }

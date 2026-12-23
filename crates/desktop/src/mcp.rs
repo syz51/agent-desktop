@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use crate::client::DesktopClient;
 
 const INSTRUCTIONS: &str = "Fast desktop control (`host`, default \"local\"). \
-On dense web/Electron apps (Chrome, YouTube, T3 Code), prefer `find(query)` before large `snapshot` dumps; prefer `@eN` refs over `screenshot`. \
-Chain `act`: `open_app`/`open_url`(http(s))/`open_file`/`focus_window`/`set_clipboard`+`wait` (`after:\"snapshot\"`), `click`+`read_text`+`menu` (`release_after:true` or `session_end`). \
+On dense web/Electron apps (Chrome, T3 Code), prefer `find(query)` over `snapshot`, `@eN` over `screenshot` (JPEG 1280px; `max_width`:0=native). \
+Chain `act`: `open_app`/`open_url`/`open_file`/`focus_window`/`set_clipboard`+`wait` (`after:\"snapshot\"`), `click`+`read_text`+`menu` (`release_after:true` or `session_end`). \
 `focus_mode`: \"auto\"|\"background\"|\"foreground\". \
 `overlay`: `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?(15s),sticky?}]` or `clear:true`.";
 
@@ -143,7 +143,7 @@ fn tool_usage_hint(name: &str) -> Option<&'static str> {
             "Expected e.g. {\"app\":\"Safari\",\"window_id\":123,\"include_bounds\":false,\"max_nodes\":80}",
         ),
         "screenshot" => Some(
-            "Expected e.g. {\"target\":{\"kind\":\"window\",\"window_id\":123},\"format\":\"jpeg\"}",
+            "Expected e.g. {\"target\":{\"kind\":\"window\",\"window_id\":123},\"format\":\"jpeg\",\"max_width\":1280}",
         ),
         "find" => Some("Expected e.g. {\"query\":\"Submit\",\"app\":\"Safari\"}"),
         "read_text" => {
@@ -739,14 +739,15 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "screenshot",
-            "Capture display/window/app/region (opt. @eN SoM).",
+            "Capture display/window/app/region (@eN SoM).",
             json!({
                 "type": "object",
                 "properties": {
                     "host": host_prop,
                     "target": screenshot_target_schema,
-                    "annotate": { "type": "boolean", "default": false },
+                    "annotate": { "type": "boolean" },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
+                    "max_width": { "type": "integer", "description": "px cap(0=full)" },
                     "if_changed_since": { "type": "string" },
                     "focus_mode": focus_prop
                 },
@@ -1318,6 +1319,10 @@ mod tests {
             screenshot_schema["properties"]["target"]["required"],
             json!(["kind"])
         );
+        assert_eq!(
+            screenshot_schema["properties"]["max_width"]["type"],
+            "integer"
+        );
 
         for endpoint in ["from", "to"] {
             let target_schema = &step_props[endpoint];
@@ -1380,6 +1385,7 @@ mod tests {
         assert!(INSTRUCTIONS.contains("read_text"));
         assert!(INSTRUCTIONS.contains("menu"));
         assert!(INSTRUCTIONS.contains("release_after"));
+        assert!(INSTRUCTIONS.contains("max_width"));
         assert!(INSTRUCTIONS.contains("overlay"));
         assert!(INSTRUCTIONS.len() < 550);
 

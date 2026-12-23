@@ -59,6 +59,7 @@ impl FrameKey {
 pub struct CachedFrame {
     pub captured_at: DateTime<Utc>,
     pub format: ImageFormat,
+    pub max_width: Option<u32>,
     pub raw: RawScreenshot,
     pub hash: String,
     pub visual_sig: Option<[u8; 64]>,
@@ -85,6 +86,7 @@ impl FrameRing {
         now: DateTime<Utc>,
         key: FrameKey,
         format: ImageFormat,
+        max_width: Option<u32>,
         raw: RawScreenshot,
         hash: String,
     ) {
@@ -106,19 +108,21 @@ impl FrameRing {
         ring.push_back(CachedFrame {
             captured_at: now,
             format,
+            max_width,
             raw,
             hash,
             visual_sig,
         });
     }
 
-    /// Return a cached frame if it matches `format`, is at most `max_age_ms` old relative to
-    /// `now`, and was captured after the most recent invalidation.
+    /// Return a cached frame if it matches `format` and `max_width`, is at most `max_age_ms` old
+    /// relative to `now`, and was captured after the most recent invalidation.
     pub fn get_fresh(
         &mut self,
         now: DateTime<Utc>,
         key: &FrameKey,
         format: ImageFormat,
+        max_width: Option<u32>,
         max_age_ms: i64,
     ) -> Option<CachedFrame> {
         let max_age = ChronoDuration::milliseconds(max_age_ms);
@@ -131,6 +135,7 @@ impl FrameRing {
                         .is_none_or(|inv| f.captured_at >= inv);
                     let age = now.signed_duration_since(f.captured_at);
                     f.format == format
+                        && f.max_width == max_width
                         && after_invalidation
                         && age >= ChronoDuration::zero()
                         && age <= max_age
@@ -289,6 +294,7 @@ mod tests {
             t0,
             main_key.clone(),
             ImageFormat::Jpeg,
+            None,
             sample_raw(vec![1, 2, 3], Some([42u8; 64])),
             "hash1".into(),
         );
@@ -296,18 +302,56 @@ mod tests {
         // Fresh hit at +50 ms.
         let t50 = t0 + ChronoDuration::milliseconds(50);
         let hit = ring
-            .get_fresh(t50, &main_key, ImageFormat::Jpeg, DEFAULT_WARM_FRAME_TTL_MS)
+            .get_fresh(
+                t50,
+                &main_key,
+                ImageFormat::Jpeg,
+                None,
+                DEFAULT_WARM_FRAME_TTL_MS,
+            )
             .expect("warm hit");
         assert_eq!(hit.hash, "hash1");
 
-        // Format mismatch and distinct display index must miss.
+        // Format mismatch, max_width mismatch, and distinct display index must miss.
         assert!(
-            ring.get_fresh(t50, &main_key, ImageFormat::Png, DEFAULT_WARM_FRAME_TTL_MS)
-                .is_none()
+            ring.get_fresh(
+                t50,
+                &main_key,
+                ImageFormat::Png,
+                None,
+                DEFAULT_WARM_FRAME_TTL_MS
+            )
+            .is_none()
         );
         assert!(
-            ring.get_fresh(t50, &idx0_key, ImageFormat::Jpeg, DEFAULT_WARM_FRAME_TTL_MS)
-                .is_none()
+            ring.get_fresh(
+                t50,
+                &main_key,
+                ImageFormat::Jpeg,
+                Some(0),
+                DEFAULT_WARM_FRAME_TTL_MS
+            )
+            .is_none()
+        );
+        assert!(
+            ring.get_fresh(
+                t50,
+                &main_key,
+                ImageFormat::Jpeg,
+                Some(800),
+                DEFAULT_WARM_FRAME_TTL_MS
+            )
+            .is_none()
+        );
+        assert!(
+            ring.get_fresh(
+                t50,
+                &idx0_key,
+                ImageFormat::Jpeg,
+                None,
+                DEFAULT_WARM_FRAME_TTL_MS
+            )
+            .is_none()
         );
 
         // Expired at +200 ms (> 120 ms TTL).
@@ -317,6 +361,7 @@ mod tests {
                 t200,
                 &main_key,
                 ImageFormat::Jpeg,
+                None,
                 DEFAULT_WARM_FRAME_TTL_MS
             )
             .is_none()
@@ -325,8 +370,14 @@ mod tests {
         // Invalidation clears immediately.
         ring.invalidate_all(t50);
         assert!(
-            ring.get_fresh(t50, &main_key, ImageFormat::Jpeg, DEFAULT_WARM_FRAME_TTL_MS)
-                .is_none()
+            ring.get_fresh(
+                t50,
+                &main_key,
+                ImageFormat::Jpeg,
+                None,
+                DEFAULT_WARM_FRAME_TTL_MS
+            )
+            .is_none()
         );
     }
 

@@ -19,18 +19,21 @@ pub use agy_session::{
     AgyStreamSession, DEFAULT_AGY_PERMISSIONS_SETTINGS, DEFAULT_HTTP_MCP_SETTLE_MS,
     DEFAULT_STREAM_TURN_TIMEOUT_MS, PermissionDecision, PermissionPromptHandler, PermissionRequest,
     SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome,
-    build_agy_acp_args, build_agy_stream_args, format_tool_activity_line,
-    has_enabled_http_mcp_servers, is_auto_allowed_permission,
+    build_agy_acp_args, build_agy_acp_args_with_extra_dirs, build_agy_stream_args,
+    format_tool_activity_line, has_enabled_http_mcp_servers, is_auto_allowed_permission,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
-pub use memory::{MemoryStore, ProfileUpdate};
+pub use memory::{
+    MemoryStore, ProfileUpdate, is_excluded_recent_file_path, is_subagent_thread_id,
+    is_terminal_thread_status, prune_stale_active_threads,
+};
 pub use notify::{
     DEFAULT_MACOS_NOTIFY_SOUND, MAX_NOTIFY_BODY_CHARS, MAX_NOTIFY_SUBTITLE_CHARS,
     MAX_NOTIFY_TITLE_CHARS, NotificationRequest, OsNotificationResult, SanitizedNotification,
     build_linux_notify_send_args, build_macos_osascript_args, sanitize_notification,
-    send_os_notification,
+    send_os_notification, send_os_notification_with_cancel,
 };
 pub use reminders::{
     ReminderFiredEvent, ReminderNotifier, ReminderScheduler, ReminderSchedulerHandle,
@@ -46,10 +49,11 @@ pub use types::{
     DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
     DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState,
     DesktopCallFuture, DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary,
-    LlmEffort, LoadedPlaybook, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
-    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, T3Runner,
-    T3ThreadSummary, TrackedThread, display_model_name, resolve_executable,
+    LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS,
+    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MIN_AUTO_RESET_CONTEXT_TOKENS, McpEnvVar,
+    McpServerSpec, MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput,
+    ReminderRecord, ReminderStatus, RuntimeIdentity, T3Runner, T3ThreadSummary,
+    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, display_model_name, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -245,9 +249,31 @@ mod tests {
         bad.cli_timeout_secs = 0;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
-        let mut bad = cfg;
+        let mut bad = cfg.clone();
         bad.cli_max_output_bytes = 0;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        // extra_add_dirs validation: empty path and > MAX_EXTRA_ADD_DIRS rejected.
+        let mut bad = cfg.clone();
+        bad.extra_add_dirs = vec![PathBuf::from("/tmp/ok"), PathBuf::from("   ")];
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg;
+        bad.extra_add_dirs = (0..=MAX_EXTRA_ADD_DIRS)
+            .map(|i| PathBuf::from(format!("/tmp/dir-{i}")))
+            .collect();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        // Partial JSON deserialization supports optional extra_add_dirs.
+        let with_extra: CopilotConfig = serde_json::from_str(
+            r#"{"memory_dir":"/tmp/isolated-copilot","extra_add_dirs":["/tmp/repo-a","/tmp/repo-b"]}"#,
+        )
+        .expect("deserialize config with extra_add_dirs");
+        assert_eq!(
+            with_extra.extra_add_dirs,
+            vec![PathBuf::from("/tmp/repo-a"), PathBuf::from("/tmp/repo-b")]
+        );
+        with_extra.validate().expect("valid extra_add_dirs config");
     }
 
     #[test]
@@ -314,6 +340,8 @@ mod tests {
                     "agent-desktop".into(),
                     "proj-1".into(),
                 )]),
+                recent_files: vec!["/Users/alice/notes/script.md".into()],
+                last_thread_id: Some("t3-demo-1".into()),
                 updated_at: Some(now),
             },
         };

@@ -26,6 +26,8 @@ pub const DEFAULT_DRY_RUN_OVERLAY_TTL_MS: u64 = 5_000;
 pub const MAX_OPEN_URL_CHARS: usize = 2_048;
 pub const MAX_OPEN_FILE_PATH_CHARS: usize = 4_096;
 pub const MAX_EXCLUDED_WINDOWS: usize = 32;
+pub const MIN_SCREENSHOT_MAX_WIDTH: u32 = 64;
+pub const MAX_SCREENSHOT_MAX_WIDTH: u32 = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -280,6 +282,12 @@ pub struct ScreenshotParams {
     pub if_changed_since: Option<String>,
     #[serde(default)]
     pub focus_mode: FocusMode,
+    /// Optional maximum output width in pixels:
+    /// - `None`: default smart sizing (`1280` px JPEG cap; existing `1568` px / `1.15` MP cap for PNG).
+    /// - `Some(0)`: uncapped full native capture resolution.
+    /// - `Some(w)` (`64..=8192`): cap output width to `w` px preserving aspect ratio (never upscales).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
 }
 
 impl ScreenshotParams {
@@ -301,6 +309,18 @@ impl ScreenshotParams {
             return Err(RpcError::new(
                 ErrorCode::InvalidInput,
                 "region requires finite coordinates and positive width/height",
+            ));
+        }
+        if let Some(w) = self.max_width
+            && w != 0
+            && !(MIN_SCREENSHOT_MAX_WIDTH..=MAX_SCREENSHOT_MAX_WIDTH).contains(&w)
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "max_width must be 0 (native) or between {MIN_SCREENSHOT_MAX_WIDTH} and {MAX_SCREENSHOT_MAX_WIDTH}"
+                ),
+                "Omit max_width for default sizing (1280px JPEG), pass 0 for full native resolution, or pass a width in 64..=8192.",
             ));
         }
         Ok(())
@@ -1629,5 +1649,49 @@ mod tests {
         assert!(res_json.contains("\"excluded_windows\""));
         let res_rt: RpcResult = serde_json::from_str(&res_json).unwrap();
         assert_eq!(res_rt, result);
+    }
+
+    #[test]
+    fn validates_and_roundtrips_screenshot_max_width() {
+        // Default omits max_width on wire for /v1 backward compatibility.
+        let default_params = ScreenshotParams::default();
+        assert_eq!(default_params.max_width, None);
+        assert!(default_params.validate().is_ok());
+        let encoded = serde_json::to_string(&default_params).unwrap();
+        assert!(!encoded.contains("max_width"));
+        let decoded: ScreenshotParams = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, default_params);
+
+        // Old clients omitting max_width deserialize cleanly.
+        let legacy: ScreenshotParams =
+            serde_json::from_str(r#"{"format":"jpeg","annotate":false}"#).unwrap();
+        assert_eq!(legacy.max_width, None);
+        assert!(legacy.validate().is_ok());
+
+        // Valid bounds: Some(0) = native, 64..=8192 = explicit cap.
+        for valid in [Some(0), Some(64), Some(1280), Some(8192)] {
+            let p = ScreenshotParams {
+                max_width: valid,
+                ..ScreenshotParams::default()
+            };
+            assert!(p.validate().is_ok(), "max_width={valid:?} should be valid");
+            let json = serde_json::to_string(&p).unwrap();
+            assert!(json.contains("max_width"));
+            let rt: ScreenshotParams = serde_json::from_str(&json).unwrap();
+            assert_eq!(rt.max_width, valid);
+        }
+
+        // Out-of-range values fail with InvalidInput + actionable next hint.
+        for invalid in [Some(1), Some(32), Some(63), Some(8193), Some(99_999)] {
+            let p = ScreenshotParams {
+                max_width: invalid,
+                ..ScreenshotParams::default()
+            };
+            let err = p
+                .validate()
+                .expect_err(&format!("max_width={invalid:?} must fail"));
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(err.next.is_some());
+        }
     }
 }

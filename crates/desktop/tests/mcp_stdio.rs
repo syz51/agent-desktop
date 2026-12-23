@@ -99,6 +99,12 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
     assert!(tools.iter().any(|t| t["name"] == "resume"));
     assert!(tools.iter().any(|t| t["name"] == "overlay"));
 
+    let screenshot_tool = tools.iter().find(|t| t["name"] == "screenshot").unwrap();
+    assert_eq!(
+        screenshot_tool["inputSchema"]["properties"]["max_width"]["type"],
+        "integer"
+    );
+
     let act_tool = tools.iter().find(|t| t["name"] == "act").unwrap();
     let act_ops: Vec<&str> = act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]
         ["op"]["enum"]
@@ -218,12 +224,18 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
             "jsonrpc": "2.0",
             "id": 6,
             "method": "tools/call",
-            "params": { "name": "screenshot", "arguments": { "annotate": true } }
+            "params": { "name": "screenshot", "arguments": { "annotate": true, "max_width": 800 } }
         }),
     )
     .await;
     assert_eq!(shot["result"]["content"][0]["type"], "image");
     assert_eq!(shot["result"]["content"][0]["mimeType"], "image/jpeg");
+    assert!(
+        shot["result"]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("800x500")
+    );
 
     let end = rpc_roundtrip(
         &mut stdin,

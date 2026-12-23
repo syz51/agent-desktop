@@ -616,17 +616,20 @@ impl PlatformBackend for LinuxBackend {
         format: ImageFormat,
         annotate: &[AnnotateBox],
         focus_mode: FocusMode,
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         if self.session.is_wayland() {
-            return wayland::capture_wayland(target, format, annotate);
+            return wayland::capture_wayland(target, format, annotate, max_width);
         }
-        self.with_x11_read(|conn, _| conn.capture(target, format, annotate, focus_mode))
+        self.with_x11_read(|conn, _| conn.capture(target, format, annotate, focus_mode, max_width))
     }
 
     fn capture_raw_frame(
         &self,
         target: &ScreenshotTarget,
+        _format: ImageFormat,
         focus_mode: FocusMode,
+        _max_width: Option<u32>,
     ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
         if focus_mode == FocusMode::Foreground {
             return Ok(None);
@@ -1732,6 +1735,7 @@ mod linux_live_tests {
                 ImageFormat::Jpeg,
                 &[],
                 FocusMode::Auto,
+                None,
             )
             .expect("capture JPEG");
         assert_eq!(&jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
@@ -1750,6 +1754,7 @@ mod linux_live_tests {
                     },
                 }],
                 FocusMode::Auto,
+                None,
             )
             .expect("capture annotated PNG");
         assert_eq!(
@@ -1791,6 +1796,7 @@ mod linux_live_tests {
                     format: ImageFormat::Jpeg,
                     if_changed_since: None,
                     focus_mode: FocusMode::Auto,
+                    max_width: None,
                 }),
             )
             .unwrap();
@@ -1869,6 +1875,7 @@ mod linux_live_tests {
                 ImageFormat::Png,
                 &[],
                 FocusMode::Auto,
+                None,
             )
             .unwrap();
         assert_eq!(shot.width, 800);

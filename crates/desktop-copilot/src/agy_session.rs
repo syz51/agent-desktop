@@ -37,7 +37,7 @@
 //!   passive SQLite WAL checkpointing on reset/drop, and `spawn_ms`/`ttft_ms`/
 //!   `total_ms` phase telemetry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write as _;
@@ -60,7 +60,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 
-use crate::memory::MemoryStore;
+use crate::memory::{
+    MemoryStore, is_excluded_recent_file_path, is_subagent_thread_id, is_terminal_thread_status,
+    prune_stale_active_threads,
+};
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
 pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
@@ -76,6 +79,14 @@ const MAX_JSON_STRING_PARSE_DEPTH: usize = 4;
 /// Maximum character budget for rendering cached `known_t3_projects` in the
 /// Turn 1 preamble (keeps the line compact even at the 32-project cap).
 const MAX_PREAMBLE_KNOWN_PROJECTS_CHARS: usize = 600;
+
+/// Maximum character budget for rendering the compact `Working Context` line
+/// (`last_thread` + `recent_files`) in the Turn 1 preamble.
+const MAX_PREAMBLE_WORKING_CONTEXT_CHARS: usize = 512;
+
+/// Maximum bytes read from a local spilled T3 tool output file
+/// (`saved to: file://...`) when extracting project metadata.
+const MAX_SPILLED_T3_OUTPUT_BYTES: usize = 128 * 1024;
 
 /// Legacy scoped permissions JSON constant kept for API compatibility.
 ///
@@ -290,10 +301,47 @@ pub fn build_agy_acp_args(
     unsafe_skip_permissions: bool,
     memory_dir: Option<&Path>,
 ) -> Vec<OsString> {
+    build_agy_acp_args_with_extra_dirs(unsafe_skip_permissions, memory_dir, &[])
+}
+
+/// Build the exact CLI argument list for spawning a warm `agy acp --stdio`
+/// process with optional additional `--add-dir` paths from
+/// [`CopilotConfig::extra_add_dirs`].
+///
+/// Existing directories in `extra_add_dirs` are deduplicated against
+/// `memory_dir` (and each other) using canonicalized paths when available;
+/// non-existent or non-directory paths are skipped gracefully with a debug log.
+#[must_use]
+pub fn build_agy_acp_args_with_extra_dirs(
+    unsafe_skip_permissions: bool,
+    memory_dir: Option<&Path>,
+    extra_add_dirs: &[PathBuf],
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("acp"), OsString::from("--stdio")];
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     if let Some(dir) = memory_dir
         && !dir.as_os_str().is_empty()
     {
+        args.push(OsString::from("--add-dir"));
+        args.push(dir.as_os_str().to_os_string());
+        let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        seen_dirs.insert(key);
+    }
+    for dir in extra_add_dirs {
+        if dir.as_os_str().is_empty() || dir.to_str().is_some_and(|s| s.trim().is_empty()) {
+            continue;
+        }
+        if !dir.is_dir() {
+            tracing::debug!(
+                path = %dir.display(),
+                "skipping non-existent extra_add_dir when building agy acp args"
+            );
+            continue;
+        }
+        let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if !seen_dirs.insert(key) {
+            continue;
+        }
         args.push(OsString::from("--add-dir"));
         args.push(dir.as_os_str().to_os_string());
     }
@@ -802,11 +850,24 @@ fn resolve_effective_identity(
 /// warm `agy acp` session, including grounded runtime identity, materialized
 /// memory paths, standing `profile.md`, matching lazy `playbooks/*.md`, and
 /// non-empty `DeskState` threads / recent actions (with status & outcome).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn build_turn1_preamble(
     memory: &MemoryBundle,
     config: &CopilotConfig,
     identity: Option<&RuntimeIdentity>,
+) -> String {
+    build_turn1_preamble_at(memory, config, identity, Utc::now())
+}
+
+/// Deterministic clock-injected variant of [`build_turn1_preamble`] so
+/// `active_threads` pruning uses the session's [`Clock`].
+#[must_use]
+pub(crate) fn build_turn1_preamble_at(
+    memory: &MemoryBundle,
+    config: &CopilotConfig,
+    identity: Option<&RuntimeIdentity>,
+    now: DateTime<Utc>,
 ) -> String {
     let mut out = String::from(
         "[copilot-session]\n\
@@ -818,7 +879,9 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
   - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`\n\
   - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?,auto?}`, `task_note{id,text,kind?}`\n\
-  - `t3-code`: `t3_project_list{limit?}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}`\n\
+  - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500}`, `t3_thread_send{threadId,message}`, `t3_thread_search{query,limit:5}`\n\
+  - `desktop`: `list_windows{include_displays:false}`, `screenshot{target,format?,focus_mode?}`\n\
+- For slide/browser navigation, prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`) over pointer-coordinate clicks so you do not fight the user's physical mouse.\n\
 - Inspect large offloaded tool outputs (`steps/*/output.txt`) with built-in `grep_search` or `read_file` — NEVER shell out to `python3` or `uv run` to parse them.\n\
 - Avoid speculative broad calls (such as `t3_thread_list(allProjects: true)` or `task_list(all_boards: true)`) when the user only asked about one repo or board.\n\
 - NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); use `copilot` MCP `reminder` for delayed follow-ups/timers and `threads(action:\"watch\", notify_on_settle:true, wake_prompt?)` after `t3_thread_launch`.\n\
@@ -826,7 +889,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - For past Copilot recall, use `copilot` MCP `history_search` instead of shelling out to `sqlite3`.\n\
 - The HUD's **Reset Session** control cleanly restarts `agy acp` (reloading updated MCP binaries like `board` and edited `profile.md`) without quitting the HUD.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
-- To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), or read `desk_state_path` / query `history_db_path`.\n\
+- To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), read `desk_state_path`, or use `desktop copilot memory recent` for compact history reviews instead of raw `sqlite3 -line` dumps on `history_db_path`.\n\
 - For T3 Code threads (local or linked remote Macs): prefer `mcp_t3-code_*` tools (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_environment_links`) when available. If `t3-code` MCP tools are not connected, do NOT run bare `t3 thread list --json` from `$HOME` (it requires `--project <path>`); instead use `t3 environment list`, pass `--project <path>` for known repos, or inspect the visible `T3 Code` window directly with `desktop` tools (`find`/`snapshot`/`read_text`).\n\
 - 2-strike rule: if a CLI lookup or search fails twice, stop retrying blindly — inspect the visible app window with `desktop` tools or concisely report the exact blocker.\n\
 - Follow standing user profile rules and any matched playbooks below.",
@@ -912,13 +975,46 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
     }
 
     let ds = &memory.desk_state;
-    let visible_threads: Vec<&TrackedThread> =
-        ds.active_threads.iter().filter(|t| !t.archived).collect();
+    let mut visible_threads: Vec<TrackedThread> = ds
+        .active_threads
+        .iter()
+        .filter(|t| !t.archived)
+        .cloned()
+        .collect();
+    prune_stale_active_threads(&mut visible_threads, now);
+    let recent_files: Vec<String> = ds
+        .recent_files
+        .iter()
+        .filter(|p| !is_excluded_recent_file_path(p, &config.memory_dir))
+        .take(crate::types::MAX_RECENT_FILES)
+        .map(|p| sanitize_single_line(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let last_thread_id = ds
+        .last_thread_id
+        .as_deref()
+        .map(sanitize_single_line)
+        .filter(|tid| !tid.is_empty() && !is_subagent_thread_id(tid));
+
     if !visible_threads.is_empty()
         || !ds.recent_actions.is_empty()
         || !ds.known_t3_projects.is_empty()
+        || !recent_files.is_empty()
+        || last_thread_id.is_some()
     {
         out.push_str("\n\n## Desk State");
+        if !recent_files.is_empty() || last_thread_id.is_some() {
+            let mut ctx_parts: Vec<String> = Vec::with_capacity(2);
+            if let Some(tid) = last_thread_id {
+                ctx_parts.push(format!("last_thread={tid}"));
+            }
+            if !recent_files.is_empty() {
+                ctx_parts.push(format!("recent_files={}", recent_files.join(", ")));
+            }
+            let ctx_line =
+                truncate_chars(&ctx_parts.join(" | "), MAX_PREAMBLE_WORKING_CONTEXT_CHARS);
+            let _ = write!(out, "\nWorking Context: {ctx_line}");
+        }
         if !ds.known_t3_projects.is_empty() {
             let mut pairs = String::new();
             for (idx, (name, id)) in ds.known_t3_projects.iter().enumerate() {
@@ -1006,12 +1102,13 @@ fn compose_turn_payload(
     memory_bundle: Option<&MemoryBundle>,
     config: &CopilotConfig,
     identity: Option<&RuntimeIdentity>,
+    now: DateTime<Utc>,
     context_header: Option<&str>,
     user_prompt: &str,
 ) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(3);
     if is_first_turn && let Some(bundle) = memory_bundle {
-        parts.push(build_turn1_preamble(bundle, config, identity));
+        parts.push(build_turn1_preamble_at(bundle, config, identity, now));
     }
     if let Some(header) = context_header
         && !header.trim().is_empty()
@@ -1387,6 +1484,7 @@ pub(crate) struct ExtractedMemoryPointers {
     pub board_id: Option<String>,
     pub observed_threads: Vec<ObservedT3Thread>,
     pub observed_projects: BTreeMap<String, String>,
+    pub recent_files: Vec<String>,
 }
 
 /// Derive an accurate [`ExecutionRung`] from the actual tools invoked during a turn.
@@ -1615,6 +1713,8 @@ pub(crate) fn extract_memory_pointers(
     let mut out = ExtractedMemoryPointers::default();
     let mut thread_index_by_id: HashMap<String, usize> = HashMap::new();
     let mut tool_text_corpus: Vec<String> = Vec::new();
+    let mut last_mutating_thread_id: Option<String> = None;
+    let mut last_targeted_thread_id: Option<String> = None;
 
     for tool in tools {
         let lower = tool.name.trim().to_ascii_lowercase();
@@ -1630,6 +1730,18 @@ pub(crate) fn extract_memory_pointers(
                     extract_command_line(Some(i))
                         .is_some_and(|c| command_invokes_binary(&c, "board"))
                 }));
+
+        if lower == "read_file" || is_file_write_tool(&lower) {
+            for input in &tool.inputs {
+                if let Some(path) = extract_file_target_path(Some(input)) {
+                    let path_str = path.to_string_lossy().trim().to_string();
+                    if !path_str.is_empty() {
+                        out.recent_files.retain(|existing| existing != &path_str);
+                        out.recent_files.push(path_str);
+                    }
+                }
+            }
+        }
 
         if is_t3 {
             let effective_name = effective_t3_tool_name(&lower, &tool.inputs);
@@ -1673,6 +1785,7 @@ pub(crate) fn extract_memory_pointers(
 
             // Also inspect tool inputs in case a tool (such as `t3_thread_send`)
             // carries `threadId` in inputs without echoing it in outputs.
+            let mut tool_explicit_tid: Option<String> = None;
             for val in &tool.inputs {
                 collect_t3_threads_from_value(
                     val,
@@ -1682,6 +1795,24 @@ pub(crate) fn extract_memory_pointers(
                     false,
                     0,
                 );
+                if tool_explicit_tid.is_none() {
+                    tool_explicit_tid = extract_explicit_t3_thread_id_from_value(val, 0);
+                }
+            }
+            for val in &tool.outputs {
+                if tool_explicit_tid.is_none() {
+                    tool_explicit_tid = extract_explicit_t3_thread_id_from_value(val, 0);
+                }
+            }
+            if let Some(tid) = tool_explicit_tid {
+                if is_mutating_t3_thread_tool(&effective_name) {
+                    last_mutating_thread_id = Some(tid.clone());
+                } else if effective_name.contains("read") || effective_name.contains("show") {
+                    last_targeted_thread_id = Some(tid.clone());
+                }
+                if out.thread_id.is_none() {
+                    out.thread_id = Some(tid);
+                }
             }
 
             let is_project_tool = effective_name.contains("project");
@@ -1694,6 +1825,46 @@ pub(crate) fn extract_memory_pointers(
                     default_env_label.as_deref(),
                     0,
                 );
+            }
+            // Pair projectId/projectName even when split between inputs and outputs
+            // (e.g. `t3_thread_launch` passing `projectName` in inputs and returning `projectId` in outputs).
+            if let (Some(pid), Some(pname)) = (
+                find_t3_field_in_values(
+                    tool.inputs.iter().chain(tool.outputs.iter()),
+                    &["projectId", "project_id"],
+                    0,
+                ),
+                find_t3_field_in_values(
+                    tool.inputs.iter().chain(tool.outputs.iter()),
+                    &["projectName", "project_name"],
+                    0,
+                ),
+            ) && pid != pname
+            {
+                out.observed_projects
+                    .entry(qualify_project_cache_key(
+                        &pname,
+                        default_env_label.as_deref(),
+                    ))
+                    .or_insert(pid);
+            }
+            // Safely parse bounded spilled output files (`saved to: file://...`)
+            // for T3 project metadata ONLY (never into `active_threads`).
+            if is_spill_eligible_t3_tool(&effective_name) {
+                let mut spilled_paths: Vec<PathBuf> = Vec::new();
+                for val in &tool.outputs {
+                    collect_spilled_output_paths(val, &mut spilled_paths);
+                }
+                for spilled_path in spilled_paths {
+                    if let Some(body) = read_bounded_spilled_t3_output(&spilled_path) {
+                        collect_t3_projects_from_spilled_text(
+                            &body,
+                            &mut out.observed_projects,
+                            is_project_tool,
+                            default_env_label.as_deref(),
+                        );
+                    }
+                }
             }
         }
 
@@ -1728,12 +1899,20 @@ pub(crate) fn extract_memory_pointers(
         }
     }
 
-    // Prefer an explicitly observed T3 thread ID when available.
-    if let Some(first) = out.observed_threads.first() {
+    // Prefer the most recently interacted thread: mutating T3 call (`launch`/`send`/`delegate`),
+    // then targeted `t3_thread_read`/`show`, then first observed T3 thread.
+    if let Some(tid) = last_mutating_thread_id.or(last_targeted_thread_id) {
+        out.thread_id = Some(tid);
+    } else if let Some(first) = out.observed_threads.first() {
         out.thread_id = Some(first.thread_id.clone());
     }
 
     out
+}
+
+fn is_mutating_t3_thread_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    lower.contains("launch") || lower.contains("send") || lower.contains("delegate")
 }
 
 fn effective_t3_tool_name(lower_name: &str, inputs: &[Value]) -> String {
@@ -1937,6 +2116,7 @@ fn collect_t3_threads_from_value(
             let host = extract_normalized_t3_host(map);
 
             if let Some(tid) = direct_id
+                && !is_subagent_thread_id(&tid)
                 && (title.is_some() || status.is_some())
             {
                 merge_observed_t3_thread(
@@ -2140,7 +2320,7 @@ fn collect_t3_projects_from_value(
             }
 
             for (k, v) in map {
-                let child_in_projects = if k == "projects" {
+                let child_in_projects = if k == "projects" || k == "project" {
                     true
                 } else if matched_project {
                     false
@@ -2186,6 +2366,404 @@ fn collect_t3_projects_from_value(
             }
         }
         _ => {}
+    }
+}
+
+fn is_spill_eligible_t3_tool(effective_name: &str) -> bool {
+    let lower = effective_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "t3_project_list"
+            | "t3_thread_list"
+            | "t3_thread_search"
+            | "t3_thread_launch"
+            | "mcp_t3-code_t3_project_list"
+            | "mcp_t3-code_t3_thread_list"
+            | "mcp_t3-code_t3_thread_search"
+            | "mcp_t3-code_t3_thread_launch"
+    )
+}
+
+fn extract_explicit_t3_thread_id_from_value(val: &Value, parse_depth: usize) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tid) = map
+                .get("threadId")
+                .or_else(|| map.get("thread_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_subagent_thread_id(s))
+            {
+                return Some(tid.to_string());
+            }
+            if let Some(tid) = map
+                .get("link")
+                .and_then(Value::as_str)
+                .and_then(extract_t3_thread_uri)
+                .filter(|s| !is_subagent_thread_id(s))
+            {
+                return Some(tid);
+            }
+            for key in ["Arguments", "arguments", "output", "result"] {
+                if let Some(nested) = map.get(key)
+                    && let Some(tid) = extract_explicit_t3_thread_id_from_value(nested, parse_depth)
+                {
+                    return Some(tid);
+                }
+            }
+            None
+        }
+        Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return extract_explicit_t3_thread_id_from_value(&parsed, parse_depth + 1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_spilled_output_paths(val: &Value, out: &mut Vec<PathBuf>) {
+    match val {
+        Value::String(s) => extract_spilled_paths_from_text(s, out),
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                collect_spilled_output_paths(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values().take(64) {
+                collect_spilled_output_paths(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_spilled_paths_from_text(text: &str, out: &mut Vec<PathBuf>) {
+    const MARKER: &str = "saved to:";
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(MARKER) {
+        let after_idx = offset + rel + MARKER.len();
+        let rest = text[after_idx..].trim_start();
+        let line = rest.lines().next().unwrap_or("").trim();
+        let candidate_raw = line
+            .trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>')
+            })
+            .trim_end_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ')' | ']' | '>' | '"' | '\'')
+            });
+        // Prefer the full trimmed line ONLY when it resolves to an existing file (supporting
+        // spaces in paths); otherwise fall back to the first whitespace-delimited token so
+        // trailing prose like `(142 KB)` or `. Use read_file.` does not break path parsing.
+        let resolved = parse_spilled_path_candidate(candidate_raw)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let first_tok = candidate_raw.split_whitespace().next()?;
+                let trimmed_tok = first_tok.trim_end_matches(|c: char| {
+                    matches!(c, '.' | ',' | ';' | ')' | ']' | '>' | '"' | '\'')
+                });
+                parse_spilled_path_candidate(trimmed_tok)
+            })
+            .or_else(|| parse_spilled_path_candidate(candidate_raw));
+        if let Some(path) = resolved
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+        offset = after_idx;
+    }
+}
+
+fn parse_spilled_path_candidate(raw: &str) -> Option<PathBuf> {
+    let stripped = if let Some(uri_rest) = raw
+        .strip_prefix("file://")
+        .or_else(|| raw.strip_prefix("FILE://"))
+    {
+        let decoded = percent_decode_path(uri_rest);
+        if decoded.starts_with('/') {
+            decoded
+        } else {
+            return None;
+        }
+    } else if raw.starts_with('/') {
+        raw.to_string()
+    } else {
+        return None;
+    };
+
+    let path = PathBuf::from(&stripped);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(path)
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_spilled_step_output_path(path: &Path) -> bool {
+    let mut rev = path.components().rev();
+    let Some(Component::Normal(file)) = rev.next() else {
+        return false;
+    };
+    if file.to_str() != Some("output.txt") {
+        return false;
+    }
+    let Some(Component::Normal(step_id)) = rev.next() else {
+        return false;
+    };
+    let Some(step_str) = step_id.to_str() else {
+        return false;
+    };
+    if step_str.is_empty()
+        || !step_str
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return false;
+    }
+    matches!(
+        rev.next(),
+        Some(Component::Normal(dir)) if dir.to_str() == Some("steps")
+    )
+}
+
+/// Safely read up to [`MAX_SPILLED_T3_OUTPUT_BYTES`] (128 KiB) from a local
+/// spilled tool output file ONLY if it canonicalizes cleanly to a regular
+/// `.../steps/<id>/output.txt` file under `~/.gemini/` or `std::env::temp_dir()`.
+fn read_bounded_spilled_t3_output(path: &Path) -> Option<String> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() || !is_spilled_step_output_path(&canon) {
+        return None;
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Some(home) = dirs::home_dir() {
+        let gemini_dir = home.join(".gemini");
+        if let Ok(canon_gemini) = fs::canonicalize(&gemini_dir) {
+            allowed_roots.push(canon_gemini);
+        }
+    }
+    if let Ok(canon_tmp) = fs::canonicalize(std::env::temp_dir()) {
+        allowed_roots.push(canon_tmp);
+    }
+
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        tracing::debug!(
+            path = %canon.display(),
+            "refusing to read spilled T3 output outside ~/.gemini or temp_dir"
+        );
+        return None;
+    }
+
+    let file = fs::File::open(&canon).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_SPILLED_T3_OUTPUT_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn find_t3_field_in_values<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    keys: &[&str],
+    parse_depth: usize,
+) -> Option<String> {
+    for val in values {
+        if let Some(found) = find_t3_field_in_value(val, keys, parse_depth) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_t3_field_in_value(val: &Value, keys: &[&str], parse_depth: usize) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(s) = map
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            for nested_key in ["Arguments", "arguments", "output", "result"] {
+                if let Some(nested) = map.get(nested_key)
+                    && let Some(found) = find_t3_field_in_value(nested, keys, parse_depth)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return find_t3_field_in_value(&parsed, keys, parse_depth + 1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_projects_array_slice(trimmed: &str) -> Option<&str> {
+    let mut in_string = false;
+    let mut escape = false;
+    let mut str_start: Option<usize> = None;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = trimmed[i..].chars().next()?;
+        let next_i = i + ch.len_utf8();
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+                if let Some(start) = str_start.take()
+                    && &trimmed[start..i] == "projects"
+                {
+                    let after_key = trimmed[next_i..].trim_start();
+                    if let Some(after_colon) = after_key.strip_prefix(':') {
+                        let after_colon = after_colon.trim_start();
+                        if after_colon.starts_with('[') {
+                            return Some(after_colon);
+                        }
+                    }
+                }
+            }
+        } else if ch == '"' {
+            in_string = true;
+            str_start = Some(next_i);
+        }
+        i = next_i;
+    }
+    None
+}
+
+fn collect_t3_projects_from_spilled_text(
+    text: &str,
+    out: &mut BTreeMap<String, String>,
+    is_project_tool: bool,
+    inherited_remote_env: Option<&str>,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        collect_t3_projects_from_value(&parsed, out, is_project_tool, inherited_remote_env, 0);
+        return;
+    }
+
+    // Fallback for spilled files truncated past 128 KiB (e.g. `{"projects":[{...},...`
+    // where the outer `{` never closes): scope directly to the `"projects": [...]`
+    // array when present so sibling metadata objects (like `{"environment":{...}}`)
+    // are never misclassified as projects.
+    let (scan_slice, element_is_project) =
+        if let Some(projects_arr) = find_projects_array_slice(trimmed) {
+            (projects_arr, true)
+        } else if trimmed.starts_with('[') {
+            (trimmed, is_project_tool)
+        } else {
+            (trimmed, false)
+        };
+
+    const MAX_FALLBACK_OBJECTS: usize = 256;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut bracket_depth: usize = 0;
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut parsed_count = 0usize;
+
+    for (idx, ch) in scan_slice.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                    if bracket_depth == 0 && element_is_project {
+                        break;
+                    }
+                }
+            }
+            '{' => open_stack.push(idx),
+            '}' => {
+                if let Some(start) = open_stack.pop()
+                    && open_stack.is_empty()
+                {
+                    if parsed_count >= MAX_FALLBACK_OBJECTS {
+                        break;
+                    }
+                    parsed_count += 1;
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&scan_slice[start..=idx]) {
+                        collect_t3_projects_from_value(
+                            &parsed,
+                            out,
+                            element_is_project,
+                            inherited_remote_env,
+                            0,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2264,7 +2842,7 @@ fn extract_t3_thread_uri(text: &str) -> Option<String> {
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
         .collect();
     let id = raw.trim_end_matches(':');
-    if id.len() >= 4 {
+    if id.len() >= 4 && !is_subagent_thread_id(id) {
         Some(id.to_string())
     } else {
         None
@@ -2287,7 +2865,7 @@ fn extract_t3_thread_id_from_text(text: &str) -> Option<String> {
             )
     }) {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '`'));
-        if tok.is_empty() {
+        if tok.is_empty() || is_subagent_thread_id(tok) {
             continue;
         }
         if let Some(rest) = tok.strip_prefix("mcp:")
@@ -2435,9 +3013,11 @@ impl WarmProcess {
         effort: LlmEffort,
         unsafe_skip_permissions: bool,
         memory_dir: Option<&Path>,
+        extra_add_dirs: &[PathBuf],
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
-        let args = build_agy_acp_args(unsafe_skip_permissions, memory_dir);
+        let args =
+            build_agy_acp_args_with_extra_dirs(unsafe_skip_permissions, memory_dir, extra_add_dirs);
         let board_agent = build_copilot_board_agent(resolve_os_hostname().as_deref());
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
@@ -3164,6 +3744,7 @@ impl AgyStreamSession {
             effort,
             self.config.unsafe_skip_permissions,
             memory_dir_for_agy,
+            &self.config.extra_add_dirs,
             &spawn_cwd,
             &self.mcp_servers,
             stop,
@@ -3610,6 +4191,7 @@ impl AgyStreamSession {
                     effort,
                     self.config.unsafe_skip_permissions,
                     memory_dir_for_agy,
+                    &self.config.extra_add_dirs,
                     &spawn_cwd,
                     &self.mcp_servers,
                     stop,
@@ -3711,6 +4293,7 @@ impl AgyStreamSession {
             memory_bundle.as_ref(),
             &self.config,
             Some(&effective_identity),
+            self.clock.now(),
             context_header.as_deref(),
             trimmed_prompt,
         );
@@ -3774,6 +4357,7 @@ impl AgyStreamSession {
                             effort,
                             self.config.unsafe_skip_permissions,
                             memory_dir_for_agy,
+                            &self.config.extra_add_dirs,
                             &spawn_cwd,
                             &self.mcp_servers,
                             stop,
@@ -3837,6 +4421,7 @@ impl AgyStreamSession {
                             Some(&fresh_bundle),
                             &self.config,
                             Some(&effective_identity),
+                            self.clock.now(),
                             context_header.as_deref(),
                             trimmed_prompt,
                         );
@@ -4770,21 +5355,40 @@ impl AgyStreamSession {
         // Auto-register actively running observed T3 threads (or update status of
         // already-tracked threads) in `desk_state.json::active_threads`.
         if !pointers.observed_threads.is_empty() {
+            let now = self.clock.now();
             let desk_state = self.memory.load_desk_state().unwrap_or_default();
-            let existing_threads = desk_state.active_threads;
+            let mut existing_threads = desk_state.active_threads;
+            prune_stale_active_threads(&mut existing_threads, now);
             let known_projects = desk_state.known_t3_projects;
             for obs in &pointers.observed_threads {
+                if is_subagent_thread_id(&obs.thread_id) {
+                    continue;
+                }
                 let prev = existing_threads
                     .iter()
                     .find(|t| t.thread_id == obs.thread_id);
-                let effective_status = obs
+                // Never default missing `status` on read/search tools to `"running"`:
+                // mutating tools (`launch`/`send`/`delegate`) already infer `Some("running")`
+                // during extraction, so `obs.status == None && prev == None` means a
+                // read/search listing without an active status — skip auto-registration.
+                let Some(effective_status) = obs
                     .status
                     .clone()
                     .or_else(|| prev.map(|p| p.status.clone()))
-                    .unwrap_or_else(|| "running".to_string());
+                else {
+                    continue;
+                };
                 // Only insert brand-new threads if they are actively running;
                 // never pollute `active_threads` with historical completed/archived listings.
                 if prev.is_none() && !is_actively_running_t3_status(&effective_status) {
+                    continue;
+                }
+                // Do not refresh `updated_at` on an already-terminal thread when a
+                // read/search tool mentions it without transitioning it back to active.
+                if let Some(prev_thread) = prev
+                    && is_terminal_thread_status(&prev_thread.status)
+                    && !is_actively_running_t3_status(&effective_status)
+                {
                     continue;
                 }
                 let resolved_project = obs
@@ -4812,7 +5416,7 @@ impl AgyStreamSession {
                         .or_else(|| prev.map(|p| p.topic.clone()))
                         .unwrap_or_else(|| sanitize_text(prompt, 64)),
                     status: effective_status.clone(),
-                    updated_at: self.clock.now(),
+                    updated_at: now,
                     pinned: prev.is_some_and(|p| p.pinned),
                     archived: prev.is_some_and(|p| p.archived)
                         && crate::watcher::is_attention_status(&effective_status),
@@ -4823,6 +5427,14 @@ impl AgyStreamSession {
                     tracing::warn!(error = %err, "failed auto-registering observed T3 thread");
                 }
             }
+        }
+
+        if (!pointers.recent_files.is_empty() || pointers.thread_id.is_some())
+            && let Err(err) = self
+                .memory
+                .record_working_context(&pointers.recent_files, pointers.thread_id.as_deref())
+        {
+            tracing::warn!(error = %err, "failed persisting working context in DeskState");
         }
 
         let pointer_window = match (
@@ -4882,9 +5494,9 @@ impl AgyStreamSession {
             tracing::warn!(error = %err, "failed recording turn action in DeskState");
         }
 
-        let pr_url = pointers
-            .pr_url
-            .or_else(|| self.memory.load_desk_state().ok().and_then(|ds| ds.last_pr));
+        // Persist ONLY the current turn's PR URL on EpisodicRecord; never
+        // inherit stale `DeskState::last_pr` onto unrelated subsequent episodes.
+        let pr_url = pointers.pr_url;
         let tools_text = if unique_tools.is_empty() {
             "none".to_string()
         } else {
@@ -5054,6 +5666,7 @@ async fn spawn_and_handshake_acp(
     effort: LlmEffort,
     unsafe_skip_permissions: bool,
     memory_dir: Option<&Path>,
+    extra_add_dirs: &[PathBuf],
     cwd: &Path,
     mcp_servers: &[McpServerSpec],
     stop: &AtomicBool,
@@ -5067,6 +5680,7 @@ async fn spawn_and_handshake_acp(
             effort,
             unsafe_skip_permissions,
             memory_dir,
+            extra_add_dirs,
             cwd,
         )
     })?;
@@ -8132,10 +8746,571 @@ done
                 ..Default::default()
             },
         };
-        let preamble = build_turn1_preamble(&bundle, &cfg, None);
+        let preamble = build_turn1_preamble_at(&bundle, &cfg, None, now);
         assert!(preamble.contains("t3-visible [running] [pinned] [wake]"));
         assert!(!preamble.contains("t3-hidden"));
         assert!(preamble.contains("history_search"));
         assert!(preamble.contains("set_clipboard"));
+    }
+
+    #[test]
+    fn t3_read_search_missing_status_and_subagent_never_pollute_active_threads() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory.clone());
+
+        // 1. t3_thread_search / t3_thread_list / t3_thread_read lacking `status` MUST NOT
+        //    default to "running" or auto-register into `active_threads`; subagents ignored too.
+        let search_records = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_search",
+                    "Arguments": {"query": "copilot", "limit": 5}
+                })],
+                outputs: vec![json!({
+                    "output": r#"{"results":[
+                        {"threadId":"t3-hist-1","title":"Completed audit"},
+                        {"threadId":"thread:subagent:abc-123","title":"Child worker","status":"running"}
+                    ]}"#
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_read",
+                    "Arguments": {"threadId": "bba91964-cf07-4808-aa97-6d6323e7a2a0", "limit": 6}
+                })],
+                outputs: vec![json!({
+                    "output": r#"{"threadId":"bba91964-cf07-4808-aa97-6d6323e7a2a0","title":"Old review"}"#
+                })],
+            },
+        ];
+        session.record_turn_memory(
+            "local",
+            Some("Terminal"),
+            None,
+            "gemini-4-hydrogen",
+            "search old threads",
+            &search_records,
+            TurnOutcomeStatus::Ok,
+            "Found historical threads.",
+        );
+
+        let ds = memory.load_desk_state().expect("load desk state");
+        assert!(
+            ds.active_threads.is_empty(),
+            "read/search tools omitting status and subagent IDs must not populate active_threads: {:?}",
+            ds.active_threads
+        );
+        assert_eq!(
+            ds.last_thread_id.as_deref(),
+            Some("bba91964-cf07-4808-aa97-6d6323e7a2a0"),
+            "last_thread_id should track the targeted t3_thread_read thread over earlier search listings"
+        );
+
+        // 2. Mutating t3_thread_send / t3_thread_launch lacking `status` DOES infer `"running"`.
+        let send_records = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_send",
+                "Arguments": {
+                    "threadId": "mcp:11111111-2222-3333-4444-555555555555",
+                    "message": "Continue fix"
+                }
+            })],
+            outputs: vec![json!({"output": r#"{"ok":true}"#})],
+        }];
+        session.record_turn_memory(
+            "local",
+            Some("Terminal"),
+            None,
+            "gemini-4-hydrogen",
+            "send follow-up",
+            &send_records,
+            TurnOutcomeStatus::Ok,
+            "Sent.",
+        );
+        let ds2 = memory.load_desk_state().expect("load desk state 2");
+        assert_eq!(ds2.active_threads.len(), 1);
+        assert_eq!(
+            ds2.active_threads[0].thread_id,
+            "mcp:11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(ds2.active_threads[0].status, "running");
+    }
+
+    #[test]
+    fn spilled_t3_project_list_populates_known_projects_and_rejects_arbitrary_paths() {
+        let tmp = TempDir::new().expect("tempdir in std::env::temp_dir");
+        let spilled_ok = tmp.path().join("steps").join("12").join("output.txt");
+        fs::create_dir_all(spilled_ok.parent().unwrap()).expect("mkdir steps");
+        fs::write(
+            &spilled_ok,
+            r#"{"projects":[
+                {"id":"proj-desk","name":"agent-desktop"},
+                {"id":"proj-board","name":"agent-board","environment":{"id":"env-air","name":"air"}}
+            ]}"#,
+        )
+        .expect("write spilled project list");
+
+        // Also test truncated JSON (>128 KiB style) fallback.
+        let spilled_trunc = tmp.path().join("steps").join("13").join("output.txt");
+        fs::create_dir_all(spilled_trunc.parent().unwrap()).expect("mkdir steps 13");
+        fs::write(
+            &spilled_trunc,
+            r#"{"projects":[{"id":"proj-trunc","name":"truncated-repo"},{"id":"proj-cut","name":"incomp"#,
+        )
+        .expect("write truncated spilled project list");
+
+        // Spilled t3_thread_search containing a project object + historical thread must
+        // populate projects ONLY and NEVER inject threads into observed_threads.
+        let spilled_search = tmp.path().join("steps").join("14").join("output.txt");
+        fs::create_dir_all(spilled_search.parent().unwrap()).expect("mkdir steps 14");
+        fs::write(
+            &spilled_search,
+            r#"{"results":[{"threadId":"t3-from-spill","title":"Should not watch","status":"running","projectId":"proj-search","projectName":"search-repo"}]}"#,
+        )
+        .expect("write spilled search");
+
+        let records = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_project_list",
+                    "Arguments": {"limit": 20}
+                })],
+                outputs: vec![json!({
+                    "output": format!(
+                        "The output was large and was saved to: file://{}",
+                        spilled_ok.display()
+                    )
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_project_list",
+                    "Arguments": {"limit": 20}
+                })],
+                outputs: vec![json!({
+                    "output": format!("saved to: {}", spilled_trunc.display())
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_search",
+                    "Arguments": {"query": "old", "limit": 5}
+                })],
+                outputs: vec![json!({
+                    "output": format!(
+                        "The output was large and was saved to: file://{}",
+                        spilled_search.display()
+                    )
+                })],
+            },
+            // Arbitrary path outside ~/.gemini and temp_dir must be ignored.
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_project_list",
+                    "Arguments": {"limit": 20}
+                })],
+                outputs: vec![json!({
+                    "output": "saved to: file:///etc/hosts"
+                })],
+            },
+            // Path traversal must be rejected.
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_project_list",
+                    "Arguments": {"limit": 20}
+                })],
+                outputs: vec![json!({
+                    "output": format!("saved to: file://{}/../etc/passwd", tmp.path().display())
+                })],
+            },
+        ];
+
+        let ptrs = extract_memory_pointers(&records, "list projects", "Done.");
+        assert_eq!(
+            ptrs.observed_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-desk")
+        );
+        assert_eq!(
+            ptrs.observed_projects
+                .get("agent-board@air")
+                .map(String::as_str),
+            Some("proj-board")
+        );
+        assert_eq!(
+            ptrs.observed_projects
+                .get("truncated-repo")
+                .map(String::as_str),
+            Some("proj-trunc")
+        );
+        assert_eq!(
+            ptrs.observed_projects
+                .get("search-repo")
+                .map(String::as_str),
+            Some("proj-search")
+        );
+        assert!(
+            ptrs.observed_threads.is_empty(),
+            "spilled search outputs must NOT inject threads into observed_threads: {:?}",
+            ptrs.observed_threads
+        );
+        assert!(read_bounded_spilled_t3_output(Path::new("/etc/hosts")).is_none());
+    }
+
+    #[test]
+    fn pr_url_does_not_leak_from_desk_state_last_pr_into_unrelated_episodes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock.clone(), memory.clone());
+
+        // Turn 1 mentions a PR URL -> persisted on episode #1 AND in DeskState::last_pr.
+        session.record_turn_memory(
+            "local",
+            Some("Terminal"),
+            None,
+            "gemini-4-hydrogen",
+            "Check PR",
+            &[],
+            TurnOutcomeStatus::Ok,
+            "Opened https://github.com/example/agent-desktop/pull/71",
+        );
+
+        clock.advance(ChronoDuration::seconds(30));
+
+        // Turn 2 is completely unrelated -> DeskState::last_pr stays transient,
+        // but episode #2 MUST have `pr_url == None`.
+        session.record_turn_memory(
+            "local",
+            Some("Keynote"),
+            None,
+            "gemini-4-hydrogen",
+            "Next slide please",
+            &[],
+            TurnOutcomeStatus::Ok,
+            "Advanced to slide 4.",
+        );
+
+        let ds = memory.load_desk_state().expect("load desk state");
+        assert_eq!(
+            ds.last_pr.as_deref(),
+            Some("https://github.com/example/agent-desktop/pull/71")
+        );
+
+        let eps = memory
+            .recent_episodes(None, 10)
+            .expect("list recent episodes");
+        assert_eq!(eps.len(), 2);
+        assert_eq!(
+            eps[0].pr_url.as_deref(),
+            Some("https://github.com/example/agent-desktop/pull/71")
+        );
+        assert_eq!(
+            eps[1].pr_url, None,
+            "unrelated Turn 2 episode must not inherit stale DeskState::last_pr"
+        );
+    }
+
+    #[test]
+    fn working_context_preamble_cheat_sheet_pruning_and_extra_add_dirs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("mem");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        let missing = tmp.path().join("does-not-exist");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        // 1. extra_add_dirs: deduplicates against memory_dir & duplicates, skips missing dirs.
+        let args = build_agy_acp_args_with_extra_dirs(
+            false,
+            Some(&mem_dir),
+            &[
+                mem_dir.clone(),
+                repo_a.clone(),
+                missing.clone(),
+                repo_a.clone(),
+                repo_b.clone(),
+            ],
+        );
+        let arg_strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arg_strs,
+            vec![
+                "acp",
+                "--stdio",
+                "--add-dir",
+                mem_dir.to_str().unwrap(),
+                "--add-dir",
+                repo_a.to_str().unwrap(),
+                "--add-dir",
+                repo_b.to_str().unwrap(),
+            ]
+        );
+
+        // 2. Preamble includes expanded MCP signatures, keyboard/AX slide rule, memory recent hint,
+        //    compact Working Context line, and prunes bloated/subagent/expired active_threads.
+        let now = sample_time();
+        let cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        let mut bloated_threads = vec![
+            TrackedThread {
+                thread_id: "thread:subagent:bad".into(),
+                host: "local".into(),
+                project: "p".into(),
+                topic: "subagent".into(),
+                status: "running".into(),
+                updated_at: now,
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            },
+            TrackedThread {
+                thread_id: "t3-old-done".into(),
+                host: "local".into(),
+                project: "p".into(),
+                topic: "expired done".into(),
+                status: "completed".into(),
+                updated_at: now - ChronoDuration::seconds(601),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            },
+            TrackedThread {
+                thread_id: "t3-active-live".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "still running".into(),
+                status: "running".into(),
+                updated_at: now - ChronoDuration::seconds(5),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            },
+        ];
+        for i in 0..10 {
+            bloated_threads.push(TrackedThread {
+                thread_id: format!("t3-recent-done-{i}"),
+                host: "local".into(),
+                project: "p".into(),
+                topic: format!("done {i}"),
+                status: "completed".into(),
+                updated_at: now - ChronoDuration::seconds(10 + i),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            });
+        }
+        let bundle = MemoryBundle {
+            profile: String::new(),
+            playbooks: vec![],
+            desk_state: DeskState {
+                active_threads: bloated_threads,
+                recent_files: vec![
+                    "/Users/alice/talks/speaking-script.md".into(),
+                    "/Users/alice/.gemini/antigravity-cli/mcp/t3-code/t3_thread_read.json".into(),
+                    "/tmp/steps/9/output.txt".into(),
+                    "/Users/alice/repo/README.md".into(),
+                ],
+                last_thread_id: Some("t3-active-live".into()),
+                ..DeskState::default()
+            },
+        };
+
+        let preamble = build_turn1_preamble_at(&bundle, &cfg, None, now);
+        assert!(preamble.contains("t3_project_list{limit:20}"));
+        assert!(preamble.contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500}"));
+        assert!(preamble.contains("t3_thread_send{threadId,message}"));
+        assert!(preamble.contains("t3_thread_search{query,limit:5}"));
+        assert!(preamble.contains("list_windows{include_displays:false}"));
+        assert!(preamble.contains("screenshot{target,format?,focus_mode?}"));
+        assert!(
+            preamble.contains("prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`)")
+        );
+        assert!(preamble.contains("desktop copilot memory recent"));
+        assert!(preamble.contains(
+            "Working Context: last_thread=t3-active-live | recent_files=/Users/alice/talks/speaking-script.md, /Users/alice/repo/README.md"
+        ));
+        assert!(!preamble.contains("thread:subagent:bad"));
+        assert!(!preamble.contains("t3-old-done"));
+        assert!(preamble.contains("t3-active-live"));
+        // Pruned to at most MAX_ACTIVE_THREADS (8) entries.
+        let tracked_lines = preamble.lines().filter(|l| l.starts_with("- t3-")).count();
+        assert_eq!(tracked_lines, crate::types::MAX_ACTIVE_THREADS);
+    }
+
+    #[test]
+    fn diff_review_regressions_spilled_trailing_prose_non_step_files_truncated_sibling_last_thread_and_expired_terminal()
+     {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Spilled path with trailing prose `(142 KB)` parses cleanly; non-step temp files are rejected.
+        let spilled_prose = tmp.path().join("steps").join("21").join("output.txt");
+        fs::create_dir_all(spilled_prose.parent().unwrap()).unwrap();
+        fs::write(
+            &spilled_prose,
+            r#"{"environment":{"id":"env-pro","name":"pro"},"projects":[{"id":"proj-real","name":"real-repo"},{"id":"proj-cut","name":"incomp"#,
+        )
+        .unwrap();
+
+        let non_step_file = tmp.path().join("untrusted-foo.json");
+        fs::write(
+            &non_step_file,
+            r#"{"projects":[{"id":"proj-evil","name":"evil-repo"}]}"#,
+        )
+        .unwrap();
+
+        let records = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_project_list",
+                    "Arguments": {"limit": 20}
+                })],
+                outputs: vec![json!({
+                    "output": format!(
+                        "The output was large and was saved to: file://{} (142 KB). Use read_file.",
+                        spilled_prose.display()
+                    )
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_search",
+                    "Arguments": {"query": "old", "limit": 5}
+                })],
+                outputs: vec![json!({
+                    "output": format!(
+                        "saved to: file://{}",
+                        non_step_file.display()
+                    )
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_search",
+                    "Arguments": {"query": "old", "limit": 5}
+                })],
+                outputs: vec![json!({
+                    "output": r#"{"results":[{"threadId":"t3-old-1","title":"Old 1"},{"threadId":"t3-old-2","title":"Old 2"}]}"#
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_send",
+                    "Arguments": {"threadId": "t3-new-99", "message": "go"}
+                })],
+                outputs: vec![json!({"output": r#"{"ok":true}"#})],
+            },
+        ];
+
+        let ptrs = extract_memory_pointers(&records, "search then send", "Done.");
+        assert_eq!(
+            ptrs.observed_projects.get("real-repo").map(String::as_str),
+            Some("proj-real"),
+            "trailing prose `(142 KB)` must not prevent spilled path extraction"
+        );
+        assert!(
+            !ptrs.observed_projects.contains_key("pro"),
+            "sibling metadata object before `projects` array must not be misclassified as project"
+        );
+        assert!(
+            !ptrs.observed_projects.contains_key("evil-repo"),
+            "non-steps/*/output.txt file under temp_dir must be rejected"
+        );
+        assert_eq!(
+            ptrs.thread_id.as_deref(),
+            Some("t3-new-99"),
+            "mutating t3_thread_send must win over earlier t3_thread_search listing for last_thread_id"
+        );
+
+        // 2. Reading/searching an expired terminal thread must NOT resurrect it or refresh updated_at.
+        let cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock.clone(), memory.clone());
+
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-done-old".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "finished work".into(),
+                status: "completed".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+
+        // Advance past 10-minute terminal retention without writing desk_state yet.
+        clock.advance(ChronoDuration::seconds(650));
+
+        let read_expired = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_read",
+                "Arguments": {"threadId": "t3-done-old", "limit": 6}
+            })],
+            outputs: vec![json!({
+                "output": r#"{"threadId":"t3-done-old","title":"finished work"}"#
+            })],
+        }];
+        session.record_turn_memory(
+            "local",
+            Some("Terminal"),
+            None,
+            "gemini-4-hydrogen",
+            "check old thread",
+            &read_expired,
+            TurnOutcomeStatus::Ok,
+            "Read old thread.",
+        );
+
+        let ds = memory.load_desk_state().unwrap();
+        assert!(
+            ds.active_threads.is_empty(),
+            "reading an expired terminal thread must prune it rather than resurrecting it: {:?}",
+            ds.active_threads
+        );
+        assert_eq!(ds.last_thread_id.as_deref(), Some("t3-done-old"));
     }
 }

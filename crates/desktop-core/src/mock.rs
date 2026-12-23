@@ -112,6 +112,7 @@ pub struct MockState {
     pub clipboard_writes: Vec<String>,
     pub snapshot_calls: Vec<SnapshotParams>,
     pub capture_calls: Vec<(ScreenshotTarget, bool)>,
+    pub capture_max_widths: Vec<Option<u32>>,
     pub capture_raw_calls: usize,
     pub visual_sig_calls: usize,
     pub visual_sig_sources: Vec<Option<VisualSource>>,
@@ -136,6 +137,7 @@ pub struct MockState {
     pub fail_snapshot: bool,
     pub fail_capture: bool,
     pub window_capture_size: Option<(u32, u32)>,
+    pub display_capture_size: Option<(u32, u32)>,
     pub click_points: Vec<Point>,
     pub use_push_stream: bool,
     pub live_stream_starts: usize,
@@ -316,15 +318,18 @@ impl RawFrame for MockRawFrame {
         self: Box<Self>,
         format: ImageFormat,
         annotate: &[AnnotateBox],
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
-        self.state
-            .lock()
-            .unwrap()
-            .capture_calls
-            .push((self.target, !annotate.is_empty()));
+        {
+            let mut st = self.state.lock().unwrap();
+            st.capture_calls.push((self.target, !annotate.is_empty()));
+            st.capture_max_widths.push(max_width);
+        }
+        let (width, height) =
+            desktop_proto::fit_screenshot_for(self.width, self.height, format, max_width);
         Ok(RawScreenshot {
-            width: self.width,
-            height: self.height,
+            width,
+            height,
             display_bounds: self.display_bounds,
             mime_type: format.mime_type().into(),
             bytes: self.bytes,
@@ -360,6 +365,7 @@ impl MockBackend {
         let bytes = st.screenshot_bytes.clone();
         let visual_sig = st.visual_sig;
         let win_capture_size = st.window_capture_size;
+        let disp_capture_size = st.display_capture_size;
         drop(st);
         let (width, height, display_bounds) = match target {
             ScreenshotTarget::Window { window_id } => {
@@ -425,16 +431,19 @@ impl MockBackend {
                     height: *rh,
                 },
             ),
-            _ => (
-                1440,
-                900,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1440.0,
-                    height: 900.0,
-                },
-            ),
+            _ => {
+                let (dw, dh) = disp_capture_size.unwrap_or((1440, 900));
+                (
+                    dw,
+                    dh,
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1440.0,
+                        height: 900.0,
+                    },
+                )
+            }
         };
         Ok(MockRawFrame {
             state: Arc::clone(&self.state),
@@ -940,15 +949,18 @@ impl PlatformBackend for MockBackend {
         format: ImageFormat,
         annotate: &[AnnotateBox],
         focus_mode: FocusMode,
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         let raw = self.grab_mock_raw_frame(target, focus_mode, false)?;
-        Box::new(raw).finalize(format, annotate)
+        Box::new(raw).finalize(format, annotate, max_width)
     }
 
     fn capture_raw_frame(
         &self,
         target: &ScreenshotTarget,
+        _format: ImageFormat,
         focus_mode: FocusMode,
+        _max_width: Option<u32>,
     ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
         if focus_mode == FocusMode::Foreground {
             return Ok(None);
@@ -4248,7 +4260,7 @@ mod tests {
         // rendered as a 400x300 window screenshot (2:1 scale from image px to window points).
         backend.state.lock().unwrap().window_capture_size = Some((400, 300));
 
-        // 1. Take a full display-0 screenshot (populates shots_by_display[0] and last_shot).
+        // 1. Take a full native display-0 screenshot (populates shots_by_display[0] and last_shot).
         engine
             .handle(
                 Some(1),
@@ -4256,6 +4268,7 @@ mod tests {
                 Some("mcp"),
                 RpcMethod::Screenshot(ScreenshotParams {
                     target: ScreenshotTarget::Display { index: Some(0) },
+                    max_width: Some(0),
                     ..ScreenshotParams::default()
                 }),
             )
@@ -4473,6 +4486,165 @@ mod tests {
                 },
                 Point { x: 300.0, y: 230.0 },
             ]
+        );
+    }
+
+    #[test]
+    fn screenshot_max_width_downscales_and_maps_coordinates_accurately() {
+        let (engine, backend, _, _tmp) = make_engine();
+        // Simulate a 2x Retina display: 2880x1800 native pixels over 1440x900 display points.
+        backend.state.lock().unwrap().display_capture_size = Some((2880, 1800));
+
+        // 1. Default JPEG caps 2880x1800 -> 1280x800 while preserving 1440x900 display_bounds.
+        let RpcResult::Screenshot(default_shot) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!((default_shot.width, default_shot.height), (1280, 800));
+        assert_eq!(default_shot.display_bounds.width, 1440.0);
+        assert_eq!(default_shot.display_bounds.height, 900.0);
+
+        // Clicking center (640, 400) and quarter (320, 200) of the 1280x800 shot maps to exact
+        // global display points (720, 450) and (360, 225).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 640.0,
+                                y: 400.0,
+                                display: None,
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 320.0,
+                                y: 200.0,
+                                display: None,
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                            confirm: false,
+                        },
+                    ],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Auto,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap();
+
+        // 2. Requesting max_width: Some(0) within the FrameRing TTL must NOT return the cached
+        //    1280x800 frame; it returns full native 2880x1800 and maps (1440, 900) -> (720, 450).
+        let RpcResult::Screenshot(native_shot) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    max_width: Some(0),
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!((native_shot.width, native_shot.height), (2880, 1800));
+
+        // 3. Default PNG keeps existing fit_screenshot cap; max_width: Some(0) gives full native
+        //    2880x1800; explicit max_width caps PNG too.
+        let RpcResult::Screenshot(png_default) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    format: ImageFormat::Png,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (png_default.width, png_default.height),
+            desktop_proto::fit_screenshot(2880, 1800)
+        );
+
+        let RpcResult::Screenshot(png_native) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    format: ImageFormat::Png,
+                    max_width: Some(0),
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!((png_native.width, png_native.height), (2880, 1800));
+
+        let RpcResult::Screenshot(png_capped) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    format: ImageFormat::Png,
+                    max_width: Some(960),
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!((png_capped.width, png_capped.height), (960, 600));
+
+        // 4. Out-of-range max_width fails cleanly at RPC validation.
+        let bad = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    max_width: Some(32),
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad.code, ErrorCode::InvalidInput);
+
+        let pts = backend.state.lock().unwrap().click_points.clone();
+        assert_eq!(
+            pts,
+            vec![Point { x: 720.0, y: 450.0 }, Point { x: 360.0, y: 225.0 },]
         );
     }
 

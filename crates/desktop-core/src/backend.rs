@@ -112,6 +112,7 @@ pub trait RawFrame: Send {
         self: Box<Self>,
         format: ImageFormat,
         annotate: &[AnnotateBox],
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError>;
 }
 
@@ -285,6 +286,7 @@ pub trait PlatformBackend: Send + Sync {
         format: ImageFormat,
         annotate: &[AnnotateBox],
         focus_mode: FocusMode,
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError>;
 
     /// Grab an unannotated, unencoded raw frame for `target` without drawing Set-of-Marks boxes
@@ -296,7 +298,9 @@ pub trait PlatformBackend: Send + Sync {
     fn capture_raw_frame(
         &self,
         _target: &ScreenshotTarget,
+        _format: ImageFormat,
         _focus_mode: FocusMode,
+        _max_width: Option<u32>,
     ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
         Ok(None)
     }
@@ -307,7 +311,7 @@ pub trait PlatformBackend: Send + Sync {
         &self,
         target: &ScreenshotTarget,
     ) -> Result<VisualSample, RpcError> {
-        let raw = self.capture(target, ImageFormat::Jpeg, &[], FocusMode::Background)?;
+        let raw = self.capture(target, ImageFormat::Jpeg, &[], FocusMode::Background, None)?;
         let sha = if raw.visual_sig.is_none() {
             let digest = Sha256::digest(&raw.bytes);
             let mut hex = String::with_capacity(16);
