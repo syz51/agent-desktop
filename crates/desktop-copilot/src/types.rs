@@ -32,7 +32,6 @@ pub const MAX_RECENT_FILES: usize = 5;
 pub const MAX_EXTRA_ADD_DIRS: usize = 16;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
-/// Default global activation hotkey for the copilot HUD.
 /// Default global hotkey for summoning the copilot HUD (`Control+Option+Space` / `⌃⌥Space`).
 pub const DEFAULT_HOTKEY: &str = "ctrl+option+space";
 /// Default timeout for a single `t3`/`board` CLI invocation.
@@ -427,34 +426,38 @@ impl Default for SttConfig {
     }
 }
 
-/// Return `true` when `raw` names a supported double-tap modifier voice trigger
-/// (e.g. `"double_option"`, `"double_alt"`, `"option+option"`, `"double_command"`,
-/// `"double_control"`, `"double_shift"`).
-#[must_use]
-pub fn is_double_tap_modifier_hotkey(raw: &str) -> bool {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    matches!(
-        normalized.as_str(),
-        "double_option"
-            | "double_opt"
-            | "double_alt"
-            | "option+option"
-            | "opt+opt"
-            | "alt+alt"
-            | "double_command"
-            | "double_cmd"
-            | "command+command"
-            | "cmd+cmd"
-            | "double_control"
-            | "double_ctrl"
-            | "control+control"
-            | "ctrl+ctrl"
-            | "double_shift"
-            | "shift+shift"
-    )
+/// Bare modifier key supported as a double-tap global voice trigger (e.g. `double_option` / `⌥⌥`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoubleTapModifier {
+    Option,
+    Command,
+    Control,
+    Shift,
 }
 
-/// Validate STT configuration invariants at startup or config-load boundaries.
+/// Parse a double-tap bare modifier trigger string (e.g. `"double_option"`, `"double-alt"`,
+/// `"option+option"`, `"double_command"`, `"double_control"`, `"double_shift"`).
+///
+/// Shared by [`SttConfig::validate`] and the macOS HUD trigger parser so config validation
+/// and runtime keybind parsing never diverge.
+#[must_use]
+pub fn parse_double_tap_modifier_hotkey(raw: &str) -> Option<DoubleTapModifier> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "double_option" | "double_opt" | "double_alt" | "option+option" | "opt+opt" | "alt+alt" => {
+            Some(DoubleTapModifier::Option)
+        }
+        "double_command" | "double_cmd" | "command+command" | "cmd+cmd" => {
+            Some(DoubleTapModifier::Command)
+        }
+        "double_control" | "double_ctrl" | "control+control" | "ctrl+ctrl" => {
+            Some(DoubleTapModifier::Control)
+        }
+        "double_shift" | "shift+shift" => Some(DoubleTapModifier::Shift),
+        _ => None,
+    }
+}
+
 impl SttConfig {
     /// Idle unload timeout as a [`Duration`].
     #[must_use]
@@ -496,7 +499,7 @@ impl SttConfig {
     pub fn validate(&self) -> Result<(), CopilotError> {
         validate_non_empty_path("stt.models_dir", &self.models_dir)?;
         if let Some(hotkey) = normalize_optional_stt_hotkey(self.hotkey.clone())
-            && !is_double_tap_modifier_hotkey(&hotkey)
+            && parse_double_tap_modifier_hotkey(&hotkey).is_none()
         {
             desktop_proto::parse_key_combo(&hotkey, cfg!(target_os = "macos")).map_err(|err| {
                 CopilotError::Config(format!("invalid stt.hotkey {hotkey:?}: {err}"))

@@ -3940,24 +3940,19 @@ pub fn parse_hud_hotkey(combo: &str) -> Result<desktop_macos::hud::HudHotkey> {
 /// standard modifier+key combinations.
 #[cfg(target_os = "macos")]
 pub fn parse_hud_voice_trigger(raw: &str) -> Result<desktop_macos::hud::HudVoiceTrigger> {
+    use desktop_copilot::{DoubleTapModifier, parse_double_tap_modifier_hotkey};
     use desktop_macos::hud::{HudModifierKey, HudVoiceTrigger};
 
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "double_option" | "double_opt" | "double_alt" | "option+option" | "opt+opt" | "alt+alt" => {
-            Ok(HudVoiceTrigger::DoubleTapModifier(HudModifierKey::Option))
-        }
-        "double_command" | "double_cmd" | "command+command" | "cmd+cmd" => {
-            Ok(HudVoiceTrigger::DoubleTapModifier(HudModifierKey::Command))
-        }
-        "double_control" | "double_ctrl" | "control+control" | "ctrl+ctrl" => {
-            Ok(HudVoiceTrigger::DoubleTapModifier(HudModifierKey::Control))
-        }
-        "double_shift" | "shift+shift" => {
-            Ok(HudVoiceTrigger::DoubleTapModifier(HudModifierKey::Shift))
-        }
-        _ => parse_hud_hotkey(raw).map(HudVoiceTrigger::KeyCombo),
+    if let Some(mod_key) = parse_double_tap_modifier_hotkey(raw) {
+        let hud_mod = match mod_key {
+            DoubleTapModifier::Option => HudModifierKey::Option,
+            DoubleTapModifier::Command => HudModifierKey::Command,
+            DoubleTapModifier::Control => HudModifierKey::Control,
+            DoubleTapModifier::Shift => HudModifierKey::Shift,
+        };
+        return Ok(HudVoiceTrigger::DoubleTapModifier(hud_mod));
     }
+    parse_hud_hotkey(raw).map(HudVoiceTrigger::KeyCombo)
 }
 
 /// Launch the native macOS Menu-Bar + Floating Copilot HUD on the main thread,

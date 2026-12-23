@@ -329,18 +329,6 @@ impl HudModifiers {
 }
 
 impl HudHotkey {
-    /// Default global background voice input hotkey (`Option+Shift+Space`).
-    #[must_use]
-    pub const fn default_voice() -> Self {
-        Self {
-            key_code: KEY_CODE_SPACE,
-            command: false,
-            option: true,
-            control: false,
-            shift: true,
-        }
-    }
-
     /// True if all modifiers required by this hotkey are currently held.
     #[must_use]
     pub(crate) const fn required_modifiers_held(&self, mods: HudModifiers) -> bool {
@@ -1174,11 +1162,14 @@ pub(crate) const fn resolve_bar_mic_click_action(
 pub(crate) struct VoiceHotkeyMachine {
     pressed_at: Option<Instant>,
     key_down_active: bool,
+    /// True when the active `key_down_active` press originated from a `DoubleTapModifier`
+    /// second-press (so an immediate chorded key/mouse/modifier event cancels it cleanly).
+    double_tap_second_active: bool,
     /// Logical state of the target modifier key on the last `FlagsChanged` event.
     modifier_was_down: bool,
     /// Timestamp when a clean bare first tap of the target modifier went down.
     first_tap_down_at: Option<Instant>,
-    /// Set when any non-modifier key or other modifier interrupts the first tap.
+    /// Set when any non-modifier key, mouse click, or other modifier interrupts the first tap.
     first_tap_interrupted: bool,
     /// Timestamp when a clean short first tap released, arming the double-tap window.
     last_clean_tap_up_at: Option<Instant>,
@@ -1196,6 +1187,7 @@ impl VoiceHotkeyMachine {
                 // Second press while already recording stops and transcribes immediately.
                 self.pressed_at = None;
                 self.key_down_active = false;
+                self.double_tap_second_active = false;
                 Some(HudCommand::StopVoiceInput)
             }
             HudSttPhase::Transcribing => None,
@@ -1224,6 +1216,7 @@ impl VoiceHotkeyMachine {
             return None;
         }
         self.key_down_active = false;
+        self.double_tap_second_active = false;
         let down_at = self.pressed_at.take()?;
         match mode {
             HudVoiceMode::Toggle => None,
@@ -1238,13 +1231,22 @@ impl VoiceHotkeyMachine {
         }
     }
 
-    /// Notify the machine whenever any non-modifier `KeyDown` occurs so chorded shortcuts like
-    /// `Option+Left` or `Control+Option+Space` never arm a double-tap modifier gesture.
-    pub(crate) fn on_any_non_modifier_key_down(&mut self) {
+    /// Notify the machine whenever any non-modifier `KeyDown` or mouse button press occurs so
+    /// chorded gestures like `Option+Left`, `Option+Click`, or `Control+Option+Space` never arm
+    /// a double-tap modifier trigger — and cancel a just-started double-tap press immediately if
+    /// the user turned the second modifier press into a chord.
+    pub(crate) fn on_chording_interruption(&mut self) -> Option<HudCommand> {
         if self.first_tap_down_at.is_some() {
             self.first_tap_interrupted = true;
         }
         self.last_clean_tap_up_at = None;
+        if self.double_tap_second_active {
+            self.double_tap_second_active = false;
+            self.key_down_active = false;
+            self.pressed_at = None;
+            return Some(HudCommand::CancelVoiceInput);
+        }
+        None
     }
 
     /// Process a `FlagsChanged` event for a `HudVoiceTrigger::DoubleTapModifier(target)` trigger.
@@ -1266,6 +1268,12 @@ impl VoiceHotkeyMachine {
                 self.first_tap_interrupted = true;
             }
             self.last_clean_tap_up_at = None;
+            if self.double_tap_second_active {
+                self.double_tap_second_active = false;
+                self.key_down_active = false;
+                self.pressed_at = None;
+                return Some(HudCommand::CancelVoiceInput);
+            }
             if self.key_down_active && !is_down {
                 return self.on_release(mode, now);
             }
@@ -1279,7 +1287,11 @@ impl VoiceHotkeyMachine {
             {
                 self.first_tap_down_at = None;
                 self.first_tap_interrupted = false;
-                return self.on_key_down(mode, stt_phase, now);
+                let cmd = self.on_key_down(mode, stt_phase, now);
+                if matches!(cmd, Some(HudCommand::StartVoiceInput { .. })) {
+                    self.double_tap_second_active = true;
+                }
+                return cmd;
             }
             self.first_tap_down_at = Some(now);
             self.first_tap_interrupted = false;
@@ -1312,6 +1324,7 @@ impl VoiceHotkeyMachine {
     pub(crate) fn reset(&mut self) {
         self.pressed_at = None;
         self.key_down_active = false;
+        self.double_tap_second_active = false;
         self.first_tap_down_at = None;
         self.first_tap_interrupted = false;
         self.last_clean_tap_up_at = None;
@@ -5733,7 +5746,12 @@ pub fn install_hud_on_main(
         None
     };
     let voice_mode = config.voice_mode;
-    let monitor_mask = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+    let monitor_mask = NSEventMask::KeyDown
+        | NSEventMask::KeyUp
+        | NSEventMask::FlagsChanged
+        | NSEventMask::LeftMouseDown
+        | NSEventMask::RightMouseDown
+        | NSEventMask::OtherMouseDown;
     let global_block = RcBlock::new(move |event: NonNull<NSEvent>| {
         // SAFETY: `event` is a valid `NSEvent` reference delivered by AppKit's global monitor.
         let ev = unsafe { event.as_ref() };
@@ -5744,8 +5762,13 @@ pub fn install_hud_on_main(
             return;
         }
         match ev_type {
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown => {
+                handle_voice_chording_interruption_on_main();
+            }
             NSEventType::KeyDown => {
-                handle_voice_any_key_down_on_main();
+                handle_voice_chording_interruption_on_main();
                 let repeat = ev.isARepeat();
                 let key_code = ev.keyCode();
                 if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
@@ -5798,6 +5821,12 @@ pub fn install_hud_on_main(
             return event.as_ptr();
         }
         match ev_type {
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown => {
+                handle_voice_chording_interruption_on_main();
+                return event.as_ptr();
+            }
             NSEventType::KeyUp => {
                 if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && ev.keyCode() == vk.key_code
@@ -5820,7 +5849,7 @@ pub fn install_hud_on_main(
                 return event.as_ptr();
             }
             NSEventType::KeyDown => {
-                handle_voice_any_key_down_on_main();
+                handle_voice_chording_interruption_on_main();
             }
             _ => return event.as_ptr(),
         }
@@ -7603,10 +7632,12 @@ fn toggle_voice_input_on_main() {
     });
 }
 
-fn handle_voice_any_key_down_on_main() {
+fn handle_voice_chording_interruption_on_main() {
     HUD_STATE.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            st.voice_hotkey_machine.on_any_non_modifier_key_down();
+        if let Some(st) = slot.borrow_mut().as_mut()
+            && let Some(cmd) = st.voice_hotkey_machine.on_chording_interruption()
+        {
+            let _ = st.command_tx.send(cmd);
         }
     });
 }
@@ -9899,7 +9930,7 @@ mod tests {
             Some(HudCommand::StopVoiceInput)
         );
 
-        // 3. Anti-false-positive: `Option+Left` pressed twice rapidly must NEVER trigger `⌥⌥`.
+        // 3. Anti-false-positive: `Option+Left` or `Option+Click` pressed twice rapidly must NEVER trigger `⌥⌥`.
         let mut chord_m = VoiceHotkeyMachine::default();
         chord_m.on_double_tap_flags_changed(
             target,
@@ -9908,7 +9939,7 @@ mod tests {
             HudSttPhase::Idle,
             t0,
         );
-        chord_m.on_any_non_modifier_key_down(); // e.g. Left arrow pressed while Option held
+        assert_eq!(chord_m.on_chording_interruption(), None);
         chord_m.on_double_tap_flags_changed(
             target,
             none,
@@ -9943,7 +9974,7 @@ mod tests {
             HudSttPhase::Idle,
             t0 + Duration::from_millis(20),
         );
-        hud_chord_m.on_any_non_modifier_key_down();
+        assert_eq!(hud_chord_m.on_chording_interruption(), None);
         hud_chord_m.on_double_tap_flags_changed(
             target,
             none,
@@ -9958,6 +9989,99 @@ mod tests {
                 HudVoiceMode::Hybrid,
                 HudSttPhase::Idle,
                 t0 + Duration::from_millis(160),
+            ),
+            None
+        );
+
+        // 4b. Anti-false-positive: stray bare Option tap followed within 380ms by `Option+Left`,
+        // `Option+Click`, or `Option+Control` immediately cancels the second-press StartVoiceInput
+        // and never upgrades to hands-free auto-stop on release.
+        let mut cancel_key_m = VoiceHotkeyMachine::default();
+        cancel_key_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        cancel_key_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(70),
+        );
+        assert_eq!(
+            cancel_key_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(180),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            cancel_key_m.on_chording_interruption(),
+            Some(HudCommand::CancelVoiceInput)
+        );
+        assert_eq!(
+            cancel_key_m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(240),
+            ),
+            None
+        );
+
+        let mut cancel_mod_m = VoiceHotkeyMachine::default();
+        cancel_mod_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        cancel_mod_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(70),
+        );
+        assert_eq!(
+            cancel_mod_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(180),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            cancel_mod_m.on_double_tap_flags_changed(
+                target,
+                ctrl_opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(200),
+            ),
+            Some(HudCommand::CancelVoiceInput)
+        );
+        assert_eq!(
+            cancel_mod_m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(250),
             ),
             None
         );
