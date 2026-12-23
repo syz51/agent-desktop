@@ -1072,6 +1072,594 @@ pub fn run_memory_search(
     Ok(())
 }
 
+/// Default LaunchAgent label for the macOS Copilot HUD (matches `packaging/macos/build-app.sh`).
+pub const DEFAULT_COPILOT_LAUNCH_AGENT_LABEL: &str = "com.syz.agent-desktop-copilot";
+
+/// Lifecycle operation for managing the macOS Copilot HUD LaunchAgent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopilotLifecycleAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl CopilotLifecycleAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+/// Parsed state of a macOS LaunchAgent from `launchctl print gui/<uid>/<label>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LaunchAgentStatus {
+    pub loaded: bool,
+    pub running: bool,
+    pub state: Option<String>,
+    pub pid: Option<u32>,
+}
+
+/// Structured result returned by `desktop copilot start|stop|restart`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CopilotLifecycleReport {
+    pub action: CopilotLifecycleAction,
+    pub operation: String,
+    pub label: String,
+    pub domain: String,
+    pub service_target: String,
+    pub plist_path: PathBuf,
+    pub loaded: bool,
+    pub running: bool,
+    pub state: Option<String>,
+    pub pid: Option<u32>,
+    pub message: String,
+}
+
+fn validate_local_lifecycle_host(
+    action: CopilotLifecycleAction,
+    explicit_host: Option<&str>,
+) -> Result<()> {
+    if let Some(host) = explicit_host
+        && !host.trim().eq_ignore_ascii_case("local")
+    {
+        anyhow::bail!(
+            "`desktop copilot {}` only manages the local macOS LaunchAgent; omit `--host` or pass `--host local` (got `{host}`)",
+            action.as_str()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn non_macos_lifecycle_error(action: CopilotLifecycleAction) -> anyhow::Error {
+    anyhow::anyhow!(
+        "`desktop copilot {}` manages the macOS Copilot HUD LaunchAgent ({DEFAULT_COPILOT_LAUNCH_AGENT_LABEL}) and is only supported on macOS.\n\
+         On Linux, run `desktop copilot ask \"<prompt>\"` directly (or manage `desktopd` with `systemctl --user`).",
+        action.as_str()
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+const BOOTOUT_WAIT_POLLS: usize = 30;
+#[cfg(any(target_os = "macos", test))]
+const BOOTOUT_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchctlTarget {
+    uid: u32,
+    label: String,
+    plist_path: PathBuf,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl LaunchctlTarget {
+    fn domain(&self) -> String {
+        format!("gui/{}", self.uid)
+    }
+
+    fn service(&self) -> String {
+        format!("gui/{}/{}", self.uid, self.label)
+    }
+
+    fn print_args(&self) -> Vec<std::ffi::OsString> {
+        vec!["print".into(), self.service().into()]
+    }
+
+    fn bootstrap_args(&self) -> Vec<std::ffi::OsString> {
+        vec![
+            "bootstrap".into(),
+            self.domain().into(),
+            self.plist_path.as_os_str().to_os_string(),
+        ]
+    }
+
+    fn bootout_args(&self) -> Vec<std::ffi::OsString> {
+        vec!["bootout".into(), self.service().into()]
+    }
+
+    fn kickstart_args(&self, kill_running: bool) -> Vec<std::ffi::OsString> {
+        if kill_running {
+            vec!["kickstart".into(), "-k".into(), self.service().into()]
+        } else {
+            vec!["kickstart".into(), self.service().into()]
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandOutput {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CommandOutput {
+    fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_copilot_launch_agent_label(
+    copilot_label_env: Option<&str>,
+    bundle_id_env: Option<&str>,
+) -> Result<String> {
+    let label = if let Some(raw) = copilot_label_env.map(str::trim).filter(|s| !s.is_empty()) {
+        raw.to_string()
+    } else if let Some(bundle) = bundle_id_env.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{bundle}-copilot")
+    } else {
+        DEFAULT_COPILOT_LAUNCH_AGENT_LABEL.to_string()
+    };
+
+    if label.contains('/')
+        || label.contains('\\')
+        || label.contains("..")
+        || label.chars().any(char::is_whitespace)
+    {
+        anyhow::bail!(
+            "invalid Copilot LaunchAgent label {label:?}; must not contain path separators, '..', or whitespace"
+        );
+    }
+
+    Ok(label)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_launch_agent_plist_path(home_dir: &Path, label: &str) -> PathBuf {
+    home_dir
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{label}.plist"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_uid_output(stdout: &str) -> Result<u32> {
+    let trimmed = stdout.trim();
+    trimmed.parse::<u32>().map_err(|_| {
+        anyhow::anyhow!("failed to parse numeric user ID from `id -u` output: {trimmed:?}")
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_launchctl_service_not_found(exit_code: Option<i32>, stderr: &str) -> bool {
+    if matches!(exit_code, Some(113) | Some(3)) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("could not find service")
+        || lower.contains("no such process")
+        || lower.contains("service not found")
+}
+
+/// Parse top-level `state` and `pid` fields from `launchctl print gui/<uid>/<label>` output,
+/// ignoring nested blocks such as `resource coalition = { state = active }` or `environment = { ... }`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_print_status(stdout: &str) -> LaunchAgentStatus {
+    let mut depth: usize = 0;
+    let mut state: Option<String> = None;
+    let mut pid: Option<u32> = None;
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == "}" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if trimmed.ends_with('{') {
+            depth = depth.saturating_add(1);
+            continue;
+        }
+
+        if depth == 1
+            && let Some((key, value)) = trimmed.split_once(" = ")
+        {
+            match key.trim() {
+                "state" if state.is_none() => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        state = Some(v.to_string());
+                    }
+                }
+                "pid" if pid.is_none() => {
+                    if let Ok(parsed) = value.trim().parse::<u32>() {
+                        pid = Some(parsed);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let running = match state.as_deref() {
+        Some(s) => s.eq_ignore_ascii_case("running"),
+        None => pid.is_some(),
+    };
+
+    LaunchAgentStatus {
+        loaded: true,
+        running,
+        state,
+        pid,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn missing_plist_error(plist_path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Copilot HUD LaunchAgent plist is not installed at {}.\n\
+         Install and bootstrap it first by running:\n  ./packaging/macos/build-app.sh --copilot",
+        plist_path.display()
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_launchctl_failure(args: &[std::ffi::OsString], out: &CommandOutput) -> anyhow::Error {
+    let cmd_display = args
+        .iter()
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let detail = out.stderr.trim();
+    let fallback = out.stdout.trim();
+    let msg = if !detail.is_empty() {
+        detail
+    } else if !fallback.is_empty() {
+        fallback
+    } else {
+        "no output"
+    };
+    let code = out
+        .exit_code
+        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+    anyhow::anyhow!("`launchctl {cmd_display}` failed (exit {code}): {msg}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn query_launch_agent_status<F>(
+    target: &LaunchctlTarget,
+    run_launchctl: &mut F,
+) -> Result<LaunchAgentStatus>
+where
+    F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
+{
+    let args = target.print_args();
+    let out = run_launchctl(&args)?;
+    if out.success() {
+        Ok(parse_launchctl_print_status(&out.stdout))
+    } else if is_launchctl_service_not_found(out.exit_code, &out.stderr) {
+        Ok(LaunchAgentStatus::default())
+    } else {
+        Err(format_launchctl_failure(&args, &out))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_lifecycle_report(
+    action: CopilotLifecycleAction,
+    operation: &str,
+    target: &LaunchctlTarget,
+    status: LaunchAgentStatus,
+    message: String,
+) -> CopilotLifecycleReport {
+    CopilotLifecycleReport {
+        action,
+        operation: operation.to_string(),
+        label: target.label.clone(),
+        domain: target.domain(),
+        service_target: target.service(),
+        plist_path: target.plist_path.clone(),
+        loaded: status.loaded,
+        running: status.running,
+        state: status.state,
+        pid: status.pid,
+        message,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_pid_suffix(pid: Option<u32>) -> String {
+    pid.map_or_else(String::new, |p| format!(", pid {p}"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn execute_copilot_launch_agent_action<F>(
+    action: CopilotLifecycleAction,
+    target: &LaunchctlTarget,
+    plist_exists: bool,
+    mut run_launchctl: F,
+    mut sleep_fn: impl FnMut(std::time::Duration),
+) -> Result<CopilotLifecycleReport>
+where
+    F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
+{
+    match action {
+        CopilotLifecycleAction::Start => {
+            if !plist_exists {
+                return Err(missing_plist_error(&target.plist_path));
+            }
+            let current = query_launch_agent_status(target, &mut run_launchctl)?;
+            if !current.loaded {
+                let bootstrap_args = target.bootstrap_args();
+                let out = run_launchctl(&bootstrap_args)?;
+                if !out.success() {
+                    return Err(format_launchctl_failure(&bootstrap_args, &out));
+                }
+                let mut after = query_launch_agent_status(target, &mut run_launchctl)?;
+                if after.loaded && !after.running {
+                    let kickstart_args = target.kickstart_args(false);
+                    let ks = run_launchctl(&kickstart_args)?;
+                    if !ks.success() {
+                        return Err(format_launchctl_failure(&kickstart_args, &ks));
+                    }
+                    after = query_launch_agent_status(target, &mut run_launchctl)?;
+                }
+                let msg = format!(
+                    "Started Copilot HUD LaunchAgent ({}{}).",
+                    target.label,
+                    format_pid_suffix(after.pid)
+                );
+                Ok(build_lifecycle_report(
+                    action,
+                    "bootstrapped",
+                    target,
+                    after,
+                    msg,
+                ))
+            } else if current.running {
+                let msg = format!(
+                    "Copilot HUD LaunchAgent is already running ({}{}).",
+                    target.label,
+                    format_pid_suffix(current.pid)
+                );
+                Ok(build_lifecycle_report(
+                    action,
+                    "already_running",
+                    target,
+                    current,
+                    msg,
+                ))
+            } else {
+                let kickstart_args = target.kickstart_args(false);
+                let out = run_launchctl(&kickstart_args)?;
+                if !out.success() {
+                    return Err(format_launchctl_failure(&kickstart_args, &out));
+                }
+                let after = query_launch_agent_status(target, &mut run_launchctl)?;
+                let msg = format!(
+                    "Started Copilot HUD LaunchAgent ({}{}).",
+                    target.label,
+                    format_pid_suffix(after.pid)
+                );
+                Ok(build_lifecycle_report(
+                    action,
+                    "kickstarted",
+                    target,
+                    after,
+                    msg,
+                ))
+            }
+        }
+        CopilotLifecycleAction::Stop => {
+            let current = query_launch_agent_status(target, &mut run_launchctl)?;
+            if !current.loaded {
+                if !plist_exists {
+                    return Err(missing_plist_error(&target.plist_path));
+                }
+                let msg = format!(
+                    "Copilot HUD LaunchAgent is already stopped ({}).",
+                    target.label
+                );
+                return Ok(build_lifecycle_report(
+                    action,
+                    "already_stopped",
+                    target,
+                    current,
+                    msg,
+                ));
+            }
+
+            let bootout_args = target.bootout_args();
+            let out = run_launchctl(&bootout_args)?;
+            if !out.success() && !is_launchctl_service_not_found(out.exit_code, &out.stderr) {
+                return Err(format_launchctl_failure(&bootout_args, &out));
+            }
+
+            let mut after = query_launch_agent_status(target, &mut run_launchctl)?;
+            for _ in 0..BOOTOUT_WAIT_POLLS {
+                if !after.loaded {
+                    break;
+                }
+                sleep_fn(BOOTOUT_WAIT_INTERVAL);
+                after = query_launch_agent_status(target, &mut run_launchctl)?;
+            }
+            if after.loaded {
+                anyhow::bail!(
+                    "timed out waiting for Copilot HUD LaunchAgent ({}) to unload after `launchctl bootout`",
+                    target.service()
+                );
+            }
+
+            let msg = if plist_exists {
+                format!(
+                    "Stopped Copilot HUD LaunchAgent ({}); plist preserved at {}.",
+                    target.label,
+                    target.plist_path.display()
+                )
+            } else {
+                format!("Stopped Copilot HUD LaunchAgent ({}).", target.label)
+            };
+            Ok(build_lifecycle_report(
+                action,
+                "booted_out",
+                target,
+                after,
+                msg,
+            ))
+        }
+        CopilotLifecycleAction::Restart => {
+            if !plist_exists {
+                return Err(missing_plist_error(&target.plist_path));
+            }
+            let current = query_launch_agent_status(target, &mut run_launchctl)?;
+            if current.loaded {
+                let kickstart_args = target.kickstart_args(true);
+                let out = run_launchctl(&kickstart_args)?;
+                if !out.success() {
+                    return Err(format_launchctl_failure(&kickstart_args, &out));
+                }
+                let after = query_launch_agent_status(target, &mut run_launchctl)?;
+                let msg = format!(
+                    "Restarted Copilot HUD LaunchAgent ({}{}).",
+                    target.label,
+                    format_pid_suffix(after.pid)
+                );
+                Ok(build_lifecycle_report(
+                    action,
+                    "restarted",
+                    target,
+                    after,
+                    msg,
+                ))
+            } else {
+                let bootstrap_args = target.bootstrap_args();
+                let out = run_launchctl(&bootstrap_args)?;
+                if !out.success() {
+                    return Err(format_launchctl_failure(&bootstrap_args, &out));
+                }
+                let mut after = query_launch_agent_status(target, &mut run_launchctl)?;
+                if after.loaded && !after.running {
+                    let kickstart_args = target.kickstart_args(false);
+                    let ks = run_launchctl(&kickstart_args)?;
+                    if !ks.success() {
+                        return Err(format_launchctl_failure(&kickstart_args, &ks));
+                    }
+                    after = query_launch_agent_status(target, &mut run_launchctl)?;
+                }
+                let msg = format!(
+                    "Started Copilot HUD LaunchAgent ({}{}; was not loaded).",
+                    target.label,
+                    format_pid_suffix(after.pid)
+                );
+                Ok(build_lifecycle_report(
+                    action,
+                    "bootstrapped",
+                    target,
+                    after,
+                    msg,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_numeric_uid() -> Result<u32> {
+    let out = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|err| anyhow::anyhow!("failed to run `id -u`: {err}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("`id -u` failed: {}", stderr.trim());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_uid_output(&stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn run_system_launchctl(args: &[std::ffi::OsString]) -> Result<CommandOutput> {
+    let out = std::process::Command::new("launchctl")
+        .args(args)
+        .output()
+        .map_err(|err| anyhow::anyhow!("failed to execute `launchctl`: {err}"))?;
+    Ok(CommandOutput {
+        exit_code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// Start, stop, or restart the macOS Copilot HUD LaunchAgent (`com.syz.agent-desktop-copilot`).
+#[cfg(target_os = "macos")]
+pub fn run_copilot_lifecycle(
+    action: CopilotLifecycleAction,
+    explicit_host: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    validate_local_lifecycle_host(action, explicit_host)?;
+
+    let copilot_label_env = std::env::var("AGENT_DESKTOP_COPILOT_LABEL").ok();
+    let bundle_id_env = std::env::var("AGENT_DESKTOP_BUNDLE_ID").ok();
+    let label =
+        resolve_copilot_launch_agent_label(copilot_label_env.as_deref(), bundle_id_env.as_deref())?;
+    let home_dir = dirs::home_dir().ok_or_else(|| {
+        anyhow::anyhow!("cannot resolve home directory ($HOME) for LaunchAgent plist path")
+    })?;
+    let plist_path = resolve_launch_agent_plist_path(&home_dir, &label);
+    let uid = current_numeric_uid()?;
+    let target = LaunchctlTarget {
+        uid,
+        label,
+        plist_path,
+    };
+    let plist_exists = target.plist_path.is_file();
+
+    let report = execute_copilot_launch_agent_action(
+        action,
+        &target,
+        plist_exists,
+        run_system_launchctl,
+        std::thread::sleep,
+    )?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.message);
+    }
+    Ok(())
+}
+
+/// Non-macOS fallback for `desktop copilot start|stop|restart`.
+#[cfg(not(target_os = "macos"))]
+pub fn run_copilot_lifecycle(
+    action: CopilotLifecycleAction,
+    explicit_host: Option<&str>,
+    _json_out: bool,
+) -> Result<()> {
+    validate_local_lifecycle_host(action, explicit_host)?;
+    Err(non_macos_lifecycle_error(action))
+}
+
 /// Parse a user-facing hotkey string (e.g. `"option+space"`, `"alt+space"`,
 /// `"cmd+shift+space"`) into macOS [`desktop_macos::hud::HudHotkey`].
 #[cfg(target_os = "macos")]
@@ -2479,5 +3067,531 @@ done
         assert!(!cmd_shift.option);
 
         assert!(parse_hud_hotkey("hyper+space").is_err());
+    }
+
+    #[test]
+    fn resolves_copilot_launch_agent_label_and_plist_path() {
+        assert_eq!(
+            resolve_copilot_launch_agent_label(None, None).unwrap(),
+            DEFAULT_COPILOT_LAUNCH_AGENT_LABEL
+        );
+        assert_eq!(
+            resolve_copilot_launch_agent_label(None, Some("com.example.desk")).unwrap(),
+            "com.example.desk-copilot"
+        );
+        assert_eq!(
+            resolve_copilot_launch_agent_label(
+                Some("com.example.custom-hud"),
+                Some("com.example.desk"),
+            )
+            .unwrap(),
+            "com.example.custom-hud"
+        );
+        // Whitespace-only overrides fall back cleanly.
+        assert_eq!(
+            resolve_copilot_launch_agent_label(Some("   "), Some("")).unwrap(),
+            DEFAULT_COPILOT_LAUNCH_AGENT_LABEL
+        );
+        // Reject path traversal and whitespace.
+        assert!(resolve_copilot_launch_agent_label(Some("../evil"), None).is_err());
+        assert!(resolve_copilot_launch_agent_label(Some("a/b"), None).is_err());
+        assert!(resolve_copilot_launch_agent_label(Some("com.syz bad"), None).is_err());
+
+        let plist = resolve_launch_agent_plist_path(
+            Path::new("/Users/alice"),
+            DEFAULT_COPILOT_LAUNCH_AGENT_LABEL,
+        );
+        assert_eq!(
+            plist,
+            PathBuf::from("/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist")
+        );
+    }
+
+    #[test]
+    fn constructs_launchctl_arguments_accurately() {
+        let target = LaunchctlTarget {
+            uid: 501,
+            label: DEFAULT_COPILOT_LAUNCH_AGENT_LABEL.to_string(),
+            plist_path: PathBuf::from(
+                "/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist",
+            ),
+        };
+        assert_eq!(target.domain(), "gui/501");
+        assert_eq!(target.service(), "gui/501/com.syz.agent-desktop-copilot");
+        assert_eq!(
+            target.print_args(),
+            vec![
+                std::ffi::OsString::from("print"),
+                std::ffi::OsString::from("gui/501/com.syz.agent-desktop-copilot"),
+            ]
+        );
+        assert_eq!(
+            target.bootstrap_args(),
+            vec![
+                std::ffi::OsString::from("bootstrap"),
+                std::ffi::OsString::from("gui/501"),
+                std::ffi::OsString::from(
+                    "/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist"
+                ),
+            ]
+        );
+        assert_eq!(
+            target.bootout_args(),
+            vec![
+                std::ffi::OsString::from("bootout"),
+                std::ffi::OsString::from("gui/501/com.syz.agent-desktop-copilot"),
+            ]
+        );
+        assert_eq!(
+            target.kickstart_args(false),
+            vec![
+                std::ffi::OsString::from("kickstart"),
+                std::ffi::OsString::from("gui/501/com.syz.agent-desktop-copilot"),
+            ]
+        );
+        assert_eq!(
+            target.kickstart_args(true),
+            vec![
+                std::ffi::OsString::from("kickstart"),
+                std::ffi::OsString::from("-k"),
+                std::ffi::OsString::from("gui/501/com.syz.agent-desktop-copilot"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_launchctl_print_status_and_ignores_nested_coalition_states() {
+        let running_out = r#"gui/501/com.syz.agent-desktop-copilot = {
+	active count = 4
+	path = /Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist
+	type = LaunchAgent
+	state = running
+
+	arguments = {
+		/Applications/AgentDesktop.app/Contents/MacOS/desktop
+		copilot
+		hud
+	}
+
+	pid = 61332
+
+	resource coalition = {
+		ID = 118828
+		state = active
+	}
+}"#;
+        let running = parse_launchctl_print_status(running_out);
+        assert_eq!(
+            running,
+            LaunchAgentStatus {
+                loaded: true,
+                running: true,
+                state: Some("running".to_string()),
+                pid: Some(61332),
+            }
+        );
+
+        let stopped_out = r#"gui/501/com.syz.agent-desktop-copilot = {
+	active count = 0
+	type = LaunchAgent
+	state = not running
+	last exit code = 0
+
+	resource coalition = {
+		ID = 118828
+		state = active
+	}
+}"#;
+        let stopped = parse_launchctl_print_status(stopped_out);
+        assert_eq!(
+            stopped,
+            LaunchAgentStatus {
+                loaded: true,
+                running: false,
+                state: Some("not running".to_string()),
+                pid: None,
+            }
+        );
+
+        // Nested `state = active` before top-level fields must not pollute top-level status.
+        let nested_only = r#"gui/501/com.syz.agent-desktop-copilot = {
+	resource coalition = {
+		state = active
+		pid = 999
+	}
+	state = waiting
+}"#;
+        let waiting = parse_launchctl_print_status(nested_only);
+        assert_eq!(
+            waiting,
+            LaunchAgentStatus {
+                loaded: true,
+                running: false,
+                state: Some("waiting".to_string()),
+                pid: None,
+            }
+        );
+
+        assert_eq!(parse_uid_output("501\n").unwrap(), 501);
+        assert!(parse_uid_output("not-a-uid").is_err());
+
+        assert!(is_launchctl_service_not_found(Some(113), ""));
+        assert!(is_launchctl_service_not_found(Some(3), ""));
+        assert!(is_launchctl_service_not_found(
+            Some(1),
+            "Could not find service \"com.syz.agent-desktop-copilot\" in domain for user gui: 501"
+        ));
+        assert!(!is_launchctl_service_not_found(
+            Some(5),
+            "Bootstrap failed: 5: Input/output error"
+        ));
+    }
+
+    #[test]
+    fn validates_local_host_and_non_macos_lifecycle_errors() {
+        assert!(validate_local_lifecycle_host(CopilotLifecycleAction::Start, None).is_ok());
+        assert!(validate_local_lifecycle_host(CopilotLifecycleAction::Stop, Some("local")).is_ok());
+        assert!(
+            validate_local_lifecycle_host(CopilotLifecycleAction::Restart, Some("LOCAL")).is_ok()
+        );
+        let remote_err =
+            validate_local_lifecycle_host(CopilotLifecycleAction::Restart, Some("air"))
+                .unwrap_err()
+                .to_string();
+        assert!(remote_err.contains("local macOS LaunchAgent"));
+        assert!(remote_err.contains("air"));
+
+        for action in [
+            CopilotLifecycleAction::Start,
+            CopilotLifecycleAction::Stop,
+            CopilotLifecycleAction::Restart,
+        ] {
+            let err = non_macos_lifecycle_error(action).to_string();
+            assert!(err.contains(action.as_str()));
+            assert!(err.contains("only supported on macOS"));
+            assert!(err.contains("desktop copilot ask"));
+        }
+    }
+
+    fn sample_launchctl_target() -> LaunchctlTarget {
+        LaunchctlTarget {
+            uid: 501,
+            label: DEFAULT_COPILOT_LAUNCH_AGENT_LABEL.to_string(),
+            plist_path: PathBuf::from(
+                "/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist",
+            ),
+        }
+    }
+
+    fn ok_out(stdout: &str) -> CommandOutput {
+        CommandOutput {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    fn not_found_out() -> CommandOutput {
+        CommandOutput {
+            exit_code: Some(113),
+            stdout: String::new(),
+            stderr: "Could not find service \"com.syz.agent-desktop-copilot\" in domain for user gui: 501".to_string(),
+        }
+    }
+
+    const SAMPLE_RUNNING_PRINT: &str =
+        "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 4242\n}\n";
+    const SAMPLE_STOPPED_PRINT: &str =
+        "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = not running\n}\n";
+
+    #[test]
+    fn lifecycle_start_handles_missing_plist_unloaded_stopped_and_running() {
+        let target = sample_launchctl_target();
+
+        // 1. Missing plist gives clear actionable install guidance.
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Start,
+            &target,
+            false,
+            |_| panic!("launchctl should not be called when plist is missing"),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("./packaging/macos/build-app.sh --copilot"));
+        assert!(err.contains("com.syz.agent-desktop-copilot.plist"));
+
+        // 2. Unloaded -> bootstrap (and kickstart if not immediately running).
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies = std::collections::VecDeque::from([
+            not_found_out(),
+            ok_out(""),
+            ok_out(SAMPLE_STOPPED_PRINT),
+            ok_out(""),
+            ok_out(SAMPLE_RUNNING_PRINT),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Start,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(replies.pop_front().expect("stubbed reply"))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "bootstrapped");
+        assert!(report.loaded);
+        assert!(report.running);
+        assert_eq!(report.pid, Some(4242));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist",
+                ],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["kickstart", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        // 3. Loaded & stopped (e.g. after Menu Bar Quit) -> kickstart without -k.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies = std::collections::VecDeque::from([
+            ok_out(SAMPLE_STOPPED_PRINT),
+            ok_out(""),
+            ok_out(SAMPLE_RUNNING_PRINT),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Start,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(replies.pop_front().expect("stubbed reply"))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "kickstarted");
+        assert!(report.running);
+        assert_eq!(report.pid, Some(4242));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["kickstart", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        // 4. Loaded & already running -> idempotent no-op.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Start,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(ok_out(SAMPLE_RUNNING_PRINT))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "already_running");
+        assert!(report.running);
+        assert_eq!(report.pid, Some(4242));
+        assert_eq!(
+            calls,
+            vec![vec!["print", "gui/501/com.syz.agent-desktop-copilot"]]
+        );
+    }
+
+    #[test]
+    fn lifecycle_stop_handles_bootout_already_stopped_and_missing_plist() {
+        let target = sample_launchctl_target();
+
+        // 1. Loaded -> bootout + polls until unloaded (plist preserved).
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut sleeps = 0usize;
+        let mut replies = std::collections::VecDeque::from([
+            ok_out(SAMPLE_RUNNING_PRINT),
+            ok_out(""),
+            ok_out(SAMPLE_STOPPED_PRINT),
+            not_found_out(),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Stop,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(replies.pop_front().expect("stubbed reply"))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(report.operation, "booted_out");
+        assert!(!report.loaded);
+        assert!(!report.running);
+        assert_eq!(report.pid, None);
+        assert!(report.message.contains("plist preserved"));
+        assert_eq!(sleeps, 1);
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["bootout", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        // 2. Unloaded + plist exists -> idempotent already_stopped.
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Stop,
+            &target,
+            true,
+            |_| Ok(not_found_out()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "already_stopped");
+        assert!(!report.loaded);
+
+        // 3. Unloaded + plist missing -> actionable install error.
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Stop,
+            &target,
+            false,
+            |_| Ok(not_found_out()),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("./packaging/macos/build-app.sh --copilot"));
+    }
+
+    #[test]
+    fn lifecycle_restart_kickstarts_loaded_or_bootstraps_unloaded_and_serializes_json() {
+        let target = sample_launchctl_target();
+
+        // 1. Loaded -> kickstart -k.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies = std::collections::VecDeque::from([
+            ok_out(SAMPLE_RUNNING_PRINT),
+            ok_out(""),
+            ok_out(
+                "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 7777\n}\n",
+            ),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(replies.pop_front().expect("stubbed reply"))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "restarted");
+        assert_eq!(report.pid, Some(7777));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["kickstart", "-k", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        let json: serde_json::Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["action"], "restart");
+        assert_eq!(json["operation"], "restarted");
+        assert_eq!(json["label"], DEFAULT_COPILOT_LAUNCH_AGENT_LABEL);
+        assert_eq!(json["domain"], "gui/501");
+        assert_eq!(
+            json["service_target"],
+            "gui/501/com.syz.agent-desktop-copilot"
+        );
+        assert_eq!(json["loaded"], true);
+        assert_eq!(json["running"], true);
+        assert_eq!(json["pid"], 7777);
+
+        // 2. Unloaded -> bootstrap (already running on RunAtLoad -> no redundant kickstart).
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies = std::collections::VecDeque::from([
+            not_found_out(),
+            ok_out(""),
+            ok_out(SAMPLE_RUNNING_PRINT),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(replies.pop_front().expect("stubbed reply"))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "bootstrapped");
+        assert_eq!(report.pid, Some(4242));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist",
+                ],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        // 3. Missing plist -> actionable install error.
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            false,
+            |_| panic!("launchctl should not be called when plist is missing"),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("./packaging/macos/build-app.sh --copilot"));
     }
 }

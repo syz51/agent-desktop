@@ -280,7 +280,7 @@ enum Command {
         #[arg(long)]
         screenshot: bool,
     },
-    /// Tier 2 always-on OS Copilot (ask, native macOS HUD, desk state, reset, and tiered memory).
+    /// Tier 2 always-on OS Copilot (ask, native macOS HUD, start/stop/restart, desk state, reset, and tiered memory).
     Copilot {
         /// Override copilot memory root directory (`~/.config/agent-desktop/copilot`).
         #[arg(long, global = true, env = "DESKTOP_COPILOT_DIR")]
@@ -341,6 +341,12 @@ enum CopilotSubcommand {
         #[arg(long)]
         unsafe_skip_permissions: bool,
     },
+    /// Start the macOS Copilot HUD LaunchAgent (`com.syz.agent-desktop-copilot`).
+    Start,
+    /// Stop (boot out) the macOS Copilot HUD LaunchAgent without removing its plist.
+    Stop,
+    /// Restart the macOS Copilot HUD LaunchAgent (`kickstart -k`, or bootstrap if unloaded).
+    Restart,
     /// Inspect persistent DeskState (tracked threads, recent actions, model, and resolved binaries).
     State,
     /// Clear ephemeral copilot context and transient DeskState pointers.
@@ -1494,6 +1500,27 @@ async fn run_cli_command(
                 .await?;
             }
             CopilotSubcommand::Hud { .. } => unreachable!("handled on main thread"),
+            CopilotSubcommand::Start => {
+                desktop::copilot::run_copilot_lifecycle(
+                    desktop::copilot::CopilotLifecycleAction::Start,
+                    explicit_host,
+                    json_out,
+                )?;
+            }
+            CopilotSubcommand::Stop => {
+                desktop::copilot::run_copilot_lifecycle(
+                    desktop::copilot::CopilotLifecycleAction::Stop,
+                    explicit_host,
+                    json_out,
+                )?;
+            }
+            CopilotSubcommand::Restart => {
+                desktop::copilot::run_copilot_lifecycle(
+                    desktop::copilot::CopilotLifecycleAction::Restart,
+                    explicit_host,
+                    json_out,
+                )?;
+            }
             CopilotSubcommand::State => {
                 let cfg = desktop::copilot::build_copilot_config(
                     desktop::copilot::CopilotConfigOverrides {
@@ -2229,6 +2256,36 @@ mod tests {
             }
             other => panic!("expected Copilot Hud, got {other:?}"),
         }
+
+        let start = Cli::try_parse_from(["desktop", "copilot", "start", "--json"]).unwrap();
+        assert!(start.json);
+        assert!(matches!(
+            start.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Start,
+                ..
+            }
+        ));
+
+        let stop = Cli::try_parse_from(["desktop", "copilot", "stop"]).unwrap();
+        assert!(!stop.json);
+        assert!(matches!(
+            stop.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Stop,
+                ..
+            }
+        ));
+
+        let restart = Cli::try_parse_from(["desktop", "copilot", "restart", "--json"]).unwrap();
+        assert!(restart.json);
+        assert!(matches!(
+            restart.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Restart,
+                ..
+            }
+        ));
 
         let state = Cli::try_parse_from(["desktop", "copilot", "state", "--json"]).unwrap();
         assert!(state.json);
