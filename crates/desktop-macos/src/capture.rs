@@ -9,7 +9,8 @@ use desktop_core::{
     VisualSource, visual_signature_from_pixels,
 };
 use desktop_proto::{
-    ErrorCode, FocusMode, ImageFormat, Rect, RpcError, ScreenshotTarget, fit_screenshot,
+    DEFAULT_JPEG_QUALITY, ErrorCode, FocusMode, ImageFormat, Rect, RpcError, ScreenshotTarget,
+    fit_screenshot_for,
 };
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -63,9 +64,10 @@ impl RawFrame for MacRawFrame {
         self: Box<Self>,
         format: ImageFormat,
         annotate: &[AnnotateBox],
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         match *self {
-            Self::WarmBgra(frame) => encode_bgra_frame(
+            Self::WarmBgra(frame) => encode_bgra_frame_sized(
                 &frame.bgra,
                 frame.width,
                 frame.height,
@@ -73,34 +75,63 @@ impl RawFrame for MacRawFrame {
                 format,
                 annotate,
                 frame.visual_sig,
+                max_width,
             ),
             Self::CgImage {
                 image,
                 width,
                 height,
                 display_bounds,
-            } => {
-                let (final_image, visual_sig) = if annotate.is_empty() {
-                    let sig = compute_cg_image_signature(&image);
-                    (image, sig)
-                } else {
-                    match draw_annotations(&image, display_bounds, annotate) {
-                        Some((img, sig)) => (img, sig),
-                        None => (image, None),
-                    }
-                };
-                let bytes = encode_cg_image(&final_image, format)?;
-                Ok(RawScreenshot {
-                    width,
-                    height,
-                    display_bounds,
-                    mime_type: format.mime_type().into(),
-                    bytes,
-                    visual_sig,
-                })
-            }
+            } => finalize_cg_image(
+                image,
+                width,
+                height,
+                display_bounds,
+                format,
+                annotate,
+                max_width,
+            ),
         }
     }
+}
+
+fn finalize_cg_image(
+    image: CfOwned,
+    fallback_w: u32,
+    fallback_h: u32,
+    display_bounds: Rect,
+    format: ImageFormat,
+    annotate: &[AnnotateBox],
+    max_width: Option<u32>,
+) -> Result<RawScreenshot, RpcError> {
+    // SAFETY: Queries pixel dimensions of the valid retained `CGImage`.
+    let actual_w = unsafe { ffi::CGImageGetWidth(image.as_mut_ptr()) } as u32;
+    // SAFETY: Queries pixel dimensions of the valid retained `CGImage`.
+    let actual_h = unsafe { ffi::CGImageGetHeight(image.as_mut_ptr()) } as u32;
+    let src_w = if actual_w > 0 { actual_w } else { fallback_w };
+    let src_h = if actual_h > 0 { actual_h } else { fallback_h };
+    let (out_w, out_h) = fit_screenshot_for(src_w, src_h, format, max_width);
+
+    let (final_image, visual_sig) = if out_w != src_w || out_h != src_h {
+        resize_and_annotate_cg_image(&image, out_w, out_h, display_bounds, annotate)?
+    } else if annotate.is_empty() {
+        let sig = compute_cg_image_signature(&image);
+        (image, sig)
+    } else {
+        match draw_annotations(&image, display_bounds, annotate) {
+            Some((img, sig)) => (img, sig),
+            None => (image, None),
+        }
+    };
+    let bytes = encode_cg_image(&final_image, format)?;
+    Ok(RawScreenshot {
+        width: out_w,
+        height: out_h,
+        display_bounds,
+        mime_type: format.mime_type().into(),
+        bytes,
+        visual_sig,
+    })
 }
 
 /// Grab an unannotated, unencoded ScreenCaptureKit frame so callers can overlap pixel capture
@@ -108,7 +139,9 @@ impl RawFrame for MacRawFrame {
 pub fn capture_raw_frame(
     stream: &WarmCaptureStream,
     target: &ScreenshotTarget,
+    format: ImageFormat,
     focus_mode: FocusMode,
+    max_width: Option<u32>,
 ) -> Result<MacRawFrame, RpcError> {
     if !crate::power::permissions().screen_recording {
         return Err(RpcError::with_next(
@@ -121,18 +154,23 @@ pub fn capture_raw_frame(
     let displays = windows::displays()?;
 
     // Fast path: serve live warm SCStream BGRA frame directly in memory (~3-10 ms!) for Display
-    // and non-foreground Window/App targets when live bounds still match (no RGBA swizzle).
+    // and non-foreground Window/App targets when live bounds still match and the warm frame has
+    // enough pixel resolution to satisfy the requested `(format, max_width)` without upscaling.
     // Skip target enumeration for Foreground mode so we never do an unused desktop window scan.
     let owned_overlay_ids = crate::overlay::daemon_owned_window_ids();
     let resolved_window_id = if focus_mode != FocusMode::Foreground {
         let resolved_target = resolve_stream_target(target, &displays)?;
-        if let Some((key, expected_bounds)) = resolved_target
+        if let Some((key, expected_bounds, native_px)) = resolved_target
+            && let Some((native_w, native_h)) = native_px
             && let Some(frame) = stream.latest_frame(key, expected_bounds, &owned_overlay_ids)
         {
-            return Ok(MacRawFrame::WarmBgra(frame));
+            let (desired_w, desired_h) = fit_screenshot_for(native_w, native_h, format, max_width);
+            if warm_frame_satisfies_target(frame.width, frame.height, desired_w, desired_h) {
+                return Ok(MacRawFrame::WarmBgra(frame));
+            }
         }
         match resolved_target {
-            Some((StreamKey::Window(wid), _)) => Some(wid),
+            Some((StreamKey::Window(wid), _, _)) => Some(wid),
             _ => None,
         }
     } else {
@@ -148,7 +186,9 @@ pub fn capture_raw_frame(
         &displays,
         target,
         resolved_window_id,
+        format,
         focus_mode,
+        max_width,
     )?;
 
     let cg_image = capture_image(&filter, &config)?;
@@ -158,6 +198,11 @@ pub fn capture_raw_frame(
         height: out_h,
         display_bounds,
     })
+}
+
+#[must_use]
+fn warm_frame_satisfies_target(warm_w: u32, warm_h: u32, desired_w: u32, desired_h: u32) -> bool {
+    warm_w >= desired_w && warm_h >= desired_h
 }
 
 /// Capture a display, background/foreground window, app, or region in memory via ScreenCaptureKit.
@@ -170,9 +215,10 @@ pub fn capture(
     format: ImageFormat,
     annotate: &[AnnotateBox],
     focus_mode: FocusMode,
+    max_width: Option<u32>,
 ) -> Result<RawScreenshot, RpcError> {
-    let raw = capture_raw_frame(stream, target, focus_mode)?;
-    Box::new(raw).finalize(format, annotate)
+    let raw = capture_raw_frame(stream, target, format, focus_mode, max_width)?;
+    Box::new(raw).finalize(format, annotate, max_width)
 }
 
 /// Capture ONLY the 8x8 luma visual signature for `wait(visual_change)`, skipping ImageIO JPEG
@@ -198,7 +244,7 @@ pub fn capture_visual_signature(
     let owned_overlay_ids = crate::overlay::daemon_owned_window_ids();
     let resolved_window_id = if preferred != Some(VisualSource::OneShot) {
         let resolved_target = resolve_stream_target(target, &displays)?;
-        if let Some((key, expected_bounds)) = resolved_target
+        if let Some((key, expected_bounds, _)) = resolved_target
             && let Some(sig) = stream.latest_visual_sig(key, expected_bounds, &owned_overlay_ids)
         {
             return Ok(VisualSample {
@@ -209,7 +255,7 @@ pub fn capture_visual_signature(
             });
         }
         match resolved_target {
-            Some((StreamKey::Window(wid), _)) => Some(wid),
+            Some((StreamKey::Window(wid), _, _)) => Some(wid),
             _ => None,
         }
     } else {
@@ -223,7 +269,9 @@ pub fn capture_visual_signature(
         &displays,
         target,
         resolved_window_id,
+        ImageFormat::Jpeg,
         FocusMode::Background,
+        None,
     )?;
     let cg_image = capture_image(&filter, &config)?;
     let visual_sig = compute_cg_image_signature(&cg_image);
@@ -313,13 +361,19 @@ pub fn start_live_stream(
             Ok(Some(Box::new(handle)))
         }
         ScreenshotTarget::Window { window_id } => {
-            let plan =
-                capture_window_filter(&content, &displays, *window_id, FocusMode::Background)?;
+            let plan = capture_window_filter(
+                &content,
+                &displays,
+                *window_id,
+                ImageFormat::Jpeg,
+                FocusMode::Background,
+                None,
+            )?;
             let handle = stream.attach_live_window(
                 *window_id,
                 plan.display_bounds,
-                plan.width,
-                plan.height,
+                plan.warm_width,
+                plan.warm_height,
                 &plan.sc_win,
                 sink,
             )?;
@@ -327,12 +381,19 @@ pub fn start_live_stream(
         }
         ScreenshotTarget::App { app } => {
             let (wid, _) = resolve_app_window(app, &displays)?;
-            let plan = capture_window_filter(&content, &displays, wid, FocusMode::Background)?;
+            let plan = capture_window_filter(
+                &content,
+                &displays,
+                wid,
+                ImageFormat::Jpeg,
+                FocusMode::Background,
+                None,
+            )?;
             let handle = stream.attach_live_window(
                 wid,
                 plan.display_bounds,
-                plan.width,
-                plan.height,
+                plan.warm_width,
+                plan.warm_height,
                 &plan.sc_win,
                 sink,
             )?;
@@ -384,7 +445,7 @@ pub fn wait_for_visual_frame(
     stop: &AtomicBool,
 ) {
     if let Ok(displays) = windows::displays()
-        && let Ok(Some((key, _))) = resolve_stream_target(target, &displays)
+        && let Ok(Some((key, _, _))) = resolve_stream_target(target, &displays)
     {
         let _ = stream.wait_for_frame(key, timeout, stop);
         return;
@@ -392,10 +453,11 @@ pub fn wait_for_visual_frame(
     std::thread::sleep(timeout.min(Duration::from_millis(40)));
 }
 
+#[allow(clippy::type_complexity)]
 fn resolve_stream_target(
     target: &ScreenshotTarget,
     displays: &[desktop_proto::DisplayInfo],
-) -> Result<Option<(StreamKey, Option<Rect>)>, RpcError> {
+) -> Result<Option<(StreamKey, Option<Rect>, Option<(u32, u32)>)>, RpcError> {
     match target {
         ScreenshotTarget::Display { index } => {
             let disp_info = match index {
@@ -414,6 +476,7 @@ fn resolve_stream_target(
             Ok(Some((
                 StreamKey::Display(disp_info.id),
                 Some(disp_info.bounds),
+                Some((disp_info.pixel_width, disp_info.pixel_height)),
             )))
         }
         ScreenshotTarget::Window { window_id } => {
@@ -421,14 +484,33 @@ fn resolve_stream_target(
                 .ok()
                 .and_then(|wins| wins.into_iter().find(|w| w.id == *window_id))
                 .map(|w| w.bounds);
-            Ok(Some((StreamKey::Window(*window_id), live_bounds)))
+            let native_px = live_bounds.map(|b| window_native_pixels(b, displays));
+            Ok(Some((
+                StreamKey::Window(*window_id),
+                live_bounds,
+                native_px,
+            )))
         }
         ScreenshotTarget::App { app } => {
             let (id, bounds) = resolve_app_window(app, displays)?;
-            Ok(Some((StreamKey::Window(id), Some(bounds))))
+            let native_px = Some(window_native_pixels(bounds, displays));
+            Ok(Some((StreamKey::Window(id), Some(bounds), native_px)))
         }
         ScreenshotTarget::Region { .. } => Ok(None),
     }
+}
+
+fn window_native_pixels(bounds: Rect, displays: &[desktop_proto::DisplayInfo]) -> (u32, u32) {
+    let center = bounds.center();
+    let scale = displays
+        .iter()
+        .find(|d| d.bounds.contains(center))
+        .or_else(|| displays.first())
+        .map_or(1.0, |d| d.scale.max(1.0));
+    (
+        (bounds.width.max(1.0) * scale).round().max(1.0) as u32,
+        (bounds.height.max(1.0) * scale).round().max(1.0) as u32,
+    )
 }
 
 fn resolve_app_window(
@@ -455,14 +537,16 @@ fn resolve_app_window(
     Ok((first.id, first.bounds))
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn build_capture_plan(
     stream: &WarmCaptureStream,
     content: &SCShareableContent,
     displays: &[desktop_proto::DisplayInfo],
     target: &ScreenshotTarget,
     resolved_window_id: Option<u32>,
+    format: ImageFormat,
     focus_mode: FocusMode,
+    max_width: Option<u32>,
 ) -> Result<
     (
         Retained<SCContentFilter>,
@@ -503,7 +587,12 @@ fn build_capture_plan(
             // Warm up the persistent low-FPS SCStream in the background for subsequent grabs.
             let (excluded_windows, excluded_ids) = excluded_sc_windows(content);
             stream.ensure_started_display(disp_info, &sc_display, &excluded_windows, excluded_ids);
-            let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
+            let (w, h) = fit_screenshot_for(
+                disp_info.pixel_width,
+                disp_info.pixel_height,
+                format,
+                max_width,
+            );
             // SAFETY: `sc_display` and `excluded_windows` are valid ObjC objects.
             let filter = unsafe {
                 SCContentFilter::initWithDisplay_excludingWindows(
@@ -523,12 +612,14 @@ fn build_capture_plan(
             (filter, cfg, w, h, disp_info.bounds)
         }
         ScreenshotTarget::Window { window_id } => {
-            let plan = capture_window_filter(content, displays, *window_id, focus_mode)?;
+            let plan = capture_window_filter(
+                content, displays, *window_id, format, focus_mode, max_width,
+            )?;
             stream.ensure_started_window(
                 *window_id,
                 plan.display_bounds,
-                plan.width,
-                plan.height,
+                plan.warm_width,
+                plan.warm_height,
                 &plan.sc_win,
             );
             (
@@ -544,12 +635,13 @@ fn build_capture_plan(
                 Some(id) => id,
                 None => resolve_app_window(app, displays)?.0,
             };
-            let plan = capture_window_filter(content, displays, wid, focus_mode)?;
+            let plan =
+                capture_window_filter(content, displays, wid, format, focus_mode, max_width)?;
             stream.ensure_started_window(
                 wid,
                 plan.display_bounds,
-                plan.width,
-                plan.height,
+                plan.warm_width,
+                plan.warm_height,
                 &plan.sc_win,
             );
             (
@@ -594,8 +686,9 @@ fn build_capture_plan(
                 )
             };
             let scale = disp_info.scale.max(1.0);
-            let out_w = (width * scale).round().max(1.0) as u32;
-            let out_h = (height * scale).round().max(1.0) as u32;
+            let native_w = (width * scale).round().max(1.0) as u32;
+            let native_h = (height * scale).round().max(1.0) as u32;
+            let (out_w, out_h) = fit_screenshot_for(native_w, native_h, format, max_width);
             let cfg = unsafe { SCStreamConfiguration::new() };
             unsafe {
                 cfg.setSourceRect(ObjcCGRect {
@@ -637,6 +730,31 @@ pub(crate) fn encode_bgra_frame(
     annotate: &[AnnotateBox],
     visual_sig: Option<[u8; 64]>,
 ) -> Result<RawScreenshot, RpcError> {
+    // Live stream frames in `stream.rs` already report `(width, height)` as their frame dimensions,
+    // so preserve exact frame dimensions here (`Some(0)` = no resize) while using tuned quality.
+    encode_bgra_frame_sized(
+        bgra,
+        width,
+        height,
+        display_bounds,
+        format,
+        annotate,
+        visual_sig,
+        Some(0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_bgra_frame_sized(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    display_bounds: Rect,
+    format: ImageFormat,
+    annotate: &[AnnotateBox],
+    visual_sig: Option<[u8; 64]>,
+    max_width: Option<u32>,
+) -> Result<RawScreenshot, RpcError> {
     let w = width as usize;
     let h = height as usize;
     let bpr = w * 4;
@@ -646,6 +764,7 @@ pub(crate) fn encode_bgra_frame(
             "invalid warm stream BGRA frame dimensions",
         ));
     }
+    let (out_w, out_h) = fit_screenshot_for(width, height, format, max_width);
     // SAFETY: Creates an owned DeviceRGB color space.
     let cs = unsafe { CfOwned::from_owned(ffi::CGColorSpaceCreateDeviceRGB().cast_const()) }
         .ok_or_else(|| {
@@ -691,23 +810,106 @@ pub(crate) fn encode_bgra_frame(
             pixels[y * ctx_bpr..y * ctx_bpr + bpr].copy_from_slice(&bgra[y * bpr..(y + 1) * bpr]);
         }
     }
-    if !annotate.is_empty() {
-        desktop_core::draw_annotations_bgra(pixels, w, h, ctx_bpr, display_bounds, annotate);
-    }
 
-    // SAFETY: Produces an owned CGImage snapshot of the populated bitmap context.
-    let cg_img = unsafe {
-        CfOwned::from_owned(ffi::CGBitmapContextCreateImage(ctx.as_mut_ptr()).cast_const())
-    }
-    .ok_or_else(|| RpcError::new(ErrorCode::BackendError, "CGBitmapContextCreateImage failed"))?;
+    let (cg_img, final_sig) = if out_w != width || out_h != height {
+        // SAFETY: Produces an owned CGImage snapshot of the populated source bitmap context.
+        let src_img = unsafe {
+            CfOwned::from_owned(ffi::CGBitmapContextCreateImage(ctx.as_mut_ptr()).cast_const())
+        }
+        .ok_or_else(|| {
+            RpcError::new(ErrorCode::BackendError, "CGBitmapContextCreateImage failed")
+        })?;
+        let dst_w = out_w as usize;
+        let dst_h = out_h as usize;
+        let dst_bpr_req = dst_w * 4;
+        // SAFETY: Creates an owned BGRA8 destination bitmap context at resized `(out_w, out_h)`.
+        let dst_ctx = unsafe {
+            CfOwned::from_owned(
+                ffi::CGBitmapContextCreate(
+                    ptr::null_mut(),
+                    dst_w,
+                    dst_h,
+                    8,
+                    dst_bpr_req,
+                    cs.as_mut_ptr(),
+                    K_CG_BITMAP_INFO_BGRA,
+                )
+                .cast_const(),
+            )
+        }
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                "CGBitmapContextCreate failed for resize",
+            )
+        })?;
+        let dst_rect = CGRect {
+            origin: ffi::CGPoint { x: 0.0, y: 0.0 },
+            size: ffi::CGSize {
+                width: dst_w as f64,
+                height: dst_h as f64,
+            },
+        };
+        // SAFETY: `dst_ctx` and `src_img` are valid CoreGraphics objects.
+        unsafe {
+            ffi::CGContextDrawImage(dst_ctx.as_mut_ptr(), dst_rect, src_img.as_mut_ptr());
+        }
+        // SAFETY: Queries the backing buffer and stride of the valid destination bitmap context.
+        let dst_data = unsafe { ffi::CGBitmapContextGetData(dst_ctx.as_mut_ptr()) };
+        let dst_bpr = unsafe { ffi::CGBitmapContextGetBytesPerRow(dst_ctx.as_mut_ptr()) };
+        if dst_data.is_null() || dst_bpr < dst_bpr_req {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CGBitmapContext destination buffer unavailable",
+            ));
+        }
+        // SAFETY: `dst_data` points to `dst_h * dst_bpr` writable BGRA bytes owned by `dst_ctx`.
+        let dst_pixels = unsafe { std::slice::from_raw_parts_mut(dst_data, dst_h * dst_bpr) };
+        let sig = visual_sig
+            .or_else(|| visual_signature_from_pixels(dst_pixels, dst_w, dst_h, dst_bpr, true));
+        if !annotate.is_empty() {
+            desktop_core::draw_annotations_bgra(
+                dst_pixels,
+                dst_w,
+                dst_h,
+                dst_bpr,
+                display_bounds,
+                annotate,
+            );
+        }
+        // SAFETY: Produces an owned CGImage snapshot of the resized (and annotated) destination context.
+        let img = unsafe {
+            CfOwned::from_owned(ffi::CGBitmapContextCreateImage(dst_ctx.as_mut_ptr()).cast_const())
+        }
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                "CGBitmapContextCreateImage failed for resize",
+            )
+        })?;
+        (img, sig)
+    } else {
+        if !annotate.is_empty() {
+            desktop_core::draw_annotations_bgra(pixels, w, h, ctx_bpr, display_bounds, annotate);
+        }
+        // SAFETY: Produces an owned CGImage snapshot of the populated bitmap context.
+        let img = unsafe {
+            CfOwned::from_owned(ffi::CGBitmapContextCreateImage(ctx.as_mut_ptr()).cast_const())
+        }
+        .ok_or_else(|| {
+            RpcError::new(ErrorCode::BackendError, "CGBitmapContextCreateImage failed")
+        })?;
+        (img, visual_sig)
+    };
+
     let bytes = encode_cg_image(&cg_img, format)?;
     Ok(RawScreenshot {
-        width,
-        height,
+        width: out_w,
+        height: out_h,
         display_bounds,
         mime_type: format.mime_type().into(),
         bytes,
-        visual_sig,
+        visual_sig: final_sig,
     })
 }
 
@@ -717,6 +919,8 @@ struct CapturePlan {
     sc_win: Retained<SCWindow>,
     width: u32,
     height: u32,
+    warm_width: u32,
+    warm_height: u32,
     display_bounds: Rect,
 }
 
@@ -724,7 +928,9 @@ fn capture_window_filter(
     content: &SCShareableContent,
     displays: &[desktop_proto::DisplayInfo],
     window_id: u32,
+    format: ImageFormat,
     focus_mode: FocusMode,
+    max_width: Option<u32>,
 ) -> Result<CapturePlan, RpcError> {
     // If foreground focus is requested, focus the window first and refresh shareable content so
     // the returned window frame reflects its live post-focus geometry.
@@ -790,16 +996,10 @@ fn capture_window_filter(
         width: raw_bounds.width.max(1.0),
         height: raw_bounds.height.max(1.0),
     };
-    let center = bounds.center();
-    let scale = displays
-        .iter()
-        .find(|d| d.bounds.contains(center))
-        .or_else(|| displays.first())
-        .map_or(1.0, |d| d.scale.max(1.0));
-    let (w, h) = fit_screenshot(
-        (bounds.width * scale).round() as u32,
-        (bounds.height * scale).round() as u32,
-    );
+    let (native_w, native_h) = window_native_pixels(bounds, displays);
+    let (w, h) = fit_screenshot_for(native_w, native_h, format, max_width);
+    // Match the default JPEG 1280px cap so warm window captures need zero CPU downscaling.
+    let (warm_w, warm_h) = fit_screenshot_for(native_w, native_h, ImageFormat::Jpeg, None);
     // `desktopIndependentWindow` captures occluded/background windows cleanly without focusing!
     // SAFETY: `sc_win` is a valid retained SCWindow from `SCShareableContent`.
     let filter = unsafe {
@@ -820,6 +1020,8 @@ fn capture_window_filter(
         sc_win,
         width: w,
         height: h,
+        warm_width: warm_w,
+        warm_height: warm_h,
         display_bounds: bounds,
     })
 }
@@ -1004,7 +1206,7 @@ fn encode_cg_image(image: &CfOwned, format: ImageFormat) -> Result<Vec<u8>, RpcE
     })?;
 
     let props = if format == ImageFormat::Jpeg {
-        let quality: f64 = 0.82;
+        let quality: f64 = f64::from(DEFAULT_JPEG_QUALITY) / 100.0;
         // SAFETY: Creates a CFNumber wrapping f64 quality and a 1-entry CFDictionary using
         // ImageIO's official `kCGImageDestinationLossyCompressionQuality` key.
         let num = unsafe {
@@ -1215,6 +1417,84 @@ fn draw_annotations(
     Some((out, visual_sig))
 }
 
+/// Resize a `CGImage` to `(out_w, out_h)` via CoreGraphics, compute the pre-annotation 8x8 luma
+/// visual signature, and draw crisp Set-of-Marks boxes at the final output resolution.
+fn resize_and_annotate_cg_image(
+    image: &CfOwned,
+    out_w: u32,
+    out_h: u32,
+    display_bounds: Rect,
+    boxes: &[AnnotateBox],
+) -> Result<(CfOwned, Option<[u8; 64]>), RpcError> {
+    let w = out_w as usize;
+    let h = out_h as usize;
+    if w == 0 || h == 0 {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            "invalid target screenshot dimensions",
+        ));
+    }
+    // SAFETY: Creates an owned DeviceRGB color space.
+    let cs = unsafe { CfOwned::from_owned(ffi::CGColorSpaceCreateDeviceRGB().cast_const()) }
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                "CGColorSpaceCreateDeviceRGB failed",
+            )
+        })?;
+    // SAFETY: Creates an owned RGBA8 bitmap context sized to `(w, h)`.
+    let ctx = unsafe {
+        CfOwned::from_owned(
+            ffi::CGBitmapContextCreate(
+                ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                cs.as_mut_ptr(),
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            )
+            .cast_const(),
+        )
+    }
+    .ok_or_else(|| RpcError::new(ErrorCode::BackendError, "CGBitmapContextCreate failed"))?;
+
+    let full = CGRect {
+        origin: ffi::CGPoint { x: 0.0, y: 0.0 },
+        size: ffi::CGSize {
+            width: w as f64,
+            height: h as f64,
+        },
+    };
+    // SAFETY: `ctx` and `image` are valid CoreGraphics objects.
+    unsafe {
+        ffi::CGContextDrawImage(ctx.as_mut_ptr(), full, image.as_mut_ptr());
+    }
+
+    // SAFETY: Queries the writable backing buffer pointer and stride owned by `ctx`.
+    let data = unsafe { ffi::CGBitmapContextGetData(ctx.as_mut_ptr()) };
+    let bpr = unsafe { ffi::CGBitmapContextGetBytesPerRow(ctx.as_mut_ptr()) };
+    if data.is_null() || bpr < w * 4 {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            "CGBitmapContext backing buffer unavailable",
+        ));
+    }
+    // SAFETY: `data` points to `h * bpr` writable RGBA bytes owned by `ctx`.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(data, h * bpr) };
+    let visual_sig = visual_signature_from_pixels(pixels, w, h, bpr, false);
+    if !boxes.is_empty() {
+        desktop_core::draw_annotations_rgba(pixels, w, h, bpr, display_bounds, boxes);
+    }
+
+    // SAFETY: Creates a new CGImage from the resized (and optionally annotated) bitmap context.
+    let out = unsafe {
+        CfOwned::from_owned(ffi::CGBitmapContextCreateImage(ctx.as_mut_ptr()).cast_const())
+    }
+    .ok_or_else(|| RpcError::new(ErrorCode::BackendError, "CGBitmapContextCreateImage failed"))?;
+    Ok((out, visual_sig))
+}
+
 #[allow(dead_code)]
 fn _keep_anyobject(_: Option<&AnyObject>, _: Option<CGImageRef>) {}
 
@@ -1401,5 +1681,138 @@ mod tests {
             daemon_pid
         ));
         assert!(!should_exclude_window(102, None, &owned_ids, daemon_pid));
+    }
+
+    #[test]
+    fn retina_jpeg_default_downscales_shrinks_bytes_and_preserves_annotation_and_coord_mapping() {
+        // Synthesize a high-frequency 2880x1800 Retina UI-like frame over 1440x900 display points.
+        let src_w = 2880u32;
+        let src_h = 1800u32;
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let mut bgra = vec![0u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let off = (y * src_w as usize + x) * 4;
+                let stripe = ((x / 16) ^ (y / 12)) as u8;
+                let grid = if x % 64 < 2 || y % 48 < 2 { 220u8 } else { 0u8 };
+                let b = stripe.wrapping_mul(19).saturating_add(grid);
+                let g = ((x * 3 + y) % 251) as u8;
+                let r = ((y * 5 + x) % 241) as u8;
+                bgra[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+
+        // Default JPEG caps 2880x1800 -> 1280x800 and cuts JPEG bytes dramatically vs full native.
+        let default_jpeg = encode_bgra_frame_sized(
+            &bgra,
+            src_w,
+            src_h,
+            bounds,
+            ImageFormat::Jpeg,
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let native_jpeg = encode_bgra_frame_sized(
+            &bgra,
+            src_w,
+            src_h,
+            bounds,
+            ImageFormat::Jpeg,
+            &[],
+            None,
+            Some(0),
+        )
+        .unwrap();
+
+        assert_eq!((default_jpeg.width, default_jpeg.height), (1280, 800));
+        assert_eq!((native_jpeg.width, native_jpeg.height), (2880, 1800));
+        assert_eq!(&default_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        assert!(
+            default_jpeg.bytes.len() * 2 < native_jpeg.bytes.len(),
+            "1280px JPEG ({} B) should be less than half of 2880px native JPEG ({} B)",
+            default_jpeg.bytes.len(),
+            native_jpeg.bytes.len()
+        );
+
+        // Coordinate mapping from resized 1280x800 pixel space back to 1440x900 display points.
+        let pt = desktop_proto::screenshot_to_global(
+            default_jpeg.display_bounds,
+            default_jpeg.width,
+            default_jpeg.height,
+            640.0,
+            400.0,
+        )
+        .unwrap();
+        assert!((pt.x - 720.0).abs() < 1e-6);
+        assert!((pt.y - 450.0).abs() < 1e-6);
+
+        // CGImage finalize path: PNG with max_width: Some(0) stays full native, default PNG keeps
+        // fit_screenshot bounds, and explicit max_width resizes + aligns Set-of-Marks boxes.
+        let solid = make_solid_image(2880, 1800, [20, 40, 80, 255]);
+        let png_default = finalize_cg_image(
+            solid.clone(),
+            2880,
+            1800,
+            bounds,
+            ImageFormat::Png,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (png_default.width, png_default.height),
+            desktop_proto::fit_screenshot(2880, 1800)
+        );
+        let png_native = finalize_cg_image(
+            solid.clone(),
+            2880,
+            1800,
+            bounds,
+            ImageFormat::Png,
+            &[],
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!((png_native.width, png_native.height), (2880, 1800));
+
+        let ann_box = [AnnotateBox {
+            ref_id: "@e1".into(),
+            bounds: Rect {
+                x: 144.0,
+                y: 90.0,
+                width: 288.0,
+                height: 180.0,
+            },
+        }];
+        let (resized_ann_img, _) =
+            resize_and_annotate_cg_image(&solid, 1280, 800, bounds, &ann_box).unwrap();
+        // Verify resized CGImage dimensions and red outline at exact scaled pixel (128, 80).
+        let w = unsafe { ffi::CGImageGetWidth(resized_ann_img.as_mut_ptr()) };
+        let h = unsafe { ffi::CGImageGetHeight(resized_ann_img.as_mut_ptr()) };
+        assert_eq!((w, h), (1280, 800));
+        let provider = unsafe { ffi::CGImageGetDataProvider(resized_ann_img.as_mut_ptr()) };
+        let cf_data =
+            unsafe { CfOwned::from_owned(ffi::CGDataProviderCopyData(provider)) }.unwrap();
+        let bpr = unsafe { ffi::CGImageGetBytesPerRow(resized_ann_img.as_mut_ptr()) };
+        let ptr = unsafe { ffi::CFDataGetBytePtr(cf_data.as_ptr()) };
+        let len = unsafe { ffi::CFDataGetLength(cf_data.as_ptr()) as usize };
+        let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let off = 80 * bpr + 128 * 4;
+        assert_eq!(
+            &pixels[off..off + 4],
+            &[255, 68, 58, 255],
+            "Set-of-Marks outline must align to exact scaled coordinate (128, 80)"
+        );
+
+        // Warm stream eligibility check: warm 1356x848 satisfies 1280x800 JPEG but NOT 2880x1800 native.
+        assert!(warm_frame_satisfies_target(1356, 848, 1280, 800));
+        assert!(!warm_frame_satisfies_target(1356, 848, 2880, 1800));
     }
 }

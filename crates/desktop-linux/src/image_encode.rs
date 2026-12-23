@@ -1,7 +1,9 @@
 use std::io::Cursor;
 
 use desktop_core::{AnnotateBox, RawFrame, RawScreenshot, draw_annotations_rgba};
-use desktop_proto::{ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot};
+use desktop_proto::{
+    DEFAULT_JPEG_QUALITY, ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot_for,
+};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -83,6 +85,7 @@ impl RawFrame for LinuxRawFrame {
         self: Box<Self>,
         format: ImageFormat,
         annotate: &[AnnotateBox],
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         encode_rgba_screenshot(
             self.rgba,
@@ -91,11 +94,13 @@ impl RawFrame for LinuxRawFrame {
             self.display_bounds,
             format,
             annotate,
+            max_width,
         )
     }
 }
 
-/// Resize (if above the 1280px cap), draw Set-of-Marks annotations, and encode JPEG/PNG in memory.
+/// Resize according to `(format, max_width)`, draw Set-of-Marks annotations at the final image
+/// dimensions, and encode JPEG/PNG in memory.
 pub fn encode_rgba_screenshot(
     rgba: Vec<u8>,
     src_w: u32,
@@ -103,6 +108,7 @@ pub fn encode_rgba_screenshot(
     display_bounds: Rect,
     format: ImageFormat,
     annotate: &[AnnotateBox],
+    max_width: Option<u32>,
 ) -> Result<RawScreenshot, RpcError> {
     let img = RgbaImage::from_raw(src_w, src_h, rgba).ok_or_else(|| {
         RpcError::new(
@@ -111,7 +117,7 @@ pub fn encode_rgba_screenshot(
         )
     })?;
 
-    let (out_w, out_h) = fit_screenshot(src_w, src_h);
+    let (out_w, out_h) = fit_screenshot_for(src_w, src_h, format, max_width);
     let mut final_img = if out_w != src_w || out_h != src_h {
         image::imageops::resize(&img, out_w, out_h, FilterType::Triangle)
     } else {
@@ -136,7 +142,7 @@ pub fn encode_rgba_screenshot(
         ImageFormat::Jpeg => {
             let rgb = image::DynamicImage::ImageRgba8(final_img).to_rgb8();
             let mut buf = Cursor::new(Vec::new());
-            let mut enc = JpegEncoder::new_with_quality(&mut buf, 82);
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, DEFAULT_JPEG_QUALITY);
             enc.encode(rgb.as_raw(), out_w, out_h, ColorType::Rgb8.into())
                 .map_err(|e| {
                     RpcError::new(ErrorCode::BackendError, format!("JPEG encode failed: {e}"))
@@ -212,11 +218,13 @@ mod tests {
             height: 80.0,
         };
         let jpeg =
-            encode_rgba_screenshot(solid.clone(), 100, 80, bounds, ImageFormat::Jpeg, &[]).unwrap();
+            encode_rgba_screenshot(solid.clone(), 100, 80, bounds, ImageFormat::Jpeg, &[], None)
+                .unwrap();
         assert_eq!(&jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
 
         let plain_png =
-            encode_rgba_screenshot(solid.clone(), 100, 80, bounds, ImageFormat::Png, &[]).unwrap();
+            encode_rgba_screenshot(solid.clone(), 100, 80, bounds, ImageFormat::Png, &[], None)
+                .unwrap();
         assert_eq!(
             &plain_png.bytes[..8],
             &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
@@ -237,8 +245,100 @@ mod tests {
                     height: 20.0,
                 },
             }],
+            None,
         )
         .unwrap();
         assert_ne!(ann_png.bytes, plain_png.bytes);
+    }
+
+    #[test]
+    fn retina_jpeg_downscaling_reduces_bytes_and_preserves_coords_and_annotations() {
+        let src_w = 2880u32;
+        let src_h = 1800u32;
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let mut rgba = vec![0u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let off = (y * src_w as usize + x) * 4;
+                let stripe = ((x / 16) ^ (y / 12)) as u8;
+                let grid = if x % 64 < 2 || y % 48 < 2 { 220u8 } else { 0u8 };
+                rgba[off..off + 4].copy_from_slice(&[
+                    ((y * 5 + x) % 241) as u8,
+                    ((x * 3 + y) % 251) as u8,
+                    stripe.wrapping_mul(19).saturating_add(grid),
+                    255,
+                ]);
+            }
+        }
+
+        let default_jpeg = encode_rgba_screenshot(
+            rgba.clone(),
+            src_w,
+            src_h,
+            bounds,
+            ImageFormat::Jpeg,
+            &[],
+            None,
+        )
+        .unwrap();
+        let native_jpeg = encode_rgba_screenshot(
+            rgba.clone(),
+            src_w,
+            src_h,
+            bounds,
+            ImageFormat::Jpeg,
+            &[],
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!((default_jpeg.width, default_jpeg.height), (1280, 800));
+        assert_eq!((native_jpeg.width, native_jpeg.height), (2880, 1800));
+        assert!(
+            default_jpeg.bytes.len() * 2 < native_jpeg.bytes.len(),
+            "1280px JPEG ({} B) should be less than half of 2880px JPEG ({} B)",
+            default_jpeg.bytes.len(),
+            native_jpeg.bytes.len()
+        );
+
+        let pt = desktop_proto::screenshot_to_global(
+            default_jpeg.display_bounds,
+            default_jpeg.width,
+            default_jpeg.height,
+            640.0,
+            400.0,
+        )
+        .unwrap();
+        assert!((pt.x - 720.0).abs() < 1e-6);
+        assert!((pt.y - 450.0).abs() < 1e-6);
+
+        // PNG default keeps fit_screenshot bounds; explicit max_width caps PNG and aligns SoM boxes.
+        let png_capped = encode_rgba_screenshot(
+            rgba,
+            src_w,
+            src_h,
+            bounds,
+            ImageFormat::Png,
+            &[AnnotateBox {
+                ref_id: "@e1".into(),
+                bounds: Rect {
+                    x: 144.0,
+                    y: 90.0,
+                    width: 288.0,
+                    height: 180.0,
+                },
+            }],
+            Some(1280),
+        )
+        .unwrap();
+        assert_eq!((png_capped.width, png_capped.height), (1280, 800));
+        let (decoded, dw, dh) = decode_to_rgba(&png_capped.bytes).unwrap();
+        assert_eq!((dw, dh), (1280, 800));
+        let off = (80 * 1280 + 128) * 4;
+        assert_eq!(&decoded[off..off + 4], &[255, 68, 58, 255]);
     }
 }

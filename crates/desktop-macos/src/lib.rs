@@ -314,19 +314,29 @@ mod macos_backend {
             format: ImageFormat,
             annotate: &[AnnotateBox],
             focus_mode: FocusMode,
+            max_width: Option<u32>,
         ) -> Result<RawScreenshot, RpcError> {
-            capture::capture(&self.stream, target, format, annotate, focus_mode)
+            capture::capture(
+                &self.stream,
+                target,
+                format,
+                annotate,
+                focus_mode,
+                max_width,
+            )
         }
 
         fn capture_raw_frame(
             &self,
             target: &ScreenshotTarget,
+            format: ImageFormat,
             focus_mode: FocusMode,
+            max_width: Option<u32>,
         ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
             if focus_mode == FocusMode::Foreground {
                 return Ok(None);
             }
-            capture::capture_raw_frame(&self.stream, target, focus_mode)
+            capture::capture_raw_frame(&self.stream, target, format, focus_mode, max_width)
                 .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>))
         }
 

@@ -138,9 +138,10 @@ pub fn capture_wayland(
     target: &ScreenshotTarget,
     format: ImageFormat,
     annotate: &[AnnotateBox],
+    max_width: Option<u32>,
 ) -> Result<RawScreenshot, RpcError> {
     let raw = capture_wayland_raw(target)?;
-    Box::new(raw).finalize(format, annotate)
+    Box::new(raw).finalize(format, annotate, max_width)
 }
 
 /// Compute the deterministic XDG Desktop Portal request object path per the portal spec.

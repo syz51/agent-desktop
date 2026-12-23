@@ -1010,6 +1010,7 @@ async fn run_cli_command(
                         format: format.into(),
                         if_changed_since: None,
                         focus_mode: focus.into(),
+                        max_width: None,
                     }),
                 )
                 .await?;
@@ -1746,6 +1747,7 @@ async fn run_bench(
                 format: ImageFormat::Jpeg,
                 if_changed_since: None,
                 focus_mode: FocusMode::Background,
+                max_width: None,
             }),
         )
         .await?;
@@ -1770,6 +1772,7 @@ async fn run_bench(
                     format: ImageFormat::Jpeg,
                     if_changed_since: None,
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await?;
@@ -1795,6 +1798,7 @@ async fn run_bench(
                     format: ImageFormat::Jpeg,
                     if_changed_since: Some(last_hash.clone()),
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await?
@@ -1826,6 +1830,7 @@ async fn run_bench(
                     format: ImageFormat::Jpeg,
                     if_changed_since: None,
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await?;
