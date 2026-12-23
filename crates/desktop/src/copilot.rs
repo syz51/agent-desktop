@@ -5450,11 +5450,13 @@ async fn run_hud_coordinator(
                                                 cb_spoke_any.store(false, Ordering::Release);
                                             }
                                         } else {
-                                            cb_tts_turn.mark_streamed_ack(&ack);
-                                            cb_tts_turn.supersede_ephemeral();
+                                            cb_tts_turn.discard_unclassified_segment();
                                             // Allow FallbackOnly to still trigger the deterministic
-                                            // tool-status timer on the immediately following ToolStart.
-                                            cb_spoke_any.store(false, Ordering::Release);
+                                            // tool-status timer on the immediately following ToolStart
+                                            // without poisoning cooldown/dedup state.
+                                            if !cb_tts_turn.has_accepted_ack() {
+                                                cb_spoke_any.store(false, Ordering::Release);
+                                            }
                                         }
                                     }
                                     StreamTurnEvent::SpokenSupersede => {

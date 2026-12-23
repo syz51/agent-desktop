@@ -890,17 +890,29 @@ enum ControllerMsg {
     Shutdown(oneshot::Sender<()>),
 }
 
+/// Retention bound for stale entries in [`EphemeralSeqOverrides`] in case a demote/supersede
+/// arrives after the clause has already finished synthesizing.
+const EPHEMERAL_OVERRIDE_RETENTION: Duration = Duration::from_secs(60);
+
 /// Exact per-sequence ephemeral overrides for clauses that started streaming before
 /// `on_tool_boundary()` classified their segment as a pre-tool ack. Keeps earlier
 /// `ClauseKind::Final` clauses strictly untouched.
 #[derive(Debug, Default)]
 struct EphemeralSeqOverrides {
     demoted: Vec<(u64, u64, Instant)>,
-    superseded: Vec<u64>,
+    superseded: Vec<(u64, Instant)>,
 }
 
 impl EphemeralSeqOverrides {
+    fn expire_stale(&mut self, now: Instant) {
+        self.demoted
+            .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < EPHEMERAL_OVERRIDE_RETENTION);
+        self.superseded
+            .retain(|(_, ts)| now.saturating_duration_since(*ts) < EPHEMERAL_OVERRIDE_RETENTION);
+    }
+
     fn record_demoted(&mut self, seqs: &[u64], ack_epoch: u64, enqueued_at: Instant) {
+        self.expire_stale(enqueued_at);
         for &seq in seqs {
             if let Some(existing) = self.demoted.iter_mut().find(|(s, _, _)| *s == seq) {
                 existing.1 = ack_epoch;
@@ -912,15 +924,19 @@ impl EphemeralSeqOverrides {
     }
 
     fn record_superseded(&mut self, seqs: &[u64]) {
+        let now = Instant::now();
+        self.expire_stale(now);
         for &seq in seqs {
-            if !self.superseded.contains(&seq) {
-                self.superseded.push(seq);
+            if let Some(existing) = self.superseded.iter_mut().find(|(s, _)| *s == seq) {
+                existing.1 = now;
+            } else {
+                self.superseded.push((seq, now));
             }
         }
     }
 
     fn should_drop(&self, seq: u64, current_ack_epoch: u64, max_ack_age: Duration) -> bool {
-        if self.superseded.contains(&seq) {
+        if self.superseded.iter().any(|(s, _)| *s == seq) {
             return true;
         }
         if let Some((_, expected_epoch, enqueued_at)) =
@@ -935,9 +951,44 @@ impl EphemeralSeqOverrides {
         self.demoted.iter().any(|(s, _, _)| *s == seq)
     }
 
+    fn prune_seq(&mut self, seq: u64) -> bool {
+        self.demoted.retain(|(s, _, _)| *s != seq);
+        self.superseded.retain(|(s, _)| *s != seq);
+        self.is_empty()
+    }
+
+    fn prune_seqs(&mut self, seqs: &[u64]) -> bool {
+        if !seqs.is_empty() {
+            self.demoted.retain(|(s, _, _)| !seqs.contains(s));
+            self.superseded.retain(|(s, _)| !seqs.contains(s));
+        }
+        self.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.demoted.is_empty() && self.superseded.is_empty()
+    }
+
     fn clear(&mut self) {
         self.demoted.clear();
         self.superseded.clear();
+    }
+}
+
+struct PruneSeqOnDrop<'a> {
+    seq: u64,
+    has_overrides: &'a AtomicBool,
+    overrides: &'a Mutex<EphemeralSeqOverrides>,
+}
+
+impl Drop for PruneSeqOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.has_overrides.load(Ordering::Acquire)
+            && let Ok(mut guard) = self.overrides.lock()
+            && guard.prune_seq(self.seq)
+        {
+            self.has_overrides.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1146,13 +1197,20 @@ impl TtsTurnStream {
                 return false;
             };
             let segment_seqs = std::mem::take(&mut st.unclassified_segment_seqs);
+            // If nothing speakable was actually enqueued in this segment (e.g. punctuation/URL
+            // stripped to empty), do not record cooldown/dedup state or report an accepted ack.
+            if segment_seqs.is_empty() {
+                return false;
+            }
             let is_throttled = !worker_loaded
                 || st
                     .last_ack_at
                     .is_some_and(|last| !cooldown.is_zero() && now.duration_since(last) < cooldown)
                 || (!norm.is_empty() && st.last_ack_normalized.as_deref() == Some(norm.as_str()));
             if is_throttled {
-                (true, segment_seqs, self.controller.advance_ack_epoch())
+                // Reject only this segment without advancing `ack_epoch` so unrelated earlier
+                // ephemeral cues (such as an active fallback or approval cue) stay intact.
+                (true, segment_seqs, 0)
             } else {
                 st.last_ack_at = Some(now);
                 if !norm.is_empty() {
@@ -1164,31 +1222,49 @@ impl TtsTurnStream {
         };
 
         if drop_now {
-            if !segment_seqs.is_empty() {
-                self.controller.record_superseded_seqs(&segment_seqs);
-                let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
-                    generation: self.generation,
-                    min_ack_epoch: ack_epoch,
-                    superseded_seqs: segment_seqs,
-                });
-            }
+            self.controller.record_superseded_seqs(&segment_seqs);
+            let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
+                generation: self.generation,
+                min_ack_epoch: 0,
+                superseded_seqs: segment_seqs,
+            });
             return false;
         }
 
-        if !segment_seqs.is_empty() {
-            self.controller
-                .record_demoted_seqs(&segment_seqs, ack_epoch, now);
-            let _ = self
-                .controller
-                .cmd_tx
-                .send(ControllerMsg::DemotePendingToEphemeral {
-                    generation: self.generation,
-                    seqs: segment_seqs,
-                    ack_epoch,
-                    enqueued_at: now,
-                });
-        }
+        self.controller
+            .record_demoted_seqs(&segment_seqs, ack_epoch, now);
+        let _ = self
+            .controller
+            .cmd_tx
+            .send(ControllerMsg::DemotePendingToEphemeral {
+                generation: self.generation,
+                seqs: segment_seqs,
+                ack_epoch,
+                enqueued_at: now,
+            });
         true
+    }
+
+    /// Discard any clauses streamed in the current unclassified pre-tool segment without
+    /// touching `ack_epoch`, cooldown/dedup state, or unrelated earlier ephemeral/final cues.
+    ///
+    /// Used in `FallbackOnly` / `Off` modes when the model emits a stray pre-tool `<spoken>`
+    /// segment so the deterministic fallback timer can still fire normally.
+    pub fn discard_unclassified_segment(&self) {
+        let segment_seqs = self
+            .ack_state
+            .lock()
+            .map(|mut st| std::mem::take(&mut st.unclassified_segment_seqs))
+            .unwrap_or_default();
+        if segment_seqs.is_empty() {
+            return;
+        }
+        self.controller.record_superseded_seqs(&segment_seqs);
+        let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
+            generation: self.generation,
+            min_ack_epoch: 0,
+            superseded_seqs: segment_seqs,
+        });
     }
 
     /// True if at least one ephemeral ack (streamed or fallback/priority) has been accepted
@@ -1706,6 +1782,8 @@ async fn run_tts_coordinator(
                         &mut pending_clauses,
                         &mut worker,
                         &worker_loaded,
+                        &has_ephemeral_overrides,
+                        &ephemeral_overrides,
                     ) {
                         ControlOutcome::Shutdown => break,
                         ControlOutcome::Prewarm => {
@@ -1743,6 +1821,8 @@ async fn run_tts_coordinator(
                 &mut pending_clauses,
                 &mut worker,
                 &worker_loaded,
+                &has_ephemeral_overrides,
+                &ephemeral_overrides,
             ) {
                 ControlOutcome::Shutdown => {
                     status_tx.send_if_modified(|s| {
@@ -1818,6 +1898,11 @@ async fn run_tts_coordinator(
             generation: clause_gen,
             kind: clause_kind,
         } = queued;
+        let _prune_seq = PruneSeqOnDrop {
+            seq: clause_seq,
+            has_overrides: &has_ephemeral_overrides,
+            overrides: &ephemeral_overrides,
+        };
 
         // Drop stale clauses immediately if barge-in or ephemeral superseding fired while queued.
         if generation.load(Ordering::Acquire) != clause_gen {
@@ -2099,12 +2184,19 @@ fn handle_control_msg(
     pending_clauses: &mut VecDeque<QueuedClause>,
     worker: &mut Option<TtsWorkerProcess>,
     worker_loaded: &Arc<AtomicBool>,
+    has_ephemeral_overrides: &Arc<AtomicBool>,
+    ephemeral_overrides: &Arc<Mutex<EphemeralSeqOverrides>>,
 ) -> ControlOutcome {
     match msg {
         ControllerMsg::Prewarm => ControlOutcome::Prewarm,
         ControllerMsg::SpeakClause(queued) => {
-            if pending_clauses.len() >= MAX_QUEUED_CLAUSES {
-                pending_clauses.pop_front();
+            if pending_clauses.len() >= MAX_QUEUED_CLAUSES
+                && let Some(evicted) = pending_clauses.pop_front()
+                && has_ephemeral_overrides.load(Ordering::Acquire)
+                && let Ok(mut guard) = ephemeral_overrides.lock()
+                && guard.prune_seq(evicted.seq)
+            {
+                has_ephemeral_overrides.store(false, Ordering::Release);
             }
             pending_clauses.push_back(queued);
             ControlOutcome::Continue
@@ -2130,22 +2222,43 @@ fn handle_control_msg(
             min_ack_epoch,
             superseded_seqs,
         } => {
+            let mut removed_seqs = Vec::new();
             pending_clauses.retain(|item| {
                 if item.generation != target_gen {
                     return true;
                 }
                 if superseded_seqs.contains(&item.seq) {
+                    removed_seqs.push(item.seq);
                     return false;
                 }
                 match item.kind {
                     ClauseKind::Final => true,
-                    ClauseKind::Ephemeral { ack_epoch, .. } => ack_epoch >= min_ack_epoch,
+                    ClauseKind::Ephemeral { ack_epoch, .. } => {
+                        let keep = ack_epoch >= min_ack_epoch;
+                        if !keep {
+                            removed_seqs.push(item.seq);
+                        }
+                        keep
+                    }
                 }
             });
+            if !removed_seqs.is_empty()
+                && has_ephemeral_overrides.load(Ordering::Acquire)
+                && let Ok(mut guard) = ephemeral_overrides.lock()
+                && guard.prune_seqs(&removed_seqs)
+            {
+                has_ephemeral_overrides.store(false, Ordering::Release);
+            }
             ControlOutcome::Continue
         }
         ControllerMsg::CancelPending => {
             pending_clauses.clear();
+            if has_ephemeral_overrides.load(Ordering::Acquire)
+                && let Ok(mut guard) = ephemeral_overrides.lock()
+            {
+                guard.clear();
+                has_ephemeral_overrides.store(false, Ordering::Release);
+            }
             ControlOutcome::Continue
         }
         ControllerMsg::UpdateConfig(new_cfg) => {
@@ -3223,6 +3336,56 @@ done
             "cold-worker drop must leave has_accepted_ack() false"
         );
         cold_ctrl.shutdown().await;
+
+        // Scenario D: Non-speakable pre-tool segment (zero enqueued clauses) must return false
+        // from mark_streamed_ack without poisoning cooldown/has_accepted_ack.
+        let turn_empty = ctrl.begin_turn();
+        turn_empty.push_delta("https://example.com/only-a-url");
+        turn_empty.flush();
+        assert!(
+            !turn_empty.mark_streamed_ack("https://example.com/only-a-url"),
+            "empty/non-speakable segment must not be treated as an accepted ack"
+        );
+        assert!(!turn_empty.has_accepted_ack());
+
+        // Scenario E: discard_unclassified_segment (FallbackOnly/Off) cancels stray streamed
+        // pre-tool speech without recording cooldown/dedup, so a subsequent push_ephemeral_ack
+        // still plays cleanly, and a rejected mark_streamed_ack never cancels an earlier active
+        // ephemeral cue.
+        sink.flush_immediately();
+        let turn_fb = ctrl.begin_turn();
+        turn_fb.push_delta("Running that command.");
+        turn_fb.flush();
+        turn_fb.discard_unclassified_segment();
+        assert!(
+            !turn_fb.has_accepted_ack(),
+            "discard_unclassified_segment must not poison has_accepted_ack"
+        );
+        assert!(
+            turn_fb.push_ephemeral_ack("Running that command."),
+            "fallback ack after discard_unclassified_segment must not be blocked by cooldown or dedup"
+        );
+        // A rapid stray LLM segment rejected by cooldown must not cancel the active fallback cue!
+        turn_fb.push_delta("Stray rapid segment.");
+        turn_fb.flush();
+        assert!(
+            !turn_fb.mark_streamed_ack("Stray rapid segment."),
+            "rapid streamed ack within cooldown should be rejected"
+        );
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while (sink.chunks().is_empty() || ctrl.is_synthesizing()) && Instant::now() < deadline3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            sink.chunks().len(),
+            1,
+            "rejected mark_streamed_ack must not cancel an unrelated earlier ephemeral cue"
+        );
+        // After all clauses finish, EphemeralSeqOverrides must have been pruned back to empty.
+        assert!(
+            !ctrl.has_ephemeral_overrides.load(Ordering::Acquire),
+            "completed/cancelled seq overrides must be pruned without requiring barge_in"
+        );
 
         ctrl.shutdown().await;
     }
