@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use desktop_core::{LiveFrameSink, LiveStreamHandle, PushedFrame, visual_signature_from_pixels};
-use desktop_proto::{DisplayInfo, ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot};
+use desktop_proto::{DisplayInfo, ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot_for};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -421,6 +421,55 @@ unsafe impl Send for SendStream {}
 // SAFETY: `SendStream` is only used to dispatch thread-safe `stopCaptureWithCompletionHandler`.
 unsafe impl Sync for SendStream {}
 
+#[derive(Debug, Clone, Copy)]
+struct StreamGeometry {
+    key: StreamKey,
+    width: u32,
+    height: u32,
+    bounds: Rect,
+}
+
+impl StreamGeometry {
+    fn from_display(disp_info: &DisplayInfo) -> Self {
+        let (width, height) = display_stream_dimensions(disp_info);
+        Self {
+            key: StreamKey::Display(disp_info.id),
+            width,
+            height,
+            bounds: disp_info.bounds,
+        }
+    }
+
+    fn matches_for_reuse(
+        self,
+        requested: Self,
+        active_excluded: &[u32],
+        required_excluded: &[u32],
+    ) -> bool {
+        self.key == requested.key
+            && self.width == requested.width
+            && self.height == requested.height
+            && all_excluded(active_excluded, required_excluded)
+            && rect_approx_eq(self.bounds, requested.bounds)
+    }
+}
+
+/// Compute display capture dimensions shared by opportunistic warm streams
+/// (`ensure_started_display`) and live push streams (`attach_live_display`).
+///
+/// Uses the default JPEG 1280px cap (`fit_screenshot_for(..., ImageFormat::Jpeg, None)`),
+/// matching window warm streams in `capture.rs` so warm display JPEG grabs skip CPU
+/// double-resampling on Retina displays while keeping warm-to-live stream promotion aligned.
+#[must_use]
+fn display_stream_dimensions(disp_info: &DisplayInfo) -> (u32, u32) {
+    fit_screenshot_for(
+        disp_info.pixel_width,
+        disp_info.pixel_height,
+        ImageFormat::Jpeg,
+        None,
+    )
+}
+
 struct ActiveStream {
     stream_id: u64,
     key: StreamKey,
@@ -431,6 +480,17 @@ struct ActiveStream {
     _output: Retained<StreamOutputHandler>,
     _queue: DispatchRetained<DispatchQueue>,
     slot: Arc<SharedFrameSlot>,
+}
+
+impl ActiveStream {
+    fn geometry(&self) -> StreamGeometry {
+        StreamGeometry {
+            key: self.key,
+            width: self.width,
+            height: self.height,
+            bounds: self.slot.display_bounds,
+        }
+    }
 }
 
 // SAFETY: `ActiveStream` is strictly accessed under `WarmCaptureStream`'s `Mutex`, and all
@@ -940,8 +1000,7 @@ impl WarmCaptureStream {
         excluded_windows: &NSArray<SCWindow>,
         excluded_ids: Vec<u32>,
     ) {
-        let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
-        let key = StreamKey::Display(disp_info.id);
+        let geom = StreamGeometry::from_display(disp_info);
         // SAFETY: `sc_display` and `excluded_windows` are valid ScreenCaptureKit/Foundation objects.
         let filter = unsafe {
             SCContentFilter::initWithDisplay_excludingWindows(
@@ -951,10 +1010,10 @@ impl WarmCaptureStream {
             )
         };
         self.ensure_warm_with_filter(
-            key,
-            disp_info.bounds,
-            w,
-            h,
+            geom.key,
+            geom.bounds,
+            geom.width,
+            geom.height,
             true,
             false,
             excluded_ids,
@@ -989,8 +1048,7 @@ impl WarmCaptureStream {
         excluded_ids: Vec<u32>,
         sink: LiveFrameSink,
     ) -> Result<MacLiveStreamHandle, RpcError> {
-        let (w, h) = fit_screenshot(disp_info.pixel_width, disp_info.pixel_height);
-        let key = StreamKey::Display(disp_info.id);
+        let geom = StreamGeometry::from_display(disp_info);
         // SAFETY: `sc_display` and `excluded_windows` are valid ScreenCaptureKit/Foundation objects.
         let filter = unsafe {
             SCContentFilter::initWithDisplay_excludingWindows(
@@ -1000,10 +1058,10 @@ impl WarmCaptureStream {
             )
         };
         self.attach_live_with_filter(
-            key,
-            disp_info.bounds,
-            w,
-            h,
+            geom.key,
+            geom.bounds,
+            geom.width,
+            geom.height,
             true,
             false,
             excluded_ids,
@@ -1129,6 +1187,13 @@ impl WarmCaptureStream {
     ) -> Result<MacLiveStreamHandle, RpcError> {
         let sink_id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
 
+        let requested = StreamGeometry {
+            key,
+            width: w,
+            height: h,
+            bounds: display_bounds,
+        };
+
         {
             let mut reg = self
                 .registry
@@ -1137,10 +1202,11 @@ impl WarmCaptureStream {
 
             // 1. Reuse an already-running live stream on this key if geometry and exclusions match.
             if let Some(existing) = reg.live.get(&key)
-                && existing.width == w
-                && existing.height == h
-                && all_excluded(&existing.excluded_ids, &excluded_ids)
-                && rect_approx_eq(existing.slot.display_bounds, display_bounds)
+                && existing.geometry().matches_for_reuse(
+                    requested,
+                    &existing.excluded_ids,
+                    &excluded_ids,
+                )
                 && !existing.slot.stopped.load(Ordering::SeqCst)
             {
                 // Seed any already-warm frame BEFORE inserting `sink` into `live_sinks` so a
@@ -1154,11 +1220,8 @@ impl WarmCaptureStream {
                     sinks.insert(sink_id, sink);
                 }
             } else if reg.warm.as_ref().is_some_and(|warm| {
-                warm.key == key
-                    && warm.width == w
-                    && warm.height == h
-                    && all_excluded(&warm.excluded_ids, &excluded_ids)
-                    && rect_approx_eq(warm.slot.display_bounds, display_bounds)
+                warm.geometry()
+                    .matches_for_reuse(requested, &warm.excluded_ids, &excluded_ids)
                     && !warm.slot.stopped.load(Ordering::SeqCst)
             }) {
                 // 2. Promote matching opportunistic warm stream into `live` with zero restart,
@@ -1243,11 +1306,16 @@ impl WarmCaptureStream {
             }
             // If a live stream already tracks this target with matching geometry and exclusions, reuse
             // it without starting a duplicate warm stream.
+            let requested = StreamGeometry {
+                key,
+                width: w,
+                height: h,
+                bounds: display_bounds,
+            };
             if let Some(live) = reg.live.get(&key)
-                && live.width == w
-                && live.height == h
-                && all_excluded(&live.excluded_ids, &excluded_ids)
-                && rect_approx_eq(live.slot.display_bounds, display_bounds)
+                && live
+                    .geometry()
+                    .matches_for_reuse(requested, &live.excluded_ids, &excluded_ids)
                 && !live.slot.stopped.load(Ordering::SeqCst)
             {
                 return;
@@ -1491,6 +1559,69 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    fn sample_display(id: u32, pixel_width: u32, pixel_height: u32, scale: f64) -> DisplayInfo {
+        DisplayInfo {
+            index: 0,
+            id,
+            main: true,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(pixel_width) / scale,
+                height: f64::from(pixel_height) / scale,
+            },
+            scale,
+            pixel_width,
+            pixel_height,
+        }
+    }
+
+    #[test]
+    fn display_stream_dimensions_align_to_default_jpeg_cap_and_warm_live_promotion() {
+        // 16:10 Retina (e.g. 2880x1800) sizes to 1280x800 (matching fit_screenshot_for JPEG
+        // default instead of fit_screenshot's 1356x848) so warm JPEG grabs skip CPU resampling.
+        let retina_16_10 = sample_display(1, 2880, 1800, 2.0);
+        let dims = display_stream_dimensions(&retina_16_10);
+        assert_eq!(dims, (1280, 800));
+        assert_eq!(
+            dims,
+            fit_screenshot_for(2880, 1800, ImageFormat::Jpeg, None)
+        );
+        assert_eq!(
+            fit_screenshot_for(dims.0, dims.1, ImageFormat::Jpeg, None),
+            dims,
+            "warm display frame dimensions must be idempotent under default JPEG sizing"
+        );
+
+        // Larger 16" Retina, tall portrait, and small non-Retina displays all match
+        // `fit_screenshot_for(..., ImageFormat::Jpeg, None)`.
+        for (pw, ph, scale) in [(3456, 2234, 2.0), (1200, 2400, 2.0), (1024, 768, 1.0)] {
+            let disp = sample_display(2, pw, ph, scale);
+            assert_eq!(
+                display_stream_dimensions(&disp),
+                fit_screenshot_for(pw, ph, ImageFormat::Jpeg, None),
+                "display {pw}x{ph} must align to default JPEG sizing"
+            );
+        }
+
+        // Warm display stream (`ensure_started_display`) and live display stream
+        // (`attach_live_display`) derive identical StreamGeometry so warm-to-live promotion
+        // reuses the running SCStream without restart.
+        let warm_geom = StreamGeometry::from_display(&retina_16_10);
+        let live_geom = StreamGeometry::from_display(&retina_16_10);
+        assert_eq!((warm_geom.width, warm_geom.height), (1280, 800));
+        assert!(warm_geom.matches_for_reuse(live_geom, &[10, 20], &[10]));
+        assert!(!warm_geom.matches_for_reuse(live_geom, &[10], &[10, 20]));
+
+        // A mismatched legacy 1356x848 warm stream would NOT match the 1280x800 live geometry.
+        let legacy_geom = StreamGeometry {
+            width: 1356,
+            height: 848,
+            ..warm_geom
+        };
+        assert!(!legacy_geom.matches_for_reuse(live_geom, &[], &[]));
+    }
 
     #[test]
     fn all_excluded_checks_sorted_window_id_superset() {
