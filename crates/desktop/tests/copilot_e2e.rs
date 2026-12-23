@@ -12,9 +12,10 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use desktop::client::DesktopClient;
 use desktop_copilot::{
-    AgyStreamSession, CliCommandOutput, CopilotConfig, CopilotError, DEFAULT_COPILOT_MODEL,
-    EpisodicRecord, LlmEffort, MemoryStore, MockClock, PermissionDecision, PermissionPromptHandler,
-    StreamTurnOptions, T3Runner, T3ThreadSummary, ThreadWatcher, TrackedThread, WatcherConfig,
+    AgyStreamSession, BackgroundEventRecord, CliCommandOutput, CopilotConfig, CopilotError,
+    DEFAULT_COPILOT_MODEL, EpisodicRecord, LlmEffort, MemoryStore, MockClock, PermissionDecision,
+    PermissionPromptHandler, StreamTurnOptions, T3Runner, T3ThreadSummary, ThreadWatcher,
+    TrackedThread, WatcherConfig,
 };
 use desktop_core::mock::MockBackend;
 use desktop_core::{AuditLog, DesktopEngine, PolicyStore, SystemClock};
@@ -337,6 +338,14 @@ async fn thread_watcher_e2e_over_real_uds_desktop_engine() {
     // DeskState updated to completed and watcher stops polling!
     let desk_after = memory.load_desk_state().unwrap();
     assert_eq!(desk_after.active_threads[0].status, "completed");
+
+    // Verify background event was persisted to history.db (`events` table) for later inspection.
+    let persisted_events = memory
+        .list_recent_events(Some("t3_thread_status"), Some("t3-e2e-1"), 10)
+        .unwrap();
+    assert_eq!(persisted_events.len(), 1);
+    assert_eq!(persisted_events[0].status.as_deref(), Some("completed"));
+    assert!(persisted_events[0].summary.contains("All checks green"));
     let polls_after = t3.show_calls();
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert_eq!(
@@ -457,6 +466,52 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
     let hits: Value = serde_json::from_slice(&out_search.stdout).unwrap();
     assert_eq!(hits.as_array().unwrap().len(), 1);
     assert_eq!(hits[0]["record"]["thread_id"], "t3-77");
+
+    // 3b. Record a background event and inspect via `desktop copilot memory events --json`.
+    store
+        .record_event(&BackgroundEventRecord {
+            id: 0,
+            timestamp: sample_time(),
+            kind: "t3_thread_status".into(),
+            source: "thread_watcher".into(),
+            thread_id: Some("t3-77".into()),
+            host: Some("pro".into()),
+            project: Some("agent-desktop".into()),
+            topic: Some("clippy".into()),
+            previous_status: Some("running".into()),
+            status: Some("completed".into()),
+            title: "T3 completed: clippy".into(),
+            summary: "[t3-77] agent-desktop (pro) -> completed".into(),
+            payload_json: None,
+        })
+        .unwrap();
+    let out_events = Command::new(bin)
+        .args([
+            "--json",
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "events",
+            "--kind",
+            "t3_thread_status",
+            "--thread-id",
+            "t3-77",
+            "--limit",
+            "5",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_events.status.success(),
+        "memory events failed: {}",
+        String::from_utf8_lossy(&out_events.stderr)
+    );
+    let events_json: Value = serde_json::from_slice(&out_events.stdout).unwrap();
+    assert_eq!(events_json.as_array().unwrap().len(), 1);
+    assert_eq!(events_json[0]["thread_id"], "t3-77");
+    assert_eq!(events_json[0]["status"], "completed");
 
     // 4a. `desktop copilot state` (human output)
     let out_state_human = Command::new(bin)

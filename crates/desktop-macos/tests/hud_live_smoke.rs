@@ -24,6 +24,8 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos_smoke {
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
@@ -37,9 +39,63 @@ mod macos_smoke {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSTextField, NSVisualEffectView,
+        NSApplication, NSApplicationActivationPolicy, NSScrollView, NSTextField, NSTextView,
+        NSVisualEffectView,
     };
-    use objc2_foundation::MainThreadMarker;
+    use objc2_foundation::{MainThreadMarker, NSRange, NSString};
+
+    fn maybe_capture_hud(name: &str) {
+        let Ok(dir) = std::env::var("AGENT_DESKTOP_HUD_CAPTURE_DIR") else {
+            return;
+        };
+        let Some(wid) = hud_panel_window_id() else {
+            eprintln!("hud_live_smoke: skip capture {name} (no window id)");
+            return;
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let out = PathBuf::from(dir).join(format!("{name}.png"));
+        let status = Command::new("screencapture")
+            .args([
+                "-x",
+                "-o",
+                "-l",
+                &wid.to_string(),
+                out.to_str().expect("utf8 path"),
+            ])
+            .status();
+        eprintln!(
+            "hud_live_smoke: screencapture -> {status:?} ({})",
+            out.display()
+        );
+    }
+
+    fn set_composer_text(mtm: MainThreadMarker, text: &str) {
+        let app = NSApplication::sharedApplication(mtm);
+        let panel = app
+            .windows()
+            .iter()
+            .find(|w| w.class().name() == c"AgentDesktopHudPanel")
+            .expect("AgentDesktopHudPanel must exist");
+        let content = panel.contentView().expect("contentView");
+        for chrome in content.subviews() {
+            for view in chrome.subviews() {
+                if let Ok(scroll) = view.downcast::<NSScrollView>()
+                    && let Some(doc) = scroll.documentView()
+                    && let Ok(tv) = doc.downcast::<NSTextView>()
+                    && tv.isEditable()
+                {
+                    let ns_text = NSString::from_str(text);
+                    tv.setString(&ns_text);
+                    tv.setSelectedRange(NSRange::new(ns_text.length(), 0));
+                    tv.didChangeText();
+                    let _ = panel.makeFirstResponder(Some(&tv));
+                    panel.displayIfNeeded();
+                    return;
+                }
+            }
+        }
+        panic!("editable HudComposerTextView not found inside AgentDesktopHudPanel");
+    }
 
     fn sync_on_main<F>(f: F)
     where
@@ -161,13 +217,35 @@ mod macos_smoke {
         std::thread::Builder::new()
             .name("hud-live-smoke-driver".into())
             .spawn(move || {
-                // 1. Show collapsed 60pt HUD.
+                // 1. Show collapsed 60pt HUD and verify multi-line typing auto-grows cleanly.
                 driver_handle.show();
                 sync_on_main(|mtm| {
                     assert!(
                         hud_panel_window_id().is_some(),
                         "HUD window ID must be published when shown"
                     );
+                    verify_layer_and_display(mtm, (60.0, 60.0));
+                });
+                maybe_capture_hud("after_01_collapsed_empty");
+                driver_handle.show();
+                sync_on_main(|mtm| {
+                    set_composer_text(
+                        mtm,
+                        "These background events shouldn't be shown to me, this is affecting my chat. Also the UI is not useful — I can't see anything, even as I'm typing.",
+                    );
+                    verify_layer_and_display(mtm, (80.0, 144.0));
+                });
+                maybe_capture_hud("after_02_typing_multiline");
+                driver_handle.show();
+                sync_on_main(|mtm| {
+                    // Long multi-paragraph prompt clamps smoothly at MAX_INPUT_HEIGHT (144pt bar)
+                    // and scrolls without overflowing off-screen.
+                    set_composer_text(
+                        mtm,
+                        "Line 1: checking composer scrolling\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7: end of long prompt",
+                    );
+                    verify_layer_and_display(mtm, (130.0, 144.0));
+                    set_composer_text(mtm, "");
                     verify_layer_and_display(mtm, (60.0, 60.0));
                 });
 
@@ -190,7 +268,7 @@ mod macos_smoke {
                 driver_handle.set_turn_step_count(4);
                 std::thread::sleep(Duration::from_millis(1250));
                 sync_on_main(|mtm| {
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                     let labels = visible_chrome_labels(mtm);
                     assert!(
                         labels
@@ -212,7 +290,7 @@ mod macos_smoke {
                     ..HudLiveUpdate::default()
                 });
                 sync_on_main(|mtm| {
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                 });
 
                 // 4. Transition back to idle with reply visible (stops 1 Hz timer).
@@ -248,13 +326,23 @@ mod macos_smoke {
                     phase_label: Some("Idle".to_string()),
                     ..HudLiveUpdate::default()
                 });
+                driver_handle.show();
                 sync_on_main(|mtm| {
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    set_composer_text(
+                        mtm,
+                        "Great — can you also check whether the background watcher events are persisted cleanly in history.db?",
+                    );
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                     let labels = visible_chrome_labels(mtm);
                     assert!(
                         labels.iter().any(|s| s.starts_with("Idle · ")),
                         "expected idle footer after working -> idle transition, got {labels:?}"
                     );
+                });
+                maybe_capture_hud("after_03_expanded_reply_and_typing");
+                driver_handle.show();
+                sync_on_main(|mtm| {
+                    set_composer_text(mtm, "");
                 });
 
                 // 5. Hide and restore focus.
@@ -285,7 +373,7 @@ mod macos_smoke {
                         hud_panel_window_id().is_some(),
                         "HUD window ID must publish when permission prompt reveals hidden HUD"
                     );
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                     let labels = visible_chrome_labels(mtm);
                     assert!(
                         labels.iter().any(|s| s == "Allow \"Run cargo test\"?"),
@@ -302,6 +390,7 @@ mod macos_smoke {
                         "expected approval footer status in visible labels, got {labels:?}"
                     );
                 });
+                maybe_capture_hud("after_04_permission_strip");
 
                 // Supersede first prompt with a second single-line prompt.
                 let d2 = Arc::clone(&decisions);
@@ -315,7 +404,7 @@ mod macos_smoke {
                     move |allow| d2.lock().unwrap().push(("perm-2", allow)),
                 );
                 sync_on_main(|mtm| {
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                     let labels = visible_chrome_labels(mtm);
                     assert!(
                         labels.iter().any(|s| s == "Allow \"Click Confirm\"?"),
@@ -331,7 +420,7 @@ mod macos_smoke {
                 // Clear active permission prompt and verify callback resolves false once.
                 driver_handle.clear_permission_prompt();
                 sync_on_main(|mtm| {
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                     let labels = visible_chrome_labels(mtm);
                     assert!(
                         !labels.iter().any(|s| s.starts_with("Allow \"")),
@@ -356,7 +445,7 @@ mod macos_smoke {
                         hud_panel_window_id().is_some(),
                         "HUD window ID must publish on toast"
                     );
-                    verify_layer_and_display(mtm, (164.0, 460.0));
+                    verify_layer_and_display(mtm, (176.0, 560.0));
                 });
                 driver_handle.hide();
                 sync_on_main(|_mtm| {

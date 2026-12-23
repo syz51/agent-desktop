@@ -28,7 +28,9 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::memory::MemoryStore;
 use crate::t3_runner::run_blocking_aware;
-use crate::types::{CopilotError, DesktopTransport, T3Runner, T3ThreadSummary, TrackedThread};
+use crate::types::{
+    BackgroundEventRecord, CopilotError, DesktopTransport, T3Runner, T3ThreadSummary, TrackedThread,
+};
 
 /// Default polling interval while at least one tracked T3 thread is active.
 pub const DEFAULT_WATCHER_POLL_INTERVAL_SECS: u64 = 5;
@@ -79,6 +81,30 @@ pub struct WatcherEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
     pub observed_at: DateTime<Utc>,
+}
+
+impl WatcherEvent {
+    /// Convert this watcher transition into a structured [`BackgroundEventRecord`]
+    /// suitable for persistence in `history.db` (`events` table).
+    #[must_use]
+    pub fn to_background_event(&self) -> BackgroundEventRecord {
+        BackgroundEventRecord {
+            id: 0,
+            timestamp: self.observed_at,
+            kind: "t3_thread_status".to_string(),
+            source: "thread_watcher".to_string(),
+            thread_id: Some(self.thread_id.clone()),
+            host: (!self.host.trim().is_empty()).then(|| self.host.clone()),
+            project: (!self.project.trim().is_empty()).then(|| self.project.clone()),
+            topic: (!self.topic.trim().is_empty()).then(|| self.topic.clone()),
+            previous_status: (!self.previous_status.trim().is_empty())
+                .then(|| self.previous_status.clone()),
+            status: Some(self.status.clone()),
+            title: self.title.clone(),
+            summary: self.notification.clone(),
+            payload_json: serde_json::to_string(self).ok(),
+        }
+    }
 }
 
 /// Returns `true` if a T3 thread status represents a terminal or user-attention
@@ -339,6 +365,13 @@ impl ThreadWatcher {
                     last_message: summary.last_message.clone(),
                     observed_at: self.clock.now(),
                 };
+                if let Err(err) = self.memory.record_event(&event.to_background_event()) {
+                    tracing::warn!(
+                        thread_id = %thread.thread_id,
+                        error = %err,
+                        "watcher failed persisting background thread event to history.db"
+                    );
+                }
 
                 if self.config.show_guide_callout
                     && let Some(desktop) = &self.desktop
@@ -375,6 +408,26 @@ impl ThreadWatcher {
                 let _ = self
                     .memory
                     .update_thread_status(&thread.thread_id, new_status)?;
+                let (title, notification) = format_watcher_notification(&thread, &summary);
+                let transition = WatcherEvent {
+                    thread_id: thread.thread_id.clone(),
+                    host: thread.host.clone(),
+                    project: thread.project.clone(),
+                    topic: thread.topic.clone(),
+                    previous_status: thread.status.clone(),
+                    status: new_status.to_string(),
+                    title,
+                    notification,
+                    last_message: summary.last_message.clone(),
+                    observed_at: self.clock.now(),
+                };
+                if let Err(err) = self.memory.record_event(&transition.to_background_event()) {
+                    tracing::warn!(
+                        thread_id = %thread.thread_id,
+                        error = %err,
+                        "watcher failed persisting intermediate thread status event to history.db"
+                    );
+                }
             }
         }
 
@@ -724,6 +777,16 @@ mod tests {
         let state = memory.load_desk_state().unwrap();
         assert_eq!(state.active_threads.len(), 1);
         assert_eq!(state.active_threads[0].status, "completed");
+
+        // Verify the background event was persisted to history.db (`events` table) for later inspection.
+        let persisted = memory
+            .list_recent_events(Some("t3_thread_status"), Some("t3-alpha"), 10)
+            .expect("list persisted watcher events");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].previous_status.as_deref(), Some("running"));
+        assert_eq!(persisted[0].status.as_deref(), Some("completed"));
+        assert!(persisted[0].summary.contains("PR #99 opened"));
+        assert!(persisted[0].payload_json.is_some());
         let calls_after_done = t3.show_calls();
         assert!(calls_after_done >= 2);
 
@@ -905,5 +968,53 @@ mod tests {
         let calls = t3.show_calls();
         assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
         assert_eq!(t3.show_calls(), calls);
+    }
+
+    #[tokio::test]
+    async fn watcher_persists_intermediate_and_terminal_transitions_in_history_events() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let stop = AtomicBool::new(false);
+
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-seq".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "quiet events".into(),
+                status: "preparing".into(),
+                updated_at: sample_time(),
+            })
+            .unwrap();
+        t3.push_status("t3-seq", "running", None);
+        t3.push_status("t3-seq", "done", Some("Completed cleanly."));
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            t3.clone(),
+            clock.clone(),
+            WatcherConfig::default(),
+        );
+
+        // First poll: preparing -> running (no HUD attention event, but persisted to events table).
+        let ev1 = watcher.poll_once(&stop).await.unwrap();
+        assert!(ev1.is_empty());
+
+        clock.advance(chrono::Duration::seconds(10));
+        // Second poll: running -> done (persisted and emitted).
+        let ev2 = watcher.poll_once(&stop).await.unwrap();
+        assert_eq!(ev2.len(), 1);
+
+        let recorded = memory
+            .list_recent_events(Some("t3_thread_status"), Some("t3-seq"), 10)
+            .expect("list persisted events");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].previous_status.as_deref(), Some("running"));
+        assert_eq!(recorded[0].status.as_deref(), Some("done"));
+        assert_eq!(recorded[1].previous_status.as_deref(), Some("preparing"));
+        assert_eq!(recorded[1].status.as_deref(), Some("running"));
     }
 }

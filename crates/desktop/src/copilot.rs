@@ -941,46 +941,6 @@ async fn fetch_focused_context_hud(
     selected
 }
 
-/// Format a concise human-readable HUD toast `(title, body)` for a
-/// [`desktop_copilot::WatcherEvent`] when a tracked async T3 thread reaches a
-/// terminal or attention state.
-#[cfg(any(target_os = "macos", test))]
-fn format_watcher_hud_toast(ev: &desktop_copilot::WatcherEvent) -> (String, String) {
-    let topic = [ev.topic.trim(), ev.project.trim(), ev.thread_id.trim()]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .map(|s| desktop_proto::sanitize_text(s, 64))
-        .filter(|s| !s.is_empty());
-
-    let prefix = match ev.status.trim().to_ascii_lowercase().as_str() {
-        "done" | "completed" | "complete" | "finished" | "idle" => "T3 thread finished",
-        "failed" | "error" | "errored" => "T3 thread failed",
-        "blocked" | "waiting" | "waiting_for_user" | "needs_input" | "attention" => {
-            "T3 thread needs attention"
-        }
-        "cancelled" | "canceled" | "interrupted" | "stopped" => "T3 thread stopped",
-        _ => "T3 thread updated",
-    };
-
-    let title = match topic {
-        Some(t) => format!("{prefix}: {t}"),
-        None => prefix.to_string(),
-    };
-    let body = if !ev.notification.trim().is_empty() {
-        ev.notification.clone()
-    } else if let Some(last) = ev
-        .last_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        desktop_proto::sanitize_text(last, 160)
-    } else {
-        format!("[{}] {} -> {}", ev.thread_id, ev.project, ev.status)
-    };
-    (title, body)
-}
-
 /// Query `desktopd` (status + fleet hosts) concurrently with bounded timeouts
 /// to build a grounded [`RuntimeIdentity`] for Turn 1 of a fresh session.
 ///
@@ -2583,6 +2543,42 @@ pub fn run_copilot_lifecycle(
     Ok(())
 }
 
+/// List recently persisted background events stored in `history.db` (`events`
+/// table) for post-hoc investigation.
+pub fn run_memory_events(
+    cfg: &CopilotConfig,
+    kind: Option<&str>,
+    thread_id: Option<&str>,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let events = memory.list_recent_events(kind, thread_id, limit)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&events)?);
+    } else if events.is_empty() {
+        println!("No persisted background events recorded.");
+    } else {
+        for ev in events {
+            let transition = match (ev.previous_status.as_deref(), ev.status.as_deref()) {
+                (Some(prev), Some(curr)) => format!(" ({prev} -> {curr})"),
+                (None, Some(curr)) => format!(" ({curr})"),
+                _ => String::new(),
+            };
+            println!(
+                "#{} [{}] {} via {}{}\n  {}",
+                ev.id,
+                ev.timestamp.to_rfc3339(),
+                ev.kind,
+                ev.source,
+                transition,
+                ev.summary,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Non-macOS fallback for `desktop copilot start|stop|restart`.
 #[cfg(not(target_os = "macos"))]
 pub fn run_copilot_lifecycle(
@@ -2592,6 +2588,25 @@ pub fn run_copilot_lifecycle(
 ) -> Result<()> {
     validate_local_lifecycle_host(action, explicit_host)?;
     Err(non_macos_lifecycle_error(action))
+}
+
+/// Build a quiet HUD badge-only update for background `ThreadWatcher` events so
+/// incoming thread status updates never inject text into or disrupt the user's
+/// HUD chat transcript.
+#[cfg(target_os = "macos")]
+fn build_watcher_hud_live_update(
+    is_working: bool,
+    context_tokens: u64,
+    cached_tokens: u64,
+    tracked_threads: usize,
+) -> desktop_macos::hud::HudLiveUpdate {
+    desktop_macos::hud::HudLiveUpdate {
+        working: is_working,
+        context_tokens: Some(context_tokens),
+        cached_tokens: Some(cached_tokens),
+        tracked_threads: Some(tracked_threads),
+        ..desktop_macos::hud::HudLiveUpdate::default()
+    }
 }
 
 /// Parse a user-facing hotkey string (e.g. `"option+space"`, `"alt+space"`,
@@ -3494,14 +3509,14 @@ async fn run_hud_coordinator(
                                 let pretty = display_model_name(requested);
                                 hud.push_live_update(HudLiveUpdate {
                                     working: false,
-                                    phase_label: Some("Idle".into()),
+                                    phase_label: Some(format!("Switched to {pretty}")),
                                     model_slug: Some(requested.to_string()),
                                     model_label: Some(hud_chip_model_label(requested)),
                                     context_tokens: Some(ctx_tokens),
                                     cached_tokens: Some(cached_tokens),
                                     tracked_threads: Some(tracked),
-                                    activity_lines: Some(Vec::new()),
-                                    reply_text: Some(format!("Switched model to {pretty}")),
+                                    activity_lines: None,
+                                    reply_text: None,
                                     append_reply_delta: None,
                                 });
                             }
@@ -3526,15 +3541,15 @@ async fn run_hud_coordinator(
                                 );
                                 hud.push_live_update(HudLiveUpdate {
                                     working: false,
-                                    phase_label: Some("Error".into()),
+                                    phase_label: Some("Model switch failed".into()),
                                     model_slug: Some(current.clone()),
                                     model_label: Some(hud_chip_model_label(&current)),
                                     context_tokens: Some(ctx_tokens),
                                     cached_tokens: Some(cached_tokens),
                                     tracked_threads: Some(tracked),
-                                    reply_text: Some(format!("Model switch failed: {err}")),
                                     ..HudLiveUpdate::default()
                                 });
+                                hud.show_toast("Model switch failed", &err.to_string());
                             }
                         }
                     }
@@ -3701,22 +3716,28 @@ async fn run_hud_coordinator(
                     watcher_open = false;
                     continue;
                 };
-                // Zero LLM tokens: preserve real session tokens, update tracked thread badge,
-                // and display a concise non-blocking HUD toast.
+                // Background events are persisted in `history.db` (`events` table) by
+                // `ThreadWatcher` and stay internal to Copilot's state/context. Never call
+                // `hud.show_toast(...)` or inject them into the user's HUD chat transcript;
+                // only quietly refresh the tracked-thread count badge in the footer/menu.
                 let tracked = memory
                     .load_desk_state()
                     .map(|s| count_active_tracked_threads(&s.active_threads))
                     .unwrap_or(0);
                 let is_working = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
-                hud.push_live_update(HudLiveUpdate {
-                    working: is_working,
-                    context_tokens: Some(last_ctx_tokens.load(Ordering::Relaxed)),
-                    cached_tokens: Some(last_cached_tokens.load(Ordering::Relaxed)),
-                    tracked_threads: Some(tracked),
-                    ..HudLiveUpdate::default()
-                });
-                let (toast_title, toast_body) = format_watcher_hud_toast(&ev);
-                hud.show_toast(&toast_title, &toast_body);
+                tracing::debug!(
+                    thread_id = %ev.thread_id,
+                    previous_status = %ev.previous_status,
+                    status = %ev.status,
+                    tracked_threads = tracked,
+                    "processed background watcher event quietly without disrupting HUD chat"
+                );
+                hud.push_live_update(build_watcher_hud_live_update(
+                    is_working,
+                    last_ctx_tokens.load(Ordering::Relaxed),
+                    last_cached_tokens.load(Ordering::Relaxed),
+                    tracked,
+                ));
             }
         }
     }
@@ -3917,6 +3938,20 @@ mod tests {
 
         let missing = tmp.path().join("definitely-does-not-exist");
         assert!(validate_explicit_cwd(Some(missing)).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn watcher_hud_live_update_is_badge_only_and_never_injects_into_chat() {
+        let update = build_watcher_hud_live_update(false, 12_345, 4_567, 2);
+        assert!(!update.working);
+        assert_eq!(update.context_tokens, Some(12_345));
+        assert_eq!(update.cached_tokens, Some(4_567));
+        assert_eq!(update.tracked_threads, Some(2));
+        assert_eq!(update.phase_label, None);
+        assert_eq!(update.activity_lines, None);
+        assert_eq!(update.reply_text, None);
+        assert_eq!(update.append_reply_delta, None);
     }
 
     #[test]
@@ -4652,47 +4687,6 @@ done
             ),
             PendingControlAction::RestartHud
         );
-    }
-
-    #[test]
-    fn watcher_hud_toast_formats_concise_human_readable_notifications() {
-        let make_event =
-            |status: &str, topic: &str, notification: &str| desktop_copilot::WatcherEvent {
-                thread_id: "t3-99".into(),
-                host: "local".into(),
-                project: "agent-desktop".into(),
-                topic: topic.into(),
-                previous_status: "running".into(),
-                status: status.into(),
-                title: format!("T3 {status}: {topic}"),
-                notification: notification.into(),
-                last_message: Some("All checks passed.".into()),
-                observed_at: chrono::Utc::now(),
-            };
-
-        let (title, body) = format_watcher_hud_toast(&make_event(
-            "completed",
-            "HUD reload & restart",
-            "[t3-99] agent-desktop (local) -> completed — All checks passed.",
-        ));
-        assert_eq!(title, "T3 thread finished: HUD reload & restart");
-        assert!(body.contains("All checks passed."));
-
-        let (title_idle, _) =
-            format_watcher_hud_toast(&make_event("idle", "focus fix", "[t3-99] done"));
-        assert_eq!(title_idle, "T3 thread finished: focus fix");
-
-        let (title_fail, _) =
-            format_watcher_hud_toast(&make_event("failed", "release build", "clippy failed"));
-        assert_eq!(title_fail, "T3 thread failed: release build");
-
-        let (title_wait, _) =
-            format_watcher_hud_toast(&make_event("blocked", "schema decision", "needs input"));
-        assert_eq!(title_wait, "T3 thread needs attention: schema decision");
-
-        let (title_stop, _) =
-            format_watcher_hud_toast(&make_event("cancelled", "long run", "cancelled"));
-        assert_eq!(title_stop, "T3 thread stopped: long run");
     }
 
     #[cfg(unix)]
