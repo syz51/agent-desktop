@@ -67,8 +67,27 @@ pub const MAX_TTS_MIN_CLAUSE_CHARS: usize = 200;
 pub const DEFAULT_TTS_SAMPLE_RATE: u32 = 24_000;
 /// Default Python minor version pinned for `uv run` so MLX wheels resolve cleanly.
 pub const DEFAULT_TTS_PYTHON_VERSION: &str = "3.12";
+/// Default maximum characters spoken when the model omits `<spoken>` in summary mode.
+pub const DEFAULT_TTS_MAX_FALLBACK_CHARS: usize = 220;
+/// Minimum allowed `max_fallback_chars` threshold for fallback spoken truncation.
+pub const MIN_TTS_MAX_FALLBACK_CHARS: usize = 40;
+/// Maximum allowed `max_fallback_chars` threshold for fallback spoken truncation.
+pub const MAX_TTS_MAX_FALLBACK_CHARS: usize = 2_000;
 /// Default OmniVoice Voice Design instruction used when no private cloning clips are configured.
 pub const DEFAULT_TTS_VOICE_DESIGN_INSTRUCT: &str = "female, young adult, clear, warm, natural";
+
+/// Spoken-track strategy for Copilot HUD TTS talk-back (`[tts].spoken_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsSpokenMode {
+    /// Separate spoken track (`<spoken>...</spoken>`) with concise natural talk-back
+    /// while the HUD displays full Markdown, plus a bounded fallback with a brief cue
+    /// if the model omits `<spoken>`.
+    #[default]
+    Summary,
+    /// Legacy literal read-aloud of the full sanitized display reply.
+    Verbatim,
+}
 
 /// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
 pub const COPILOT_MODEL_CHOICES: &[(&str, &str)] = &[
@@ -237,6 +256,12 @@ pub struct TtsConfig {
     /// Expected PCM sample rate (Hz) produced by OmniVoice (default `24_000`).
     #[serde(default = "default_tts_sample_rate")]
     pub sample_rate: u32,
+    /// Spoken-track strategy (`"summary"` dual-track vs `"verbatim"` full read-aloud).
+    #[serde(default)]
+    pub spoken_mode: TtsSpokenMode,
+    /// Maximum characters mirrored to speech in `"summary"` mode when the model omits `<spoken>`.
+    #[serde(default = "default_tts_max_fallback_chars")]
+    pub max_fallback_chars: usize,
 }
 
 fn default_tts_model() -> String {
@@ -293,6 +318,10 @@ const fn default_tts_sample_rate() -> u32 {
     DEFAULT_TTS_SAMPLE_RATE
 }
 
+const fn default_tts_max_fallback_chars() -> usize {
+    DEFAULT_TTS_MAX_FALLBACK_CHARS
+}
+
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
@@ -307,6 +336,8 @@ impl Default for TtsConfig {
             python_version: default_tts_python_version(),
             min_clause_chars: DEFAULT_TTS_MIN_CLAUSE_CHARS,
             sample_rate: DEFAULT_TTS_SAMPLE_RATE,
+            spoken_mode: TtsSpokenMode::Summary,
+            max_fallback_chars: DEFAULT_TTS_MAX_FALLBACK_CHARS,
         }
     }
 }
@@ -366,6 +397,14 @@ impl TtsConfig {
             return Err(CopilotError::Config(format!(
                 "tts.sample_rate must be within 8000..=96000 (got {})",
                 self.sample_rate
+            )));
+        }
+        if !(MIN_TTS_MAX_FALLBACK_CHARS..=MAX_TTS_MAX_FALLBACK_CHARS)
+            .contains(&self.max_fallback_chars)
+        {
+            return Err(CopilotError::Config(format!(
+                "tts.max_fallback_chars must be within {MIN_TTS_MAX_FALLBACK_CHARS}..={MAX_TTS_MAX_FALLBACK_CHARS} (got {})",
+                self.max_fallback_chars
             )));
         }
         Ok(())

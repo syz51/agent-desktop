@@ -65,11 +65,12 @@ use crate::memory::{
     prune_stale_active_threads,
 };
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
+use crate::tts::track::{DualTrackConfig, DualTrackDemuxer, DualTrackMode, split_dual_track_reply};
 pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, McpServerSpec,
-    MemoryBundle, RuntimeIdentity, TrackedThread, display_model_name, resolve_default_agy,
-    validate_gemini_model,
+    MemoryBundle, RuntimeIdentity, TrackedThread, TtsSpokenMode, display_model_name,
+    resolve_default_agy, validate_gemini_model,
 };
 
 /// Maximum recursion depth when parsing JSON-encoded string payloads inside
@@ -207,6 +208,11 @@ pub enum StreamTurnEvent {
         failed: bool,
     },
     TextDelta(String),
+    /// Incremental spoken-track chunk routed to local TTS (distinct from display Markdown).
+    SpokenDelta(String),
+    /// Signals that the current spoken-track segment closed (`</spoken>` or fallback cutoff)
+    /// so TTS can flush its final clause immediately while display text finishes streaming.
+    SpokenDone,
     Usage(SessionUsage),
     TurnDone {
         reply: String,
@@ -237,6 +243,13 @@ pub struct StreamTurnOptions {
     pub cwd: Option<PathBuf>,
     /// Per-turn timeout in milliseconds (`None` uses [`DEFAULT_STREAM_TURN_TIMEOUT_MS`]).
     pub timeout_ms: Option<u64>,
+    /// When true, activate the spoken TTS track for this turn (`voice=on` in `[desktop-context]`
+    /// for summary mode, plus `SpokenDelta` / `SpokenDone` streaming events).
+    pub voice_mode: bool,
+    /// Optional per-turn override for `[tts].spoken_mode` (`None` inherits `config.tts.spoken_mode`).
+    pub spoken_mode: Option<TtsSpokenMode>,
+    /// Optional per-turn override for `[tts].max_fallback_chars` (`None` inherits `config.tts.max_fallback_chars`).
+    pub max_fallback_chars: Option<usize>,
     /// Optional live progress event callback.
     pub on_event: Option<StreamEventCallback>,
 }
@@ -252,6 +265,9 @@ impl fmt::Debug for StreamTurnOptions {
             .field("runtime_identity", &self.runtime_identity)
             .field("cwd", &self.cwd)
             .field("timeout_ms", &self.timeout_ms)
+            .field("voice_mode", &self.voice_mode)
+            .field("spoken_mode", &self.spoken_mode)
+            .field("max_fallback_chars", &self.max_fallback_chars)
             .field("has_on_event", &self.on_event.is_some())
             .finish()
     }
@@ -261,6 +277,9 @@ impl fmt::Debug for StreamTurnOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamTurnOutcome {
     pub reply: String,
+    /// Concise spoken-track text extracted or generated for this turn when `voice_mode` was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken_reply: Option<String>,
     pub model: String,
     pub effort: LlmEffort,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -687,12 +706,32 @@ fn short_model_phase_name(model: &str) -> String {
 
 /// Build the compact 1-line `[desktop-context]` header prepended to every turn
 /// when focused-window information is available (zero vision tokens).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn build_desktop_context_header(
     host: &str,
     focused_app: Option<&str>,
     focused_window: Option<&str>,
     focused_window_id: Option<u32>,
+) -> Option<String> {
+    build_desktop_context_header_with_voice(
+        host,
+        focused_app,
+        focused_window,
+        focused_window_id,
+        false,
+    )
+}
+
+/// Build the compact 1-line `[desktop-context]` header with an optional `voice=on`
+/// dual-track spoken-summary signal when Copilot HUD TTS is active in summary mode.
+#[must_use]
+pub(crate) fn build_desktop_context_header_with_voice(
+    host: &str,
+    focused_app: Option<&str>,
+    focused_window: Option<&str>,
+    focused_window_id: Option<u32>,
+    voice_summary_on: bool,
 ) -> Option<String> {
     const MAX_HOST_CHARS: usize = 64;
     const MAX_APP_CHARS: usize = 64;
@@ -704,7 +743,7 @@ pub(crate) fn build_desktop_context_header(
     let window = focused_window
         .map(|s| sanitize_text(s, MAX_WINDOW_CHARS))
         .filter(|s| !s.is_empty());
-    if app.is_none() && window.is_none() && focused_window_id.is_none() {
+    if app.is_none() && window.is_none() && focused_window_id.is_none() && !voice_summary_on {
         return None;
     }
 
@@ -725,6 +764,9 @@ pub(crate) fn build_desktop_context_header(
     if let Some(title) = window {
         let escaped = title.replace('"', "\\\"");
         let _ = write!(out, " window=\"{escaped}\"");
+    }
+    if voice_summary_on {
+        out.push_str(" voice=on");
     }
     Some(out)
 }
@@ -873,6 +915,7 @@ pub(crate) fn build_turn1_preamble_at(
         "[copilot-session]\n\
 You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD.\n\
 - Keep replies concise, direct, and HUD-friendly.\n\
+- Spoken voice track: ONLY when `[desktop-context]` includes `voice=on`, start your reply with `<spoken>...</spoken>` containing 1-2 short, natural conversational sentences in the user's language summarizing the takeaway (no file paths, thread/task IDs, code, or bullet lists), then write the full Markdown display reply after `</spoken>` (for a simple 1-sentence answer with no technical details, `<spoken>...</spoken>` alone is enough). When `voice=on` is absent, reply normally with no `<spoken>` tag.\n\
 - Avoid printing \"Open items:\" footers unless actually managing work-board tasks.\n\
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
@@ -4235,11 +4278,22 @@ impl AgyStreamSession {
             }
         };
 
-        let context_header = build_desktop_context_header(
+        let effective_spoken_mode = opts.spoken_mode.unwrap_or(self.config.tts.spoken_mode);
+        let effective_max_fallback = opts
+            .max_fallback_chars
+            .unwrap_or(self.config.tts.max_fallback_chars);
+        let demux_config = DualTrackConfig {
+            mode: DualTrackMode::from_options(opts.voice_mode, effective_spoken_mode),
+            max_fallback_chars: effective_max_fallback,
+        };
+        let voice_summary_on = demux_config.mode == DualTrackMode::Summary;
+
+        let context_header = build_desktop_context_header_with_voice(
             &target_host,
             opts.focused_app.as_deref(),
             opts.focused_window.as_deref(),
             opts.focused_window_id,
+            voice_summary_on,
         );
 
         let load_bundle = || -> MemoryBundle {
@@ -4499,7 +4553,7 @@ impl AgyStreamSession {
         emit(StreamTurnEvent::Phase(last_phase.clone()));
 
         let mut ttft_ms: Option<u64> = None;
-        let mut streamed_reply = String::new();
+        let mut demuxer = DualTrackDemuxer::new(demux_config);
         let mut tool_calls: HashMap<String, ActiveToolCall> = HashMap::new();
         let mut tool_call_order: Vec<String> = Vec::new();
         let mut next_tool_step_index: usize = 1;
@@ -4551,6 +4605,7 @@ impl AgyStreamSession {
                     let records = collect_tool_records(&tool_call_order, &tool_calls);
                     drop(guard_warm);
                     self.clear_session_state_if_generation(turn_generation);
+                    let partial_display = demuxer.display_so_far();
                     self.record_turn_memory(
                         &target_host,
                         opts.focused_app.as_deref(),
@@ -4559,7 +4614,7 @@ impl AgyStreamSession {
                         trimmed_prompt,
                         &records,
                         TurnOutcomeStatus::Cancelled,
-                        partial_or_default(&streamed_reply, "cancelled"),
+                        partial_or_default(&partial_display, "cancelled"),
                     );
                     return Err(CopilotError::Cancelled(
                         "turn cancelled (failed writing session/cancel)".into(),
@@ -4574,6 +4629,7 @@ impl AgyStreamSession {
                 let records = collect_tool_records(&tool_call_order, &tool_calls);
                 drop(guard_warm);
                 self.clear_session_state_if_generation(turn_generation);
+                let partial_display = demuxer.display_so_far();
                 self.record_turn_memory(
                     &target_host,
                     opts.focused_app.as_deref(),
@@ -4582,7 +4638,7 @@ impl AgyStreamSession {
                     trimmed_prompt,
                     &records,
                     TurnOutcomeStatus::Cancelled,
-                    partial_or_default(&streamed_reply, "cancelled (grace timeout)"),
+                    partial_or_default(&partial_display, "cancelled (grace timeout)"),
                 );
                 return Err(CopilotError::Cancelled(
                     "turn cancelled (hard-killed after cancel grace timeout)".into(),
@@ -4623,6 +4679,7 @@ impl AgyStreamSession {
                     drop(guard_warm);
                     self.clear_session_state_if_generation(turn_generation);
                     if cancel_sent {
+                        let partial_display = demuxer.display_so_far();
                         self.record_turn_memory(
                             &target_host,
                             opts.focused_app.as_deref(),
@@ -4631,7 +4688,7 @@ impl AgyStreamSession {
                             trimmed_prompt,
                             &records,
                             TurnOutcomeStatus::Cancelled,
-                            partial_or_default(&streamed_reply, "cancelled"),
+                            partial_or_default(&partial_display, "cancelled"),
                         );
                         return Err(CopilotError::Cancelled(
                             "turn cancelled (process exited during cancel)".into(),
@@ -4703,8 +4760,16 @@ impl AgyStreamSession {
                                     );
                                 }
                                 last_phase.clear();
-                                streamed_reply.push_str(&delta);
-                                emit(StreamTurnEvent::TextDelta(delta));
+                                let step = demuxer.push_delta(&delta);
+                                if !step.spoken_delta.is_empty() {
+                                    emit(StreamTurnEvent::SpokenDelta(step.spoken_delta));
+                                }
+                                if step.spoken_done {
+                                    emit(StreamTurnEvent::SpokenDone);
+                                }
+                                if !step.display_delta.is_empty() {
+                                    emit(StreamTurnEvent::TextDelta(step.display_delta));
+                                }
                             }
                         }
                         "agent_thought_chunk" => {
@@ -4809,6 +4874,16 @@ impl AgyStreamSession {
                             if !entry.started_emitted {
                                 entry.started_emitted = true;
                                 last_phase.clear();
+                                let boundary = demuxer.on_tool_boundary();
+                                if !boundary.spoken_delta.is_empty() {
+                                    emit(StreamTurnEvent::SpokenDelta(boundary.spoken_delta));
+                                }
+                                if boundary.spoken_done {
+                                    emit(StreamTurnEvent::SpokenDone);
+                                }
+                                if !boundary.display_delta.is_empty() {
+                                    emit(StreamTurnEvent::TextDelta(boundary.display_delta));
+                                }
                                 emit(StreamTurnEvent::ToolStart {
                                     step_index: entry.step_index,
                                     name: entry.name.clone(),
@@ -5017,6 +5092,7 @@ impl AgyStreamSession {
                     if let Some(err_val) = error {
                         if cancel_sent {
                             // Server acknowledged cancellation via RPC error; keep warm if alive.
+                            let partial_display = demuxer.display_so_far();
                             self.record_turn_memory(
                                 &target_host,
                                 opts.focused_app.as_deref(),
@@ -5025,7 +5101,7 @@ impl AgyStreamSession {
                                 trimmed_prompt,
                                 &records,
                                 TurnOutcomeStatus::Cancelled,
-                                partial_or_default(&streamed_reply, "cancelled"),
+                                partial_or_default(&partial_display, "cancelled"),
                             );
                             self.park_warm_after_turn(
                                 guard_warm,
@@ -5075,6 +5151,7 @@ impl AgyStreamSession {
                             latest_used_context,
                             base_usage.turn_count,
                         );
+                        let partial_display = demuxer.display_so_far();
                         self.record_turn_memory(
                             &target_host,
                             opts.focused_app.as_deref(),
@@ -5083,7 +5160,7 @@ impl AgyStreamSession {
                             trimmed_prompt,
                             &records,
                             TurnOutcomeStatus::Cancelled,
-                            partial_or_default(&streamed_reply, "cancelled"),
+                            partial_or_default(&partial_display, "cancelled"),
                         );
                         // Keep the warm ACP process and KV cache alive!
                         self.park_warm_after_turn(
@@ -5098,16 +5175,28 @@ impl AgyStreamSession {
                         ));
                     }
 
-                    let reply = if !streamed_reply.trim().is_empty() {
-                        streamed_reply.trim().to_string()
+                    let finished = demuxer.finish();
+                    if !finished.spoken_delta.is_empty() {
+                        emit(StreamTurnEvent::SpokenDelta(finished.spoken_delta));
+                    }
+                    if finished.spoken_done {
+                        emit(StreamTurnEvent::SpokenDone);
+                    }
+                    if !finished.display_delta.is_empty() {
+                        emit(StreamTurnEvent::TextDelta(finished.display_delta));
+                    }
+
+                    let (reply, spoken_reply) = if !finished.display_reply.is_empty() {
+                        (finished.display_reply, finished.spoken_reply)
                     } else if let Some(text) = res_val
                         .get("text")
                         .or_else(|| res_val.get("response"))
                         .and_then(Value::as_str)
                     {
-                        text.trim().to_string()
+                        let split = split_dual_track_reply(text, demux_config);
+                        (split.display_reply, split.spoken_reply)
                     } else {
-                        String::new()
+                        (String::new(), finished.spoken_reply)
                     };
 
                     let elapsed = turn_started.elapsed();
@@ -5163,6 +5252,7 @@ impl AgyStreamSession {
 
                     return Ok(StreamTurnOutcome {
                         reply,
+                        spoken_reply,
                         model: validated_model,
                         effort,
                         conversation_id,
@@ -9312,5 +9402,161 @@ done
             ds.active_threads
         );
         assert_eq!(ds.last_thread_id.as_deref(), Some("t3-done-old"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dual_track_voice_mode_splits_spoken_and_display_cleanly_over_acp() {
+        // Verify context header voice flag with and without focused window.
+        assert_eq!(
+            build_desktop_context_header_with_voice("local", None, None, None, false),
+            None
+        );
+        assert_eq!(
+            build_desktop_context_header_with_voice("local", None, None, None, true).as_deref(),
+            Some("[desktop-context] host=local voice=on")
+        );
+        assert_eq!(
+            build_desktop_context_header_with_voice(
+                "local",
+                Some("Safari"),
+                Some("Docs"),
+                Some(42),
+                true
+            )
+            .as_deref(),
+            Some(r#"[desktop-context] host=local app=Safari w=42 window="Docs" voice=on"#)
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let stdin_log = tmp.path().join("dual_stdin.log");
+        let script_body = format!(
+            r#"#!/bin/sh
+STDIN_LOG="{stdin_log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$STDIN_LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"fake-agy","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-dual-1","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-dual-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"<spo"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-dual-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ken>PR 78 merged cleanly.</spo"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-dual-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ken>\\n\\n**PR #78 merged**\\n- Updated `crates/desktop-copilot/src/tts/worker.rs`"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            stdin_log = stdin_log.display()
+        );
+        let script = write_executable_script(tmp.path(), "fake-agy-dual.sh", &script_body);
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory.clone()).with_http_mcp_settle_ms(0);
+        let stop = AtomicBool::new(false);
+
+        // Turn 1: voice_mode = true (Summary) -> injects voice=on, emits SpokenDelta/SpokenDone + clean TextDelta.
+        let events: Arc<Mutex<Vec<StreamTurnEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb = Arc::clone(&events);
+        let out1 = session
+            .send_turn(
+                "What happened to PR 78?",
+                StreamTurnOptions {
+                    host: Some("local".into()),
+                    cwd: Some(tmp.path().to_path_buf()),
+                    voice_mode: true,
+                    on_event: Some(Arc::new(move |ev| {
+                        ev_cb.lock().expect("lock").push(ev);
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 1 succeeds");
+
+        assert_eq!(
+            out1.reply,
+            "**PR #78 merged**\n- Updated `crates/desktop-copilot/src/tts/worker.rs`"
+        );
+        assert_eq!(out1.spoken_reply.as_deref(), Some("PR 78 merged cleanly."));
+        assert!(!out1.reply.contains("<spoken>"));
+
+        let captured = events.lock().expect("lock").clone();
+        let spoken_joined: String = captured
+            .iter()
+            .filter_map(|e| match e {
+                StreamTurnEvent::SpokenDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let display_joined: String = captured
+            .iter()
+            .filter_map(|e| match e {
+                StreamTurnEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spoken_joined, "PR 78 merged cleanly.");
+        assert_eq!(
+            display_joined,
+            "**PR #78 merged**\n- Updated `crates/desktop-copilot/src/tts/worker.rs`"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|e| matches!(e, StreamTurnEvent::SpokenDone)),
+            "closing </spoken> must emit StreamTurnEvent::SpokenDone"
+        );
+
+        let sent = fs::read_to_string(&stdin_log).expect("read stdin log");
+        assert!(sent.contains("voice=on"));
+        assert!(sent.contains("<spoken>...</spoken>"));
+
+        // Verify history.db stores clean display text without raw <spoken> tags.
+        let recent = memory.recent_episodes(None, 5).expect("list episodes");
+        assert_eq!(recent.len(), 1);
+        assert!(!recent[0].summary.contains("<spoken>"));
+
+        // Turn 2: voice_mode = false -> omits voice=on, emits no SpokenDelta, still strips stray <spoken>.
+        let events2: Arc<Mutex<Vec<StreamTurnEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev2_cb = Arc::clone(&events2);
+        let out2 = session
+            .send_turn(
+                "Check again muted",
+                StreamTurnOptions {
+                    host: Some("local".into()),
+                    cwd: Some(tmp.path().to_path_buf()),
+                    voice_mode: false,
+                    on_event: Some(Arc::new(move |ev| {
+                        ev2_cb.lock().expect("lock").push(ev);
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn 2 succeeds");
+
+        assert_eq!(
+            out2.reply,
+            "**PR #78 merged**\n- Updated `crates/desktop-copilot/src/tts/worker.rs`"
+        );
+        assert_eq!(out2.spoken_reply, None);
+        assert!(!events2.lock().expect("lock").iter().any(|e| matches!(
+            e,
+            StreamTurnEvent::SpokenDelta(_) | StreamTurnEvent::SpokenDone
+        )));
     }
 }

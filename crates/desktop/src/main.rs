@@ -440,6 +440,8 @@ enum CopilotVoiceSubcommand {
     },
     /// Show current local TTS configuration and `~/.config/agent-desktop/voice/` reference status.
     Status,
+    /// Immediately stop/cancel active TTS playback on the running Copilot HUD without muting.
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1932,6 +1934,9 @@ async fn run_cli_command(
                     CopilotVoiceSubcommand::Status => {
                         desktop::copilot::run_voice_status(&cfg, json_out)?;
                     }
+                    CopilotVoiceSubcommand::Stop => {
+                        desktop::copilot::run_voice_stop(json_out).await?;
+                    }
                 }
             }
         },
@@ -3010,6 +3015,17 @@ mod tests {
             Command::Copilot {
                 action: CopilotSubcommand::Voice {
                     action: CopilotVoiceSubcommand::Status
+                },
+                ..
+            }
+        ));
+
+        let stop = Cli::try_parse_from(["desktop", "copilot", "voice", "stop"]).unwrap();
+        assert!(matches!(
+            stop.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Stop
                 },
                 ..
             }

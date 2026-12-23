@@ -836,6 +836,11 @@ fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
 pub struct TtsStatus {
     /// True while the OmniVoice MLX sidecar worker is cold-starting (`uv` + model load + ref cache).
     pub loading: bool,
+    /// True while one or more spoken clauses are queued or actively being synthesized by the worker.
+    ///
+    /// Kept separate from [`TtsEchoGuard::is_speaking`] (which tracks live speaker audio strictly
+    /// for STT mic gating) so UI stop controls stay active across inter-clause synthesis gaps.
+    pub synthesizing: bool,
     /// Monotonic counter incremented on every new error so subscribers can deduplicate toasts.
     pub error_seq: u64,
     /// Most recent worker startup or synthesis error; cleared once the worker is ready or succeeds.
@@ -890,6 +895,25 @@ impl TtsTurnStream {
         self.fed_any_delta.store(true, Ordering::Release);
         let clauses = match self.splitter.lock() {
             Ok(mut s) => s.push_delta(delta),
+            Err(_) => return,
+        };
+        for clause in clauses {
+            self.controller.enqueue_clause(clause, self.generation);
+        }
+    }
+
+    /// Flush any currently buffered trailing spoken clause immediately without closing
+    /// the turn stream (used when an explicit `</spoken>` tag closes while display text
+    /// continues streaming or before a tool call).
+    pub fn flush(&self) {
+        if self.finished.load(Ordering::Acquire)
+            || !self.controller.is_enabled()
+            || self.controller.current_generation() != self.generation
+        {
+            return;
+        }
+        let clauses = match self.splitter.lock() {
+            Ok(mut s) => s.finish(),
             Err(_) => return,
         };
         for clause in clauses {
@@ -957,6 +981,7 @@ impl std::fmt::Debug for TtsController {
             .field("generation", &self.generation.load(Ordering::Relaxed))
             .field("worker_loaded", &self.worker_loaded.load(Ordering::Relaxed))
             .field("loading", &status.loading)
+            .field("synthesizing", &status.synthesizing)
             .field("speaking", &self.echo_guard.is_speaking())
             .finish()
     }
@@ -1060,6 +1085,18 @@ impl TtsController {
         self.status_tx.borrow().loading
     }
 
+    /// True while spoken clauses are queued or actively synthesizing in the OmniVoice worker.
+    #[must_use]
+    pub fn is_synthesizing(&self) -> bool {
+        self.status_tx.borrow().synthesizing
+    }
+
+    /// True while TTS is enabled and either actively playing audio or synthesizing queued clauses.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.is_enabled() && (self.echo_guard.is_speaking() || self.is_synthesizing())
+    }
+
     /// True if TTS talk-back is currently enabled (unmuted).
     #[must_use]
     pub fn is_enabled(&self) -> bool {
@@ -1144,6 +1181,14 @@ impl TtsController {
     pub fn barge_in(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.audio_sink.flush_immediately();
+        self.status_tx.send_if_modified(|s| {
+            if s.synthesizing {
+                s.synthesizing = false;
+                true
+            } else {
+                false
+            }
+        });
         let _ = self.cmd_tx.send(ControllerMsg::CancelPending);
     }
 
@@ -1179,6 +1224,14 @@ impl TtsController {
         if !self.is_enabled() || self.current_generation() != generation {
             return;
         }
+        self.status_tx.send_if_modified(|s| {
+            if !s.synthesizing {
+                s.synthesizing = true;
+                true
+            } else {
+                false
+            }
+        });
         let _ = self
             .cmd_tx
             .send(ControllerMsg::SpeakClause { clause, generation });
@@ -1213,6 +1266,16 @@ async fn run_tts_coordinator(
         };
 
         if pending_clauses.is_empty() && !prewarm_requested {
+            if cmd_rx.is_empty() {
+                status_tx.send_if_modified(|s| {
+                    if s.synthesizing {
+                        s.synthesizing = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             tokio::select! {
                 maybe_msg = cmd_rx.recv() => {
                     let Some(msg) = maybe_msg else {
@@ -1263,6 +1326,14 @@ async fn run_tts_coordinator(
                 &worker_loaded,
             ) {
                 ControlOutcome::Shutdown => {
+                    status_tx.send_if_modified(|s| {
+                        if s.synthesizing {
+                            s.synthesizing = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                     if let Some(w) = worker.take() {
                         worker_loaded.store(false, Ordering::Release);
                         let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
@@ -1353,6 +1424,14 @@ async fn run_tts_coordinator(
         let Some(mut active_worker) = worker.take() else {
             continue;
         };
+        status_tx.send_if_modified(|s| {
+            if !s.synthesizing {
+                s.synthesizing = true;
+                true
+            } else {
+                false
+            }
+        });
         let synth_cfg = cfg.clone();
         let synth_gen_ref = Arc::clone(&generation);
         let sink_ref = Arc::clone(&audio_sink);
@@ -1410,6 +1489,14 @@ async fn run_tts_coordinator(
         }
     }
 
+    status_tx.send_if_modified(|s| {
+        if s.synthesizing {
+            s.synthesizing = false;
+            true
+        } else {
+            false
+        }
+    });
     if let Some(w) = worker.take() {
         worker_loaded.store(false, Ordering::Release);
         let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
@@ -2220,6 +2307,66 @@ done
         assert_eq!(
             st.last_error.as_deref(),
             Some("no macOS audio output device available")
+        );
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tts_status_tracks_synthesizing_and_clears_on_barge_in_and_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("synth_status.log");
+        // 300ms delay per clause so we can observe `synthesizing = true` deterministically.
+        let script = write_mock_worker_script(dir.path(), 300, &log_path);
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let ctrl =
+            TtsController::with_sink_and_launcher(cfg, echo_guard, sink.clone(), Some(launch));
+        let status_rx = ctrl.subscribe_status();
+        assert!(!ctrl.is_synthesizing());
+        assert!(!ctrl.is_active());
+
+        // `TtsTurnStream::flush()` enqueues a partial clause immediately without closing the stream.
+        let turn = ctrl.begin_turn();
+        turn.push_delta("First spoken sentence without trailing punctuation");
+        turn.flush();
+        assert!(
+            ctrl.is_synthesizing(),
+            "enqueuing a clause must mark synthesizing=true immediately"
+        );
+        assert!(ctrl.is_active());
+
+        // Barge-in immediately clears synthesizing & active without muting tts.enabled.
+        ctrl.barge_in();
+        assert!(!ctrl.is_synthesizing());
+        assert!(!ctrl.is_active());
+        assert!(ctrl.is_enabled(), "barge_in must keep tts.enabled = true");
+        assert!(!status_rx.borrow().synthesizing);
+
+        // A subsequent turn synthesizes cleanly and clears synthesizing once idle.
+        let turn2 = ctrl.begin_turn();
+        turn2.push_delta("Second spoken sentence.");
+        turn2.finish(None);
+        assert!(ctrl.is_synthesizing());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (sink.chunks().is_empty() || ctrl.is_synthesizing()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !sink.chunks().is_empty(),
+            "second turn should produce audio after barge-in"
+        );
+        assert!(
+            !ctrl.is_synthesizing(),
+            "synthesizing must return to false once queue drains"
         );
         ctrl.shutdown().await;
     }

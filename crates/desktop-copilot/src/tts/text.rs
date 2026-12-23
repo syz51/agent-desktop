@@ -775,7 +775,11 @@ fn should_speak_inline_code(inner: &str) -> bool {
     if inner.is_empty() || inner.len() > 48 {
         return false;
     }
-    if is_url_token(inner) || is_file_path_token(inner) || is_commit_sha_token(inner) {
+    if is_url_token(inner)
+        || is_file_path_token(inner)
+        || is_commit_sha_token(inner)
+        || is_technical_id_token(inner)
+    {
         return false;
     }
     // Drop shell pipelines, flags-heavy commands, or JSON/symbol blobs.
@@ -826,7 +830,11 @@ fn filter_non_spoken_tokens(input: &str) -> String {
             }
             continue;
         }
-        if is_url_token(core) || is_file_path_token(core) || is_commit_sha_token(core) {
+        if is_url_token(core)
+            || is_file_path_token(core)
+            || is_commit_sha_token(core)
+            || is_technical_id_token(core)
+        {
             // Preserve sentence-ending punctuation if attached to a dropped URL/path/SHA.
             let end_punct: String = trailing
                 .chars()
@@ -989,6 +997,99 @@ pub fn is_commit_sha_token(tok: &str) -> bool {
     let has_digit = core.bytes().any(|b| b.is_ascii_digit());
     let has_hex_alpha = core.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
     (has_digit && has_hex_alpha) || len == 40
+}
+
+/// True if `tok` looks like an unpronounceable technical identifier that should
+/// not be read aloud (T3 thread/agent IDs, UUIDs, AX refs, board task IDs,
+/// `--cli-flags`, or `ALL_CAPS_ENV_VARS`).
+#[must_use]
+pub fn is_technical_id_token(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    // T3 thread/agent IDs (`t3:6b54`, `t3:mcp:...`, `thread:subagent:...`, `thread-abc123`).
+    if lower.starts_with("t3:")
+        || lower.starts_with("thread:")
+        || (lower.starts_with("thread-") && lower.len() > 7)
+    {
+        return true;
+    }
+    // AX element refs (`@e12`) and window tags (`w=4210`).
+    if let Some(rest) = lower.strip_prefix("@e")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("w=")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // CLI flags (`--max-width`, `--restart`).
+    if let Some(rest) = tok.strip_prefix("--")
+        && !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return true;
+    }
+    // Standard 36-char UUID (`8-4-4-4-12` hex).
+    if is_uuid_token(tok) {
+        return true;
+    }
+    // Multi-segment lowercase board/project task IDs (`agent-desktop-89`, `kb-rag-107`).
+    if is_board_task_id_token(tok) {
+        return true;
+    }
+    // Screaming-snake-case environment variables (`DESKTOP_COPILOT_CONTROL_SOCK`).
+    if tok.len() >= 6
+        && tok.contains('_')
+        && tok.bytes().any(|b| b.is_ascii_uppercase())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return true;
+    }
+    false
+}
+
+fn is_uuid_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, &ch)| matches!(i, 8 | 13 | 18 | 23) || ch.is_ascii_hexdigit())
+}
+
+fn is_board_task_id_token(tok: &str) -> bool {
+    let parts: Vec<&str> = tok.split('-').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    parts[..parts.len() - 1].iter().all(|seg| {
+        seg.len() >= 2
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && seg.bytes().any(|b| b.is_ascii_lowercase())
+    })
 }
 
 fn has_speakable_content(text: &str) -> bool {
@@ -1519,6 +1620,32 @@ fn secret_code() {
         assert!(!sanitized.contains("~/Developer"));
         assert!(!sanitized.contains("**"));
         assert!(!sanitized.contains("##"));
+    }
+
+    #[test]
+    fn sanitizer_strips_technical_ids_uuids_flags_and_env_vars() {
+        assert!(is_technical_id_token("t3:6b54"));
+        assert!(is_technical_id_token("thread:subagent:abc"));
+        assert!(is_technical_id_token(
+            "550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(is_technical_id_token("agent-desktop-89"));
+        assert!(is_technical_id_token("@e12"));
+        assert!(is_technical_id_token("--max-width"));
+        assert!(is_technical_id_token("DESKTOP_COPILOT_CONTROL_SOCK"));
+        assert!(!is_technical_id_token("4-bit"));
+        assert!(!is_technical_id_token("PR-53"));
+        assert!(!is_technical_id_token("v0.4.2"));
+
+        let out = sanitize_for_speech(
+            "Finished task agent-desktop-89 on t3:6b54 (550e8400-e29b-41d4-a716-446655440000) with --max-width and DESKTOP_COPILOT_CONTROL_SOCK.",
+        );
+        assert!(out.contains("Finished task"));
+        assert!(!out.contains("agent-desktop-89"));
+        assert!(!out.contains("t3:6b54"));
+        assert!(!out.contains("550e8400"));
+        assert!(!out.contains("--max-width"));
+        assert!(!out.contains("DESKTOP_COPILOT_CONTROL_SOCK"));
     }
 
     #[test]
