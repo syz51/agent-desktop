@@ -31,8 +31,8 @@ mod macos_smoke {
 
     use desktop_macos::hud::{
         HudConfig, HudHandle, HudLiveUpdate, HudPermissionRequest, MENU_RESET_SESSION_LABEL,
-        MENU_RESTART_HUD_LABEL, MODEL_HYDROGEN_SLUG, hud_menu_item_titles, hud_panel_window_id,
-        install_hud_on_main,
+        MENU_RESTART_HUD_LABEL, MODEL_HYDROGEN_SLUG, hud_body_markdown_stats, hud_menu_item_titles,
+        hud_panel_window_id, install_hud_on_main,
     };
     use dispatch2::DispatchQueue;
     use objc2::msg_send;
@@ -278,20 +278,79 @@ mod macos_smoke {
                     );
                 });
 
-                // 3. Push streaming reply deltas.
+                // 3. Push streaming partial Markdown followed by rich complete Markdown.
                 driver_handle.push_live_update(HudLiveUpdate {
                     working: true,
-                    append_reply_delta: Some("Checking build".to_string()),
-                    ..HudLiveUpdate::default()
-                });
-                driver_handle.push_live_update(HudLiveUpdate {
-                    working: true,
-                    append_reply_delta: Some(" — all checks green.\nReady to merge.".to_string()),
+                    append_reply_delta: Some(
+                        "## Build Summary\nChecking `hud_markdown.rs` with **unclosed bold\n```rust\nfn main() {\n    println!(\"streaming"
+                            .to_string(),
+                    ),
                     ..HudLiveUpdate::default()
                 });
                 sync_on_main(|mtm| {
                     verify_layer_and_display(mtm, (176.0, 560.0));
+                    let stats = hud_body_markdown_stats(mtm);
+                    assert!(
+                        stats.inline_code_count >= 1,
+                        "expected inline code chip during streaming, got {stats:?}"
+                    );
+                    assert_eq!(
+                        stats.code_block_count, 1,
+                        "unclosed streaming fence must render as code block immediately: {stats:?}"
+                    );
+                    assert_eq!(
+                        stats.visible_code_copy_buttons, 1,
+                        "expected visible Copy button on streaming code block: {stats:?}"
+                    );
                 });
+                maybe_capture_hud("after_03a_streaming_partial_markdown");
+
+                let rich_markdown = "\
+# Release Check Summary
+
+Everything in `desktop-macos` built cleanly with **zero warnings**, *streaming safety*, and ~~legacy plain-text~~ replaced.
+
+## What Changed
+- Added `hud_markdown.rs` for pure-Rust parsing
+  - Handles **bold**, *italic*, ***both***, and ~~strikethrough~~
+  - Preserves `snake_case_ids` cleanly
+1. Inline code chips like `cargo test --workspace`
+2. Clickable links: [Rust Docs](https://doc.rust-lang.org) and [`DESIGN.md`](file:///tmp/DESIGN.md#L1) (unsafe [script](javascript:alert(1)) stays plain text)
+
+> Tip: click **Copy** on any fenced block to grab raw code without fences.
+
+```rust
+pub fn render_hud_markdown(input: &str) -> usize {
+    let blocks = parse_markdown(input);
+    blocks.len()
+}
+```";
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: true,
+                    reply_text: Some(rich_markdown.to_string()),
+                    ..HudLiveUpdate::default()
+                });
+                sync_on_main(|mtm| {
+                    verify_layer_and_display(mtm, (176.0, 560.0));
+                    let stats = hud_body_markdown_stats(mtm);
+                    assert!(
+                        stats.inline_code_count >= 4,
+                        "expected inline code chips, got {stats:?}"
+                    );
+                    assert_eq!(
+                        stats.code_block_count, 1,
+                        "expected 1 fenced code block, got {stats:?}"
+                    );
+                    assert_eq!(
+                        stats.visible_code_copy_buttons, 1,
+                        "expected 1 visible code-block Copy button, got {stats:?}"
+                    );
+                    assert_eq!(
+                        stats.link_run_count, 2,
+                        "expected exactly 2 safe clickable links (javascript: blocked), got {stats:?}"
+                    );
+                });
+                maybe_capture_hud("after_03b_rich_markdown");
 
                 // 4. Transition back to idle with reply visible (stops 1 Hz timer).
                 driver_handle.push_live_update(HudLiveUpdate {

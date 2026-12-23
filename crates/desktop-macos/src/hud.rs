@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
@@ -25,28 +26,36 @@ use block2::RcBlock;
 use desktop_proto::{Point, Rect, sanitize_text};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType,
     NSBezierPath, NSBorderType, NSButton, NSColor, NSControlSize, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle,
-    NSPanel, NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication, NSScreen, NSScrollView,
-    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextDelegate, NSTextField, NSTextView,
-    NSTextViewDelegate, NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode,
+    NSFocusRingType, NSFont, NSFontAttributeName, NSFontDescriptorSymbolicTraits,
+    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
+    NSGraphicsContext, NSLayoutManager, NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem,
+    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication,
+    NSScreen, NSScrollView, NSStatusBar, NSStatusItem, NSStrikethroughColorAttributeName,
+    NSStrikethroughStyleAttributeName, NSTextAlignment, NSTextDelegate, NSTextField, NSTextTab,
+    NSTextView, NSTextViewDelegate, NSUnderlineColorAttributeName, NSUnderlineStyle,
+    NSUnderlineStyleAttributeName, NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
     NSWindowDelegate, NSWindowStyleMask, NSWorkspace, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary,
-    NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
+    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
+    NSMutableAttributedString, NSNotFound, NSNotification, NSNumber, NSPoint, NSRange, NSRect,
+    NSSize, NSString, NSURL,
 };
 
+use crate::hud_markdown::{
+    InlineSpan, ListMarker, MarkdownBlock, SafeLinkTarget, parse_markdown,
+    path_requires_reveal_only, validate_link_url,
+};
 use crate::ui::is_synthetic_event;
 
 /// macOS virtual key code for Space (`kVK_Space`).
@@ -1313,7 +1322,12 @@ pub(crate) fn hud_panel_height_for_full_state(
                 break;
             }
         }
-        content_h += reply_visual_lines.max(1) as f64 * 20.5;
+        let code_block_overhead = parse_markdown(trimmed_reply)
+            .iter()
+            .filter(|b| matches!(b, MarkdownBlock::CodeBlock { .. }))
+            .count() as f64
+            * 32.0;
+        content_h += reply_visual_lines.max(1) as f64 * 20.5 + code_block_overhead;
     } else if !has_activity && working {
         // Working placeholder ("Thinking…") before the first step or token arrives.
         content_h += 24.0;
@@ -2009,6 +2023,7 @@ fn classify_activity_line(line: &str) -> ActivityTone {
 struct HudTimerState {
     toast_deadline: Option<(u64, Instant)>,
     copy_reset_deadline: Option<(u64, Instant)>,
+    code_copy_reset_deadline: Option<(u64, Instant)>,
     working_tick_deadline: Option<(u64, Instant)>,
 }
 
@@ -2019,6 +2034,7 @@ struct HudTimerScheduler {
 
 static TOAST_GEN: AtomicU64 = AtomicU64::new(1);
 static COPY_GEN: AtomicU64 = AtomicU64::new(1);
+static CODE_COPY_GEN: AtomicU64 = AtomicU64::new(1);
 static WORKING_TICK_GEN: AtomicU64 = AtomicU64::new(1);
 static HUD_TIMER_SCHEDULER: OnceLock<Arc<HudTimerScheduler>> = OnceLock::new();
 
@@ -2028,6 +2044,7 @@ fn hud_timer_scheduler() -> &'static Arc<HudTimerScheduler> {
             state: Mutex::new(HudTimerState {
                 toast_deadline: None,
                 copy_reset_deadline: None,
+                code_copy_reset_deadline: None,
                 working_tick_deadline: None,
             }),
             cv: Condvar::new(),
@@ -2066,6 +2083,14 @@ fn schedule_copy_label_reset(generation: u64, delay: Duration) {
     }
 }
 
+fn schedule_code_copy_label_reset(generation: u64, delay: Duration) {
+    let sched = hud_timer_scheduler();
+    if let Ok(mut guard) = sched.state.lock() {
+        guard.code_copy_reset_deadline = Some((generation, Instant::now() + delay));
+        sched.cv.notify_all();
+    }
+}
+
 fn schedule_working_tick_at(generation: u64, deadline: Instant) {
     let sched = hud_timer_scheduler();
     if let Ok(mut guard) = sched.state.lock() {
@@ -2087,12 +2112,14 @@ fn cancel_working_tick() {
 fn cancel_all_hud_timers() {
     TOAST_GEN.fetch_add(1, Ordering::AcqRel);
     COPY_GEN.fetch_add(1, Ordering::AcqRel);
+    CODE_COPY_GEN.fetch_add(1, Ordering::AcqRel);
     WORKING_TICK_GEN.fetch_add(1, Ordering::AcqRel);
     if let Some(sched) = HUD_TIMER_SCHEDULER.get()
         && let Ok(mut guard) = sched.state.lock()
     {
         guard.toast_deadline = None;
         guard.copy_reset_deadline = None;
+        guard.code_copy_reset_deadline = None;
         guard.working_tick_deadline = None;
         sched.cv.notify_all();
     }
@@ -2106,6 +2133,7 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
         let now = Instant::now();
         let mut fired_toast = None;
         let mut fired_copy = None;
+        let mut fired_code_copy = None;
         let mut fired_working_tick = None;
 
         if let Some((generation, deadline)) = guard.toast_deadline
@@ -2120,6 +2148,12 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
             guard.copy_reset_deadline = None;
             fired_copy = Some(generation);
         }
+        if let Some((generation, deadline)) = guard.code_copy_reset_deadline
+            && now >= deadline
+        {
+            guard.code_copy_reset_deadline = None;
+            fired_code_copy = Some(generation);
+        }
         if let Some((generation, deadline)) = guard.working_tick_deadline
             && now >= deadline
         {
@@ -2127,7 +2161,11 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
             fired_working_tick = Some(generation);
         }
 
-        if fired_toast.is_some() || fired_copy.is_some() || fired_working_tick.is_some() {
+        if fired_toast.is_some()
+            || fired_copy.is_some()
+            || fired_code_copy.is_some()
+            || fired_working_tick.is_some()
+        {
             drop(guard);
             if let Some(generation) = fired_toast {
                 DispatchQueue::main().exec_async(move || {
@@ -2140,6 +2178,13 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
                 DispatchQueue::main().exec_async(move || {
                     if let Some(mtm) = MainThreadMarker::new() {
                         reset_copy_button_if_matching_on_main(mtm, generation);
+                    }
+                });
+            }
+            if let Some(generation) = fired_code_copy {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        reset_code_copy_button_if_matching_on_main(mtm, generation);
                     }
                 });
             }
@@ -2160,6 +2205,7 @@ fn hud_timer_loop(sched: Arc<HudTimerScheduler>) {
         let next_deadline = [
             guard.toast_deadline.map(|(_, d)| d),
             guard.copy_reset_deadline.map(|(_, d)| d),
+            guard.code_copy_reset_deadline.map(|(_, d)| d),
             guard.working_tick_deadline.map(|(_, d)| d),
         ]
         .into_iter()
@@ -2277,6 +2323,393 @@ impl HudComposerTextView {
         // SAFETY: `initWithFrame:` is a designated `NSTextView` initializer that creates its
         // default `NSTextStorage`, `NSLayoutManager`, and `NSTextContainer` on the main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+/// UTF-16 code-unit range matching `NSString` / `NSTextStorage` indexing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Utf16Range {
+    location: usize,
+    length: usize,
+}
+
+impl Utf16Range {
+    const fn to_ns_range(self) -> NSRange {
+        NSRange::new(self.location, self.length)
+    }
+
+    const fn is_within(self, total_utf16: usize) -> bool {
+        self.length > 0 && self.location.saturating_add(self.length) <= total_utf16
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CodeBlockDecoration {
+    header_range: Utf16Range,
+    full_range: Utf16Range,
+    code: String,
+    muted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockquoteDecoration {
+    range: Utf16Range,
+    muted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BodyDecorations {
+    inline_codes: Vec<Utf16Range>,
+    code_blocks: Vec<CodeBlockDecoration>,
+    blockquotes: Vec<BlockquoteDecoration>,
+    rules: Vec<Utf16Range>,
+}
+
+/// Geometry pair for a fenced code block card and its top header band in `HudBodyTextView`
+/// coordinates.
+#[derive(Debug, Clone, Copy)]
+struct CodeBlockCardGeometry {
+    card_rect: NSRect,
+    header_rect: NSRect,
+}
+
+fn compute_code_block_card_geometry(
+    layout_manager: &NSLayoutManager,
+    origin: NSPoint,
+    view_width: f64,
+    storage_len: usize,
+    cb: &CodeBlockDecoration,
+) -> Option<CodeBlockCardGeometry> {
+    if !cb.header_range.is_within(storage_len) || !cb.full_range.is_within(storage_len) {
+        return None;
+    }
+    let total_glyphs = layout_manager.numberOfGlyphs();
+    if total_glyphs == 0 {
+        return None;
+    }
+    // SAFETY: `cb.header_range` and `cb.full_range` were verified to lie within `storage_len`,
+    // and passing `null_mut()` for `actualCharacterRange` is valid per AppKit documentation.
+    let header_glyphs = unsafe {
+        layout_manager.glyphRangeForCharacterRange_actualCharacterRange(
+            cb.header_range.to_ns_range(),
+            ptr::null_mut(),
+        )
+    };
+    let full_glyphs = unsafe {
+        layout_manager.glyphRangeForCharacterRange_actualCharacterRange(
+            cb.full_range.to_ns_range(),
+            ptr::null_mut(),
+        )
+    };
+    if header_glyphs.length == 0
+        || full_glyphs.length == 0
+        || header_glyphs.location >= total_glyphs
+    {
+        return None;
+    }
+    let last_glyph = full_glyphs
+        .location
+        .saturating_add(full_glyphs.length)
+        .saturating_sub(1);
+    if last_glyph >= total_glyphs {
+        return None;
+    }
+
+    // SAFETY: `header_glyphs.location` and `last_glyph` are strictly `< total_glyphs`, and
+    // passing `null_mut()` for `effectiveGlyphRange` is valid per AppKit documentation.
+    let header_used = unsafe {
+        layout_manager.lineFragmentUsedRectForGlyphAtIndex_effectiveRange(
+            header_glyphs.location,
+            ptr::null_mut(),
+        )
+    };
+    let last_used = unsafe {
+        layout_manager
+            .lineFragmentUsedRectForGlyphAtIndex_effectiveRange(last_glyph, ptr::null_mut())
+    };
+
+    let card_x = origin.x + 1.0;
+    let card_w = (view_width - origin.x * 2.0 - 2.0).max(80.0);
+    // Center the header band around the language label's natural line box so the language tag
+    // on the left and the Copy button on the right share the exact same vertical centerline.
+    let header_h = (header_used.size.height + 12.0).max(26.0);
+    let header_mid_y = origin.y + header_used.origin.y + header_used.size.height * 0.5;
+    let card_top = (header_mid_y - header_h * 0.5).max(origin.y);
+    let card_bottom = (origin.y + last_used.origin.y + last_used.size.height + 9.0)
+        .max(card_top + header_h + 18.0);
+
+    Some(CodeBlockCardGeometry {
+        card_rect: NSRect::new(
+            NSPoint::new(card_x, card_top),
+            NSSize::new(card_w, (card_bottom - card_top).max(24.0)),
+        ),
+        header_rect: NSRect::new(
+            NSPoint::new(card_x, card_top),
+            NSSize::new(card_w, header_h),
+        ),
+    })
+}
+
+struct BodyTextViewIvars {
+    decorations: RefCell<BodyDecorations>,
+}
+
+define_class!(
+    #[unsafe(super(NSTextView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AgentDesktopHudBodyTextView"]
+    #[ivars = BodyTextViewIvars]
+    struct HudBodyTextView;
+
+    impl HudBodyTextView {
+        #[allow(non_snake_case)]
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(drawViewBackgroundInRect:))]
+        fn draw_view_background_in_rect(&self, rect: NSRect) {
+            // SAFETY: Invoking superclass `NSTextView::drawViewBackgroundInRect:` preserves
+            // default transparent background handling before painting frosted Markdown cards.
+            unsafe {
+                let _: () = msg_send![super(self), drawViewBackgroundInRect: rect];
+            }
+
+            // SAFETY: `HudBodyTextView` owns its `NSTextStorage`, `NSLayoutManager`, and
+            // `NSTextContainer` for its entire lifetime on the AppKit main thread.
+            let (Some(storage), Some(layout_manager), Some(container)) = (
+                unsafe { self.textStorage() },
+                unsafe { self.layoutManager() },
+                unsafe { self.textContainer() },
+            ) else {
+                return;
+            };
+            let storage_len = storage.length();
+            let total_glyphs = layout_manager.numberOfGlyphs();
+            if storage_len == 0 || total_glyphs == 0 {
+                return;
+            }
+
+            let origin = self.textContainerOrigin();
+            let view_width = self.bounds().size.width;
+            let Ok(decorations) = self.ivars().decorations.try_borrow() else {
+                return;
+            };
+
+            // 1. Fenced code block frosted container cards + subtle top header band.
+            for cb in &decorations.code_blocks {
+                let Some(geom) = compute_code_block_card_geometry(
+                    &layout_manager,
+                    origin,
+                    view_width,
+                    storage_len,
+                    cb,
+                ) else {
+                    continue;
+                };
+
+                let card_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    geom.card_rect,
+                    8.0,
+                    8.0,
+                );
+                let fill_alpha = if cb.muted { 0.36 } else { 0.50 };
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.03, 0.04, 0.07, fill_alpha).setFill();
+                card_path.fill();
+
+                NSGraphicsContext::saveGraphicsState_class();
+                card_path.addClip();
+                let header_alpha = if cb.muted { 0.035 } else { 0.055 };
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, header_alpha).setFill();
+                NSBezierPath::fillRect(geom.header_rect);
+
+                let div_y = geom.header_rect.origin.y + geom.header_rect.size.height - 0.5;
+                let header_div = NSBezierPath::bezierPath();
+                header_div.moveToPoint(NSPoint::new(geom.card_rect.origin.x, div_y));
+                header_div.lineToPoint(NSPoint::new(
+                    geom.card_rect.origin.x + geom.card_rect.size.width,
+                    div_y,
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.10).setStroke();
+                header_div.setLineWidth(0.75);
+                header_div.stroke();
+                NSGraphicsContext::restoreGraphicsState_class();
+
+                let border_rect = NSRect::new(
+                    NSPoint::new(geom.card_rect.origin.x + 0.5, geom.card_rect.origin.y + 0.5),
+                    NSSize::new(
+                        (geom.card_rect.size.width - 1.0).max(1.0),
+                        (geom.card_rect.size.height - 1.0).max(1.0),
+                    ),
+                );
+                let border_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    border_rect,
+                    7.5,
+                    7.5,
+                );
+                let border_alpha = if cb.muted { 0.10 } else { 0.14 };
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, border_alpha).setStroke();
+                border_path.setLineWidth(1.0);
+                border_path.stroke();
+            }
+
+            // 2. Blockquote vertical accent bars.
+            for bq in &decorations.blockquotes {
+                if !bq.range.is_within(storage_len) {
+                    continue;
+                }
+                // SAFETY: `bq.range` lies within `storage_len`.
+                let glyphs = unsafe {
+                    layout_manager.glyphRangeForCharacterRange_actualCharacterRange(
+                        bq.range.to_ns_range(),
+                        ptr::null_mut(),
+                    )
+                };
+                if glyphs.length == 0 || glyphs.location >= total_glyphs {
+                    continue;
+                }
+                let last_glyph = glyphs
+                    .location
+                    .saturating_add(glyphs.length)
+                    .saturating_sub(1);
+                if last_glyph >= total_glyphs {
+                    continue;
+                }
+                // SAFETY: Both glyph indices are strictly `< total_glyphs`.
+                let first_used = unsafe {
+                    layout_manager.lineFragmentUsedRectForGlyphAtIndex_effectiveRange(
+                        glyphs.location,
+                        ptr::null_mut(),
+                    )
+                };
+                let last_used = unsafe {
+                    layout_manager.lineFragmentUsedRectForGlyphAtIndex_effectiveRange(
+                        last_glyph,
+                        ptr::null_mut(),
+                    )
+                };
+                let top = origin.y + first_used.origin.y + 1.0;
+                let bottom = origin.y + last_used.origin.y + last_used.size.height - 1.0;
+                if bottom > top + 2.0 {
+                    let bar_rect = NSRect::new(
+                        NSPoint::new(origin.x + 3.0, top),
+                        NSSize::new(2.5, bottom - top),
+                    );
+                    let bar = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        bar_rect,
+                        1.25,
+                        1.25,
+                    );
+                    let alpha = if bq.muted { 0.30 } else { 0.52 };
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.78, 1.0, alpha).setFill();
+                    bar.fill();
+                }
+            }
+
+            // 3. Horizontal rules.
+            for rule in &decorations.rules {
+                if !rule.is_within(storage_len) {
+                    continue;
+                }
+                // SAFETY: `rule` lies within `storage_len`.
+                let glyphs = unsafe {
+                    layout_manager.glyphRangeForCharacterRange_actualCharacterRange(
+                        rule.to_ns_range(),
+                        ptr::null_mut(),
+                    )
+                };
+                if glyphs.length == 0 || glyphs.location >= total_glyphs {
+                    continue;
+                }
+                // SAFETY: `glyphs.location < total_glyphs`.
+                let line_rect = unsafe {
+                    layout_manager.lineFragmentRectForGlyphAtIndex_effectiveRange(
+                        glyphs.location,
+                        ptr::null_mut(),
+                    )
+                };
+                let y = (origin.y + line_rect.origin.y + line_rect.size.height * 0.5).round() + 0.5;
+                let hr = NSBezierPath::bezierPath();
+                hr.moveToPoint(NSPoint::new(origin.x + 2.0, y));
+                hr.lineToPoint(NSPoint::new((view_width - origin.x - 2.0).max(origin.x + 12.0), y));
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.14).setStroke();
+                hr.setLineWidth(1.0);
+                hr.stroke();
+            }
+
+            // 4. Inline code chips: subtle frosted pill background per visual line segment.
+            let unselected = NSRange::new(NSNotFound as usize, 0);
+            for ic in &decorations.inline_codes {
+                if !ic.is_within(storage_len) {
+                    continue;
+                }
+                // SAFETY: `ic` lies within `storage_len`.
+                let glyphs = unsafe {
+                    layout_manager.glyphRangeForCharacterRange_actualCharacterRange(
+                        ic.to_ns_range(),
+                        ptr::null_mut(),
+                    )
+                };
+                if glyphs.length == 0 || glyphs.location >= total_glyphs {
+                    continue;
+                }
+                let draw_pill = RcBlock::new(move |enclosing: NSRect, _stop: NonNull<Bool>| {
+                    if enclosing.size.width <= 0.5 || enclosing.size.height <= 0.5 {
+                        return;
+                    }
+                    let pill_x = (origin.x + enclosing.origin.x - 1.5).max(origin.x);
+                    let max_w = (view_width - origin.x - pill_x).max(4.0);
+                    let pill_w = (enclosing.size.width + 3.0).min(max_w);
+                    let pill_rect = NSRect::new(
+                        NSPoint::new(pill_x, origin.y + enclosing.origin.y - 0.5),
+                        NSSize::new(pill_w, enclosing.size.height + 1.0),
+                    );
+                    let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        pill_rect,
+                        4.0,
+                        4.0,
+                    );
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.11).setFill();
+                    pill.fill();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16).setStroke();
+                    pill.setLineWidth(0.75);
+                    pill.stroke();
+                });
+                layout_manager
+                    .enumerateEnclosingRectsForGlyphRange_withinSelectedGlyphRange_inTextContainer_usingBlock(
+                        glyphs,
+                        unselected,
+                        &container,
+                        &draw_pill,
+                    );
+            }
+        }
+    }
+);
+
+impl HudBodyTextView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(BodyTextViewIvars {
+            decorations: RefCell::new(BodyDecorations::default()),
+        });
+        // SAFETY: `initWithFrame:` is a designated `NSTextView` initializer creating its
+        // default `NSTextStorage`, `NSLayoutManager`, and `NSTextContainer` on the main thread.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_decorations(&self, decorations: BodyDecorations) {
+        *self.ivars().decorations.borrow_mut() = decorations;
+        NSView::setNeedsDisplay(self, true);
+    }
+
+    fn code_blocks(&self) -> Vec<CodeBlockDecoration> {
+        self.ivars().decorations.borrow().code_blocks.clone()
+    }
+
+    fn inline_code_count(&self) -> usize {
+        self.ivars().decorations.borrow().inline_codes.len()
     }
 }
 
@@ -2689,11 +3122,578 @@ fn append_user_prompt_block(
     out.appendAttributedString(&body);
 }
 
-fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttributedString> {
+fn make_body_link_attributes() -> Retained<NSDictionary<NSAttributedStringKey, AnyObject>> {
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.82, 1.0, 1.0);
+    let underline_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.82, 1.0, 0.45);
+    let underline_style = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
+    // SAFETY: AppKit attributed-string key constants are valid static pointers.
+    let (color_key, ul_key, ul_color_key) = unsafe {
+        (
+            NSForegroundColorAttributeName,
+            NSUnderlineStyleAttributeName,
+            NSUnderlineColorAttributeName,
+        )
+    };
+    let color_obj: &AnyObject = &color;
+    let ul_obj: &AnyObject = &underline_style;
+    let ul_color_obj: &AnyObject = &underline_color;
+    NSDictionary::from_slices(
+        &[color_key, ul_key, ul_color_key],
+        &[color_obj, ul_obj, ul_color_obj],
+    )
+}
+
+fn styled_system_font(
+    size: f64,
+    bold: bool,
+    italic: bool,
+    semibold_base: bool,
+) -> Retained<NSFont> {
+    if !bold && !italic {
+        if semibold_base {
+            // SAFETY: `NSFontWeightSemibold` is a valid AppKit font weight constant.
+            return NSFont::systemFontOfSize_weight(size, unsafe { NSFontWeightSemibold });
+        }
+        return NSFont::systemFontOfSize(size);
+    }
+    if bold && !italic {
+        return NSFont::boldSystemFontOfSize(size);
+    }
+    let base = if semibold_base {
+        // SAFETY: `NSFontWeightSemibold` is a valid AppKit font weight constant.
+        NSFont::systemFontOfSize_weight(size, unsafe { NSFontWeightSemibold })
+    } else {
+        NSFont::systemFontOfSize(size)
+    };
+    let mut traits = NSFontDescriptorSymbolicTraits::empty();
+    if bold || semibold_base {
+        traits |= NSFontDescriptorSymbolicTraits::TraitBold;
+    }
+    if italic {
+        traits |= NSFontDescriptorSymbolicTraits::TraitItalic;
+    }
+    let desc = base
+        .fontDescriptor()
+        .fontDescriptorWithSymbolicTraits(traits);
+    NSFont::fontWithDescriptor_size(&desc, size).unwrap_or(base)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_markdown_spans(
+    out: &NSMutableAttributedString,
+    decorations: &mut BodyDecorations,
+    spans: &[InlineSpan],
+    base_size: f64,
+    base_color: &NSColor,
+    para: &NSMutableParagraphStyle,
+    semibold_base: bool,
+    muted: bool,
+) {
+    // SAFETY: AppKit attributed-string key constants are valid static pointers.
+    let (
+        font_key,
+        color_key,
+        para_key,
+        strike_key,
+        strike_color_key,
+        link_key,
+        ul_key,
+        ul_color_key,
+    ) = unsafe {
+        (
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+            NSStrikethroughStyleAttributeName,
+            NSStrikethroughColorAttributeName,
+            NSLinkAttributeName,
+            NSUnderlineStyleAttributeName,
+            NSUnderlineColorAttributeName,
+        )
+    };
+
+    let strike_style = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
+    let strike_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.65);
+    let link_color = if muted {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.74, 0.96, 0.88)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.82, 1.0, 1.0)
+    };
+    let link_ul_color = if muted {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.74, 0.96, 0.36)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.82, 1.0, 0.45)
+    };
+    let ul_style = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
+    let code_text_color = if muted {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.89, 0.96, 0.86)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.93, 0.97, 1.0, 0.98)
+    };
+    let strike_text_color = NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.74,
+        0.78,
+        0.86,
+        if muted { 0.60 } else { 0.72 },
+    );
+
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let font = if span.code {
+            let code_size = (base_size - 1.5).clamp(11.0, 13.5);
+            // SAFETY: `NSFontWeightRegular` / `NSFontWeightMedium` are valid AppKit constants.
+            let weight = unsafe {
+                if span.bold || semibold_base {
+                    NSFontWeightMedium
+                } else {
+                    NSFontWeightRegular
+                }
+            };
+            NSFont::monospacedSystemFontOfSize_weight(code_size, weight)
+        } else {
+            styled_system_font(base_size, span.bold, span.italic, semibold_base)
+        };
+
+        let effective_color: &NSColor = if span.link_url.is_some() {
+            &link_color
+        } else if span.strikethrough {
+            &strike_text_color
+        } else if span.code {
+            &code_text_color
+        } else {
+            base_color
+        };
+
+        let link_ns = span.link_url.as_deref().map(NSString::from_str);
+        let mut keys: Vec<&NSAttributedStringKey> = vec![font_key, color_key, para_key];
+        let mut vals: Vec<&AnyObject> = vec![&*font, effective_color, para];
+
+        if span.strikethrough {
+            keys.push(strike_key);
+            vals.push(&*strike_style);
+            keys.push(strike_color_key);
+            vals.push(&*strike_color);
+        }
+        if let Some(ref url_ns) = link_ns {
+            keys.push(link_key);
+            vals.push(&**url_ns);
+            keys.push(ul_key);
+            vals.push(&*ul_style);
+            keys.push(ul_color_key);
+            vals.push(&*link_ul_color);
+        }
+
+        let dict = NSDictionary::from_slices(&keys, &vals);
+        let ns_text = NSString::from_str(&span.text);
+        // SAFETY: `dict` maps valid AppKit `NSAttributedStringKey` constants to matching objects.
+        let attr = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &ns_text,
+                Some(&dict),
+            )
+        };
+
+        let start = out.length();
+        out.appendAttributedString(&attr);
+        let end = out.length();
+        if span.code && end > start {
+            decorations.inline_codes.push(Utf16Range {
+                location: start,
+                length: end - start,
+            });
+        }
+    }
+}
+
+fn append_markdown_body(
+    out: &NSMutableAttributedString,
+    decorations: &mut BodyDecorations,
+    markdown: &str,
+    muted: bool,
+    has_following: bool,
+) {
+    let blocks = parse_markdown(markdown);
+    if blocks.is_empty() {
+        return;
+    }
+
+    let body_size = if muted { 13.0 } else { 13.5 };
+    let body_color = if muted {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.82)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.96)
+    };
+    let trailing_spacing = if has_following { 11.0 } else { 2.0 };
+    let block_count = blocks.len();
+
+    for (idx, block) in blocks.iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = idx + 1 == block_count;
+        let append_newline = !is_last || has_following;
+        let next_is_list = matches!(blocks.get(idx + 1), Some(MarkdownBlock::ListItem { .. }));
+
+        match block {
+            MarkdownBlock::Heading { level, spans } => {
+                let heading_size = match (level, muted) {
+                    (1, false) => 15.5,
+                    (1, true) => 14.5,
+                    (2, false) => 14.5,
+                    (2, true) => 13.5,
+                    (3, false) => 13.5,
+                    (3, true) => 13.0,
+                    (_, false) => 13.0,
+                    (_, true) => 12.5,
+                };
+                let heading_color = if *level <= 3 {
+                    if muted {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.88, 0.91, 0.96, 0.90)
+                    } else {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0)
+                    }
+                } else if muted {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.80, 0.84, 0.92, 0.86)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.88, 0.92, 0.98, 0.96)
+                };
+
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(3.0);
+                para.setParagraphSpacingBefore(if is_first { 2.0 } else { 9.0 });
+                para.setParagraphSpacing(if is_last { trailing_spacing } else { 4.5 });
+
+                append_markdown_spans(
+                    out,
+                    decorations,
+                    spans,
+                    heading_size,
+                    &heading_color,
+                    &para,
+                    true,
+                    muted,
+                );
+                if append_newline {
+                    let nl_font = styled_system_font(heading_size, false, false, true);
+                    let nl = make_attributed_string("\n", &nl_font, &heading_color, Some(&para));
+                    out.appendAttributedString(&nl);
+                }
+            }
+
+            MarkdownBlock::Paragraph { spans } => {
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(4.0);
+                para.setParagraphSpacing(if is_last { trailing_spacing } else { 7.0 });
+
+                append_markdown_spans(
+                    out,
+                    decorations,
+                    spans,
+                    body_size,
+                    &body_color,
+                    &para,
+                    false,
+                    muted,
+                );
+                if append_newline {
+                    let nl_font = NSFont::systemFontOfSize(body_size);
+                    let nl = make_attributed_string("\n", &nl_font, &body_color, Some(&para));
+                    out.appendAttributedString(&nl);
+                }
+            }
+
+            MarkdownBlock::ListItem {
+                marker,
+                depth,
+                spans,
+            } => {
+                let base_indent = 6.0 + (*depth as f64) * 16.0;
+                let text_indent = match marker {
+                    ListMarker::Ordered(n) if *n >= 10 => base_indent + 26.0,
+                    ListMarker::Ordered(_) => base_indent + 20.0,
+                    ListMarker::Bullet | ListMarker::Checkbox { .. } => base_indent + 16.0,
+                };
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(3.5);
+                para.setFirstLineHeadIndent(base_indent);
+                para.setHeadIndent(text_indent);
+                para.setParagraphSpacing(if is_last {
+                    trailing_spacing
+                } else if next_is_list {
+                    3.0
+                } else {
+                    7.5
+                });
+                let empty_opts: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+                // SAFETY: `empty_opts` is a valid empty dictionary for `NSTextTab`.
+                let tab = unsafe {
+                    NSTextTab::initWithTextAlignment_location_options(
+                        NSTextTab::alloc(),
+                        NSTextAlignment::Left,
+                        text_indent,
+                        &empty_opts,
+                    )
+                };
+                let tabs = NSArray::from_retained_slice(&[tab]);
+                para.setTabStops(Some(&tabs));
+
+                let (marker_str, marker_color) = match marker {
+                    ListMarker::Bullet => {
+                        let glyph = match depth % 3 {
+                            0 => "•\t",
+                            1 => "◦\t",
+                            _ => "▪\t",
+                        };
+                        let color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                            0.60,
+                            0.78,
+                            0.98,
+                            if muted { 0.72 } else { 0.90 },
+                        );
+                        (glyph.to_string(), color)
+                    }
+                    ListMarker::Ordered(n) => {
+                        let color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                            0.64,
+                            0.80,
+                            0.98,
+                            if muted { 0.72 } else { 0.88 },
+                        );
+                        (format!("{n}.\t"), color)
+                    }
+                    ListMarker::Checkbox { checked } => {
+                        if *checked {
+                            (
+                                "☑\t".to_string(),
+                                NSColor::colorWithSRGBRed_green_blue_alpha(
+                                    0.42,
+                                    0.90,
+                                    0.64,
+                                    if muted { 0.75 } else { 0.95 },
+                                ),
+                            )
+                        } else {
+                            (
+                                "☐\t".to_string(),
+                                NSColor::colorWithSRGBRed_green_blue_alpha(
+                                    0.70,
+                                    0.76,
+                                    0.86,
+                                    if muted { 0.65 } else { 0.82 },
+                                ),
+                            )
+                        }
+                    }
+                };
+                // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+                let marker_font =
+                    NSFont::systemFontOfSize_weight(body_size, unsafe { NSFontWeightMedium });
+                let marker_attr =
+                    make_attributed_string(&marker_str, &marker_font, &marker_color, Some(&para));
+                out.appendAttributedString(&marker_attr);
+
+                append_markdown_spans(
+                    out,
+                    decorations,
+                    spans,
+                    body_size,
+                    &body_color,
+                    &para,
+                    false,
+                    muted,
+                );
+                if append_newline {
+                    let nl_font = NSFont::systemFontOfSize(body_size);
+                    let nl = make_attributed_string("\n", &nl_font, &body_color, Some(&para));
+                    out.appendAttributedString(&nl);
+                }
+            }
+
+            MarkdownBlock::Blockquote { spans } => {
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(3.5);
+                para.setFirstLineHeadIndent(14.0);
+                para.setHeadIndent(14.0);
+                para.setParagraphSpacingBefore(if is_first { 2.0 } else { 4.0 });
+                para.setParagraphSpacing(if is_last { trailing_spacing } else { 7.5 });
+
+                let quote_color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.82,
+                    0.87,
+                    0.96,
+                    if muted { 0.74 } else { 0.90 },
+                );
+                let start = out.length();
+                append_markdown_spans(
+                    out,
+                    decorations,
+                    spans,
+                    body_size - 0.5,
+                    &quote_color,
+                    &para,
+                    false,
+                    muted,
+                );
+                let end = out.length();
+                if end > start {
+                    decorations.blockquotes.push(BlockquoteDecoration {
+                        range: Utf16Range {
+                            location: start,
+                            length: end - start,
+                        },
+                        muted,
+                    });
+                }
+                if append_newline {
+                    let nl_font = NSFont::systemFontOfSize(body_size - 0.5);
+                    let nl = make_attributed_string("\n", &nl_font, &quote_color, Some(&para));
+                    out.appendAttributedString(&nl);
+                }
+            }
+
+            MarkdownBlock::HorizontalRule => {
+                let para = NSMutableParagraphStyle::new();
+                para.setMinimumLineHeight(10.0);
+                para.setMaximumLineHeight(10.0);
+                para.setParagraphSpacingBefore(4.0);
+                para.setParagraphSpacing(if is_last { trailing_spacing } else { 6.0 });
+                let tiny_font = NSFont::systemFontOfSize(6.0);
+                let clear = NSColor::clearColor();
+                let start = out.length();
+                let placeholder = make_attributed_string(" ", &tiny_font, &clear, Some(&para));
+                out.appendAttributedString(&placeholder);
+                let end = out.length();
+                if end > start {
+                    decorations.rules.push(Utf16Range {
+                        location: start,
+                        length: end - start,
+                    });
+                }
+                if append_newline {
+                    let nl = make_attributed_string("\n", &tiny_font, &clear, Some(&para));
+                    out.appendAttributedString(&nl);
+                }
+            }
+
+            MarkdownBlock::CodeBlock { language, code, .. } => {
+                let full_start = out.length();
+
+                // Header band paragraph: muted language label on left; Copy button overlaid on right.
+                let lang_label = language
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("code");
+                // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+                let header_font =
+                    NSFont::systemFontOfSize_weight(10.5, unsafe { NSFontWeightMedium });
+                let header_color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.74,
+                    0.80,
+                    0.90,
+                    if muted { 0.64 } else { 0.82 },
+                );
+                let header_para = NSMutableParagraphStyle::new();
+                header_para.setFirstLineHeadIndent(11.0);
+                header_para.setHeadIndent(11.0);
+                header_para.setTailIndent(-66.0);
+                header_para.setParagraphSpacingBefore(if is_first { 8.0 } else { 14.0 });
+                header_para.setParagraphSpacing(13.0);
+
+                let header_attr = make_attributed_string(
+                    lang_label,
+                    &header_font,
+                    &header_color,
+                    Some(&header_para),
+                );
+                out.appendAttributedString(&header_attr);
+                let header_end = out.length();
+                let header_nl =
+                    make_attributed_string("\n", &header_font, &header_color, Some(&header_para));
+                out.appendAttributedString(&header_nl);
+
+                // Monospace code lines with crisp wrapping inside the frosted card.
+                let code_size = if muted { 11.5 } else { 12.0 };
+                // SAFETY: `NSFontWeightRegular` is a valid AppKit font weight constant.
+                let code_font = NSFont::monospacedSystemFontOfSize_weight(code_size, unsafe {
+                    NSFontWeightRegular
+                });
+                let code_color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.92,
+                    0.96,
+                    1.0,
+                    if muted { 0.78 } else { 0.96 },
+                );
+                let code_mid_para = NSMutableParagraphStyle::new();
+                code_mid_para.setFirstLineHeadIndent(11.0);
+                code_mid_para.setHeadIndent(11.0);
+                code_mid_para.setTailIndent(-11.0);
+                code_mid_para.setLineSpacing(2.5);
+                code_mid_para.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
+
+                let code_end_para = NSMutableParagraphStyle::new();
+                code_end_para.setFirstLineHeadIndent(11.0);
+                code_end_para.setHeadIndent(11.0);
+                code_end_para.setTailIndent(-11.0);
+                code_end_para.setLineSpacing(2.5);
+                code_end_para.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
+                code_end_para.setParagraphSpacing(if is_last {
+                    trailing_spacing.max(10.0)
+                } else {
+                    14.0
+                });
+
+                let display_code = if code.is_empty() { " " } else { code.as_str() };
+                let lines: Vec<&str> = display_code.split('\n').collect();
+                let last_line_idx = lines.len().saturating_sub(1);
+                for (line_idx, raw_line) in lines.iter().enumerate() {
+                    let is_last_line = line_idx == last_line_idx;
+                    let para = if is_last_line {
+                        &code_end_para
+                    } else {
+                        &code_mid_para
+                    };
+                    let line_text = if raw_line.is_empty() { " " } else { *raw_line };
+                    let suffix = if !is_last_line { "\n" } else { "" };
+                    let chunk = format!("{line_text}{suffix}");
+                    let attr = make_attributed_string(&chunk, &code_font, &code_color, Some(para));
+                    out.appendAttributedString(&attr);
+                }
+
+                let full_end = out.length();
+                if header_end > full_start && full_end > full_start {
+                    decorations.code_blocks.push(CodeBlockDecoration {
+                        header_range: Utf16Range {
+                            location: full_start,
+                            length: header_end - full_start,
+                        },
+                        full_range: Utf16Range {
+                            location: full_start,
+                            length: full_end - full_start,
+                        },
+                        code: code.clone(),
+                        muted,
+                    });
+                }
+
+                if append_newline {
+                    let nl =
+                        make_attributed_string("\n", &code_font, &code_color, Some(&code_end_para));
+                    out.appendAttributedString(&nl);
+                }
+            }
+        }
+    }
+}
+
+fn build_body_attributed_string(
+    vm: &HudViewModel,
+) -> (Retained<NSMutableAttributedString>, BodyDecorations) {
     let out = NSMutableAttributedString::initWithString(
         NSMutableAttributedString::alloc(),
         &NSString::from_str(""),
     );
+    let mut decorations = BodyDecorations::default();
 
     let has_current_prompt = vm
         .current_prompt
@@ -2724,19 +3724,7 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
             append_user_prompt_block(&out, prompt, true, has_turn_reply || has_more);
         }
         if has_turn_reply {
-            let prev_font = NSFont::systemFontOfSize(13.0);
-            let prev_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.82);
-            let para = NSMutableParagraphStyle::new();
-            para.setLineSpacing(3.5);
-            para.setParagraphSpacing(if has_more { 12.0 } else { 2.0 });
-            let suffix = if has_more { "\n" } else { "" };
-            let attr = make_attributed_string(
-                &format!("{reply}{suffix}"),
-                &prev_font,
-                &prev_color,
-                Some(&para),
-            );
-            out.appendAttributedString(&attr);
+            append_markdown_body(&out, &mut decorations, reply, true, has_more);
         }
     }
 
@@ -2795,23 +3783,9 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
         }
     }
 
-    // 4. Current reply or working placeholder.
+    // 4. Current reply (rendered as rich frosted-glass Markdown) or working placeholder.
     if has_reply {
-        let body_font = NSFont::systemFontOfSize(13.5);
-        let body_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.96);
-        let para = NSMutableParagraphStyle::new();
-        para.setLineSpacing(4.5);
-        if has_notice {
-            para.setParagraphSpacing(10.0);
-        }
-        let suffix = if has_notice { "\n" } else { "" };
-        let attr = make_attributed_string(
-            &format!("{trimmed_reply}{suffix}"),
-            &body_font,
-            &body_color,
-            Some(&para),
-        );
-        out.appendAttributedString(&attr);
+        append_markdown_body(&out, &mut decorations, trimmed_reply, false, has_notice);
     } else if has_working_hint {
         let hint_text = vm
             .phase_label
@@ -2847,7 +3821,7 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
         out.appendAttributedString(&attr);
     }
 
-    out
+    (out, decorations)
 }
 
 struct HudActionTargetIvars {
@@ -2906,10 +3880,12 @@ define_class!(
         #[unsafe(method(textView:doCommandBySelector:))]
         unsafe fn text_view_do_command_by_selector(
             &self,
-            _text_view: &NSTextView,
+            text_view: &NSTextView,
             command_selector: Sel,
         ) -> bool {
-            if command_selector == sel!(insertNewline:) {
+            if !text_view.isEditable() {
+                false
+            } else if command_selector == sel!(insertNewline:) {
                 let mods = MainThreadMarker::new()
                     .and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent())
                     .map(|ev| HudModifiers::from_ns_flags(ev.modifierFlags()))
@@ -2946,6 +3922,21 @@ define_class!(
             } else {
                 false
             }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(textView:clickedOnLink:atIndex:))]
+        unsafe fn text_view_clicked_on_link_at_index(
+            &self,
+            _text_view: &NSTextView,
+            link: &AnyObject,
+            _char_index: usize,
+        ) -> bool {
+            if !is_current_event_synthetic() {
+                open_clicked_link_on_main(link);
+            }
+            // Always return `true` so AppKit never falls back to its unchecked default opener.
+            true
         }
     }
 
@@ -3056,6 +4047,26 @@ define_class!(
             }
             if let Some(mtm) = MainThreadMarker::new() {
                 copy_reply_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onCopyCodeBlockClicked:))]
+        fn on_copy_code_block_clicked(&self, sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            let Some(sender) = sender else {
+                return;
+            };
+            let Some(button) = sender.downcast_ref::<NSButton>() else {
+                return;
+            };
+            let Ok(idx) = usize::try_from(button.tag()) else {
+                return;
+            };
+            if let Some(mtm) = MainThreadMarker::new() {
+                copy_code_block_on_main(mtm, idx);
             }
         }
 
@@ -3224,7 +4235,9 @@ struct HudState {
     permission_allow_button: Retained<HudPillButton>,
     permission_deny_button: Retained<HudPillButton>,
     body_scroll: Retained<NSScrollView>,
-    body_view: Retained<NSTextView>,
+    body_view: Retained<HudBodyTextView>,
+    code_copy_buttons: Vec<Retained<HudPillButton>>,
+    copied_code_block: Option<(usize, u64)>,
     footer_status: Retained<NSTextField>,
     footer_model_button: Retained<HudPillButton>,
     pin_button: Retained<HudPillButton>,
@@ -3546,8 +4559,8 @@ pub fn install_hud_on_main(
     body_scroll.setBorderType(NSBorderType::NoBorder);
     body_scroll.setHidden(true);
 
-    let body_view = NSTextView::initWithFrame(
-        NSTextView::alloc(mtm),
+    let body_view = HudBodyTextView::new(
+        mtm,
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 80.0)),
     );
     body_view.setEditable(false);
@@ -3559,6 +4572,10 @@ pub fn install_hud_on_main(
     body_view.setMinSize(NSSize::new(0.0, 24.0));
     body_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
     body_view.setTextContainerInset(NSSize::new(BODY_TEXT_INSET_X, BODY_TEXT_INSET_Y));
+    let link_attrs = make_body_link_attributes();
+    // SAFETY: `link_attrs` maps valid AppKit `NSAttributedStringKey` constants to matching objects.
+    unsafe { body_view.setLinkTextAttributes(Some(&link_attrs)) };
+    body_view.setDelegate(Some(tv_delegate));
     // SAFETY: `body_view` owns its default `NSTextContainer` after `initWithFrame:`.
     if let Some(container) = unsafe { body_view.textContainer() } {
         container.setWidthTracksTextView(true);
@@ -3841,6 +4858,8 @@ pub fn install_hud_on_main(
         permission_deny_button,
         body_scroll,
         body_view,
+        code_copy_buttons: Vec::new(),
+        copied_code_block: None,
         footer_status,
         footer_model_button,
         pin_button,
@@ -3871,7 +4890,7 @@ pub fn install_hud_on_main(
         step_count_preset: false,
         permission_slot: PendingPermissionSlot::default(),
     };
-    layout_hud_subviews(&mut state, initial_frame.width, initial_frame.height);
+    layout_hud_subviews(mtm, &mut state, initial_frame.width, initial_frame.height);
 
     HUD_STATE.with(|slot| {
         *slot.borrow_mut() = Some(state);
@@ -3885,6 +4904,73 @@ pub fn install_hud_on_main(
     if start_visible {
         show_hud_on_main(mtm);
     }
+}
+
+/// Summary of rendered Markdown decorations currently active in `body_view`.
+///
+/// Intended for live AppKit integration checks (`hud_live_smoke`) and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudBodyMarkdownStats {
+    pub inline_code_count: usize,
+    pub code_block_count: usize,
+    pub visible_code_copy_buttons: usize,
+    pub link_run_count: usize,
+}
+
+/// Inspect active Markdown decorations and clickable link runs in the live HUD body view.
+#[must_use]
+pub fn hud_body_markdown_stats(_mtm: MainThreadMarker) -> HudBodyMarkdownStats {
+    HUD_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let Some(st) = guard.as_ref() else {
+            return HudBodyMarkdownStats {
+                inline_code_count: 0,
+                code_block_count: 0,
+                visible_code_copy_buttons: 0,
+                link_run_count: 0,
+            };
+        };
+        let inline_code_count = st.body_view.inline_code_count();
+        let code_block_count = st.body_view.code_blocks().len();
+        let visible_code_copy_buttons = st
+            .code_copy_buttons
+            .iter()
+            .filter(|b| !b.isHidden())
+            .count();
+
+        let mut link_run_count = 0usize;
+        // SAFETY: `body_view` owns its `NSTextStorage` on the main thread; `NSLinkAttributeName`
+        // is a valid constant key and `attribute:atIndex:effectiveRange:` is queried strictly
+        // within `0..len`.
+        if let Some(storage) = unsafe { st.body_view.textStorage() } {
+            let len = storage.length();
+            let link_key = unsafe { NSLinkAttributeName };
+            let mut idx = 0usize;
+            while idx < len {
+                let mut eff = NSRange::new(0, 0);
+                let val: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![
+                        &storage,
+                        attribute: link_key,
+                        atIndex: idx,
+                        effectiveRange: &mut eff
+                    ]
+                };
+                if val.is_some() {
+                    link_run_count += 1;
+                }
+                let step = eff.length.max(1);
+                idx = idx.saturating_add(step);
+            }
+        }
+
+        HudBodyMarkdownStats {
+            inline_code_count,
+            code_block_count,
+            visible_code_copy_buttons,
+            link_run_count,
+        }
+    })
 }
 
 /// Return the ordered non-separator item titles currently installed in the HUD menu-bar dropdown.
@@ -4145,12 +5231,12 @@ fn on_composer_text_changed_on_main(mtm: MainThreadMarker) {
                 let cur = ns_rect_to_rect(st.panel.frame());
                 let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
                 set_panel_frame_programmatic(&st.panel, new_frame, true);
-                layout_hud_subviews(st, new_frame.width, new_frame.height);
+                layout_hud_subviews(mtm, st, new_frame.width, new_frame.height);
                 st.panel.invalidateShadow();
             } else {
                 let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
                 set_panel_frame_programmatic(&st.panel, frame, false);
-                layout_hud_subviews(st, frame.width, frame.height);
+                layout_hud_subviews(mtm, st, frame.width, frame.height);
             }
         } else {
             let content_size = st.input_scroll.contentSize();
@@ -4171,7 +5257,7 @@ fn on_composer_text_changed_on_main(mtm: MainThreadMarker) {
     });
 }
 
-fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
+fn layout_hud_subviews(mtm: MainThreadMarker, st: &mut HudState, width: f64, height: f64) {
     let expanded = st.vm.is_expanded();
     let working = st.vm.working;
     let has_permission = st.vm.has_pending_permission();
@@ -4345,6 +5431,11 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
                 content_h,
             );
             st.body_view.setFrameSize(NSSize::new(content_w, doc_h));
+            sync_code_block_copy_buttons_on_main(mtm, st);
+        } else {
+            for btn in &st.code_copy_buttons {
+                btn.setHidden(true);
+            }
         }
 
         let btn_y = footer_top + (FOOTER_HEIGHT - FOOTER_BTN_HEIGHT) * 0.5;
@@ -4677,7 +5768,8 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
     let body_sig = st.vm.body_content_signature();
     let body_changed = st.last_body_signature != Some(body_sig);
     let written_utf16_len = if body_changed {
-        let attr_body = build_body_attributed_string(&st.vm);
+        let (attr_body, decorations) = build_body_attributed_string(&st.vm);
+        st.body_view.set_decorations(decorations);
         // SAFETY: `body_view` owns its `NSTextStorage` for its entire lifetime on the main thread.
         let len = if let Some(storage) = unsafe { st.body_view.textStorage() } {
             storage.setAttributedString(&attr_body);
@@ -4726,7 +5818,26 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
             st.input_height = measure_composer_height(&st.input_view, content_w);
         }
     }
-    let target_h = st.vm.target_panel_height(effective_w, st.input_height);
+    let mut target_h = st.vm.target_panel_height(effective_w, st.input_height);
+    if st.vm.is_expanded() && written_utf16_len > 0 {
+        let body_content_w = (effective_w - BODY_H_INSET * 2.0).max(120.0);
+        let measured_body_h = measure_text_view_content_height(
+            &st.body_view,
+            body_content_w,
+            BODY_TEXT_INSET_X,
+            BODY_TEXT_INSET_Y,
+            24.0,
+        );
+        let bar_h = compute_command_bar_height(st.input_height);
+        let perm_h = permission_bar_height(
+            st.vm.has_pending_permission(),
+            st.vm.has_pending_permission_detail(),
+        );
+        let min_h = MIN_EXPANDED_HEIGHT.max(bar_h + perm_h + FOOTER_HEIGHT + 72.0);
+        let measured_total = (bar_h + perm_h + measured_body_h + FOOTER_HEIGHT + 6.0)
+            .clamp(min_h.min(MAX_EXPANDED_HEIGHT), MAX_EXPANDED_HEIGHT);
+        target_h = target_h.max(measured_total);
+    }
 
     if let Some(cur) = cur_frame {
         let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
@@ -4748,7 +5859,7 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
             set_panel_frame_programmatic(&st.panel, new_frame, true);
         }
         if frame_changed || layout_changed || body_changed {
-            layout_hud_subviews(st, new_frame.width, new_frame.height);
+            layout_hud_subviews(mtm, st, new_frame.width, new_frame.height);
         }
         if frame_changed {
             st.panel.invalidateShadow();
@@ -4756,7 +5867,7 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
     } else {
         let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, false);
-        layout_hud_subviews(st, frame.width, frame.height);
+        layout_hud_subviews(mtm, st, frame.width, frame.height);
     }
 
     if (scroll_to_bottom || st.vm.working)
@@ -4930,7 +6041,7 @@ fn center_window_on_main(mtm: MainThreadMarker) {
         let target_h = st.vm.target_panel_height(target_w, st.input_height);
         let frame = current_hud_frame_on_main(mtm, None, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, st.visible);
-        layout_hud_subviews(st, frame.width, frame.height);
+        layout_hud_subviews(mtm, st, frame.width, frame.height);
     });
 }
 
@@ -5085,6 +6196,185 @@ fn reset_copy_button_if_matching_on_main(_mtm: MainThreadMarker, generation: u64
     });
 }
 
+fn update_code_copy_button_visual(button: &HudPillButton, copied: bool) {
+    if copied {
+        let emerald = NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.90, 0.65, 1.0);
+        button.set_pill_style(PillStyle::copied_emerald());
+        button.set_styled_title("Copied", 10.5, &emerald);
+    } else {
+        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.89, 0.96, 0.90);
+        button.set_pill_style(PillStyle::subtle_chip());
+        button.set_styled_title("Copy", 10.5, &muted);
+    }
+}
+
+fn sync_code_block_copy_buttons_on_main(mtm: MainThreadMarker, st: &mut HudState) {
+    let code_blocks = st.body_view.code_blocks();
+    if code_blocks.is_empty() {
+        for btn in &st.code_copy_buttons {
+            btn.setHidden(true);
+        }
+        return;
+    }
+
+    // SAFETY: `body_view` owns its `NSTextStorage`, `NSLayoutManager`, and `NSTextContainer`
+    // on the main thread for its entire lifetime.
+    let (Some(storage), Some(layout_manager), Some(container)) = (
+        unsafe { st.body_view.textStorage() },
+        unsafe { st.body_view.layoutManager() },
+        unsafe { st.body_view.textContainer() },
+    ) else {
+        for btn in &st.code_copy_buttons {
+            btn.setHidden(true);
+        }
+        return;
+    };
+    layout_manager.ensureLayoutForTextContainer(&container);
+    let storage_len = storage.length();
+    let origin = st.body_view.textContainerOrigin();
+    let view_width = st.body_view.bounds().size.width;
+
+    // Grow button pool lazily to match the number of visible fenced code blocks.
+    let target_obj: &AnyObject = &st._target;
+    let default_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.89, 0.96, 0.90);
+    while st.code_copy_buttons.len() < code_blocks.len() {
+        let btn = HudPillButton::new(
+            mtm,
+            "Copy",
+            10.5,
+            &default_color,
+            PillStyle::subtle_chip(),
+            target_obj,
+            sel!(onCopyCodeBlockClicked:),
+        );
+        btn.setToolTip(Some(&NSString::from_str("Copy code block")));
+        st.body_view.addSubview(&btn);
+        st.code_copy_buttons.push(btn);
+    }
+
+    for (idx, cb) in code_blocks.iter().enumerate() {
+        let btn = &st.code_copy_buttons[idx];
+        let Some(geom) =
+            compute_code_block_card_geometry(&layout_manager, origin, view_width, storage_len, cb)
+        else {
+            btn.setHidden(true);
+            continue;
+        };
+        let is_copied = st
+            .copied_code_block
+            .is_some_and(|(copied_idx, _)| copied_idx == idx);
+        let btn_w = if is_copied { 52.0 } else { 44.0 };
+        let btn_h = 18.0;
+        let btn_x = (geom.card_rect.origin.x + geom.card_rect.size.width - 7.0 - btn_w)
+            .max(geom.card_rect.origin.x + 8.0);
+        let btn_y = geom.header_rect.origin.y + (geom.header_rect.size.height - btn_h) * 0.5;
+        btn.setTag(idx as isize);
+        btn.setFrame(NSRect::new(
+            NSPoint::new(btn_x, btn_y),
+            NSSize::new(btn_w, btn_h),
+        ));
+        update_code_copy_button_visual(btn, is_copied);
+        btn.setHidden(false);
+    }
+
+    for btn in &st.code_copy_buttons[code_blocks.len()..] {
+        btn.setHidden(true);
+    }
+}
+
+fn copy_code_block_on_main(mtm: MainThreadMarker, idx: usize) {
+    let copied_gen = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        let code_blocks = st.body_view.code_blocks();
+        let cb = code_blocks.get(idx)?;
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        let ns_str = NSString::from_str(&cb.code);
+        // SAFETY: `NSPasteboardTypeString` is a valid constant AppKit pasteboard type.
+        let ok = pasteboard.setString_forType(&ns_str, unsafe { NSPasteboardTypeString });
+        if !ok {
+            return None;
+        }
+        let next_gen = CODE_COPY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        st.copied_code_block = Some((idx, next_gen));
+        sync_code_block_copy_buttons_on_main(mtm, st);
+        Some(next_gen)
+    });
+
+    if let Some(generation) = copied_gen {
+        schedule_code_copy_label_reset(generation, COPY_FEEDBACK_DURATION);
+    }
+}
+
+fn reset_code_copy_button_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st
+            .copied_code_block
+            .is_some_and(|(_, active_gen)| active_gen == generation)
+        {
+            st.copied_code_block = None;
+            sync_code_block_copy_buttons_on_main(mtm, st);
+        }
+    });
+}
+
+fn open_clicked_link_on_main(link: &AnyObject) {
+    let raw_url = if let Some(ns_str) = link.downcast_ref::<NSString>() {
+        ns_str.to_string()
+    } else if let Some(ns_url) = link.downcast_ref::<NSURL>() {
+        ns_url
+            .absoluteString()
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    } else {
+        return;
+    };
+
+    let Some(target) = validate_link_url(&raw_url) else {
+        tracing::warn!(url = %raw_url, "blocked unsafe or invalid HUD Markdown link");
+        return;
+    };
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    match target {
+        SafeLinkTarget::WebUrl(url) => {
+            if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url)) {
+                let opened = workspace.openURL(&ns_url);
+                if !opened {
+                    tracing::warn!(url = %url, "NSWorkspace failed to open web link");
+                }
+            }
+        }
+        SafeLinkTarget::LocalFile { path, reveal_only } => {
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                tracing::warn!(path = %path.display(), "clicked HUD file link does not exist");
+                return;
+            };
+            let is_exec_file = std::fs::metadata(&canonical)
+                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0);
+            let must_reveal = reveal_only || path_requires_reveal_only(&canonical) || is_exec_file;
+            let Some(path_str) = canonical.to_str() else {
+                return;
+            };
+            let file_url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+            if must_reveal {
+                let urls = NSArray::from_retained_slice(&[file_url]);
+                workspace.activateFileViewerSelectingURLs(&urls);
+            } else {
+                let opened = workspace.openURL(&file_url);
+                if !opened {
+                    tracing::warn!(path = %canonical.display(), "NSWorkspace failed to open local file link");
+                }
+            }
+        }
+    }
+}
+
 fn apply_local_reset_feedback_on_main(mtm: MainThreadMarker) {
     let pending_cb = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -5093,6 +6383,7 @@ fn apply_local_reset_feedback_on_main(mtm: MainThreadMarker) {
         st.vm.apply_local_reset();
         stop_working_timer_on_main(st);
         st.copy_feedback_active = false;
+        st.copied_code_block = None;
         clear_composer_on_main(st);
         refresh_hud_visuals_on_main(mtm, st, false);
         cb
@@ -5236,6 +6527,7 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         }
         st.panel.setDelegate(None);
         st.input_view.setDelegate(None);
+        st.body_view.setDelegate(None);
         // SAFETY: Clearing weak/unretained control targets before dropping `_target`.
         unsafe {
             st.bar_model_button.setTarget(None);
@@ -5246,6 +6538,9 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
             st.pin_button.setTarget(None);
             st.copy_button.setTarget(None);
             st.reset_button.setTarget(None);
+            for btn in &st.code_copy_buttons {
+                btn.setTarget(None);
+            }
         }
         st._menu.cancelTracking();
         for item in st._menu.itemArray() {
