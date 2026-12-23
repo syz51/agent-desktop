@@ -358,6 +358,22 @@ enum CopilotSubcommand {
         #[arg(long)]
         restart: bool,
     },
+    /// Send a subtle native OS notification banner (and optional chime) without opening or
+    /// interrupting the Copilot HUD window.
+    Notify {
+        /// Notification title (sanitized, required non-empty).
+        #[arg(long)]
+        title: String,
+        /// Notification body message (sanitized, required non-empty).
+        #[arg(long)]
+        body: String,
+        /// Optional notification subtitle (sanitized).
+        #[arg(long)]
+        subtitle: Option<String>,
+        /// Play a subtle system notification sound (`Glass` on macOS).
+        #[arg(long)]
+        sound: bool,
+    },
     /// Inspect, update, or search Tiered Copilot Memory (`profile.md`, playbooks, SQLite FTS5 history).
     Memory {
         #[command(subcommand)]
@@ -1553,6 +1569,21 @@ async fn run_cli_command(
             CopilotSubcommand::Reload { restart } => {
                 desktop::copilot::run_reload(restart, json_out).await?;
             }
+            CopilotSubcommand::Notify {
+                title,
+                body,
+                subtitle,
+                sound,
+            } => {
+                desktop::copilot::run_notify(
+                    &title,
+                    &body,
+                    subtitle.as_deref(),
+                    sound,
+                    explicit_host,
+                    json_out,
+                )?;
+            }
             CopilotSubcommand::Memory { action } => {
                 let cfg = desktop::copilot::build_copilot_config(
                     desktop::copilot::CopilotConfigOverrides {
@@ -2356,6 +2387,63 @@ mod tests {
                 ..
             }
         ));
+
+        let notify = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "notify",
+            "--title",
+            "Build finished",
+            "--body",
+            "All checks passed",
+            "--subtitle",
+            "agent-desktop",
+            "--sound",
+            "--json",
+        ])
+        .unwrap();
+        assert!(notify.json);
+        assert!(matches!(
+            notify.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Notify {
+                    ref title,
+                    ref body,
+                    subtitle: Some(ref subtitle),
+                    sound: true,
+                },
+                ..
+            } if title == "Build finished"
+                && body == "All checks passed"
+                && subtitle == "agent-desktop"
+        ));
+
+        let notify_minimal = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "notify",
+            "--title",
+            "Ping",
+            "--body",
+            "Ready for review",
+        ])
+        .unwrap();
+        assert!(matches!(
+            notify_minimal.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Notify {
+                    ref title,
+                    ref body,
+                    subtitle: None,
+                    sound: false,
+                },
+                ..
+            } if title == "Ping" && body == "Ready for review"
+        ));
+
+        // Missing required --title or --body must fail parsing.
+        assert!(Cli::try_parse_from(["desktop", "copilot", "notify", "--title", "Only"]).is_err());
+        assert!(Cli::try_parse_from(["desktop", "copilot", "notify", "--body", "Only"]).is_err());
 
         let mem_show = Cli::try_parse_from(["desktop", "copilot", "memory", "show"]).unwrap();
         assert!(matches!(
