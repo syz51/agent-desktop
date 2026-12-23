@@ -32,6 +32,17 @@ pub const HUD_RESTART_EXIT_CODE: i32 = 75;
 /// Default macOS LaunchAgent label for the Copilot HUD.
 pub const DEFAULT_COPILOT_LAUNCHD_LABEL: &str = "com.syz.agent-desktop-copilot";
 
+/// Opt-in environment variable enabling quiet native macOS Notification Center
+/// banners when a tracked `ThreadWatcher` thread enters a terminal/attention
+/// state (`1`, `true`, `yes`, `on`). Disabled by default.
+pub const WATCHER_NOTIFY_ON_COMPLETE_ENV: &str = "DESKTOP_COPILOT_NOTIFY_ON_COMPLETE";
+
+#[cfg(any(target_os = "macos", test))]
+const DEFAULT_MACOS_NOTIFICATION_SOUND: &str = "Glass";
+const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
+const MAX_NOTIFICATION_SUBTITLE_CHARS: usize = 120;
+const MAX_NOTIFICATION_BODY_CHARS: usize = 512;
+
 /// Maximum request/response line length accepted on the local HUD control socket.
 #[cfg(unix)]
 const MAX_CONTROL_LINE_BYTES: usize = 4096;
@@ -2590,6 +2601,341 @@ pub fn run_copilot_lifecycle(
     Err(non_macos_lifecycle_error(action))
 }
 
+/// Structured result returned by `desktop copilot notify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CopilotNotifyReport {
+    pub sent: bool,
+    pub platform: &'static str,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SanitizedNotification {
+    title: String,
+    subtitle: Option<String>,
+    body: String,
+}
+
+fn sanitize_notification_fields(
+    title: &str,
+    body: &str,
+    subtitle: Option<&str>,
+) -> Result<SanitizedNotification> {
+    let clean_title = desktop_proto::sanitize_text(title, MAX_NOTIFICATION_TITLE_CHARS);
+    if clean_title.is_empty() {
+        anyhow::bail!(
+            "notification `--title` must not be empty after sanitization; provide a non-empty title"
+        );
+    }
+    let clean_body = desktop_proto::sanitize_text(body, MAX_NOTIFICATION_BODY_CHARS);
+    if clean_body.is_empty() {
+        anyhow::bail!(
+            "notification `--body` must not be empty after sanitization; provide a non-empty message body"
+        );
+    }
+    let clean_subtitle = subtitle
+        .map(|s| desktop_proto::sanitize_text(s, MAX_NOTIFICATION_SUBTITLE_CHARS))
+        .filter(|s| !s.is_empty());
+
+    Ok(SanitizedNotification {
+        title: clean_title,
+        subtitle: clean_subtitle,
+        body: clean_body,
+    })
+}
+
+/// Build safe `/usr/bin/osascript` argv parameters for a native macOS
+/// Notification Center banner.
+///
+/// All user-supplied strings are sanitized (control/bidi characters stripped,
+/// whitespace collapsed, length capped) and passed strictly as positional
+/// `argv` items after `--` into a static `on run argv` AppleScript handler —
+/// zero string interpolation and zero shell invocation.
+pub fn build_osascript_notify_args(
+    title: &str,
+    body: &str,
+    subtitle: Option<&str>,
+    sound: bool,
+) -> Result<Vec<String>> {
+    let clean = sanitize_notification_fields(title, body, subtitle)?;
+    Ok(build_osascript_notify_args_from_sanitized(&clean, sound))
+}
+
+fn build_osascript_notify_args_from_sanitized(
+    clean: &SanitizedNotification,
+    sound: bool,
+) -> Vec<String> {
+    let script = match (clean.subtitle.is_some(), sound) {
+        (false, false) => {
+            "on run argv\n    display notification (item 1 of argv) with title (item 2 of argv)\nend run"
+        }
+        (true, false) => {
+            "on run argv\n    display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\nend run"
+        }
+        (false, true) => {
+            "on run argv\n    display notification (item 1 of argv) with title (item 2 of argv) sound name \"Glass\"\nend run"
+        }
+        (true, true) => {
+            "on run argv\n    display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name \"Glass\"\nend run"
+        }
+    };
+
+    let mut args = Vec::with_capacity(6);
+    args.push("-e".to_string());
+    args.push(script.to_string());
+    args.push("--".to_string());
+    args.push(clean.body.clone());
+    args.push(clean.title.clone());
+    if let Some(sub) = &clean.subtitle {
+        args.push(sub.clone());
+    }
+    args
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn build_linux_notify_args_from_sanitized(clean: &SanitizedNotification) -> Vec<String> {
+    let message = match &clean.subtitle {
+        Some(sub) => format!("{sub} — {}", clean.body),
+        None => clean.body.clone(),
+    };
+    vec![
+        "--app-name=AgentDesktop".to_string(),
+        "--".to_string(),
+        clean.title.clone(),
+        message,
+    ]
+}
+
+fn validate_local_notify_host(explicit_host: Option<&str>) -> Result<()> {
+    if let Some(host) = explicit_host
+        && !host.trim().eq_ignore_ascii_case("local")
+    {
+        anyhow::bail!(
+            "`desktop copilot notify` only sends local OS notifications; omit `--host` or pass `--host local` (got `{host}`)"
+        );
+    }
+    Ok(())
+}
+
+/// Dispatch a quiet native macOS Notification Center banner via
+/// `/usr/bin/osascript` using safe positional `argv` parameters (zero shell
+/// invocation and zero AppleScript string interpolation) without opening or
+/// interrupting the Copilot HUD window.
+#[cfg(target_os = "macos")]
+pub fn send_macos_notification(
+    title: &str,
+    body: &str,
+    subtitle: Option<&str>,
+    sound: bool,
+) -> Result<CopilotNotifyReport> {
+    let clean = sanitize_notification_fields(title, body, subtitle)?;
+    let args = build_osascript_notify_args_from_sanitized(&clean, sound);
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("failed to execute `/usr/bin/osascript` for macOS notification")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_string(), |c| c.to_string());
+        if detail.is_empty() {
+            anyhow::bail!(
+                "macOS notification failed (`osascript` exited with {code}); ensure Notification Center is available in this GUI session"
+            );
+        }
+        anyhow::bail!("macOS notification failed (`osascript` exited with {code}): {detail}");
+    }
+    Ok(CopilotNotifyReport {
+        sent: true,
+        platform: "macos",
+        title: clean.title,
+        subtitle: clean.subtitle,
+        body: clean.body,
+        sound: sound.then(|| DEFAULT_MACOS_NOTIFICATION_SOUND.to_string()),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn send_non_macos_notification(
+    title: &str,
+    body: &str,
+    subtitle: Option<&str>,
+    _sound: bool,
+) -> Result<CopilotNotifyReport> {
+    let clean = sanitize_notification_fields(title, body, subtitle)?;
+    let args = build_linux_notify_args_from_sanitized(&clean);
+    let output = std::process::Command::new("notify-send")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "desktop notification unavailable: `notify-send` was not found in PATH. Install `libnotify` (e.g. `sudo apt install libnotify-bin`) on Linux to enable `desktop copilot notify`."
+                )
+            } else {
+                anyhow::anyhow!("failed to execute `notify-send`: {err}")
+            }
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_string(), |c| c.to_string());
+        if detail.is_empty() {
+            anyhow::bail!(
+                "`notify-send` failed (exit {code}); ensure a desktop notification daemon and D-Bus session are running"
+            );
+        }
+        anyhow::bail!(
+            "`notify-send` failed (exit {code}): {detail} (ensure a desktop notification daemon and D-Bus session are running)"
+        );
+    }
+    Ok(CopilotNotifyReport {
+        sent: true,
+        platform: std::env::consts::OS,
+        title: clean.title,
+        subtitle: clean.subtitle,
+        body: clean.body,
+        sound: None,
+    })
+}
+
+/// CLI handler for `desktop copilot notify --title <T> --body <B> [--subtitle <S>] [--sound]`.
+pub fn run_notify(
+    title: &str,
+    body: &str,
+    subtitle: Option<&str>,
+    sound: bool,
+    explicit_host: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    validate_local_notify_host(explicit_host)?;
+
+    #[cfg(target_os = "macos")]
+    let report = send_macos_notification(title, body, subtitle, sound)?;
+
+    #[cfg(not(target_os = "macos"))]
+    let report = send_non_macos_notification(title, body, subtitle, sound)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Sent notification: {}", report.title);
+    }
+    Ok(())
+}
+
+/// Parse an opt-in boolean environment variable for background `ThreadWatcher`
+/// OS notification pings (`1`, `true`, `yes`, `on` — case-insensitive).
+/// Defaults to `false` when unset, empty, or unrecognized.
+#[must_use]
+pub fn watcher_notifications_enabled_from(val: Option<&str>) -> bool {
+    val.map(str::trim).is_some_and(|raw| {
+        raw.eq_ignore_ascii_case("1")
+            || raw.eq_ignore_ascii_case("true")
+            || raw.eq_ignore_ascii_case("yes")
+            || raw.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Returns whether opt-in native OS notifications for terminal `ThreadWatcher`
+/// transitions are enabled (`DESKTOP_COPILOT_NOTIFY_ON_COMPLETE`).
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn watcher_notifications_enabled() -> bool {
+    let val = std::env::var(WATCHER_NOTIFY_ON_COMPLETE_ENV).ok();
+    watcher_notifications_enabled_from(val.as_deref())
+}
+
+/// Returns `true` when a `ThreadWatcher` status transition enters a terminal or
+/// user-attention state (`completed`, `done`, `failed`, `error`, `blocked`,
+/// `waiting`, etc.) from a different prior status.
+#[must_use]
+pub fn should_notify_for_watcher_event(previous_status: &str, status: &str) -> bool {
+    let prev = previous_status.trim();
+    let curr = status.trim();
+    if curr.is_empty() || prev.eq_ignore_ascii_case(curr) {
+        return false;
+    }
+    matches!(
+        curr.to_ascii_lowercase().as_str(),
+        "completed"
+            | "complete"
+            | "done"
+            | "finished"
+            | "failed"
+            | "error"
+            | "errored"
+            | "blocked"
+            | "waiting"
+            | "waiting_for_user"
+            | "needs_input"
+            | "attention"
+    )
+}
+
+/// Format `(title, subtitle, body)` for a quiet background macOS Notification
+/// Center banner from a `ThreadWatcher` event.
+#[cfg(any(target_os = "macos", test))]
+fn format_watcher_os_notification(
+    ev: &desktop_copilot::WatcherEvent,
+) -> (String, Option<String>, String) {
+    let status_clean = desktop_proto::sanitize_text(&ev.status, 32);
+    let title = {
+        let raw = desktop_proto::sanitize_text(&ev.title, MAX_NOTIFICATION_TITLE_CHARS);
+        if raw.is_empty() {
+            if status_clean.is_empty() {
+                "Copilot thread update".to_string()
+            } else {
+                format!("T3 thread {status_clean}")
+            }
+        } else {
+            raw
+        }
+    };
+    let subtitle = {
+        let proj = desktop_proto::sanitize_text(&ev.project, 64);
+        let host = desktop_proto::sanitize_text(&ev.host, 32);
+        if !proj.is_empty() && !host.is_empty() && !host.eq_ignore_ascii_case("local") {
+            Some(format!("{proj} ({host})"))
+        } else if !proj.is_empty() {
+            Some(proj)
+        } else if !host.is_empty() && !host.eq_ignore_ascii_case("local") {
+            Some(host)
+        } else {
+            None
+        }
+    };
+    let body = {
+        let notif = desktop_proto::sanitize_text(&ev.notification, MAX_NOTIFICATION_BODY_CHARS);
+        if !notif.is_empty() {
+            notif
+        } else {
+            let topic = desktop_proto::sanitize_text(&ev.topic, MAX_NOTIFICATION_BODY_CHARS);
+            if !topic.is_empty() {
+                topic
+            } else if !status_clean.is_empty() {
+                format!("Thread status: {status_clean}")
+            } else {
+                "Background thread updated".to_string()
+            }
+        }
+    };
+    (title, subtitle, body)
+}
+
 /// Build a quiet HUD badge-only update for background `ThreadWatcher` events so
 /// incoming thread status updates never inject text into or disrupt the user's
 /// HUD chat transcript.
@@ -3738,6 +4084,21 @@ async fn run_hud_coordinator(
                     last_cached_tokens.load(Ordering::Relaxed),
                     tracked,
                 ));
+                if watcher_notifications_enabled()
+                    && should_notify_for_watcher_event(&ev.previous_status, &ev.status)
+                {
+                    let (title, subtitle, body) = format_watcher_os_notification(&ev);
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) =
+                            send_macos_notification(&title, &body, subtitle.as_deref(), false)
+                        {
+                            tracing::debug!(
+                                error = %err,
+                                "best-effort macOS notification for watcher event failed"
+                            );
+                        }
+                    });
+                }
             }
         }
     }
@@ -4789,15 +5150,261 @@ done
         assert!(!sock_path.exists());
 
         // Stale leftover socket path is recovered automatically on next bind.
-        let _stale_listener =
-            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale sock");
-        drop(_stale_listener);
+        // Use a `UnixDatagram` socket (then drop it) rather than `UnixListener`:
+        // on macOS without atomic `SOCK_CLOEXEC`, a concurrent test spawning a
+        // child process can inherit a `UnixListener` FD between `socket()` and
+        // `fcntl(FD_CLOEXEC)`, keeping the socket in `LISTEN` state after `drop`
+        // and causing `UnixStream::connect` to succeed falsely. A dropped
+        // `UnixDatagram` creates the exact same `S_IFSOCK` inode (`ECONNREFUSED`
+        // once closed, or `EPROTOTYPE` even if inherited), exercising real
+        // stale-socket recovery deterministically under parallel test load.
+        use std::os::unix::fs::FileTypeExt as _;
+        let stale_socket =
+            std::os::unix::net::UnixDatagram::bind(&sock_path).expect("bind stale sock");
+        drop(stale_socket);
         assert!(sock_path.exists());
+        assert!(
+            std::fs::symlink_metadata(&sock_path)
+                .expect("stale sock metadata")
+                .file_type()
+                .is_socket()
+        );
         let (recovered, _rx2) =
             HudControlServer::bind(sock_path.clone()).expect("recover stale socket");
         assert!(sock_path.exists());
         drop(recovered);
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn build_osascript_notify_args_prevents_injection_and_sanitizes_fields() {
+        // 1. Minimal title + body (no subtitle, no sound).
+        let args = build_osascript_notify_args("Build Done", "All tests passed", None, false)
+            .expect("basic notify args");
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[0], "-e");
+        assert!(args[1].contains("on run argv"));
+        assert!(args[1].contains("item 1 of argv"));
+        assert!(args[1].contains("item 2 of argv"));
+        assert!(!args[1].contains("item 3 of argv"));
+        assert!(!args[1].contains("sound name"));
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], "All tests passed");
+        assert_eq!(args[4], "Build Done");
+
+        // 2. With subtitle and sound.
+        let with_sub_sound = build_osascript_notify_args(
+            "PR Ready",
+            "Checks green on main",
+            Some("agent-desktop"),
+            true,
+        )
+        .expect("subtitle + sound args");
+        assert_eq!(with_sub_sound.len(), 6);
+        assert!(with_sub_sound[1].contains("subtitle (item 3 of argv)"));
+        assert!(with_sub_sound[1].contains(&format!(
+            "sound name \"{DEFAULT_MACOS_NOTIFICATION_SOUND}\""
+        )));
+        assert_eq!(with_sub_sound[2], "--");
+        assert_eq!(with_sub_sound[3], "Checks green on main");
+        assert_eq!(with_sub_sound[4], "PR Ready");
+        assert_eq!(with_sub_sound[5], "agent-desktop");
+
+        // 3. Injection payloads: quotes, backslashes, newlines, shell subshells,
+        //    leading hyphens, control chars, and bidi overrides must NEVER appear
+        //    in the AppleScript source and must be safely sanitized in positional argv.
+        let evil_title = "-e \" & do shell script \"id\" \\ \n\t\x07\u{202E}Alert";
+        let evil_body = "--evil $(rm -rf /); `whoami` \"quoted\" \\path\\to\r\nline2\x00\u{2066}!";
+        let evil_sub = "-l JavaScript\n\"sub\"\\x\x1b[31m";
+        let safe_args = build_osascript_notify_args(evil_title, evil_body, Some(evil_sub), true)
+            .expect("sanitized injection args");
+        // Script source is strictly static and contains zero user payload.
+        assert!(!safe_args[1].contains("do shell script"));
+        assert!(!safe_args[1].contains("whoami"));
+        assert!(!safe_args[1].contains("JavaScript"));
+        // `--` stops osascript option parsing so leading `-e`/`--evil`/`-l` stay plain argv.
+        assert_eq!(safe_args[2], "--");
+        // Control chars, bidi overrides, and newlines are stripped/collapsed in argv.
+        assert_eq!(
+            safe_args[3],
+            "--evil $(rm -rf /); `whoami` \"quoted\" \\path\\to line2!"
+        );
+        assert_eq!(safe_args[4], "-e \" & do shell script \"id\" \\ Alert");
+        assert_eq!(safe_args[5], "-l JavaScript \"sub\"\\x[31m");
+
+        // 4. Length caps truncate cleanly with ellipsis.
+        let long_title = "T".repeat(MAX_NOTIFICATION_TITLE_CHARS + 50);
+        let long_body = "B".repeat(MAX_NOTIFICATION_BODY_CHARS + 50);
+        let long_sub = "S".repeat(MAX_NOTIFICATION_SUBTITLE_CHARS + 50);
+        let capped = build_osascript_notify_args(&long_title, &long_body, Some(&long_sub), false)
+            .expect("capped args");
+        assert_eq!(capped[3].chars().count(), MAX_NOTIFICATION_BODY_CHARS + 1);
+        assert!(capped[3].ends_with('…'));
+        assert_eq!(capped[4].chars().count(), MAX_NOTIFICATION_TITLE_CHARS + 1);
+        assert!(capped[4].ends_with('…'));
+        assert_eq!(
+            capped[5].chars().count(),
+            MAX_NOTIFICATION_SUBTITLE_CHARS + 1
+        );
+        assert!(capped[5].ends_with('…'));
+
+        // 5. Whitespace/control-only subtitle is cleanly omitted; empty title/body rejected.
+        let blank_sub = build_osascript_notify_args("Title", "Body", Some(" \n\t\x00 "), false)
+            .expect("blank subtitle omitted");
+        assert_eq!(blank_sub.len(), 5);
+        assert!(!blank_sub[1].contains("subtitle"));
+
+        assert!(
+            build_osascript_notify_args("   \n\x07\u{202E}  ", "Body", None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("--title")
+        );
+        assert!(
+            build_osascript_notify_args("Title", "  \t\r\n\x00 ", None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("--body")
+        );
+
+        // 6. Linux notify-send arg builder and host validation.
+        let clean = sanitize_notification_fields("-t", "-b", Some("sub")).unwrap();
+        assert_eq!(
+            build_linux_notify_args_from_sanitized(&clean),
+            vec!["--app-name=AgentDesktop", "--", "-t", "sub — -b"]
+        );
+        let clean_no_sub = sanitize_notification_fields("Title", "Body", None).unwrap();
+        assert_eq!(
+            build_linux_notify_args_from_sanitized(&clean_no_sub),
+            vec!["--app-name=AgentDesktop", "--", "Title", "Body"]
+        );
+        assert!(validate_local_notify_host(None).is_ok());
+        assert!(validate_local_notify_host(Some("local")).is_ok());
+        assert!(validate_local_notify_host(Some("LOCAL")).is_ok());
+        assert!(
+            validate_local_notify_host(Some("air"))
+                .unwrap_err()
+                .to_string()
+                .contains("local OS notifications")
+        );
+    }
+
+    #[test]
+    fn watcher_notifications_enabled_from_defaults_off_and_accepts_truthy_values() {
+        assert!(!watcher_notifications_enabled_from(None));
+        assert!(!watcher_notifications_enabled_from(Some("")));
+        assert!(!watcher_notifications_enabled_from(Some("   ")));
+        assert!(!watcher_notifications_enabled_from(Some("0")));
+        assert!(!watcher_notifications_enabled_from(Some("false")));
+        assert!(!watcher_notifications_enabled_from(Some("no")));
+        assert!(!watcher_notifications_enabled_from(Some("off")));
+        assert!(!watcher_notifications_enabled_from(Some("2")));
+
+        assert!(watcher_notifications_enabled_from(Some("1")));
+        assert!(watcher_notifications_enabled_from(Some(" 1 ")));
+        assert!(watcher_notifications_enabled_from(Some("true")));
+        assert!(watcher_notifications_enabled_from(Some("TRUE")));
+        assert!(watcher_notifications_enabled_from(Some("yes")));
+        assert!(watcher_notifications_enabled_from(Some("on")));
+
+        // Verify the env-reading wrapper executes cleanly without panicking.
+        let _ = watcher_notifications_enabled();
+    }
+
+    #[test]
+    fn should_notify_for_watcher_event_filters_terminal_transitions_cleanly() {
+        for terminal in [
+            "completed",
+            "complete",
+            "done",
+            "finished",
+            "failed",
+            "error",
+            "errored",
+            "blocked",
+            "waiting",
+            "waiting_for_user",
+            "needs_input",
+            "attention",
+        ] {
+            assert!(
+                should_notify_for_watcher_event("running", terminal),
+                "expected notification for running -> {terminal}"
+            );
+            assert!(
+                should_notify_for_watcher_event("running", &terminal.to_uppercase()),
+                "expected case-insensitive notification for running -> {terminal}"
+            );
+            assert!(
+                !should_notify_for_watcher_event(terminal, terminal),
+                "duplicate status {terminal} -> {terminal} must not re-notify"
+            );
+        }
+
+        // Non-terminal, idle, cancelled, or empty transitions stay quiet.
+        for quiet in [
+            "running",
+            "working",
+            "queued",
+            "pending",
+            "idle",
+            "cancelled",
+            "canceled",
+            "interrupted",
+            "stopped",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !should_notify_for_watcher_event("running", quiet),
+                "unexpected notification for running -> {quiet:?}"
+            );
+        }
+
+        // First-seen terminal state with empty previous_status still notifies.
+        assert!(should_notify_for_watcher_event("", "completed"));
+        assert!(!should_notify_for_watcher_event("FAILED", "failed"));
+    }
+
+    #[test]
+    fn format_watcher_os_notification_sanitizes_and_builds_fallback_fields() {
+        let ev = desktop_copilot::WatcherEvent {
+            thread_id: "t3-42".into(),
+            host: "air".into(),
+            project: "agent-desktop".into(),
+            topic: "Fix socket race".into(),
+            previous_status: "running".into(),
+            status: "completed".into(),
+            title: "T3 completed: Fix socket race\n\x07".into(),
+            notification: "[t3-42] agent-desktop (air) -> completed — All checks green".into(),
+            last_message: Some("All checks green".into()),
+            observed_at: chrono::Utc::now(),
+        };
+        let (title, subtitle, body) = format_watcher_os_notification(&ev);
+        assert_eq!(title, "T3 completed: Fix socket race");
+        assert_eq!(subtitle.as_deref(), Some("agent-desktop (air)"));
+        assert_eq!(
+            body,
+            "[t3-42] agent-desktop (air) -> completed — All checks green"
+        );
+
+        // Local host omits redundant "(local)" in subtitle, and empty title/notification fall back cleanly.
+        let local_ev = desktop_copilot::WatcherEvent {
+            thread_id: "t3-43".into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: "Nightly build".into(),
+            previous_status: "running".into(),
+            status: "failed".into(),
+            title: "   ".into(),
+            notification: "".into(),
+            last_message: None,
+            observed_at: chrono::Utc::now(),
+        };
+        let (title2, subtitle2, body2) = format_watcher_os_notification(&local_ev);
+        assert_eq!(title2, "T3 thread failed");
+        assert_eq!(subtitle2.as_deref(), Some("agent-desktop"));
+        assert_eq!(body2, "Nightly build");
     }
 
     #[test]
