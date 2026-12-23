@@ -495,7 +495,25 @@ desktop copilot voice stop
 desktop copilot start
 desktop copilot stop
 desktop copilot restart
+
+# Fleet-wide Copilot Hub & Spoke commands (Tailscale HTTP + NDJSON sync)
+desktop copilot hub --bind tailscale --port 9488 --token-file ~/.config/agent-desktop/token
+desktop copilot fleet status [--json]
+desktop copilot fleet sync [--json]
 ```
+
+### 10.9 Fleet-Wide Copilot Hub & Offline-First Spoke Sync (`desktop-copilot::hub`)
+
+To make `desktop-copilot` operate as one unified collaborator across a multi-machine fleet (`mac-a`, `mac-b`, headless Linux servers) with **0 ms network wait on interactive HUD turns**:
+
+- **Layered split configuration:** Loads `copilot.toml` (legacy fallback) → `copilot.shared.toml` (synced portable preferences) → `copilot.local.toml` (host-local overrides, always wins; HUD `[tts].enabled` toggles persist strictly here so muting one machine never mutes another).
+- **Always-on Tailscale Hub (`desktop copilot hub`):** Pure-Rust Axum HTTP + NDJSON push server (`hub.db` SQLite WAL, `0600`) reusing `desktop-core::tailscale` (`detect_tailscale_ipv4` + `TailscaleWhoisCache`) and constant-time SHA-256 bearer token auth over `/v1/copilot/{health,snapshot,delta,docs,push,stream}`. Keeps Tier 1 `desktopd` completely decoupled from Copilot/LLM state.
+- **Versioned document sync with deterministic merge:** Syncs `profile.md`, `playbooks/<slug>.md`, and `copilot.shared.toml` via optimistic CAS (`expected_rev`) against a real local mirror under `~/.config/agent-desktop/copilot/` so `agy acp --add-dir` and offline boots work with zero latency. Concurrent `profile.md` `## Standing Rules` bullet additions merge cleanly via case-insensitive union; divergent prose or playbook conflicts fall back to LWW while preserving a `.conflict-<host>-<ts>.md` copy and alerting the HUD.
+- **Hub-canonical runtime state + local FTS5 replica + outbox:**
+  - `episodes` and `events` carry global `uid`, normalized `origin_host` (never bare `"local"`), and monotonic `hub_seq`; local `history.db` serves FTS5 `history_search` in < 5 ms even offline, flushing unsynced rows asynchronously via outbox.
+  - `reminders` run under a **single-owner Hub scheduler** (`target_host = "active"` default routes over outbound NDJSON stream to the most recently active unlocked spoke, queuing in `hub_pending_deliveries` when all spokes are locked/asleep; spoke-local reminder scheduling is disabled to prevent double-firing).
+  - `active_threads` carry `environment_id` + canonical `host`, with **owner-scoped `ThreadWatcher`** polling only threads owned by the local machine, and `known_t3_projects_by_host` scoping T3 project IDs per host.
+- **Warm cross-host continuity (`[fleet-delta]` + Turn 1 Fleet Handoff):** Fresh Turn 1 preambles include a compact cross-host Fleet Handoff block; already-warm `AgyStreamSession`s track `last_synced_hub_seq` and prepend a bounded `[fleet-delta]` header (capped at 5 episodes / 1,200 chars) only when another host advanced `hub_seq`, preserving server-side KV cache across machine switches.
 
 ---
 

@@ -11,15 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context as _, Result};
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationInsertMethod,
-    FleetPeerSummary, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
-    ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
-    display_model_name, format_dictated_text, format_tool_activity_line, inspect_stt_models,
-    inspect_voice_refs, is_local_stt_compiled, sanitize_notification, send_os_notification,
-    setup_and_verify_stt_models, setup_and_verify_tts, synthesize_and_test_tts,
-    transcribe_live_mic, transcribe_wav_file,
+    FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient, HubSyncWorker, LlmEffort,
+    McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput, RuntimeIdentity,
+    StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name, format_dictated_text,
+    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
+    load_layered_copilot_config, resolve_local_config_write_path, resolve_shared_config_path,
+    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
+    supervise_hub_http, synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
 };
 #[cfg(target_os = "macos")]
-use desktop_copilot::{DictationConfig, TtsAckMode};
+use desktop_copilot::{DictationConfig, HubDeliveryEvent, TtsAckMode};
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
 
@@ -79,58 +80,33 @@ pub struct CopilotConfigOverrides {
     pub unsafe_skip_permissions: bool,
 }
 
-/// Resolve candidate `copilot.toml` locations for a given optional `--memory-dir`.
-fn copilot_toml_candidates(memory_dir: Option<&Path>) -> Vec<PathBuf> {
-    if let Some(dir) = memory_dir {
-        let mut candidates = vec![dir.join("copilot.toml")];
-        if let Some(parent) = desktop_copilot::infer_agent_desktop_config_dir(dir) {
-            candidates.push(parent.join("copilot.toml"));
-        }
-        return candidates;
-    }
-    let default_dir = CopilotConfig::default().memory_dir;
-    let mut candidates = vec![default_dir.join("copilot.toml")];
-    if let Some(parent) = default_dir.parent() {
-        candidates.push(parent.join("copilot.toml"));
-    }
-    candidates
-}
-
-/// Load `copilot.toml` if present in one of the standard config locations.
+/// Load layered Copilot TOML config (`copilot.toml` -> `copilot.shared.toml` -> `copilot.local.toml`)
+/// if present in one of the standard config locations (including parent `agent-desktop/`
+/// for standard `.../agent-desktop/copilot` layouts).
 fn load_copilot_toml_if_present(
     memory_dir: Option<&Path>,
 ) -> Result<Option<(PathBuf, CopilotConfig)>> {
-    for path in copilot_toml_candidates(memory_dir) {
-        if path.is_file() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("failed reading copilot config {}", path.display()))?;
-            let cfg: CopilotConfig = toml::from_str(&raw)
-                .with_context(|| format!("failed parsing copilot config {}", path.display()))?;
-            return Ok(Some((path, cfg)));
-        }
-    }
-    Ok(None)
+    let Some(loaded) =
+        load_layered_copilot_config(memory_dir).map_err(|err| anyhow::anyhow!("{err}"))?
+    else {
+        return Ok(None);
+    };
+    let primary = loaded
+        .loaded_paths
+        .last()
+        .cloned()
+        .unwrap_or(loaded.local_path);
+    Ok(Some((primary, loaded.config)))
 }
 
-/// Resolve the target `copilot.toml` path to update when persisting a setting
+/// Resolve the target host-local config file to update when persisting a setting
 /// (such as `[tts].enabled` toggled from the HUD bar).
 ///
-/// Updates an existing config file if present; otherwise defaults to
-/// `~/.config/agent-desktop/copilot.toml` (or the parent `agent-desktop/copilot.toml`
-/// when `--memory-dir` uses the standard `.../agent-desktop/copilot` layout, and
-/// `<memory_dir>/copilot.toml` for other custom `--memory-dir` paths).
+/// Prefers `copilot.local.toml` whenever split config files exist (or no legacy
+/// `copilot.toml` exists) so host-local toggles never clobber synced `copilot.shared.toml`,
+/// respecting parent `agent-desktop/` for standard `.../agent-desktop/copilot` layouts.
 fn resolve_copilot_toml_write_path(memory_dir: Option<&Path>) -> PathBuf {
-    let candidates = copilot_toml_candidates(memory_dir);
-    for path in &candidates {
-        if path.is_file() {
-            return path.clone();
-        }
-    }
-    // Prefer `~/.config/agent-desktop/copilot.toml` (last candidate) when using defaults.
-    candidates
-        .into_iter()
-        .last()
-        .unwrap_or_else(|| PathBuf::from("copilot.toml"))
+    resolve_local_config_write_path(memory_dir)
 }
 
 /// Atomically persist `[tts].enabled` in `copilot.toml` (`0600`) without clobbering
@@ -1601,23 +1577,35 @@ async fn fetch_focused_context_hud(
 /// Query `desktopd` (status + fleet hosts) concurrently with bounded timeouts
 /// to build a grounded [`RuntimeIdentity`] for Turn 1 of a fresh session.
 ///
-/// The `list_hosts()` timeout (`3s`) exceeds `DesktopClient::list_hosts`'s
-/// per-peer connect timeout (`1.5s`) so an offline/asleep peer never drops
-/// online peers from the fleet summary.
+/// When live `hub_presence` is available from the connected Fleet Hub SSE cache,
+/// peer reachability and lock status are served in `0 ms` without probing sleeping
+/// peers over Tailscale. Otherwise falls back to `list_hosts()` with a bounded timeout.
 async fn fetch_runtime_identity(
     client: &DesktopClient,
+    cfg: &CopilotConfig,
+    hub_presence: Option<&[HostPresence]>,
     target_host: &str,
     cwd: Option<&Path>,
 ) -> RuntimeIdentity {
+    let has_hub_presence = hub_presence.is_some_and(|p| !p.is_empty());
     let (status_res, hosts_res) = tokio::join!(
         tokio::time::timeout(
             std::time::Duration::from_millis(1500),
             client.call(Some("local"), RpcMethod::Status),
         ),
-        tokio::time::timeout(std::time::Duration::from_millis(3000), client.list_hosts()),
+        async {
+            if has_hub_presence {
+                Err(())
+            } else {
+                tokio::time::timeout(std::time::Duration::from_millis(3000), client.list_hosts())
+                    .await
+                    .map_err(|_| ())
+            }
+        },
     );
 
     let mut identity = RuntimeIdentity {
+        local_alias: cfg.canonical_host_alias().map(ToString::to_string),
         target_host: target_host.to_string(),
         cwd: cwd.map(Path::to_path_buf),
         ..RuntimeIdentity::default()
@@ -1632,13 +1620,63 @@ async fn fetch_runtime_identity(
         }
     }
 
-    if let Ok(hosts) = hosts_res {
+    if let Some(presence_list) = hub_presence
+        && !presence_list.is_empty()
+    {
+        identity.fleet_peers = presence_list
+            .iter()
+            .map(|p| {
+                let meta = cfg.fleet_meta.get(&p.host_alias).or(p.meta.as_ref());
+                FleetPeerSummary {
+                    name: p.host_alias.clone(),
+                    host_name: p
+                        .hostname
+                        .clone()
+                        .or_else(|| meta.and_then(|m| m.hostname.clone())),
+                    online: p.online,
+                    t3_environment_id: meta.and_then(|m| m.t3_environment_id.clone()),
+                    board_device: meta.and_then(|m| m.board_device.clone()),
+                    capabilities: meta.map(|m| m.capabilities.clone()).unwrap_or_default(),
+                    screen_locked: Some(p.screen_locked),
+                    last_active_at: Some(p.last_activity_at),
+                }
+            })
+            .collect();
+    } else if let Ok(hosts) = hosts_res {
         identity.fleet_peers = hosts
             .into_iter()
-            .map(|h| FleetPeerSummary {
-                name: h.alias,
-                host_name: h.status.map(|s| s.host),
-                online: h.reachable,
+            .map(|h| {
+                let meta = cfg.fleet_meta.get(&h.alias);
+                FleetPeerSummary {
+                    name: h.alias,
+                    host_name: h
+                        .status
+                        .map(|s| s.host)
+                        .or_else(|| meta.and_then(|m| m.hostname.clone())),
+                    online: h.reachable,
+                    t3_environment_id: meta.and_then(|m| m.t3_environment_id.clone()),
+                    board_device: meta.and_then(|m| m.board_device.clone()),
+                    capabilities: meta.map(|m| m.capabilities.clone()).unwrap_or_default(),
+                    screen_locked: None,
+                    last_active_at: None,
+                }
+            })
+            .collect();
+    } else if !cfg.fleet_meta.is_empty() {
+        identity.fleet_peers = cfg
+            .fleet_meta
+            .iter()
+            .map(|(alias, meta)| FleetPeerSummary {
+                name: alias.clone(),
+                host_name: meta.hostname.clone(),
+                online: cfg
+                    .canonical_host_alias()
+                    .is_some_and(|local| local.eq_ignore_ascii_case(alias)),
+                t3_environment_id: meta.t3_environment_id.clone(),
+                board_device: meta.board_device.clone(),
+                capabilities: meta.capabilities.clone(),
+                screen_locked: None,
+                last_active_at: None,
             })
             .collect();
     }
@@ -1809,7 +1847,7 @@ pub async fn run_ask(
         .unwrap_or_else(|| cfg.default_host.clone());
 
     opts.runtime_identity =
-        Some(fetch_runtime_identity(&client, &target_host, opts.cwd.as_deref()).await);
+        Some(fetch_runtime_identity(&client, &cfg, None, &target_host, opts.cwd.as_deref()).await);
 
     if !no_visual {
         let focused = fetch_focused_context_cli(&client, &target_host).await;
@@ -3413,6 +3451,7 @@ pub async fn run_reminder_add(
         message: message.unwrap_or(title),
         fire_at,
         wake_prompt,
+        target_host: None,
     })?;
     #[cfg(unix)]
     let hud_notified = send_hud_control(
@@ -3687,6 +3726,212 @@ pub async fn run_threads_prune(
             report.removed_ids.len(),
             report.remaining_active,
             report.remaining_archived
+        );
+    }
+    Ok(())
+}
+
+/// Run the always-on Tailscale Fleet Copilot Hub (`desktop copilot hub`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_copilot_hub(
+    cfg: CopilotConfig,
+    bind: Option<String>,
+    port: Option<u16>,
+    db_path: Option<PathBuf>,
+    token_file: Option<String>,
+    allow_non_tailscale: bool,
+    no_require_tailscale: bool,
+) -> Result<()> {
+    let mut hub_cfg = cfg.hub.clone();
+    hub_cfg.role = HubRole::Hub;
+    if let Some(b) = bind {
+        hub_cfg.bind = b;
+    }
+    if let Some(p) = port {
+        hub_cfg.port = p;
+    }
+    if let Some(db) = db_path {
+        hub_cfg.db_path = Some(db);
+    }
+    if let Some(tf) = token_file {
+        hub_cfg.token_file = Some(tf);
+    }
+    if allow_non_tailscale {
+        hub_cfg.allow_non_tailscale = true;
+    }
+    if no_require_tailscale {
+        hub_cfg.require_tailscale = false;
+    }
+    hub_cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let effective_db = hub_cfg.effective_db_path(&cfg.memory_dir);
+    let clock: Arc<dyn desktop_copilot::Clock> = Arc::new(SystemClock);
+    let store = Arc::new(
+        HubStore::open(&effective_db, Arc::clone(&clock)).map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    tracing::info!(
+        db = %effective_db.display(),
+        bind = %hub_cfg.bind,
+        port = hub_cfg.port,
+        "starting desktop-copilot fleet hub"
+    );
+    supervise_hub_http(hub_cfg, store, clock, shutdown_rx)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Inspect Fleet Copilot Hub / Spoke status, local outbox depth, and peer presence
+/// (`desktop copilot fleet status`).
+pub async fn run_copilot_fleet_status(
+    cfg: &CopilotConfig,
+    memory_dir: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let clock: Arc<dyn desktop_copilot::Clock> = Arc::new(SystemClock);
+    let memory = MemoryStore::new(cfg.clone(), clock);
+    let last_hub_seq = memory.last_hub_seq().unwrap_or(0);
+    let queued_outbox = memory.count_unsynced_outbox().unwrap_or(0);
+    let loaded_layers = load_layered_copilot_config(memory_dir)
+        .ok()
+        .flatten()
+        .map(|l| l.loaded_paths)
+        .unwrap_or_default();
+
+    let (hub_health, hub_error, peers_presence) = if cfg.hub.role == HubRole::Spoke {
+        match HubSyncClient::from_config(cfg) {
+            Ok(client) => match client.health().await {
+                Ok(h) => {
+                    let presence = client
+                        .delta(h.hub_seq)
+                        .await
+                        .map(|d| d.presence)
+                        .unwrap_or_default();
+                    (Some(h), None, presence)
+                }
+                Err(err) => (None, Some(err.to_string()), Vec::new()),
+            },
+            Err(err) => (None, Some(err.to_string()), Vec::new()),
+        }
+    } else {
+        (None, None, Vec::new())
+    };
+
+    if json_out {
+        let payload = serde_json::json!({
+            "role": cfg.hub.role,
+            "host_alias": cfg.canonical_host_alias(),
+            "hub_url": cfg.hub.normalized_url(),
+            "config_layers": loaded_layers,
+            "last_hub_seq": last_hub_seq,
+            "queued_outbox": queued_outbox,
+            "hub_reachable": hub_health.is_some(),
+            "hub_health": hub_health,
+            "hub_error": hub_error,
+            "peers_presence": peers_presence,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("Copilot Fleet Status");
+    println!("  role:           {}", cfg.hub.role);
+    println!(
+        "  host_alias:     {}",
+        cfg.canonical_host_alias()
+            .unwrap_or("(unset — using local)")
+    );
+    if let Some(url) = cfg.hub.normalized_url() {
+        println!("  hub_url:        {url}");
+    }
+    println!("  last_hub_seq:   {last_hub_seq}");
+    println!("  queued_outbox:  {queued_outbox}");
+    if !loaded_layers.is_empty() {
+        let paths: Vec<String> = loaded_layers
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        println!("  config_layers:  {}", paths.join(" -> "));
+    }
+    if let Some(h) = hub_health {
+        println!(
+            "  hub:            online (v{}, hub_seq={}, pending_reminders={}, connected={})",
+            h.version,
+            h.hub_seq,
+            h.pending_reminders,
+            if h.connected_hosts.is_empty() {
+                "none".to_string()
+            } else {
+                h.connected_hosts.join(", ")
+            }
+        );
+    } else if let Some(err) = hub_error {
+        println!("  hub:            offline ({err})");
+    }
+    if !peers_presence.is_empty() {
+        println!("  peers:");
+        for p in peers_presence {
+            let state = if !p.online {
+                "offline"
+            } else if p.screen_locked {
+                "online (locked)"
+            } else {
+                "online (unlocked)"
+            };
+            println!(
+                "    - {} [{}] last_activity={}",
+                p.host_alias,
+                state,
+                p.last_activity_at.to_rfc3339()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Run a single deterministic spoke-to-hub sync pass (`desktop copilot fleet sync`).
+pub async fn run_copilot_fleet_sync(
+    cfg: &CopilotConfig,
+    memory_dir: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    if cfg.hub.role != HubRole::Spoke {
+        anyhow::bail!(
+            "`desktop copilot fleet sync` requires `[hub].role = \"spoke\"` and `[hub].url` in copilot.local.toml"
+        );
+    }
+    let clock: Arc<dyn desktop_copilot::Clock> = Arc::new(SystemClock);
+    let memory = Arc::new(MemoryStore::new(cfg.clone(), Arc::clone(&clock)));
+    let client = HubSyncClient::from_config(cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let shared_path = resolve_shared_config_path(memory_dir);
+    let worker = HubSyncWorker::new(cfg.clone(), shared_path, Arc::clone(&memory), clock, client);
+    let events = worker
+        .sync_once()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let last_hub_seq = memory.last_hub_seq().unwrap_or(0);
+    let queued_outbox = memory.count_unsynced_outbox().unwrap_or(0);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "last_hub_seq": last_hub_seq,
+                "queued_outbox": queued_outbox,
+                "events_count": events.len(),
+            }))?
+        );
+    } else {
+        println!(
+            "Synced with Fleet Hub (hub_seq={last_hub_seq}, queued_outbox={queued_outbox}, updates={}).",
+            events.len()
         );
     }
     Ok(())
@@ -4696,6 +4941,10 @@ async fn run_hud_coordinator(
         WatcherConfig {
             show_guide_callout: false,
             overlay_host: Some(host.clone()),
+            local_host_alias: active_cfg.canonical_host_alias().map(ToString::to_string),
+            local_environment_id: active_cfg
+                .local_t3_environment_id()
+                .map(ToString::to_string),
             ..WatcherConfig::default()
         },
     )
@@ -4703,10 +4952,42 @@ async fn run_hud_coordinator(
     let watcher_notifier = watcher.notifier();
     let (watcher_handle, mut watcher_events) = watcher.spawn(watcher_stop.clone());
 
+    // Optional offline-first Fleet Hub spoke worker (`role = "spoke"`). Never blocks HUD startup.
+    let hub_stop = Arc::new(AtomicBool::new(false));
+    let (hub_handle, mut hub_deliveries) = if active_cfg.hub.role == HubRole::Spoke {
+        match HubSyncClient::from_config(&active_cfg) {
+            Ok(hub_client) => {
+                let shared_path = resolve_shared_config_path(cli_overrides.memory_dir.as_deref());
+                let worker = HubSyncWorker::new(
+                    active_cfg.clone(),
+                    shared_path,
+                    memory.clone(),
+                    clock.clone(),
+                    hub_client,
+                );
+                let (h, rx) = worker.spawn(hub_stop.clone());
+                (Some(h), Some(rx))
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed initializing Fleet Hub spoke client; continuing offline local-only");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    // Single-owner reminder scheduling: in Spoke mode the Hub schedules reminders once
+    // and delivers fired events over the NDJSON stream; Standalone mode runs local scheduler.
     let reminder_stop = Arc::new(AtomicBool::new(false));
-    let reminder_scheduler = ReminderScheduler::new(memory.clone(), clock.clone());
-    let reminder_notifier = reminder_scheduler.notifier();
-    let (reminder_handle, mut reminder_events) = reminder_scheduler.spawn(reminder_stop.clone());
+    let (reminder_notifier, reminder_handle, mut reminder_events) = if hub_handle.is_none() {
+        let reminder_scheduler = ReminderScheduler::new(memory.clone(), clock.clone());
+        let notifier = reminder_scheduler.notifier();
+        let (handle, rx) = reminder_scheduler.spawn(reminder_stop.clone());
+        (Some(notifier), Some(handle), Some(rx))
+    } else {
+        (None, None, None)
+    };
 
     let control_sock_path = default_hud_control_socket_path();
 
@@ -4719,12 +5000,15 @@ async fn run_hud_coordinator(
     // Subscribe BEFORE triggering `prewarm()` so initial `loading` and fast-failure events
     // cannot be missed.
     let tts = TtsController::new(active_cfg.tts.clone());
+    let hub_notifier_for_session = hub_handle
+        .as_ref()
+        .map(desktop_copilot::HubSyncHandle::notifier);
     let make_session = |cfg_for_session: &CopilotConfig| {
         let mcp_servers: Vec<McpServerSpec> =
             build_copilot_mcp_server_spec(cfg_for_session, &control_sock_path)
                 .into_iter()
                 .collect();
-        Arc::new(
+        let mut sess =
             AgyStreamSession::new(cfg_for_session.clone(), clock.clone(), memory.clone())
                 .with_mcp_servers(mcp_servers)
                 .with_permission_handler(make_hud_permission_handler(
@@ -4732,8 +5016,11 @@ async fn run_hud_coordinator(
                     Arc::clone(&prompt_gate),
                     Arc::clone(&interrupt_epoch),
                     Arc::clone(&tts),
-                )),
-        )
+                ));
+        if let Some(ref notifier) = hub_notifier_for_session {
+            sess = sess.with_hub_sync_notifier(Arc::clone(notifier));
+        }
+        Arc::new(sess)
     };
 
     let mut session = make_session(&active_cfg);
@@ -4982,8 +5269,13 @@ async fn run_hud_coordinator(
     let mut pending_wakeups: VecDeque<WakeupTurn> = VecDeque::new();
     let mut restart_requested = false;
     let mut watcher_open = true;
-    let mut reminder_open = true;
+    let mut reminder_open = reminder_events.is_some();
+    let mut hub_open = hub_deliveries.is_some();
     let mut stt_open = true;
+    let mut last_reported_screen_locked: Option<bool> = None;
+    let mut lock_poll_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    lock_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    lock_poll_interval.tick().await;
 
     macro_rules! start_wakeup_turn {
         ($wakeup:expr) => {{
@@ -5031,12 +5323,24 @@ async fn run_hud_coordinator(
             let cached_ref = Arc::clone(&last_cached_tokens);
             let notifier_ref = watcher_notifier.clone();
             let reminder_notifier_ref = reminder_notifier.clone();
+            let hub_handle_ref = hub_handle.clone();
+            let cfg_for_id = active_cfg.clone();
             let gate_ref = Arc::clone(&prompt_gate);
 
             active_turn_task = Some(tokio::spawn(async move {
                 let needs_identity = session_ref.needs_turn1_preamble();
                 let runtime_identity = if needs_identity {
-                    Some(fetch_runtime_identity(&client_ref, &host_ref, cwd_ref.as_deref()).await)
+                    let presence = hub_handle_ref.as_ref().map(|h| h.status().peers_presence);
+                    Some(
+                        fetch_runtime_identity(
+                            &client_ref,
+                            &cfg_for_id,
+                            presence.as_deref(),
+                            &host_ref,
+                            cwd_ref.as_deref(),
+                        )
+                        .await,
+                    )
                 } else {
                     None
                 };
@@ -5153,7 +5457,12 @@ async fn run_hud_coordinator(
                 let res = session_ref.send_turn(&wake.prompt, opts, &turn_stop).await;
                 gate_ref.clear_any(|| hud_ref.clear_permission_prompt());
                 notifier_ref.notify_threads_changed();
-                reminder_notifier_ref.notify_reminders_changed();
+                if let Some(ref rn) = reminder_notifier_ref {
+                    rn.notify_reminders_changed();
+                }
+                if let Some(ref hh) = hub_handle_ref {
+                    hh.notify_local_change();
+                }
                 let tracked = memory_ref
                     .load_desk_state()
                     .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -5436,6 +5745,15 @@ async fn run_hud_coordinator(
                         let ctx_ref = Arc::clone(&last_ctx_tokens);
                         let cached_ref = Arc::clone(&last_cached_tokens);
                         let notifier_ref = watcher_notifier.clone();
+                        let hub_handle_ref = hub_handle.clone();
+                        let cfg_for_id = active_cfg.clone();
+                        if let Some(ref h) = hub_handle {
+                            h.report_presence(
+                                false,
+                                true,
+                                desktop_copilot::Clock::now(clock.as_ref()),
+                            );
+                        }
                         let gate_ref = Arc::clone(&prompt_gate);
                         let tts_turn = Arc::new(tts.begin_turn());
                         let tts_ref = Arc::clone(&tts);
@@ -5459,9 +5777,14 @@ async fn run_hud_coordinator(
                                 ),
                                 async {
                                     if needs_identity {
+                                        let presence = hub_handle_ref
+                                            .as_ref()
+                                            .map(|h| h.status().peers_presence);
                                         Some(
                                             fetch_runtime_identity(
                                                 &client_ref,
+                                                &cfg_for_id,
+                                                presence.as_deref(),
                                                 &host_ref,
                                                 cwd_ref.as_deref(),
                                             )
@@ -5787,6 +6110,9 @@ async fn run_hud_coordinator(
                             gate_ref.clear_any(|| hud_ref.clear_permission_prompt());
                             // Wake ThreadWatcher in case the turn added or updated tracked T3 threads.
                             notifier_ref.notify_threads_changed();
+                            if let Some(ref hh) = hub_handle_ref {
+                                hh.notify_local_change();
+                            }
                             let tracked = memory_ref
                                 .load_desk_state()
                                 .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -5905,7 +6231,10 @@ async fn run_hud_coordinator(
                         }
                         prompt_gate.clear_any(|| hud.clear_permission_prompt());
 
-                        let tracked = memory
+                        if let Some(ref hh) = hub_handle {
+                    hh.notify_local_change();
+                }
+                let tracked = memory
                             .load_desk_state()
                             .map(|s| count_active_tracked_threads(&s.active_threads))
                             .unwrap_or(0);
@@ -6008,6 +6337,13 @@ async fn run_hud_coordinator(
                         hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                     }
                     MacHudCommand::StartVoiceInput { auto_stop_on_pause } => {
+                        if let Some(ref hh) = hub_handle {
+                            hh.report_presence(
+                                false,
+                                true,
+                                desktop_copilot::Clock::now(clock.as_ref()),
+                            );
+                        }
                         tts.barge_in();
                         if tts.is_enabled() {
                             tts.prewarm();
@@ -6227,7 +6563,12 @@ async fn run_hud_coordinator(
                         }
                     }
                     HudControlAction::RemindersChanged => {
-                        reminder_notifier.notify_reminders_changed();
+                        if let Some(ref rn) = reminder_notifier {
+                            rn.notify_reminders_changed();
+                        }
+                        if let Some(ref hh) = hub_handle {
+                            hh.notify_local_change();
+                        }
                         let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
                             ok: true,
                             action: HudControlAction::RemindersChanged,
@@ -6238,6 +6579,9 @@ async fn run_hud_coordinator(
                     }
                     HudControlAction::ThreadsChanged => {
                         watcher_notifier.notify_threads_changed();
+                        if let Some(ref hh) = hub_handle {
+                            hh.notify_local_change();
+                        }
                         let tracked = memory
                             .load_desk_state()
                             .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -6357,7 +6701,12 @@ async fn run_hud_coordinator(
                     start_wakeup_turn!(next_wakeup);
                 }
             }
-            maybe_rem = reminder_events.recv(), if reminder_open => {
+            maybe_rem = async {
+                match reminder_events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if reminder_open => {
                 let Some(ev) = maybe_rem else {
                     reminder_open = false;
                     continue;
@@ -6399,6 +6748,124 @@ async fn run_hud_coordinator(
                     }
                 }
             }
+            _ = lock_poll_interval.tick(), if hub_handle.is_some() => {
+                if let Some(ref hh) = hub_handle
+                    && let Ok(Ok(RpcResult::Status(st))) = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        control_client.call(Some("local"), RpcMethod::Status),
+                    )
+                    .await
+                {
+                    let is_locked =
+                        st.screen_state == desktop_proto::ScreenState::ScreenLocked;
+                    if last_reported_screen_locked != Some(is_locked) {
+                        last_reported_screen_locked = Some(is_locked);
+                        hh.report_presence(
+                            is_locked,
+                            !is_locked && active_turn_task.is_some(),
+                            desktop_copilot::Clock::now(clock.as_ref()),
+                        );
+                    }
+                }
+            }
+            maybe_hub = async {
+                match hub_deliveries.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if hub_open => {
+                let Some(ev) = maybe_hub else {
+                    hub_open = false;
+                    continue;
+                };
+                match ev {
+                    HubDeliveryEvent::DocsUpdated {
+                        doc_keys,
+                        conflict_paths,
+                    } => {
+                        tracing::info!(
+                            ?doc_keys,
+                            conflicts = conflict_paths.len(),
+                            "synced updated Copilot docs from Fleet Hub"
+                        );
+                        if !conflict_paths.is_empty() {
+                            dispatch_hud_notification(
+                                &hud,
+                                NotificationRequest {
+                                    title: "Copilot Sync Conflict Saved".to_string(),
+                                    body: format!(
+                                        "Preserved {} conflict copy(ies) in Copilot memory dir.",
+                                        conflict_paths.len()
+                                    ),
+                                    subtitle: Some("Fleet Sync".to_string()),
+                                    sound: false,
+                                    toast: true,
+                                    badge: true,
+                                },
+                            );
+                        }
+                        let turn_running =
+                            active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        if turn_running {
+                            if !matches!(pending_control, Some(PendingControlAction::RestartHud)) {
+                                pending_control = Some(PendingControlAction::SoftReload);
+                            }
+                        } else {
+                            perform_soft_reload!(false, "Synced");
+                        }
+                    }
+                    HubDeliveryEvent::ReminderFired { reminder, .. } => {
+                        tracing::info!(
+                            reminder_id = reminder.id,
+                            title = %reminder.title,
+                            has_wake = reminder.wake_prompt.is_some(),
+                            "fleet hub reminder fired"
+                        );
+                        dispatch_hud_notification(
+                            &hud,
+                            NotificationRequest {
+                                title: reminder.title.clone(),
+                                body: reminder.message.clone(),
+                                subtitle: Some("Copilot Fleet Reminder".to_string()),
+                                sound: true,
+                                toast: true,
+                                badge: true,
+                            },
+                        );
+                        if let Some(wake_prompt) = reminder.wake_prompt {
+                            let wakeup = WakeupTurn {
+                                title: reminder.title.clone(),
+                                prompt: format!(
+                                    "[fleet-reminder #{}] title=\"{}\" message=\"{}\"\n\n{}",
+                                    reminder.id, reminder.title, reminder.message, wake_prompt
+                                ),
+                            };
+                            if active_turn_task.is_some() {
+                                if pending_wakeups.len() >= MAX_PENDING_WAKEUPS {
+                                    pending_wakeups.pop_front();
+                                }
+                                pending_wakeups.push_back(wakeup);
+                            } else {
+                                start_wakeup_turn!(wakeup);
+                            }
+                        }
+                    }
+                    HubDeliveryEvent::ThreadsUpdated => {
+                        let tracked = memory
+                            .load_desk_state()
+                            .map(|s| count_active_tracked_threads(&s.active_threads))
+                            .unwrap_or(0);
+                        let is_working =
+                            active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                        hud.push_live_update(build_watcher_hud_live_update(
+                            is_working,
+                            last_ctx_tokens.load(Ordering::Relaxed),
+                            last_cached_tokens.load(Ordering::Relaxed),
+                            tracked,
+                        ));
+                    }
+                }
+            }
             maybe_ev = watcher_events.recv(), if watcher_open => {
                 let Some(ev) = maybe_ev else {
                     watcher_open = false;
@@ -6408,6 +6875,9 @@ async fn run_hud_coordinator(
                 // `ThreadWatcher`. Update the tracked-thread count badge quietly, send a
                 // non-blocking OS notification + menu-bar unread badge when enabled, and
                 // optionally enqueue a Copilot follow-up turn if `wake_prompt` was configured.
+                if let Some(ref hh) = hub_handle {
+                    hh.notify_local_change();
+                }
                 let tracked = memory
                     .load_desk_state()
                     .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -6506,8 +6976,14 @@ async fn run_hud_coordinator(
     }
     watcher_stop.store(true, Ordering::Release);
     watcher_handle.shutdown().await;
+    hub_stop.store(true, Ordering::Release);
+    if let Some(hh) = hub_handle {
+        hh.request_shutdown();
+    }
     reminder_stop.store(true, Ordering::Relaxed);
-    reminder_handle.shutdown().await;
+    if let Some(rh) = reminder_handle {
+        rh.shutdown().await;
+    }
     stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
     if let Some(mut task) = active_turn_task
         && tokio::time::timeout(std::time::Duration::from_secs(4), &mut task)
@@ -8817,6 +9293,7 @@ done
 
         let multi = desktop_copilot::EpisodicRecord {
             id: 17,
+            uid: None,
             timestamp: ts,
             app: Some("Terminal\nExtra".into()),
             host: "local".into(),
@@ -8824,6 +9301,7 @@ done
             thread_id: Some("t3-99".into()),
             pr_url: None,
             board_id: None,
+            hub_seq: None,
         };
         let line = format_recent_episode_line(&multi);
         assert_eq!(
@@ -8836,6 +9314,7 @@ done
         let long_summary = "a".repeat(MAX_RECENT_EPISODE_SUMMARY_CHARS + 50);
         let long_ep = desktop_copilot::EpisodicRecord {
             id: 18,
+            uid: None,
             timestamp: ts,
             app: None,
             host: "local".into(),
@@ -8843,6 +9322,7 @@ done
             thread_id: None,
             pr_url: None,
             board_id: None,
+            hub_seq: None,
         };
         let long_line = format_recent_episode_line(&long_ep);
         assert!(long_line.starts_with("#18 [07:05] - · "));

@@ -453,6 +453,40 @@ enum CopilotSubcommand {
         #[command(subcommand)]
         action: CopilotVoiceSubcommand,
     },
+    /// Run the always-on Tailscale Fleet Copilot Hub HTTP + NDJSON server (`hub.db`).
+    Hub {
+        /// Bind address (`"tailscale"` or an explicit Tailscale/loopback IP).
+        #[arg(long)]
+        bind: Option<String>,
+        /// TCP port (default: 9488).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit SQLite path for `hub.db`.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Path to a `0600` file containing the bearer token.
+        #[arg(long)]
+        token_file: Option<String>,
+        /// Allow binding a non-Tailscale/non-loopback IP address (opt-in only).
+        #[arg(long)]
+        allow_non_tailscale: bool,
+        /// Disable `tailscale whois` peer check (keeps bearer token auth).
+        #[arg(long)]
+        no_require_tailscale: bool,
+    },
+    /// Inspect or manually trigger Fleet Copilot Hub synchronization (`status` / `sync`).
+    Fleet {
+        #[command(subcommand)]
+        action: CopilotFleetSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CopilotFleetSubcommand {
+    /// Show Fleet Copilot role, config layers, sync cursor, outbox depth, and live Hub/peer presence.
+    Status,
+    /// Run a single deterministic spoke-to-hub push/pull sync pass now.
+    Sync,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2018,6 +2052,57 @@ async fn run_cli_command(
                     }
                     CopilotVoiceSubcommand::Stop => {
                         desktop::copilot::run_voice_stop(json_out).await?;
+                    }
+                }
+            }
+            CopilotSubcommand::Hub {
+                bind,
+                port,
+                db,
+                token_file,
+                allow_non_tailscale,
+                no_require_tailscale,
+            } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                desktop::copilot::run_copilot_hub(
+                    cfg,
+                    bind,
+                    port,
+                    db,
+                    token_file,
+                    allow_non_tailscale,
+                    no_require_tailscale,
+                )
+                .await?;
+            }
+            CopilotSubcommand::Fleet { action } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir: memory_dir.clone(),
+                        ..Default::default()
+                    },
+                )?;
+                match action {
+                    CopilotFleetSubcommand::Status => {
+                        desktop::copilot::run_copilot_fleet_status(
+                            &cfg,
+                            memory_dir.as_deref(),
+                            json_out,
+                        )
+                        .await?;
+                    }
+                    CopilotFleetSubcommand::Sync => {
+                        desktop::copilot::run_copilot_fleet_sync(
+                            &cfg,
+                            memory_dir.as_deref(),
+                            json_out,
+                        )
+                        .await?;
                     }
                 }
             }
