@@ -255,7 +255,26 @@ fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
     Some(&line[spaces..])
 }
 
-fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
+/// Count fenced code blocks (` ``` ` / `~~~`) in `input` without allocating inline spans or
+/// validating URLs, for fast HUD panel height estimation.
+#[must_use]
+pub(crate) fn count_fenced_code_blocks(input: &str) -> usize {
+    let mut count = 0usize;
+    let mut open_fence: Option<(char, usize)> = None;
+    for line in input.lines() {
+        if let Some((fence_char, fence_len)) = open_fence {
+            if is_fence_close(line, fence_char, fence_len) {
+                open_fence = None;
+            }
+        } else if let Some((fence_char, fence_len, _)) = detect_fence_open(line) {
+            count += 1;
+            open_fence = Some((fence_char, fence_len));
+        }
+    }
+    count
+}
+
+fn detect_fence_open(line: &str) -> Option<(char, usize, &str)> {
     let rest = strip_up_to_three_spaces(line)?;
     let first = rest.chars().next()?;
     if first != '`' && first != '~' {
@@ -271,6 +290,11 @@ fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
     if first == '`' && info.contains('`') {
         return None;
     }
+    Some((first, fence_len, info))
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
+    let (first, fence_len, info) = detect_fence_open(line)?;
     let lang = info
         .split(|c: char| c.is_whitespace() || c == ',')
         .next()
@@ -752,6 +776,43 @@ fn can_close_delim(input: &str, close_start: usize, len: usize, intraword_guarde
     true
 }
 
+fn has_unmatched_single_delim(slice: &str, delim: u8, intraword_guarded: bool) -> bool {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    let mut open = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_ch = slice[i + 1..].chars().next().unwrap_or('\\');
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some((_, end_idx)) = find_closing_backticks(slice, i + run, run) {
+                i = end_idx;
+                continue;
+            }
+            i += run;
+            continue;
+        }
+        if bytes[i] == delim {
+            let run = bytes[i..].iter().take_while(|&&b| b == delim).count();
+            if run == 1 {
+                if !open && can_open_delim(slice, i, 1, intraword_guarded) {
+                    open = true;
+                } else if open && can_close_delim(slice, i, 1, intraword_guarded) {
+                    open = false;
+                }
+            }
+            i += run;
+            continue;
+        }
+        let ch = slice[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    open
+}
+
 fn find_closing_delim(
     input: &str,
     search_start: usize,
@@ -760,6 +821,7 @@ fn find_closing_delim(
 ) -> Option<usize> {
     let bytes = input.as_bytes();
     let m_len = marker.len();
+    let marker_byte = marker.as_bytes().first().copied().unwrap_or(0);
     let mut i = search_start;
     while i + m_len <= bytes.len() {
         // Skip backslash escapes and inline code spans while searching for closing delimiter.
@@ -777,11 +839,25 @@ fn find_closing_delim(
             i += run;
             continue;
         }
-        if input[i..].starts_with(marker)
-            && i > search_start
-            && can_close_delim(input, i, m_len, intraword_guarded)
-        {
-            return Some(i);
+        if input[i..].starts_with(marker) && i > search_start {
+            // For `**bold *and italic***` (or `__bold _and italic___`), match the trailing two
+            // characters of `***`/`___` so the inner single delimiter closes the nested italic.
+            if m_len == 2 && matches!(marker_byte, b'*' | b'_') {
+                let run = bytes[i..].iter().take_while(|&&b| b == marker_byte).count();
+                if run == 3
+                    && has_unmatched_single_delim(
+                        &input[search_start..i],
+                        marker_byte,
+                        intraword_guarded,
+                    )
+                    && can_close_delim(input, i + 1, 2, intraword_guarded)
+                {
+                    return Some(i + 1);
+                }
+            }
+            if can_close_delim(input, i, m_len, intraword_guarded) {
+                return Some(i);
+            }
         }
         let ch = input[i..].chars().next().unwrap_or(' ');
         i += ch.len_utf8();
@@ -966,10 +1042,12 @@ fn is_autolink_boundary(input: &str, start: usize) -> bool {
 
 fn parse_bare_url(input: &str, start: usize) -> Option<(&str, usize)> {
     let rest = &input[start..];
-    let has_scheme = rest.len() >= 8
-        && (rest[..8].eq_ignore_ascii_case("https://")
-            || rest[..7].eq_ignore_ascii_case("http://")
-            || rest[..8].eq_ignore_ascii_case("file:///"));
+    let bytes = rest.as_bytes();
+    let has_scheme = bytes.get(..8).is_some_and(|p| {
+        p.eq_ignore_ascii_case(b"https://") || p.eq_ignore_ascii_case(b"file:///")
+    }) || bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
     if !has_scheme {
         return None;
     }
@@ -1078,7 +1156,10 @@ pub(crate) fn validate_link_url(raw: &str) -> Option<SafeLinkTarget> {
     if scheme.eq_ignore_ascii_case("file") {
         let path_part = if after_scheme.starts_with('/') {
             after_scheme
-        } else if after_scheme.len() >= 10 && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        } else if after_scheme
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"localhost/"))
         {
             &after_scheme[9..]
         } else {
@@ -1169,9 +1250,11 @@ fn is_bundle_or_installer_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "app"
+            | "appex"
             | "pkg"
             | "mpkg"
             | "dmg"
+            | "sparsebundle"
             | "scptd"
             | "workflow"
             | "action"
@@ -1201,6 +1284,13 @@ fn is_executable_or_script_ext(ext: &str) -> bool {
             | "terminal"
             | "inetloc"
             | "webloc"
+            | "fileloc"
+            | "url"
+            | "sparseimage"
+            | "iso"
+            | "img"
+            | "xip"
+            | "mobileconfig"
             | "jar"
             | "exe"
             | "bat"
@@ -1497,5 +1587,93 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, "Escaped *not italic* and `not code`.");
         assert!(!spans[0].italic && !spans[0].code);
+    }
+
+    #[test]
+    fn handles_unicode_cjk_emoji_nested_bold_italic_launchservices_exts_and_fence_count() {
+        // CJK, emoji, and typographic punctuation must never panic on UTF-8 char boundaries.
+        let unicode_md = "你好世界 — don’t… wait 🚀 检查 **加粗 *斜体*** 和 [中文](file://中文测试一下) 以及 [笔记](file:///Users/demo/%E4%B8%AD%E6%96%87.md#L5).";
+        let blocks = parse_markdown(unicode_md);
+        assert_eq!(blocks.len(), 1);
+        let MarkdownBlock::Paragraph { spans } = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text == "加粗 " && s.bold && !s.italic),
+            "expected bold prefix before nested italic: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| s.text == "斜体" && s.bold && s.italic),
+            "expected nested bold+italic closing together with ***: {spans:?}"
+        );
+        // Non-local `file://中文测试一下` is rejected without panicking and rendered as plain text.
+        assert_eq!(validate_link_url("file://中文测试一下"), None);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text.contains("中文") && s.link_url.is_none()),
+            "rejected non-local file:// link must degrade to plain text: {spans:?}"
+        );
+        // Valid UTF-8 percent-encoded local file path stays clickable.
+        assert_eq!(
+            validate_link_url("file:///Users/demo/%E4%B8%AD%E6%96%87.md#L5"),
+            Some(SafeLinkTarget::LocalFile {
+                path: PathBuf::from("/Users/demo/中文.md"),
+                reveal_only: false,
+            })
+        );
+
+        // Nested ASCII `**bold *and italic***` closes cleanly.
+        let nested = parse_inlines("**bold *and italic***");
+        assert_eq!(
+            nested,
+            vec![
+                InlineSpan {
+                    text: "bold ".to_string(),
+                    bold: true,
+                    ..Default::default()
+                },
+                InlineSpan {
+                    text: "and italic".to_string(),
+                    bold: true,
+                    italic: true,
+                    ..Default::default()
+                },
+            ]
+        );
+
+        // LaunchServices auto-mount / redirect / extension types all require reveal_only.
+        for ext in [
+            "url",
+            "fileloc",
+            "sparseimage",
+            "sparsebundle",
+            "iso",
+            "img",
+            "xip",
+            "mobileconfig",
+            "appex",
+        ] {
+            let url = format!("file:///Users/demo/payload.{ext}");
+            assert_eq!(
+                validate_link_url(&url),
+                Some(SafeLinkTarget::LocalFile {
+                    path: PathBuf::from(format!("/Users/demo/payload.{ext}")),
+                    reveal_only: true,
+                }),
+                "expected reveal_only for .{ext}"
+            );
+        }
+
+        // Zero-allocation fence counter matches closed, tilde, and unclosed streaming fences.
+        assert_eq!(count_fenced_code_blocks("Plain text only"), 0);
+        assert_eq!(
+            count_fenced_code_blocks(
+                "```rust\nlet x = 1;\n```\n~~~\nhello\n~~~\n```bash\nstreaming"
+            ),
+            3
+        );
     }
 }

@@ -308,14 +308,14 @@ mod macos_smoke {
                 let rich_markdown = "\
 # Release Check Summary
 
-Everything in `desktop-macos` built cleanly with **zero warnings**, *streaming safety*, and ~~legacy plain-text~~ replaced.
+Everything in `desktop-macos` built cleanly with **zero warnings**, *streaming safety*, **nested *bold+italic***, and ~~legacy plain-text~~ replaced — 你好世界 🚀 (don’t… wait).
 
 ## What Changed
 - Added `hud_markdown.rs` for pure-Rust parsing
   - Handles **bold**, *italic*, ***both***, and ~~strikethrough~~
   - Preserves `snake_case_ids` cleanly
 1. Inline code chips like `cargo test --workspace`
-2. Clickable links: [Rust Docs](https://doc.rust-lang.org) and [`DESIGN.md`](file:///tmp/DESIGN.md#L1) (unsafe [script](javascript:alert(1)) stays plain text)
+2. Clickable links: [Rust Docs](https://doc.rust-lang.org) and [`DESIGN.md`](file:///tmp/DESIGN.md#L1) (unsafe [script](javascript:alert(1)) & [bad](file://中文测试一下) stay plain text)
 
 > Tip: click **Copy** on any fenced block to grab raw code without fences.
 

@@ -53,8 +53,8 @@ use objc2_foundation::{
 };
 
 use crate::hud_markdown::{
-    InlineSpan, ListMarker, MarkdownBlock, SafeLinkTarget, parse_markdown,
-    path_requires_reveal_only, validate_link_url,
+    InlineSpan, ListMarker, MarkdownBlock, SafeLinkTarget, count_fenced_code_blocks,
+    parse_markdown, path_requires_reveal_only, validate_link_url,
 };
 use crate::ui::is_synthetic_event;
 
@@ -1322,11 +1322,7 @@ pub(crate) fn hud_panel_height_for_full_state(
                 break;
             }
         }
-        let code_block_overhead = parse_markdown(trimmed_reply)
-            .iter()
-            .filter(|b| matches!(b, MarkdownBlock::CodeBlock { .. }))
-            .count() as f64
-            * 32.0;
+        let code_block_overhead = count_fenced_code_blocks(trimmed_reply) as f64 * 32.0;
         content_h += reply_visual_lines.max(1) as f64 * 20.5 + code_block_overhead;
     } else if !has_activity && working {
         // Working placeholder ("Thinking…") before the first step or token arrives.
@@ -4237,7 +4233,9 @@ struct HudState {
     body_scroll: Retained<NSScrollView>,
     body_view: Retained<HudBodyTextView>,
     code_copy_buttons: Vec<Retained<HudPillButton>>,
-    copied_code_block: Option<(usize, u64)>,
+    copied_code_block: Option<(usize, u64, u64)>,
+    measured_body_height: Option<f64>,
+    measured_body_width_px: Option<i64>,
     footer_status: Retained<NSTextField>,
     footer_model_button: Retained<HudPillButton>,
     pin_button: Retained<HudPillButton>,
@@ -4860,6 +4858,8 @@ pub fn install_hud_on_main(
         body_view,
         code_copy_buttons: Vec::new(),
         copied_code_block: None,
+        measured_body_height: None,
+        measured_body_width_px: None,
         footer_status,
         footer_model_button,
         pin_button,
@@ -5226,7 +5226,7 @@ fn on_composer_text_changed_on_main(mtm: MainThreadMarker) {
                 .config
                 .panel_width
                 .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-            let target_h = st.vm.target_panel_height(target_w, st.input_height);
+            let target_h = effective_panel_height_on_main(st, target_w);
             if st.visible {
                 let cur = ns_rect_to_rect(st.panel.frame());
                 let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
@@ -5682,7 +5682,7 @@ fn show_permission_prompt_on_main(
                 .config
                 .panel_width
                 .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-            let target_h = st.vm.target_panel_height(target_w, st.input_height);
+            let target_h = effective_panel_height_on_main(st, target_w);
             let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
             set_panel_frame_programmatic(&st.panel, frame, false);
         }
@@ -5736,6 +5736,30 @@ fn clear_permission_prompt_on_main(mtm: MainThreadMarker) {
     resolve_permission_prompt_on_main(mtm, false);
 }
 
+fn hash_code_text(code: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn effective_panel_height_on_main(st: &HudState, effective_w: f64) -> f64 {
+    let mut target_h = st.vm.target_panel_height(effective_w, st.input_height);
+    if st.vm.is_expanded()
+        && let Some(measured_body_h) = st.measured_body_height
+    {
+        let bar_h = compute_command_bar_height(st.input_height);
+        let perm_h = permission_bar_height(
+            st.vm.has_pending_permission(),
+            st.vm.has_pending_permission_detail(),
+        );
+        let min_h = MIN_EXPANDED_HEIGHT.max(bar_h + perm_h + FOOTER_HEIGHT + 72.0);
+        let measured_total = (bar_h + perm_h + measured_body_h + FOOTER_HEIGHT + 6.0)
+            .clamp(min_h.min(MAX_EXPANDED_HEIGHT), MAX_EXPANDED_HEIGHT);
+        target_h = target_h.max(measured_total);
+    }
+    target_h
+}
+
 fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_bottom: bool) {
     // Update menu bar busy glyph (`◈` vs `◈·`) and dropdown live status line.
     if let Some(button) = st.status_item.button(mtm) {
@@ -5769,7 +5793,17 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
     let body_changed = st.last_body_signature != Some(body_sig);
     let written_utf16_len = if body_changed {
         let (attr_body, decorations) = build_body_attributed_string(&st.vm);
+        if let Some((copied_idx, _, copied_hash)) = st.copied_code_block
+            && decorations
+                .code_blocks
+                .get(copied_idx)
+                .map(|cb| hash_code_text(&cb.code))
+                != Some(copied_hash)
+        {
+            st.copied_code_block = None;
+        }
         st.body_view.set_decorations(decorations);
+        st.measured_body_height = None;
         // SAFETY: `body_view` owns its `NSTextStorage` for its entire lifetime on the main thread.
         let len = if let Some(storage) = unsafe { st.body_view.textStorage() } {
             storage.setAttributedString(&attr_body);
@@ -5818,26 +5852,27 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
             st.input_height = measure_composer_height(&st.input_view, content_w);
         }
     }
-    let mut target_h = st.vm.target_panel_height(effective_w, st.input_height);
-    if st.vm.is_expanded() && written_utf16_len > 0 {
-        let body_content_w = (effective_w - BODY_H_INSET * 2.0).max(120.0);
-        let measured_body_h = measure_text_view_content_height(
+    let effective_w_px = effective_w.round() as i64;
+    if !st.vm.is_expanded() || written_utf16_len == 0 {
+        st.measured_body_height = None;
+        st.measured_body_width_px = None;
+    } else if body_changed
+        || st.measured_body_height.is_none()
+        || st.measured_body_width_px != Some(effective_w_px)
+    {
+        let scroller_inset =
+            (st.body_scroll.frame().size.width - st.body_scroll.contentSize().width).max(0.0);
+        let body_content_w = (effective_w - BODY_H_INSET * 2.0 - scroller_inset).max(100.0);
+        st.measured_body_height = Some(measure_text_view_content_height(
             &st.body_view,
             body_content_w,
             BODY_TEXT_INSET_X,
             BODY_TEXT_INSET_Y,
             24.0,
-        );
-        let bar_h = compute_command_bar_height(st.input_height);
-        let perm_h = permission_bar_height(
-            st.vm.has_pending_permission(),
-            st.vm.has_pending_permission_detail(),
-        );
-        let min_h = MIN_EXPANDED_HEIGHT.max(bar_h + perm_h + FOOTER_HEIGHT + 72.0);
-        let measured_total = (bar_h + perm_h + measured_body_h + FOOTER_HEIGHT + 6.0)
-            .clamp(min_h.min(MAX_EXPANDED_HEIGHT), MAX_EXPANDED_HEIGHT);
-        target_h = target_h.max(measured_total);
+        ));
+        st.measured_body_width_px = Some(effective_w_px);
     }
+    let target_h = effective_panel_height_on_main(st, effective_w);
 
     if let Some(cur) = cur_frame {
         let new_frame = visible_resize_frame_on_main(mtm, cur, target_h);
@@ -5931,7 +5966,7 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
             .config
             .panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-        let target_h = st.vm.target_panel_height(target_w, st.input_height);
+        let target_h = effective_panel_height_on_main(st, target_w);
         let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, false);
         st.visible = true;
@@ -6038,7 +6073,7 @@ fn center_window_on_main(mtm: MainThreadMarker) {
             .config
             .panel_width
             .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-        let target_h = st.vm.target_panel_height(target_w, st.input_height);
+        let target_h = effective_panel_height_on_main(st, target_w);
         let frame = current_hud_frame_on_main(mtm, None, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, st.visible);
         layout_hud_subviews(mtm, st, frame.width, frame.height);
@@ -6262,7 +6297,9 @@ fn sync_code_block_copy_buttons_on_main(mtm: MainThreadMarker, st: &mut HudState
         };
         let is_copied = st
             .copied_code_block
-            .is_some_and(|(copied_idx, _)| copied_idx == idx);
+            .is_some_and(|(copied_idx, _, copied_hash)| {
+                copied_idx == idx && copied_hash == hash_code_text(&cb.code)
+            });
         let btn_w = if is_copied { 52.0 } else { 44.0 };
         let btn_h = 18.0;
         let btn_x = (geom.card_rect.origin.x + geom.card_rect.size.width - 7.0 - btn_w)
@@ -6297,7 +6334,7 @@ fn copy_code_block_on_main(mtm: MainThreadMarker, idx: usize) {
             return None;
         }
         let next_gen = CODE_COPY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        st.copied_code_block = Some((idx, next_gen));
+        st.copied_code_block = Some((idx, next_gen, hash_code_text(&cb.code)));
         sync_code_block_copy_buttons_on_main(mtm, st);
         Some(next_gen)
     });
@@ -6315,7 +6352,7 @@ fn reset_code_copy_button_if_matching_on_main(mtm: MainThreadMarker, generation:
         };
         if st
             .copied_code_block
-            .is_some_and(|(_, active_gen)| active_gen == generation)
+            .is_some_and(|(_, active_gen, _)| active_gen == generation)
         {
             st.copied_code_block = None;
             sync_code_block_copy_buttons_on_main(mtm, st);
@@ -6355,9 +6392,12 @@ fn open_clicked_link_on_main(link: &AnyObject) {
                 tracing::warn!(path = %path.display(), "clicked HUD file link does not exist");
                 return;
             };
-            let is_exec_file = std::fs::metadata(&canonical)
-                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0);
-            let must_reveal = reveal_only || path_requires_reveal_only(&canonical) || is_exec_file;
+            let is_exec_or_unknown = match std::fs::metadata(&canonical) {
+                Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111) != 0,
+                Err(_) => true,
+            };
+            let must_reveal =
+                reveal_only || path_requires_reveal_only(&canonical) || is_exec_or_unknown;
             let Some(path_str) = canonical.to_str() else {
                 return;
             };
@@ -6454,7 +6494,7 @@ fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
                 .config
                 .panel_width
                 .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
-            let target_h = st.vm.target_panel_height(target_w, st.input_height);
+            let target_h = effective_panel_height_on_main(st, target_w);
             let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
             set_panel_frame_programmatic(&st.panel, frame, false);
             st.visible = true;
