@@ -9,6 +9,11 @@ use crate::rpc::{ErrorCode, RpcError};
 /// 1568 px long edge and ~1.15 megapixels.
 pub const MAX_SCREENSHOT_EDGE: u32 = 1568;
 pub const MAX_SCREENSHOT_PIXELS: u64 = 1_150_000;
+/// Default JPEG maximum width for LLM vision screenshots (keeps Retina captures compact and crisp
+/// without triggering client offload double-trips).
+pub const DEFAULT_JPEG_MAX_WIDTH: u32 = 1_280;
+/// Default JPEG compression quality (1..=100) balancing sharp UI text with compact payload size.
+pub const DEFAULT_JPEG_QUALITY: u8 = 74;
 
 /// Compute scaled screenshot dimensions preserving aspect ratio within vision-model limits.
 #[must_use]
@@ -24,6 +29,52 @@ pub fn fit_screenshot(width: u32, height: u32) -> (u32, u32) {
     let out_w = (w * scale).round().max(1.0) as u32;
     let out_h = (h * scale).round().max(1.0) as u32;
     (out_w, out_h)
+}
+
+/// Compute scaled screenshot dimensions for `(width, height)` given `format` and optional `max_width`.
+///
+/// - `max_width == Some(0)`: uncapped full native resolution `(width, height)`.
+/// - `max_width == Some(cap)`: caps width to `cap` pixels preserving aspect ratio (never upscales),
+///   honored for both JPEG and PNG.
+/// - `max_width == None` with [`ImageFormat::Jpeg`]: caps width to [`DEFAULT_JPEG_MAX_WIDTH`]
+///   (`1280` px) while also respecting [`MAX_SCREENSHOT_EDGE`] and [`MAX_SCREENSHOT_PIXELS`] for
+///   tall portrait displays.
+/// - `max_width == None` with [`ImageFormat::Png`]: preserves full native resolution `(width, height)`.
+#[must_use]
+pub fn fit_screenshot_for(
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    max_width: Option<u32>,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    match max_width {
+        Some(0) => (width, height),
+        Some(cap) => {
+            if width <= cap {
+                return (width, height);
+            }
+            let scale = f64::from(cap) / f64::from(width);
+            let out_h = (f64::from(height) * scale).round().max(1.0) as u32;
+            (cap, out_h)
+        }
+        None => match format {
+            ImageFormat::Png => (width, height),
+            ImageFormat::Jpeg => {
+                let w = f64::from(width);
+                let h = f64::from(height);
+                let width_scale = f64::from(DEFAULT_JPEG_MAX_WIDTH) / w;
+                let edge_scale = f64::from(MAX_SCREENSHOT_EDGE) / w.max(h);
+                let pixel_scale = (MAX_SCREENSHOT_PIXELS as f64 / (w * h)).sqrt();
+                let scale = 1.0_f64.min(width_scale).min(edge_scale).min(pixel_scale);
+                let out_w = (w * scale).round().max(1.0) as u32;
+                let out_h = (h * scale).round().max(1.0) as u32;
+                (out_w, out_h)
+            }
+        },
+    }
 }
 
 /// Map a pixel coordinate in a captured image back to global display points.
@@ -1521,6 +1572,76 @@ mod tests {
         let orig_ratio = 2560.0 / 1664.0;
         let new_ratio = f64::from(w) / f64::from(h);
         assert!((orig_ratio - new_ratio).abs() < 0.01);
+    }
+
+    #[test]
+    fn fit_screenshot_for_handles_jpeg_default_png_native_and_explicit_max_width() {
+        // Default JPEG caps Retina 2880x1800 cleanly to 1280x800.
+        assert_eq!(
+            fit_screenshot_for(2880, 1800, ImageFormat::Jpeg, None),
+            (1280, 800)
+        );
+        // 16" MBP Retina 3456x2234 -> 1280x827.
+        assert_eq!(
+            fit_screenshot_for(3456, 2234, ImageFormat::Jpeg, None),
+            (1280, 827)
+        );
+        // Small images are never upscaled.
+        assert_eq!(
+            fit_screenshot_for(800, 600, ImageFormat::Jpeg, None),
+            (800, 600)
+        );
+        // Tall portrait monitors still stay within vision-model pixel/edge bounds on default JPEG.
+        let (pw, ph) = fit_screenshot_for(1200, 2400, ImageFormat::Jpeg, None);
+        assert!(pw <= DEFAULT_JPEG_MAX_WIDTH);
+        assert!(ph <= MAX_SCREENSHOT_EDGE);
+        assert!(u64::from(pw) * u64::from(ph) <= MAX_SCREENSHOT_PIXELS + 2000);
+
+        // max_width = Some(0) preserves full native resolution for both JPEG and PNG.
+        assert_eq!(
+            fit_screenshot_for(2880, 1800, ImageFormat::Jpeg, Some(0)),
+            (2880, 1800)
+        );
+        assert_eq!(
+            fit_screenshot_for(2880, 1800, ImageFormat::Png, Some(0)),
+            (2880, 1800)
+        );
+
+        // PNG with max_width = None preserves full native resolution.
+        assert_eq!(
+            fit_screenshot_for(2880, 1800, ImageFormat::Png, None),
+            (2880, 1800)
+        );
+
+        // Explicit max_width applies to both JPEG and PNG and never upscales.
+        assert_eq!(
+            fit_screenshot_for(2880, 1800, ImageFormat::Jpeg, Some(960)),
+            (960, 600)
+        );
+        assert_eq!(
+            fit_screenshot_for(2880, 1800, ImageFormat::Png, Some(1280)),
+            (1280, 800)
+        );
+        assert_eq!(
+            fit_screenshot_for(800, 600, ImageFormat::Jpeg, Some(1280)),
+            (800, 600)
+        );
+        assert_eq!(fit_screenshot_for(0, 100, ImageFormat::Jpeg, None), (1, 1));
+
+        // Coordinate mapping on resized 2880x1800 -> 1280x800 over 1440x900 display points.
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let (sw, sh) = fit_screenshot_for(2880, 1800, ImageFormat::Jpeg, None);
+        let center = screenshot_to_global(bounds, sw, sh, 640.0, 400.0).unwrap();
+        assert!((center.x - 720.0).abs() < 1e-6);
+        assert!((center.y - 450.0).abs() < 1e-6);
+        let quarter = screenshot_to_global(bounds, sw, sh, 320.0, 200.0).unwrap();
+        assert!((quarter.x - 360.0).abs() < 1e-6);
+        assert!((quarter.y - 225.0).abs() < 1e-6);
     }
 
     #[test]

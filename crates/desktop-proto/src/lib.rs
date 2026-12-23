@@ -20,9 +20,9 @@ pub use rpc::{
     ActParams, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, DEFAULT_OVERLAY_TTL_MS, ErrorCode,
     ExcludeWindowsParams, FindParams, ListWindowsParams, MAX_EXCLUDED_WINDOWS, MAX_OPEN_URL_CHARS,
     MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_OVERLAY_TTL_MS,
-    MAX_READ_TEXT_CHARS, MenuParams, OverlayParams, ReadTextParams, RpcError, RpcMethod,
-    RpcRequest, RpcResponse, RpcResult, ScreenshotParams, SessionStartParams, SnapshotParams,
-    WaitParams, validate_open_url,
+    MAX_READ_TEXT_CHARS, MAX_SCREENSHOT_MAX_WIDTH, MIN_SCREENSHOT_MAX_WIDTH, MenuParams,
+    OverlayParams, ReadTextParams, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
+    ScreenshotParams, SessionStartParams, SnapshotParams, WaitParams, validate_open_url,
 };
 pub use stream::{
     DEFAULT_STREAM_FPS, DEFAULT_STREAM_HEARTBEAT_MS, DEFAULT_STREAM_MIN_DELTA, MAX_STREAM_FPS,
@@ -30,13 +30,14 @@ pub use stream::{
     StreamParams,
 };
 pub use types::{
-    ActResult, ActionStep, AppInfo, AppMatchRank, ClickMode, DEFAULT_MOUSE_DEADBAND_PX,
-    DisplayInfo, ElementAction, FindMatch, FocusMode, HostStatus, ImageFormat, LeaseInfo,
-    MouseButton, OverlayColor, OverlayItem, OverlayStyle, OverlayTarget, PermissionsStatus, Point,
-    PolicyConfig, PolicyMode, PostAction, ReadTextMode, ReadTextResult, Rect, ScreenState,
-    ScreenshotResult, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotRenderOptions,
-    StepOutcome, Target, TextMethod, UiNode, WaitCondition, WindowInfo, best_matching_window,
-    filter_render_actions, filter_windows_by_app, fit_screenshot, is_input_value_role,
-    parse_overlay_color, rendered_display_name, sanitize_text, screenshot_to_global,
-    truncate_read_text, write_visible_actions,
+    ActResult, ActionStep, AppInfo, AppMatchRank, ClickMode, DEFAULT_JPEG_MAX_WIDTH,
+    DEFAULT_JPEG_QUALITY, DEFAULT_MOUSE_DEADBAND_PX, DisplayInfo, ElementAction, FindMatch,
+    FocusMode, HostStatus, ImageFormat, LeaseInfo, MouseButton, OverlayColor, OverlayItem,
+    OverlayStyle, OverlayTarget, PermissionsStatus, Point, PolicyConfig, PolicyMode, PostAction,
+    ReadTextMode, ReadTextResult, Rect, ScreenState, ScreenshotResult, ScreenshotTarget,
+    ScrollDirection, Snapshot, SnapshotRenderOptions, StepOutcome, Target, TextMethod, UiNode,
+    WaitCondition, WindowInfo, best_matching_window, filter_render_actions, filter_windows_by_app,
+    fit_screenshot, fit_screenshot_for, is_input_value_role, parse_overlay_color,
+    rendered_display_name, sanitize_text, screenshot_to_global, truncate_read_text,
+    write_visible_actions,
 };

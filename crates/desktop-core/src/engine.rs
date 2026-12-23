@@ -1955,8 +1955,12 @@ impl DesktopEngine {
                 // activation completes before both AX and frame capture.
                 let (snap_res, raw_res) = std::thread::scope(|s| {
                     let frame_handle = s.spawn(|| {
-                        self.backend
-                            .capture_raw_frame(&params.target, params.focus_mode)
+                        self.backend.capture_raw_frame(
+                            &params.target,
+                            params.format,
+                            params.focus_mode,
+                            params.max_width,
+                        )
                     });
                     let snap_res = self.capture_snapshot(&snap_params, policy);
                     let frame_res = match frame_handle.join() {
@@ -1986,7 +1990,7 @@ impl DesktopEngine {
 
         let frame_key = FrameKey::from_target(&params.target);
         let (raw, hash) = if let Some(raw_frame) = overlapped_frame {
-            let raw = raw_frame.finalize(params.format, &annotate_boxes)?;
+            let raw = raw_frame.finalize(params.format, &annotate_boxes, params.max_width)?;
             let hash = short_sha256(&raw.bytes);
             if annotate_boxes.is_empty() {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1994,6 +1998,7 @@ impl DesktopEngine {
                     self.clock.now(),
                     frame_key,
                     params.format,
+                    params.max_width,
                     raw.clone(),
                     hash.clone(),
                 );
@@ -2008,8 +2013,13 @@ impl DesktopEngine {
                 && params.focus_mode != FocusMode::Foreground
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.frame_ring
-                    .get_fresh(now, &frame_key, params.format, DEFAULT_WARM_FRAME_TTL_MS)
+                st.frame_ring.get_fresh(
+                    now,
+                    &frame_key,
+                    params.format,
+                    params.max_width,
+                    DEFAULT_WARM_FRAME_TTL_MS,
+                )
             } else {
                 None
             };
@@ -2022,6 +2032,7 @@ impl DesktopEngine {
                     params.format,
                     &annotate_boxes,
                     params.focus_mode,
+                    params.max_width,
                 )?;
                 let hash = short_sha256(&raw.bytes);
                 if annotate_boxes.is_empty() {
@@ -2030,6 +2041,7 @@ impl DesktopEngine {
                         self.clock.now(),
                         frame_key,
                         params.format,
+                        params.max_width,
                         raw.clone(),
                         hash.clone(),
                     );
@@ -4873,7 +4885,10 @@ mod tests {
                 Some(1),
                 None,
                 Some("agent-1"),
-                RpcMethod::Screenshot(ScreenshotParams::default()),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    max_width: Some(0),
+                    ..ScreenshotParams::default()
+                }),
             )
             .unwrap();
 

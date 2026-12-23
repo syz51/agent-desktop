@@ -484,9 +484,10 @@ impl X11Session {
         format: ImageFormat,
         annotate: &[AnnotateBox],
         focus_mode: FocusMode,
+        max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         let raw = self.capture_raw(target, focus_mode)?;
-        Box::new(raw).finalize(format, annotate)
+        Box::new(raw).finalize(format, annotate, max_width)
     }
 
     /// Grab an unannotated X11 RGBA8 frame so `DesktopEngine` can overlap X11 capture with AT-SPI2

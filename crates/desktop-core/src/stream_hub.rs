@@ -1133,7 +1133,7 @@ fn spawn_polled_feed(
             let mut last_err_msg: Option<String> = None;
             while !stop_thread.load(Ordering::Acquire) {
                 let iter_start = std::time::Instant::now();
-                match backend.capture(&target, format, &[], focus_mode) {
+                match backend.capture(&target, format, &[], focus_mode, None) {
                     Ok(raw) => {
                         last_err_msg = None;
                         sink.push(Arc::new(RawScreenshotPushedFrame::new(raw, format)));

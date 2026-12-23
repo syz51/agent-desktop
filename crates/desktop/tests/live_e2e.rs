@@ -341,6 +341,7 @@ async fn run_live_e2e_checks(
                 format: ImageFormat::Jpeg,
                 if_changed_since: None,
                 focus_mode: FocusMode::Background,
+                max_width: None,
             }),
         )
         .await
@@ -363,6 +364,7 @@ async fn run_live_e2e_checks(
                     format: ImageFormat::Jpeg,
                     if_changed_since: None,
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await
@@ -383,6 +385,7 @@ async fn run_live_e2e_checks(
                     format: ImageFormat::Jpeg,
                     if_changed_since: Some(first_hash.clone()),
                     focus_mode: FocusMode::Background,
+                    max_width: None,
                 }),
             )
             .await
@@ -401,6 +404,7 @@ async fn run_live_e2e_checks(
                 format: ImageFormat::Jpeg,
                 if_changed_since: None,
                 focus_mode: FocusMode::Background,
+                max_width: None,
             }),
         )
         .await
