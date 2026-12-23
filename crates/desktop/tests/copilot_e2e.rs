@@ -1292,3 +1292,221 @@ done
     assert!(stdin_all.contains("list_windows{include_displays:false}"));
     assert!(stdin_all.contains("desktop copilot memory recent"));
 }
+
+#[tokio::test]
+async fn desktop_copilot_memory_recent_cli_supports_since_id_limit_empty_db_and_json() {
+    let tmp = TempDir::new().unwrap();
+    let mem_dir = tmp.path().join("copilot-recent-cli");
+    let bin = env!("CARGO_BIN_EXE_desktop");
+    let cfg = CopilotConfig::with_memory_dir(&mem_dir);
+
+    // 1. Empty DB (history.db does not exist yet): human and --json succeed without creating file.
+    let empty_human = Command::new(bin)
+        .args([
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        empty_human.status.success(),
+        "empty memory recent failed: {}",
+        String::from_utf8_lossy(&empty_human.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&empty_human.stdout).trim(),
+        "No episodic history recorded."
+    );
+
+    let empty_json = Command::new(bin)
+        .args([
+            "--json",
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(empty_json.status.success());
+    let empty_val: Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert_eq!(empty_val, serde_json::json!([]));
+    assert!(
+        !cfg.history_db_path.exists(),
+        "empty memory recent must not create history.db"
+    );
+
+    // 2. Seed 3 episodes (including multiline summary and missing app).
+    let store = MemoryStore::new(cfg, Arc::new(SystemClock));
+    store
+        .record_episode(&EpisodicRecord {
+            id: 0,
+            timestamp: Utc.with_ymd_and_hms(2026, 12, 23, 8, 15, 0).unwrap(),
+            app: Some("Terminal".into()),
+            host: "local".into(),
+            summary: "First turn\nwith multiline details".into(),
+            thread_id: Some("t3-rec-1".into()),
+            pr_url: None,
+            board_id: Some("agent-desktop-80".into()),
+        })
+        .unwrap();
+    store
+        .record_episode(&EpisodicRecord {
+            id: 0,
+            timestamp: Utc.with_ymd_and_hms(2026, 12, 23, 9, 30, 0).unwrap(),
+            app: None,
+            host: "local".into(),
+            summary: "Second turn without app".into(),
+            thread_id: None,
+            pr_url: Some("https://github.com/example/agent-desktop/pull/74".into()),
+            board_id: None,
+        })
+        .unwrap();
+    store
+        .record_episode(&EpisodicRecord {
+            id: 0,
+            timestamp: Utc.with_ymd_and_hms(2026, 12, 23, 10, 45, 0).unwrap(),
+            app: Some("Safari".into()),
+            host: "local".into(),
+            summary: "Third turn summary".into(),
+            thread_id: None,
+            pr_url: None,
+            board_id: None,
+        })
+        .unwrap();
+    let seeded = store.recent_episodes(None, 10).unwrap();
+    assert_eq!(seeded.len(), 3);
+    let (id1, id2, id3) = (seeded[0].id, seeded[1].id, seeded[2].id);
+
+    // 3. Default compact 1-line-per-episode human output (oldest-to-newest).
+    let out_human = Command::new(bin)
+        .args([
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_human.status.success());
+    let lines: Vec<String> = String::from_utf8_lossy(&out_human.stdout)
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0],
+        format!("#{id1} [08:15] Terminal · First turn with multiline details")
+    );
+    assert_eq!(
+        lines[1],
+        format!("#{id2} [09:30] - · Second turn without app")
+    );
+    assert_eq!(
+        lines[2],
+        format!("#{id3} [10:45] Safari · Third turn summary")
+    );
+
+    // 4. --limit 2 returns the last 2 episodes oldest-to-newest.
+    let out_limit = Command::new(bin)
+        .args([
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+            "--limit",
+            "2",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_limit.status.success());
+    let limit_lines: Vec<String> = String::from_utf8_lossy(&out_limit.stdout)
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(limit_lines.len(), 2);
+    assert!(limit_lines[0].starts_with(&format!("#{id2} ")));
+    assert!(limit_lines[1].starts_with(&format!("#{id3} ")));
+
+    // 5. --since-id filters strictly greater than ID and supports --json with full structured fields.
+    let out_since_json = Command::new(bin)
+        .args([
+            "--json",
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+            "--since-id",
+            &id1.to_string(),
+            "--limit",
+            "10",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_since_json.status.success());
+    let since_val: Value = serde_json::from_slice(&out_since_json.stdout).unwrap();
+    let arr = since_val.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], id2);
+    assert_eq!(
+        arr[0]["pr_url"],
+        "https://github.com/example/agent-desktop/pull/74"
+    );
+    assert_eq!(arr[1]["id"], id3);
+    assert_eq!(arr[1]["app"], "Safari");
+
+    // --since-id at the latest ID reports empty cleanly.
+    let out_since_none = Command::new(bin)
+        .args([
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+            "--since-id",
+            &id3.to_string(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_since_none.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_since_none.stdout).trim(),
+        format!("No episodic history recorded after #{id3}.")
+    );
+
+    // 6. Invalid --limit (0, 201) and negative --since-id fail with actionable errors.
+    for (args, expected) in [
+        (vec!["--limit", "0"], "--limit must be between 1 and 200"),
+        (vec!["--limit", "201"], "--limit must be between 1 and 200"),
+        (vec!["--since-id", "-1"], "--since-id must be >= 0"),
+    ] {
+        let mut cmd_args = vec![
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "memory",
+            "recent",
+        ];
+        cmd_args.extend(args);
+        let bad = Command::new(bin).args(cmd_args).output().await.unwrap();
+        assert!(!bad.status.success());
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected stderr to contain {expected:?}, got: {stderr}"
+        );
+    }
+}

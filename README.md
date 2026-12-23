@@ -10,8 +10,9 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   AT-SPI2 on Linux) with compact `@eN` element refs, a scaled `WalkBudget` visit ceiling
   (`max_nodes * 5`, up to `5,000` visits) for dense Chrome/Electron trees, `find`-first MCP
   guidance, native `open_url` (`http://`/`https://` validated across macOS & Linux with
-  policy/scope enforcement), and in-memory Set-of-Marks screenshots when visual grounding is
-  needed.
+  policy/scope enforcement), and in-memory Set-of-Marks screenshots sized cleanly before
+  annotation (`1280` px / Q74 default JPEG, `fit_screenshot` default PNG, optional
+  `max_width` / `--max-width`: `0` = native full resolution, `64..=8192` = explicit cap).
 - **Live change-gated streaming**: `desktop stream` (local UDS NDJSON and authenticated
   Tailscale HTTP `POST /v1/stream`) fans out live screen frames and UI events (`window_changed`,
   `lease_changed`, `stopped_by_user`) with per-subscriber FPS caps (`1..=10`), 8×8 luma
@@ -43,13 +44,20 @@ Linux desktops locally, headlessly (`Xvfb`), and across a private Tailscale flee
   parked between turns), true in-band `session/cancel`
   preserving warm PID & KV cache, hot `Hydrogen` / `Helium` / `Neon` and effort switching
   without process restart, automatic `GEMINI.md` / `AGENTS.md` / skills / MCP (`desktop`,
-  `t3-code`, `board`, `gemini-notebook`) inheritance, `AGENT_BOARD_HOOKS=off`, structured
-  `session/request_permission` allowlist + interactive macOS HUD Allow/Deny approval bar,
-  lean 4-tier memory (`profile.md`, lazy `playbooks/*.md`, `desk_state.json` with pointer
-  extraction + `active_threads`, on-demand SQLite FTS5 `history.db` persisting completed,
-  cancelled, and failed turns with passive WAL checkpointing), zero-token background
-  `ThreadWatcher`, and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space`
-  Spotlight HUD with live 1 Hz elapsed turn timer + step counter.
+  `t3-code`, `board`, `gemini-notebook`) inheritance, `AGENT_BOARD_HOOKS=off`, optional
+  `CopilotConfig::extra_add_dirs` workspace expansion, expanded Turn 1 MCP cheat-sheet +
+  keyboard/AX slide-navigation rule, structured `session/request_permission` allowlist +
+  interactive macOS HUD Allow/Deny approval bar, lean 4-tier memory (`profile.md`, lazy
+  `playbooks/*.md`, `desk_state.json` with `recent_files`/`last_thread_id` working context,
+  spilled `t3_project_list` -> `known_t3_projects` parsing, and auto-pruned `active_threads`
+  excluding missing-status read results and `thread:subagent:*` with `10m` terminal TTL /
+  max `8` cap, plus on-demand SQLite FTS5 `history.db` queried via
+  `memory recent|search|events` with passive WAL checkpointing), zero-token background
+  `ThreadWatcher` (terminal/attention-only event filtering with silent
+  `preparing->running` / `starting->running` state updates + opt-in
+  `DESKTOP_COPILOT_NOTIFY_ON_COMPLETE=1` native banners alongside `desktop copilot notify`),
+  and a frosted-glass draggable macOS Menu-Bar (`◈`) + `Option+Space` Spotlight HUD with
+  live 1 Hz elapsed turn timer + step counter.
 
 Architecture and protocol design live in [`docs/DESIGN.md`](docs/DESIGN.md).
 
@@ -139,6 +147,10 @@ desktop --host <alias> windows
 ### Live Streaming, Guide Overlays & Interactive Safety (macOS)
 
 ```sh
+# Capture a screenshot with default 1280px/Q74 JPEG sizing, explicit --max-width, or full native (--max-width 0)
+desktop screenshot --window 108 --annotate --out /tmp/annotated.jpg
+desktop screenshot --display 0 --format png --max-width 0 --out /tmp/native.png
+
 # Stream change-gated frames and UI events as NDJSON (or save frames with --out-dir)
 desktop stream --target display --fps 4 --metadata-only --max-events 10
 
@@ -157,7 +169,7 @@ desktop resume
 ### Tier 2 Always-On Copilot (`desktop copilot`)
 
 Runs strictly on demand (**0 idle LLM tokens**) via a warm persistent official `agy` CLI
-JSON-RPC 2.0 ACP session (`AGENT_BOARD_HOOKS=off BOARD_AGENT=antigravity:copilot-<host> agy acp --stdio --add-dir <memory_dir>`, with ambient session env vars scrubbed),
+JSON-RPC 2.0 ACP session (`AGENT_BOARD_HOOKS=off BOARD_AGENT=antigravity:copilot-<host> agy acp --stdio --add-dir <memory_dir>`, with ambient session env vars scrubbed and optional `extra_add_dirs` from `copilot.toml`),
 automatically inheriting your `GEMINI.md`, repo `AGENTS.md`, skills, and configured MCP
 servers (`desktop`, `t3-code`, `board`, `gemini-notebook`). On macOS HUD startup and after
 **Reset**, completes a 0-token background `prewarm` (`initialize` → `session/new` →
@@ -171,14 +183,21 @@ in-band cancellation (`session/cancel`) keep the warm process and server-side KV
 without restarting `agy acp`. Enforces a scoped `session/request_permission` allowlist
 (trusted MCP servers, read-only inspection tools, and writes inside `memory_dir`) while routing
 other tool requests to an inline **Allow / Deny** approval bar in the macOS HUD (and safely
-denying headless unless `--unsafe-skip-permissions` is explicitly passed). Injects zero-vision
-focused-window metadata, maintains lean 4-tier memory under `~/.config/agent-desktop/copilot/`
-(`profile.md`, lazy `playbooks/*.md`, `desk_state.json` with pointer extraction + auto-tracked
-`active_threads`, and on-demand SQLite FTS5 `history.db` persisting completed/cancelled/failed
-turns with passive WAL checkpointing), and runs a zero-token background `ThreadWatcher` that
-parks at 0% idle CPU when no tracked T3 threads are active. On macOS, `desktop copilot hud`
-presents a frosted-glass draggable Spotlight HUD with a live spinner, 1 Hz elapsed turn timer
-+ step counter (`Working · 12s · step 4`), inline permission approval strip, ordered tool/step
+denying headless unless `--unsafe-skip-permissions` is explicitly passed). Turn 1 injects an
+expanded inline MCP cheat-sheet (`board`, `t3-code`, `desktop`), keyboard/AX slide-navigation
+guidance, and zero-vision focused-window metadata, maintains lean 4-tier memory under
+`~/.config/agent-desktop/copilot/` (`profile.md`, lazy `playbooks/*.md`, `desk_state.json`
+with `recent_files`/`last_thread_id` cross-session working context, spilled `t3_project_list`
+parsing into `known_t3_projects`, and auto-pruned `active_threads` excluding missing-status
+entries and `thread:subagent:*` with `10m` terminal TTL / max `8`, plus on-demand SQLite FTS5
+`history.db` persisting completed/cancelled/failed turns with passive WAL checkpointing), and
+runs a zero-token background `ThreadWatcher` that parks at 0% idle CPU when no tracked T3
+threads are active, silently updates `desk_state.json` on non-terminal transitions
+(`preparing -> running`, `starting -> running`), records `history.db::events` only on
+terminal/attention transitions, and supports opt-in native completion banners via
+`DESKTOP_COPILOT_NOTIFY_ON_COMPLETE=1`. On macOS, `desktop copilot hud` presents a
+frosted-glass draggable Spotlight HUD with a live spinner, 1 Hz elapsed turn timer + step
+counter (`Working · 12s · step 4`), inline permission approval strip, ordered tool/step
 trace, streaming replies, real context/cached token counts, hot model switcher, **Pin**,
 **Copy**, and **Reset**.
 
@@ -209,11 +228,18 @@ desktop copilot reset
 desktop copilot reload            # soft-reload running HUD session (recycles agy acp, MCPs, copilot.toml & profile.md; defers if mid-turn)
 desktop copilot reload --restart  # cleanly restart the running Copilot HUD process (Quit still exits 0 and stays stopped)
 
-# Inspect, update, or search 4-tier memory (SQLite FTS5 history is queried only on demand)
+# Send a subtle native OS notification banner without opening or interrupting the HUD
+# (set DESKTOP_COPILOT_NOTIFY_ON_COMPLETE=1 to also notify on ThreadWatcher terminal/attention transitions)
+desktop copilot notify --title "Build finished" --body "All workspace checks passed" --sound
+
+# Inspect, update, or query 4-tier memory (SQLite FTS5 history is queried only on demand)
 desktop copilot memory show
 desktop copilot memory add-rule "Prefer Guide Mode overlays over clicking in browsers"
 desktop copilot memory playbooks
+desktop copilot memory recent --limit 20
+desktop copilot memory recent --since-id 42 --json
 desktop copilot memory search "overlay" --app Xcode --limit 5
+desktop copilot memory events --kind t3_thread_status --limit 20
 ```
 
 To auto-start the macOS Copilot HUD at login as an Aqua LaunchAgent (logs in
