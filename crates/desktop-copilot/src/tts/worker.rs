@@ -992,6 +992,16 @@ impl TtsController {
         let (status_tx, _status_rx) = watch::channel(TtsStatus::default());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
+        // Surface asynchronous audio-output failures (e.g., missing CoreAudio output device
+        // or stream invalidation) through `TtsStatus` instead of silently dropping speech.
+        let status_for_sink = status_tx.clone();
+        audio_sink.set_error_callback(Arc::new(move |msg| {
+            status_for_sink.send_modify(|s| {
+                s.error_seq = s.error_seq.saturating_add(1);
+                s.last_error = Some(msg);
+            });
+        }));
+
         let controller = Arc::new(Self {
             config: RwLock::new(config.clone()),
             enabled: Arc::clone(&enabled),
@@ -1725,6 +1735,7 @@ pub fn synthesize_and_test_tts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tts::audio::AudioOutputErrorCallback;
 
     #[cfg(unix)]
     fn write_mock_worker_script(dir: &Path, delay_ms: u64, log_path: &Path) -> PathBuf {
@@ -2120,5 +2131,64 @@ done
             !ref_branch.contains("language="),
             "cloned ref path should leave OmniVoice language unset (None) like tts-pilot"
         );
+    }
+
+    #[tokio::test]
+    async fn async_audio_sink_errors_surface_through_tts_status() {
+        struct ErroringAudioSink {
+            echo_guard: Arc<TtsEchoGuard>,
+            cb: Mutex<Option<AudioOutputErrorCallback>>,
+        }
+
+        impl AudioOutputSink for ErroringAudioSink {
+            fn enqueue(&self, _samples: Vec<f32>, _sample_rate: u32) -> Result<(), CopilotError> {
+                Ok(())
+            }
+            fn flush_immediately(&self) {
+                self.echo_guard.set_speaking(false);
+            }
+            fn is_playing(&self) -> bool {
+                false
+            }
+            fn wait_until_drained(&self, _cancel: &AtomicBool) {}
+            fn echo_guard(&self) -> Arc<TtsEchoGuard> {
+                Arc::clone(&self.echo_guard)
+            }
+            fn set_error_callback(&self, cb: AudioOutputErrorCallback) {
+                if let Ok(mut guard) = self.cb.lock() {
+                    *guard = Some(cb);
+                }
+            }
+        }
+
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(ErroringAudioSink {
+            echo_guard: Arc::clone(&echo_guard),
+            cb: Mutex::new(None),
+        });
+        let ctrl = TtsController::with_sink_and_launcher(
+            TtsConfig::default(),
+            echo_guard,
+            sink.clone(),
+            None,
+        );
+        let status_rx = ctrl.subscribe_status();
+        assert_eq!(status_rx.borrow().error_seq, 0);
+
+        let cb = sink
+            .cb
+            .lock()
+            .expect("lock cb")
+            .clone()
+            .expect("controller must register sink error callback");
+        cb("no macOS audio output device available".into());
+
+        let st = status_rx.borrow().clone();
+        assert_eq!(st.error_seq, 1);
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("no macOS audio output device available")
+        );
+        ctrl.shutdown().await;
     }
 }

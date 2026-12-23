@@ -15,8 +15,8 @@ pub mod worker;
 #[cfg(target_os = "macos")]
 pub use audio::CpalAudioSink;
 pub use audio::{
-    AudioOutputSink, NullAudioSink, RecordedAudioChunk, RecordingAudioSink, TtsEchoGuard,
-    default_audio_sink, resample_mono_linear, write_pcm_f32_wav,
+    AudioOutputErrorCallback, AudioOutputSink, NullAudioSink, RecordedAudioChunk,
+    RecordingAudioSink, TtsEchoGuard, default_audio_sink, resample_mono_linear, write_pcm_f32_wav,
 };
 pub use text::{
     ClauseLanguage, ClauseSplitConfig, ClauseSplitter, ClauseVoiceRoute, LoadedVoiceRefs,
