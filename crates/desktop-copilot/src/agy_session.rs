@@ -394,8 +394,11 @@ pub fn is_auto_allowed_permission(
 
     // Blocking `schedule` timers wedge `session/prompt` open until the timer
     // fires (leaving HUD turns stuck in `Working…` until cancelled). Never
-    // auto-allow `schedule` silently.
-    if name.eq_ignore_ascii_case("schedule") {
+    // auto-allow `schedule` silently, even via `call_mcp_tool` or with
+    // `unsafe_skip_permissions == true`.
+    if name.eq_ignore_ascii_case("schedule")
+        || (name == "call_mcp_tool" && extract_mcp_tool_name(args).as_deref() == Some("schedule"))
+    {
         return false;
     }
 
@@ -414,7 +417,6 @@ pub fn is_auto_allowed_permission(
 
     // 2. Lazy MCP dispatcher (`call_mcp_tool`) targeting a trusted server.
     if name == "call_mcp_tool"
-        && extract_mcp_tool_name(args).as_deref() != Some("schedule")
         && let Some(server) = extract_mcp_server_name(args)
         && matches!(
             server.as_str(),
@@ -1349,29 +1351,18 @@ pub(crate) fn classify_execution_rung(
             continue;
         }
         if is_readonly_file_tool(&lower) {
-            let mut matched_schema_or_memory = false;
             for input in &tool.inputs {
                 if let Some(path) = extract_read_target_path(Some(input)) {
                     match classify_mcp_schema_path(&path) {
-                        Some(ExecutionRung::AsyncAgent) => {
-                            has_async_agent = true;
-                            matched_schema_or_memory = true;
-                        }
-                        Some(ExecutionRung::BackgroundAx) => {
-                            has_background_ax = true;
-                            matched_schema_or_memory = true;
-                        }
-                        _ if is_path_strictly_inside_dir(&path, memory_dir) => {
-                            has_memory = true;
-                            matched_schema_or_memory = true;
-                        }
+                        Some(ExecutionRung::AsyncAgent) => has_async_agent = true,
+                        Some(ExecutionRung::BackgroundAx) => has_background_ax = true,
+                        _ if is_path_strictly_inside_dir(&path, memory_dir) => has_memory = true,
                         _ => {}
                     }
                 }
             }
             // Pure read-only file/search turns outside `memory_dir` and outside
             // `t3-code`/`desktop` MCP schemas never escalate to `ExecutionRung::Cli`.
-            let _ = matched_schema_or_memory;
             continue;
         }
         if is_memory_dir_tool(&lower, &tool.inputs, memory_dir) {
@@ -1491,7 +1482,7 @@ fn classify_mcp_schema_path(path: &Path) -> Option<ExecutionRung> {
 }
 
 fn is_memory_dir_tool(lower_name: &str, inputs: &[Value], memory_dir: &Path) -> bool {
-    if !(is_file_write_tool(lower_name) || lower_name == "read_file") {
+    if !is_file_write_tool(lower_name) {
         return false;
     }
     inputs.iter().any(|input| {
@@ -1577,6 +1568,7 @@ pub(crate) fn extract_memory_pointers(
                     &effective_name,
                     &mut tool_output_threads,
                     &mut tool_output_index,
+                    true,
                     0,
                 );
             }
@@ -1597,6 +1589,7 @@ pub(crate) fn extract_memory_pointers(
                     &mut out.observed_threads,
                     &mut thread_index_by_id,
                     thread,
+                    true,
                 );
             }
 
@@ -1608,13 +1601,21 @@ pub(crate) fn extract_memory_pointers(
                     &effective_name,
                     &mut out.observed_threads,
                     &mut thread_index_by_id,
+                    false,
                     0,
                 );
             }
 
             let is_project_tool = effective_name.contains("project");
+            let default_env_label = extract_t3_remote_env_label(&tool.inputs);
             for val in tool.inputs.iter().chain(tool.outputs.iter()) {
-                collect_t3_projects_from_value(val, &mut out.observed_projects, is_project_tool, 0);
+                collect_t3_projects_from_value(
+                    val,
+                    &mut out.observed_projects,
+                    is_project_tool,
+                    default_env_label.as_deref(),
+                    0,
+                );
             }
         }
 
@@ -1756,6 +1757,7 @@ fn merge_observed_t3_thread(
     out: &mut Vec<ObservedT3Thread>,
     index_by_id: &mut HashMap<String, usize>,
     incoming: ObservedT3Thread,
+    overwrite_status: bool,
 ) {
     if let Some(&idx) = index_by_id.get(&incoming.thread_id) {
         let existing = &mut out[idx];
@@ -1768,7 +1770,7 @@ fn merge_observed_t3_thread(
         if existing.topic.is_none() {
             existing.topic = incoming.topic;
         }
-        if existing.status.is_none() {
+        if incoming.status.is_some() && (overwrite_status || existing.status.is_none()) {
             existing.status = incoming.status;
         }
     } else {
@@ -1800,6 +1802,7 @@ fn collect_t3_threads_from_value(
     tool_name: &str,
     out: &mut Vec<ObservedT3Thread>,
     index_by_id: &mut HashMap<String, usize>,
+    overwrite_status: bool,
     parse_depth: usize,
 ) {
     match val {
@@ -1827,6 +1830,7 @@ fn collect_t3_threads_from_value(
             let status = map
                 .get("status")
                 .or_else(|| map.get("workState"))
+                .or_else(|| map.get("work_state"))
                 .or_else(|| map.get("state"))
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -1867,16 +1871,31 @@ fn collect_t3_threads_from_value(
                         topic: title,
                         status,
                     },
+                    overwrite_status,
                 );
             }
 
             for v in map.values() {
-                collect_t3_threads_from_value(v, tool_name, out, index_by_id, parse_depth);
+                collect_t3_threads_from_value(
+                    v,
+                    tool_name,
+                    out,
+                    index_by_id,
+                    overwrite_status,
+                    parse_depth,
+                );
             }
         }
         Value::Array(items) => {
             for item in items.iter().take(64) {
-                collect_t3_threads_from_value(item, tool_name, out, index_by_id, parse_depth);
+                collect_t3_threads_from_value(
+                    item,
+                    tool_name,
+                    out,
+                    index_by_id,
+                    overwrite_status,
+                    parse_depth,
+                );
             }
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
@@ -1890,6 +1909,7 @@ fn collect_t3_threads_from_value(
                     tool_name,
                     out,
                     index_by_id,
+                    overwrite_status,
                     parse_depth + 1,
                 );
             }
@@ -1898,14 +1918,85 @@ fn collect_t3_threads_from_value(
     }
 }
 
+fn is_local_t3_env(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.is_empty() || matches!(lower.as_str(), "local" | "environment-local")
+}
+
+fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(env_obj) = map.get("environment").and_then(Value::as_object) {
+        let env_id = env_obj
+            .get("id")
+            .or_else(|| env_obj.get("environmentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if is_local_t3_env(env_id) && !env_id.is_empty() {
+            return None;
+        }
+        let label = env_obj
+            .get("name")
+            .or_else(|| env_obj.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!env_id.is_empty()).then_some(env_id));
+        if let Some(l) = label
+            && !is_local_t3_env(l)
+        {
+            return Some(l.to_string());
+        }
+    }
+    for key in ["environmentName", "host", "environmentId"] {
+        if let Some(raw) = map
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (!is_local_t3_env(raw)).then(|| raw.to_string());
+        }
+    }
+    None
+}
+
+fn extract_t3_remote_env_label(inputs: &[Value]) -> Option<String> {
+    for val in inputs {
+        if let Some(map) = val.as_object() {
+            for key in ["Arguments", "arguments"] {
+                if let Some(nested) = map.get(key).and_then(Value::as_object)
+                    && let Some(label) = extract_remote_env_label_from_map(nested)
+                {
+                    return Some(label);
+                }
+            }
+            if let Some(label) = extract_remote_env_label_from_map(map) {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn qualify_project_cache_key(name: &str, remote_env: Option<&str>) -> String {
+    match remote_env.map(str::trim).filter(|s| !is_local_t3_env(s)) {
+        Some(env) => format!("{name}@{env}"),
+        None => name.to_string(),
+    }
+}
+
 fn collect_t3_projects_from_value(
     val: &Value,
     out: &mut BTreeMap<String, String>,
     in_projects_context: bool,
+    inherited_remote_env: Option<&str>,
     parse_depth: usize,
 ) {
     match val {
         Value::Object(map) => {
+            let local_remote_env = extract_remote_env_label_from_map(map);
+            let effective_remote_env = local_remote_env.as_deref().or(inherited_remote_env);
+
             let explicit_project_id = map
                 .get("projectId")
                 .or_else(|| map.get("project_id"))
@@ -1924,7 +2015,10 @@ fn collect_t3_projects_from_value(
             if let (Some(pid), Some(pname)) = (explicit_project_id, explicit_project_name)
                 && pname != pid
             {
-                out.insert(pname.to_string(), pid.to_string());
+                out.insert(
+                    qualify_project_cache_key(pname, effective_remote_env),
+                    pid.to_string(),
+                );
                 matched_project = true;
             } else if in_projects_context
                 && !map.contains_key("projects")
@@ -1959,7 +2053,10 @@ fn collect_t3_projects_from_value(
                             })
                     });
                 if let (Some(pid), Some(pname)) = (pid, pname) {
-                    out.insert(pname.to_string(), pid.to_string());
+                    out.insert(
+                        qualify_project_cache_key(pname, effective_remote_env),
+                        pid.to_string(),
+                    );
                     matched_project = true;
                 }
             }
@@ -1976,12 +2073,24 @@ fn collect_t3_projects_from_value(
                             "output" | "result" | "content" | "text" | "data" | "items"
                         )
                 };
-                collect_t3_projects_from_value(v, out, child_in_projects, parse_depth);
+                collect_t3_projects_from_value(
+                    v,
+                    out,
+                    child_in_projects,
+                    effective_remote_env,
+                    parse_depth,
+                );
             }
         }
         Value::Array(items) => {
             for item in items.iter().take(64) {
-                collect_t3_projects_from_value(item, out, in_projects_context, parse_depth);
+                collect_t3_projects_from_value(
+                    item,
+                    out,
+                    in_projects_context,
+                    inherited_remote_env,
+                    parse_depth,
+                );
             }
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
@@ -1989,7 +2098,13 @@ fn collect_t3_projects_from_value(
             if (trimmed.starts_with('{') || trimmed.starts_with('['))
                 && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
             {
-                collect_t3_projects_from_value(&parsed, out, in_projects_context, parse_depth + 1);
+                collect_t3_projects_from_value(
+                    &parsed,
+                    out,
+                    in_projects_context,
+                    inherited_remote_env,
+                    parse_depth + 1,
+                );
             }
         }
         _ => {}
@@ -7571,6 +7686,72 @@ done
             deep_ptrs.observed_threads.is_empty(),
             "recursion beyond MAX_JSON_STRING_PARSE_DEPTH must stop cleanly"
         );
+
+        // Later tool output updates status on the same thread (e.g. preparing -> completed),
+        // and snake_case `work_state` is recognized alongside `status`/`workState`.
+        let status_transition_tools = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_launch",
+                    "Arguments": { "projectId": "proj-desk", "title": "Quick run" }
+                })],
+                outputs: vec![json!({
+                    "output": format!(r#"{{"threadId":"{mcp_tid}","work_state":"preparing"}}"#)
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "t3-code",
+                    "ToolName": "t3_thread_read",
+                    "Arguments": { "threadId": mcp_tid }
+                })],
+                outputs: vec![json!({
+                    "output": format!(r#"{{"threadId":"{mcp_tid}","work_state":"completed"}}"#)
+                })],
+            },
+        ];
+        let trans_ptrs = extract_memory_pointers(&status_transition_tools, "run", "done");
+        assert_eq!(trans_ptrs.observed_threads.len(), 1);
+        assert_eq!(
+            trans_ptrs.observed_threads[0].status.as_deref(),
+            Some("completed"),
+            "later tool output must overwrite earlier preparing status"
+        );
+        assert_eq!(
+            trans_ptrs.observed_threads[0].topic.as_deref(),
+            Some("Quick run")
+        );
+
+        // Same-named projects across local and remote linked T3 environments do not collide.
+        let multi_env_projects = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_project_list",
+                "Arguments": { "limit": 20 }
+            })],
+            outputs: vec![json!({
+                "output": r#"{"projects":[{"id":"proj-local","name":"agent-desktop","environment":{"id":"environment-local","name":"Local"}},{"id":"proj-air","name":"agent-desktop","environment":{"id":"env-air-1","name":"Air"}}]}"#
+            })],
+        }];
+        let multi_ptrs = extract_memory_pointers(&multi_env_projects, "projects", "done");
+        assert_eq!(
+            multi_ptrs
+                .observed_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-local")
+        );
+        assert_eq!(
+            multi_ptrs
+                .observed_projects
+                .get("agent-desktop@Air")
+                .map(String::as_str),
+            Some("proj-air")
+        );
     }
 
     #[test]
@@ -7699,6 +7880,12 @@ done
             Some(&json!({"ServerName": "t3-code", "ToolName": "schedule"})),
             &mem_dir,
             false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "t3-code", "ToolName": "schedule"})),
+            &mem_dir,
+            true
         ));
 
         let cfg = CopilotConfig::with_memory_dir(&mem_dir);
