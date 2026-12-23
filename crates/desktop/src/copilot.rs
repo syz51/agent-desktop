@@ -13,12 +13,12 @@ use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationInsertMethod,
     FleetPeerSummary, HostPresence, HubDeliveryEvent, HubRole, HubStore, HubSyncClient,
     HubSyncWorker, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
-    ReminderInput, RuntimeIdentity, SHARED_CONFIG_FILENAME, StreamTurnEvent, StreamTurnOptions,
-    SystemClock, display_model_name, format_dictated_text, format_tool_activity_line,
-    inspect_stt_models, inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config,
-    resolve_local_config_write_path, sanitize_notification, send_os_notification,
-    setup_and_verify_stt_models, setup_and_verify_tts, supervise_hub_http, synthesize_and_test_tts,
-    transcribe_live_mic, transcribe_wav_file,
+    ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
+    display_model_name, format_dictated_text, format_tool_activity_line, inspect_stt_models,
+    inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config,
+    resolve_local_config_write_path, resolve_shared_config_path, sanitize_notification,
+    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts, supervise_hub_http,
+    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
 };
 #[cfg(target_os = "macos")]
 use desktop_copilot::{DictationConfig, TtsAckMode};
@@ -98,19 +98,6 @@ fn load_copilot_toml_if_present(
         .cloned()
         .unwrap_or(loaded.local_path);
     Ok(Some((primary, loaded.config)))
-}
-
-/// Resolve the shared config path (`copilot.shared.toml`) corresponding to an optional `--memory-dir`.
-fn resolve_shared_config_path(memory_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = memory_dir {
-        return dir.join(SHARED_CONFIG_FILENAME);
-    }
-    let default_mem = CopilotConfig::default().memory_dir;
-    default_mem
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(default_mem)
-        .join(SHARED_CONFIG_FILENAME)
 }
 
 /// Resolve the target host-local config file to update when persisting a setting
@@ -5281,6 +5268,10 @@ async fn run_hud_coordinator(
     let mut reminder_open = reminder_events.is_some();
     let mut hub_open = hub_deliveries.is_some();
     let mut stt_open = true;
+    let mut last_reported_screen_locked: Option<bool> = None;
+    let mut lock_poll_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    lock_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    lock_poll_interval.tick().await;
 
     macro_rules! start_wakeup_turn {
         ($wakeup:expr) => {{
@@ -6342,6 +6333,13 @@ async fn run_hud_coordinator(
                         hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                     }
                     MacHudCommand::StartVoiceInput { auto_stop_on_pause } => {
+                        if let Some(ref hh) = hub_handle {
+                            hh.report_presence(
+                                false,
+                                true,
+                                desktop_copilot::Clock::now(clock.as_ref()),
+                            );
+                        }
                         tts.barge_in();
                         if tts.is_enabled() {
                             tts.prewarm();
@@ -6743,6 +6741,26 @@ async fn run_hud_coordinator(
                         pending_wakeups.push_back(wakeup);
                     } else {
                         start_wakeup_turn!(wakeup);
+                    }
+                }
+            }
+            _ = lock_poll_interval.tick(), if hub_handle.is_some() => {
+                if let Some(ref hh) = hub_handle
+                    && let Ok(Ok(RpcResult::Status(st))) = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        control_client.call(Some("local"), RpcMethod::Status),
+                    )
+                    .await
+                {
+                    let is_locked =
+                        st.screen_state == desktop_proto::ScreenState::ScreenLocked;
+                    if last_reported_screen_locked != Some(is_locked) {
+                        last_reported_screen_locked = Some(is_locked);
+                        hh.report_presence(
+                            is_locked,
+                            !is_locked && active_turn_task.is_some(),
+                            desktop_copilot::Clock::now(clock.as_ref()),
+                        );
                     }
                 }
             }

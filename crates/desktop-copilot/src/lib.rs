@@ -109,7 +109,7 @@ pub use types::{
     TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
     default_stt_models_dir, display_model_name, format_dictated_text, hotkeys_conflict,
     load_layered_copilot_config, merge_toml_tables, parse_double_tap_modifier_hotkey,
-    resolve_executable, resolve_local_config_write_path,
+    resolve_executable, resolve_local_config_write_path, resolve_shared_config_path,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,

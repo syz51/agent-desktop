@@ -457,7 +457,7 @@ impl HubStore {
             let incoming_ts = format_utc(th.updated_at);
             if existing_updated
                 .as_deref()
-                .is_some_and(|prev| prev > incoming_ts.as_str())
+                .is_some_and(|prev| prev >= incoming_ts.as_str())
             {
                 continue;
             }
@@ -479,7 +479,8 @@ impl HubStore {
         }
 
         if let Some(incoming_ctx) = batch.fleet_context {
-            let mut merged_ctx = load_fleet_context_tx(&tx)?;
+            let before_ctx = load_fleet_context_tx(&tx)?;
+            let mut merged_ctx = before_ctx.clone();
             if let Some(pr) = incoming_ctx.last_pr {
                 merged_ctx.last_pr = Some(pr);
             }
@@ -520,11 +521,19 @@ impl HubStore {
                     let _ = entry.pop_last();
                 }
             }
-            mutated = true;
-            let s = bump_hub_seq(&tx)?;
-            merged_ctx.updated_at = Some(now);
-            merged_ctx.hub_seq = s;
-            save_fleet_context_tx(&tx, &merged_ctx)?;
+            let ctx_changed = merged_ctx.last_pr != before_ctx.last_pr
+                || merged_ctx.last_thread_id != before_ctx.last_thread_id
+                || merged_ctx.preferred_model != before_ctx.preferred_model
+                || merged_ctx.recent_files != before_ctx.recent_files
+                || merged_ctx.recent_actions != before_ctx.recent_actions
+                || merged_ctx.known_t3_projects_by_host != before_ctx.known_t3_projects_by_host;
+            if ctx_changed {
+                mutated = true;
+                let s = bump_hub_seq(&tx)?;
+                merged_ctx.updated_at = Some(now);
+                merged_ctx.hub_seq = s;
+                save_fleet_context_tx(&tx, &merged_ctx)?;
+            }
         }
 
         if let Some(mut pres) = batch.presence {
@@ -536,6 +545,7 @@ impl HubStore {
         }
 
         ack.hub_seq = read_hub_seq(&tx)?;
+        ack.mutated = mutated;
         tx.commit()?;
         if mutated {
             tighten_db_permissions(&self.db_path);

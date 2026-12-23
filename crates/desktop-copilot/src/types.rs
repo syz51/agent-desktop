@@ -1598,15 +1598,7 @@ pub fn load_layered_copilot_config(
 #[must_use]
 pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> PathBuf {
     let default_mem = CopilotConfig::default().memory_dir;
-    let config_root = match memory_dir_override {
-        Some(dir) => crate::agy_session::infer_agent_desktop_config_dir(dir)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| dir.to_path_buf()),
-        None => default_mem
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_mem.clone()),
-    };
+    let config_root = resolve_config_root(memory_dir_override, &default_mem);
 
     let local_path = config_root.join(LOCAL_CONFIG_FILENAME);
     let shared_path = config_root.join(SHARED_CONFIG_FILENAME);
@@ -1628,6 +1620,27 @@ pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> Pa
         return legacy_root;
     }
     local_path
+}
+
+/// Resolve the synced shared config path (`copilot.shared.toml`) using the exact
+/// same config-root inference as [`load_layered_copilot_config`] (including parent
+/// `agent-desktop/` for standard `.../agent-desktop/copilot` layouts).
+#[must_use]
+pub fn resolve_shared_config_path(memory_dir_override: Option<&Path>) -> PathBuf {
+    let default_mem = CopilotConfig::default().memory_dir;
+    resolve_config_root(memory_dir_override, &default_mem).join(SHARED_CONFIG_FILENAME)
+}
+
+fn resolve_config_root(memory_dir_override: Option<&Path>, default_mem: &Path) -> PathBuf {
+    match memory_dir_override {
+        Some(dir) => crate::agy_session::infer_agent_desktop_config_dir(dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.to_path_buf()),
+        None => default_mem
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_mem.to_path_buf()),
+    }
 }
 
 fn validate_non_empty_path(field: &str, path: &Path) -> Result<(), CopilotError> {

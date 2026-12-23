@@ -169,6 +169,9 @@ pub struct HubPushBatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubPushAck {
     pub hub_seq: i64,
+    /// `true` iff this batch mutated canonical Hub state (bumps `hub_seq` and broadcasts `Delta`).
+    #[serde(default)]
+    pub mutated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acked_episodes: Vec<(String, i64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

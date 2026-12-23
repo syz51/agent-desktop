@@ -18,7 +18,7 @@ use desktop_proto::resolve_token;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::hub::merge::sha256_hex;
+use crate::hub::merge::{DocMergeOutcome, merge_profile_markdown, merge_shared_toml, sha256_hex};
 use crate::hub::{
     DOC_KEY_PROFILE, DOC_KEY_SHARED_CONFIG, FleetContextState, HostPresence, HubDelta, HubDoc,
     HubDocPushRequest, HubDocPushResponse, HubHealth, HubPushAck, HubPushBatch, HubSnapshot,
@@ -28,6 +28,7 @@ use crate::memory::{DEFAULT_PROFILE_TEMPLATE, MemoryStore};
 use crate::types::{CopilotConfig, CopilotError, HubRole, ReminderRecord};
 
 const MAX_OUTBOX_BATCH: usize = 100;
+const MAX_OUTBOX_FLUSH_ROUNDS: usize = 100;
 const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
 const DOC_META_KEY_PREFIX: &str = "hub_doc_state:";
 
@@ -437,6 +438,47 @@ impl HubSyncWorker {
     pub async fn sync_once(&self) -> Result<Vec<HubDeliveryEvent>, CopilotError> {
         let mut deliveries = Vec::new();
         let alias = self.host_alias();
+        let mut cur_seq = self.memory.last_hub_seq()?;
+        let mut latest_presence = Vec::new();
+
+        // 0. Initial bootstrap (`cur_seq <= 0`): pull Hub's canonical snapshot BEFORE pushing
+        //    local docs so a newly joining spoke never overwrites Hub's canonical docs with
+        //    `expected_rev = 0`.
+        if cur_seq <= 0 {
+            let snap = self.client.snapshot().await?;
+            let (applied_docs, bootstrap_conflicts) =
+                self.apply_bootstrap_docs(&alias, &snap.docs)?;
+            if !applied_docs.is_empty() || !bootstrap_conflicts.is_empty() {
+                deliveries.push(HubDeliveryEvent::DocsUpdated {
+                    doc_keys: applied_docs,
+                    conflict_paths: bootstrap_conflicts,
+                });
+            }
+            for ep in &snap.episodes {
+                self.memory.upsert_synced_episode(ep)?;
+            }
+            for ev in &snap.events {
+                self.memory.upsert_synced_event(ev)?;
+            }
+            for rem in &snap.reminders {
+                self.memory.upsert_synced_reminder(rem)?;
+            }
+            if !snap.threads.is_empty() || snap.fleet_context.hub_seq > 0 {
+                let threads_changed = self.memory.merge_remote_desk_state(
+                    &alias,
+                    &snap.threads,
+                    Some(&snap.fleet_context),
+                )?;
+                if threads_changed {
+                    deliveries.push(HubDeliveryEvent::ThreadsUpdated);
+                }
+            }
+            if snap.hub_seq > cur_seq {
+                self.memory.set_last_hub_seq(snap.hub_seq)?;
+                cur_seq = snap.hub_seq;
+            }
+            latest_presence = snap.presence;
+        }
 
         // 1. Push any locally edited docs (profile.md, playbooks/*.md, copilot.shared.toml).
         let (doc_conflicts, pushed_doc_updates) = self.push_local_doc_changes(&alias).await?;
@@ -447,16 +489,22 @@ impl HubSyncWorker {
             });
         }
 
-        // 2. Flush local outbox (episodes, events, reminders, threads, fleet_context, presence).
-        let episodes = self.memory.unsynced_episodes(MAX_OUTBOX_BATCH)?;
-        let events = self.memory.unsynced_events(MAX_OUTBOX_BATCH)?;
-        let reminders = self.memory.unsynced_reminders(MAX_OUTBOX_BATCH)?;
+        // 2. Drain local outbox in bounded batches (episodes, events, reminders, ALL non-subagent
+        //    threads including remotely-launched peer threads, fleet_context, and presence).
         let desk = self.memory.load_desk_state()?;
-        let local_threads: Vec<_> = desk
+        let all_threads: Vec<_> = desk
             .active_threads
             .iter()
-            .filter(|t| t.host.eq_ignore_ascii_case("local") || t.host.eq_ignore_ascii_case(&alias))
-            .cloned()
+            .filter(|t| !crate::memory::is_subagent_thread_id(&t.thread_id))
+            .map(|t| {
+                let mut normalized = t.clone();
+                if normalized.host.trim().is_empty()
+                    || normalized.host.eq_ignore_ascii_case("local")
+                {
+                    normalized.host = alias.clone();
+                }
+                normalized
+            })
             .collect();
 
         let mut known_by_host = desk.known_t3_projects_by_host.clone();
@@ -492,92 +540,83 @@ impl HubSyncWorker {
             None
         };
 
-        let batch = HubPushBatch {
-            origin_host: alias.clone(),
-            episodes,
-            events,
-            reminders,
-            threads: local_threads,
-            fleet_context,
-            presence: Some(self.current_presence()),
-        };
-        let ack = self.client.push_batch(&batch).await?;
-        self.memory.mark_episodes_synced(&ack.acked_episodes)?;
-        self.memory.mark_events_synced(&ack.acked_events)?;
-        self.memory.mark_reminders_synced(&ack.acked_reminders)?;
+        let mut threads_pending = Some(all_threads);
+        let mut ctx_pending = fleet_context;
+        let mut presence_pending = Some(self.current_presence());
 
-        // 3. Pull remote changes (snapshot on first sync, delta thereafter).
-        let cur_seq = self.memory.last_hub_seq()?;
-        let (
-            new_seq,
-            remote_docs,
-            remote_eps,
-            remote_evs,
-            remote_rems,
-            remote_threads,
-            remote_ctx,
-            presence,
-        ) = if cur_seq <= 0 {
-            let snap = self.client.snapshot().await?;
-            (
-                snap.hub_seq,
-                snap.docs,
-                snap.episodes,
-                snap.events,
-                snap.reminders,
-                snap.threads,
-                Some(snap.fleet_context),
-                snap.presence,
-            )
-        } else {
-            let delta = self.client.delta(cur_seq).await?;
-            (
-                delta.hub_seq,
-                delta.docs,
-                delta.episodes,
-                delta.events,
-                delta.reminders,
-                delta.threads,
-                delta.fleet_context,
-                delta.presence,
-            )
-        };
+        for round in 0..MAX_OUTBOX_FLUSH_ROUNDS {
+            let episodes = self.memory.unsynced_episodes(MAX_OUTBOX_BATCH)?;
+            let events = self.memory.unsynced_events(MAX_OUTBOX_BATCH)?;
+            let reminders = self.memory.unsynced_reminders(MAX_OUTBOX_BATCH)?;
+            let has_outbox = !episodes.is_empty() || !events.is_empty() || !reminders.is_empty();
+            if round > 0 && !has_outbox {
+                break;
+            }
+            let batch = HubPushBatch {
+                origin_host: alias.clone(),
+                episodes,
+                events,
+                reminders,
+                threads: threads_pending.take().unwrap_or_default(),
+                fleet_context: ctx_pending.take(),
+                presence: presence_pending.take(),
+            };
+            let ack = self.client.push_batch(&batch).await?;
+            let acked_total =
+                ack.acked_episodes.len() + ack.acked_events.len() + ack.acked_reminders.len();
+            self.memory.mark_episodes_synced(&ack.acked_episodes)?;
+            self.memory.mark_events_synced(&ack.acked_events)?;
+            self.memory.mark_reminders_synced(&ack.acked_reminders)?;
+            if !has_outbox || acked_total == 0 {
+                break;
+            }
+        }
 
-        let applied_doc_keys = self.apply_remote_docs(&remote_docs)?;
+        // 3. Pull incremental remote changes since `cur_seq`.
+        let delta = self.client.delta(cur_seq).await?;
+        let new_seq = delta.hub_seq;
+        let applied_doc_keys = self.apply_remote_docs(&delta.docs)?;
         if !applied_doc_keys.is_empty() {
             deliveries.push(HubDeliveryEvent::DocsUpdated {
                 doc_keys: applied_doc_keys,
                 conflict_paths: Vec::new(),
             });
         }
-        for ep in &remote_eps {
+        for ep in &delta.episodes {
             self.memory.upsert_synced_episode(ep)?;
         }
-        for ev in &remote_evs {
+        for ev in &delta.events {
             self.memory.upsert_synced_event(ev)?;
         }
-        for rem in &remote_rems {
+        for rem in &delta.reminders {
             self.memory.upsert_synced_reminder(rem)?;
         }
-        if !remote_threads.is_empty() || remote_ctx.is_some() {
-            let threads_changed =
-                self.apply_remote_desk_state(&alias, &remote_threads, remote_ctx.as_ref())?;
+        if !delta.threads.is_empty() || delta.fleet_context.is_some() {
+            let threads_changed = self.memory.merge_remote_desk_state(
+                &alias,
+                &delta.threads,
+                delta.fleet_context.as_ref(),
+            )?;
             if threads_changed {
                 deliveries.push(HubDeliveryEvent::ThreadsUpdated);
             }
         }
         if new_seq > cur_seq {
             self.memory.set_last_hub_seq(new_seq)?;
+            cur_seq = new_seq;
+        }
+        if !delta.presence.is_empty() {
+            latest_presence = delta.presence;
         }
 
         let queued = self.memory.count_unsynced_outbox().unwrap_or(0);
         if let Ok(mut st) = self.status.lock() {
             st.connected = true;
-            st.last_hub_seq = new_seq.max(cur_seq);
+            st.last_hub_seq = cur_seq;
             st.queued_outbox = queued;
             st.last_sync_at = Some(self.clock.now());
             st.last_error = None;
-            st.peers_presence = presence;
+            st.peers_presence = latest_presence;
         }
         Ok(deliveries)
     }
@@ -691,6 +730,114 @@ impl HubSyncWorker {
         Ok(())
     }
 
+    /// Reconcile Hub's canonical docs during initial spoke bootstrap (`last_hub_seq == 0`)
+    /// so a newly joining spoke preserves Hub's canonical state while merging local rules or
+    /// preserving any divergent local draft as a `.conflict-*.bak` backup.
+    fn apply_bootstrap_docs(
+        &self,
+        alias: &str,
+        docs: &[HubDoc],
+    ) -> Result<(Vec<String>, Vec<PathBuf>), CopilotError> {
+        let mut changed = Vec::new();
+        let mut conflict_paths = Vec::new();
+
+        for doc in docs {
+            if doc.deleted {
+                self.write_mirrored_doc(&doc.doc_key, &doc.content, true)?;
+                self.save_synced_doc_meta(
+                    &doc.doc_key,
+                    &SyncedDocMeta {
+                        rev: doc.rev,
+                        sha256: doc.sha256.clone(),
+                        content: doc.content.clone(),
+                    },
+                )?;
+                changed.push(doc.doc_key.clone());
+                continue;
+            }
+
+            let local_path = self.local_doc_path(&doc.doc_key);
+            let local_existing = local_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .and_then(|p| std::fs::read_to_string(p).ok());
+
+            // Always record Hub's canonical revision as our synced baseline first so any
+            // subsequent push sends `expected_rev = doc.rev` instead of `0`.
+            self.save_synced_doc_meta(
+                &doc.doc_key,
+                &SyncedDocMeta {
+                    rev: doc.rev,
+                    sha256: doc.sha256.clone(),
+                    content: doc.content.clone(),
+                },
+            )?;
+
+            let Some(local_content) = local_existing else {
+                self.write_mirrored_doc(&doc.doc_key, &doc.content, false)?;
+                changed.push(doc.doc_key.clone());
+                continue;
+            };
+
+            if sha256_hex(&local_content) == doc.sha256 {
+                continue;
+            }
+
+            if doc.doc_key == DOC_KEY_PROFILE {
+                if local_content.trim() == DEFAULT_PROFILE_TEMPLATE.trim() {
+                    self.write_mirrored_doc(&doc.doc_key, &doc.content, false)?;
+                    changed.push(doc.doc_key.clone());
+                } else {
+                    match merge_profile_markdown(None, &doc.content, &local_content) {
+                        DocMergeOutcome::Clean(merged) => {
+                            self.write_mirrored_doc(&doc.doc_key, &merged, false)?;
+                            changed.push(doc.doc_key.clone());
+                        }
+                        DocMergeOutcome::ConflictLww { .. } => {
+                            // Preserve Hub's canonical profile and back up the joining spoke's draft.
+                            if let Some(ref lp) = local_path
+                                && let Ok(cp) =
+                                    self.memory.write_conflict_copy(lp, alias, &local_content)
+                            {
+                                conflict_paths.push(cp);
+                            }
+                            self.write_mirrored_doc(&doc.doc_key, &doc.content, false)?;
+                            changed.push(doc.doc_key.clone());
+                        }
+                    }
+                }
+            } else if doc.doc_key == DOC_KEY_SHARED_CONFIG {
+                // Hub's canonical keys override stale joining spoke keys.
+                let merged = merge_shared_toml(&local_content, &doc.content)
+                    .unwrap_or_else(|_| doc.content.clone());
+                self.write_mirrored_doc(&doc.doc_key, &merged, false)?;
+                changed.push(doc.doc_key.clone());
+            } else {
+                // Playbook: Hub's canonical playbook wins; preserve joining spoke's local draft as `.bak`.
+                if let Some(ref lp) = local_path
+                    && let Ok(cp) = self.memory.write_conflict_copy(lp, alias, &local_content)
+                {
+                    conflict_paths.push(cp);
+                }
+                self.write_mirrored_doc(&doc.doc_key, &doc.content, false)?;
+                changed.push(doc.doc_key.clone());
+            }
+        }
+
+        Ok((changed, conflict_paths))
+    }
+
+    fn local_doc_path(&self, doc_key: &str) -> Option<PathBuf> {
+        if doc_key == DOC_KEY_PROFILE {
+            return Some(self.config.profile_path.clone());
+        }
+        if doc_key == DOC_KEY_SHARED_CONFIG {
+            return Some(self.shared_config_path.clone());
+        }
+        parse_playbook_doc_key(doc_key)
+            .map(|slug| self.config.playbooks_dir.join(format!("{slug}.md")))
+    }
+
     fn apply_remote_docs(&self, docs: &[HubDoc]) -> Result<Vec<String>, CopilotError> {
         let mut changed = Vec::new();
         for doc in docs {
@@ -743,76 +890,6 @@ impl HubSyncWorker {
             }
         }
         Ok(())
-    }
-
-    fn apply_remote_desk_state(
-        &self,
-        local_alias: &str,
-        remote_threads: &[crate::types::TrackedThread],
-        remote_ctx: Option<&FleetContextState>,
-    ) -> Result<bool, CopilotError> {
-        let mut state = self.memory.load_desk_state()?;
-        let before_threads = state.active_threads.clone();
-
-        for th in remote_threads {
-            if let Some(existing) = state
-                .active_threads
-                .iter_mut()
-                .find(|t| t.thread_id == th.thread_id)
-            {
-                if th.updated_at >= existing.updated_at {
-                    *existing = th.clone();
-                }
-            } else {
-                state.active_threads.push(th.clone());
-            }
-        }
-
-        if let Some(ctx) = remote_ctx {
-            if let Some(ref pr) = ctx.last_pr {
-                state.last_pr = Some(pr.clone());
-            }
-            if let Some(ref tid) = ctx.last_thread_id {
-                state.last_thread_id = Some(tid.clone());
-            }
-            if let Some(ref model) = ctx.preferred_model
-                && state.preferred_model.is_none()
-            {
-                state.preferred_model = Some(model.clone());
-            }
-            for f in ctx.recent_files.iter().rev() {
-                state.recent_files.retain(|x| x != f);
-                state.recent_files.insert(0, f.clone());
-            }
-            for act in &ctx.recent_actions {
-                if !state
-                    .recent_actions
-                    .iter()
-                    .any(|a| a.timestamp == act.timestamp && a.summary == act.summary)
-                {
-                    state.recent_actions.push(act.clone());
-                }
-            }
-            state.recent_actions.sort_by_key(|a| a.timestamp);
-            for (host_key, projs) in &ctx.known_t3_projects_by_host {
-                let entry = state
-                    .known_t3_projects_by_host
-                    .entry(host_key.clone())
-                    .or_default();
-                for (name, id) in projs {
-                    entry.insert(name.clone(), id.clone());
-                }
-                if host_key.eq_ignore_ascii_case(local_alias) {
-                    for (name, id) in projs {
-                        state.known_t3_projects.insert(name.clone(), id.clone());
-                    }
-                }
-            }
-        }
-
-        let threads_changed = state.active_threads != before_threads;
-        self.memory.save_desk_state(&state)?;
-        Ok(threads_changed)
     }
 
     fn load_synced_doc_meta(&self, doc_key: &str) -> Option<SyncedDocMeta> {
@@ -1335,6 +1412,216 @@ mod tests {
         assert_eq!(hub_store.snapshot().unwrap().episodes.len(), 1);
 
         let _ = tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn diff_review_regressions_no_ping_pong_bootstrap_protection_remote_threads_and_full_outbox_drain()
+     {
+        let clock = Arc::new(MockClock::new(t0()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("review-regression-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, router, shutdown_rx).await;
+        });
+        let hub_url = format!("http://{addr}");
+
+        // Spoke A seeds canonical playbook, shared config, remote-launched thread for mac-b,
+        // local recent_file, and a 250-episode offline backlog (> MAX_OUTBOX_BATCH = 100).
+        let dir_a = TempDir::new().unwrap();
+        let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
+        cfg_a.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(hub_url.clone()),
+            token: Some("review-regression-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
+        mem_a
+            .save_playbook("deploy", "# Canonical Deploy v2\nRun release script.\n")
+            .unwrap();
+        std::fs::write(
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            "model = \"gemini-4-neon\"\n",
+        )
+        .unwrap();
+        mem_a
+            .record_working_context(&["/Users/alice/src/main.rs".into()], Some("t3-remote-b"))
+            .unwrap();
+        mem_a
+            .upsert_tracked_thread(crate::types::TrackedThread {
+                thread_id: "t3-remote-b".into(),
+                host: "mac-b".into(),
+                environment_id: Some("env-b".into()),
+                project: "agent-desktop".into(),
+                topic: "Launched from mac-a onto mac-b".into(),
+                status: "running".into(),
+                updated_at: t0(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: true,
+                wake_prompt: None,
+            })
+            .unwrap();
+        for i in 0..250 {
+            mem_a
+                .record_episode(&EpisodicRecord {
+                    id: 0,
+                    uid: None,
+                    timestamp: t0() + ChronoDuration::seconds(i),
+                    app: Some("Terminal".into()),
+                    host: "local".into(),
+                    summary: format!("Offline backlog item {i}"),
+                    thread_id: None,
+                    pr_url: None,
+                    board_id: None,
+                    hub_seq: None,
+                })
+                .unwrap();
+        }
+        let worker_a = HubSyncWorker::new(
+            cfg_a.clone(),
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            mem_a.clone(),
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_a).unwrap(),
+        );
+
+        // #10: All 250 queued episodes drain completely in ONE `sync_once()` call.
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(mem_a.count_unsynced_outbox().unwrap(), 0);
+
+        // #8: Spoke A's own local file is NOT duplicated with `mac-a:` prefix in desk_state.
+        let ds_a = mem_a.load_desk_state().unwrap();
+        assert_eq!(ds_a.recent_files, vec!["/Users/alice/src/main.rs"]);
+
+        // #2: Queue an offline reminder delivery BEFORE Spoke B joins or opens a stream.
+        let queued_rem = ReminderRecord {
+            id: 99,
+            uid: Some("queued-rem-uid".into()),
+            created_at: t0(),
+            fire_at: t0(),
+            title: "Offline Reminder".into(),
+            message: "Must survive sync_once before stream opens".into(),
+            wake_prompt: None,
+            status: crate::types::ReminderStatus::Fired,
+            fired_at: Some(t0()),
+            origin_host: Some("mac-a".into()),
+            target_host: Some("active".into()),
+            hub_seq: Some(hub_store.current_seq().unwrap()),
+        };
+        hub_store
+            .enqueue_delivery(
+                "active",
+                &HubStreamEvent::ReminderFired {
+                    reminder: queued_rem,
+                    fired_at: t0(),
+                    resolved_target: "active".into(),
+                    hub_seq: hub_store.current_seq().unwrap(),
+                },
+            )
+            .unwrap();
+
+        // #3: Spoke B joins (`last_hub_seq == 0`) with a STALE local playbook & shared config.
+        let dir_b = TempDir::new().unwrap();
+        let mut cfg_b = CopilotConfig::with_memory_dir(dir_b.path());
+        cfg_b.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-b".into()),
+            url: Some(hub_url.clone()),
+            token: Some("review-regression-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
+        mem_b
+            .save_playbook("deploy", "# Stale local deploy draft\nOld step.\n")
+            .unwrap();
+        std::fs::write(
+            dir_b.path().join(SHARED_CONFIG_FILENAME),
+            "model = \"gemini-4-hydrogen\"\n",
+        )
+        .unwrap();
+        let worker_b = HubSyncWorker::new(
+            cfg_b.clone(),
+            dir_b.path().join(SHARED_CONFIG_FILENAME),
+            mem_b.clone(),
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_b).unwrap(),
+        );
+        worker_b.sync_once().await.unwrap();
+
+        // Hub's canonical playbook & shared config MUST win; stale draft saved as `.bak` and NOT in list_playbooks!
+        let snap_after_join = hub_store.snapshot().unwrap();
+        let canonical_pb = snap_after_join
+            .docs
+            .iter()
+            .find(|d| d.doc_key == "playbooks/deploy.md")
+            .unwrap();
+        assert!(canonical_pb.content.contains("Canonical Deploy v2"));
+        assert_eq!(mem_b.list_playbooks().unwrap(), vec!["deploy".to_string()]);
+        let shared_b = std::fs::read_to_string(dir_b.path().join(SHARED_CONFIG_FILENAME)).unwrap();
+        assert!(shared_b.contains("gemini-4-neon"));
+
+        // #4: Remote-launched thread (`host = "mac-b"`) synced from `mac-a` to `mac-b`!
+        let ds_b = mem_b.load_desk_state().unwrap();
+        assert!(
+            ds_b.active_threads
+                .iter()
+                .any(|t| t.thread_id == "t3-remote-b" && t.host == "mac-b")
+        );
+        // Remote file from mac-a stays tagged `mac-a:...` on mac-b.
+        assert_eq!(ds_b.recent_files, vec!["mac-a:/Users/alice/src/main.rs"]);
+
+        // #1: No sync ping-pong! Re-syncing both spokes with no local edits MUST NOT bump hub_seq.
+        let seq_before_idle_sync = hub_store.current_seq().unwrap();
+        worker_a.sync_once().await.unwrap();
+        worker_b.sync_once().await.unwrap();
+        assert_eq!(
+            hub_store.current_seq().unwrap(),
+            seq_before_idle_sync,
+            "idle resync must not bump hub_seq or trigger ping-pong Delta storm"
+        );
+
+        // #2: Opening `/v1/copilot/stream` on Spoke B STILL delivers the queued offline reminder
+        //     even though Spoke B already ran `sync_once()` (POST /v1/copilot/push) earlier!
+        let client_b = HubSyncClient::from_config(&cfg_b).unwrap();
+        let mut stream_b = client_b
+            .open_stream("mac-b", mem_b.last_hub_seq().unwrap())
+            .await
+            .unwrap();
+        let got_rem = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream_b.next_event().await.unwrap() {
+                    Some(HubStreamEvent::ReminderFired {
+                        reminder,
+                        resolved_target,
+                        ..
+                    }) => break (reminder, resolved_target),
+                    Some(_) => continue,
+                    None => panic!("stream closed before queued reminder arrived"),
+                }
+            }
+        })
+        .await
+        .expect("queued offline reminder must survive sync_once and deliver on stream connect");
+        assert_eq!(got_rem.0.title, "Offline Reminder");
+        assert_eq!(got_rem.1, "mac-b");
+
+        let _ = shutdown_tx.send(true);
         hub_handle.shutdown().await;
         let _ = server_task.await;
     }

@@ -251,21 +251,21 @@ impl MemoryStore {
         }
     }
 
-    /// Write a conflict copy next to a mirrored markdown doc (`<stem>.conflict-<host>-<ts>.md`).
+    /// Write a conflict copy next to a mirrored doc (`<filename>.conflict-<host>-<ts>.bak`).
+    ///
+    /// Uses a `.bak` extension (never `.md`) so playbook conflict backups inside
+    /// `playbooks/` are never discovered by [`Self::list_playbooks`] or replicated
+    /// back to the Fleet Hub.
     pub fn write_conflict_copy(
         &self,
         target_path: &Path,
         origin_host: &str,
         content: &str,
     ) -> Result<PathBuf, CopilotError> {
-        let stem = target_path
-            .file_stem()
+        let base_name = target_path
+            .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("doc");
-        let ext = target_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("md");
         let safe_host: String = origin_host
             .chars()
             .map(|c| {
@@ -277,7 +277,7 @@ impl MemoryStore {
             })
             .collect();
         let ts = self.clock.now().format("%Y%m%dT%H%M%SZ");
-        let conflict_name = format!("{stem}.conflict-{safe_host}-{ts}.{ext}");
+        let conflict_name = format!("{base_name}.conflict-{safe_host}-{ts}.bak");
         let conflict_path = target_path
             .parent()
             .unwrap_or(&self.config.memory_dir)
@@ -335,6 +335,9 @@ impl MemoryStore {
             let Some(slug) = file_name.strip_suffix(".md") else {
                 continue;
             };
+            if slug.contains(".conflict-") {
+                continue;
+            }
             if validate_playbook_slug(slug).is_ok() {
                 slugs.push(slug.to_string());
             }
@@ -486,6 +489,96 @@ impl MemoryStore {
         let res = f();
         let _ = lock_file.unlock();
         res
+    }
+
+    /// Atomically merge Hub-replicated threads and fleet context into `desk_state.json`
+    /// under the cross-process `desk_state.json.lock`, normalizing local host-tagged
+    /// `recent_files` (`<local_alias>:<path>` -> `<path>`) so local paths never duplicate.
+    ///
+    /// Returns `Ok(true)` if `active_threads` changed.
+    pub fn merge_remote_desk_state(
+        &self,
+        local_alias: &str,
+        remote_threads: &[TrackedThread],
+        remote_ctx: Option<&crate::hub::FleetContextState>,
+    ) -> Result<bool, CopilotError> {
+        self.with_desk_state_write_lock(|| {
+            let mut state = self.load_desk_state_unlocked()?;
+            let before_threads = state.active_threads.clone();
+
+            for th in remote_threads {
+                if is_subagent_thread_id(&th.thread_id) {
+                    continue;
+                }
+                if let Some(existing) = state
+                    .active_threads
+                    .iter_mut()
+                    .find(|t| t.thread_id == th.thread_id)
+                {
+                    if th.updated_at >= existing.updated_at {
+                        *existing = th.clone();
+                    }
+                } else {
+                    state.active_threads.push(th.clone());
+                }
+            }
+
+            if let Some(ctx) = remote_ctx {
+                if let Some(ref pr) = ctx.last_pr {
+                    state.last_pr = Some(pr.clone());
+                }
+                if let Some(ref tid) = ctx.last_thread_id {
+                    state.last_thread_id = Some(tid.clone());
+                }
+                if let Some(ref model) = ctx.preferred_model
+                    && state.preferred_model.is_none()
+                {
+                    state.preferred_model = Some(model.clone());
+                }
+                for raw_f in ctx.recent_files.iter().rev() {
+                    let normalized = normalize_synced_file_for_host(raw_f, local_alias);
+                    if normalized.is_empty() {
+                        continue;
+                    }
+                    state.recent_files.retain(|x| x != &normalized);
+                    state.recent_files.insert(0, normalized);
+                }
+                for act in &ctx.recent_actions {
+                    if !state
+                        .recent_actions
+                        .iter()
+                        .any(|a| a.timestamp == act.timestamp && a.summary == act.summary)
+                    {
+                        state.recent_actions.push(act.clone());
+                    }
+                }
+                state.recent_actions.sort_by_key(|a| a.timestamp);
+                for (host_key, projs) in &ctx.known_t3_projects_by_host {
+                    let entry = state
+                        .known_t3_projects_by_host
+                        .entry(host_key.clone())
+                        .or_default();
+                    for (name, id) in projs {
+                        entry.insert(name.clone(), id.clone());
+                    }
+                    if host_key.eq_ignore_ascii_case(local_alias) {
+                        for (name, id) in projs {
+                            state.known_t3_projects.insert(name.clone(), id.clone());
+                        }
+                    }
+                }
+            }
+
+            let now = self.clock.now();
+            prune_stale_active_threads(&mut state.active_threads, now);
+            cap_action_log(&mut state.recent_actions, self.config.max_action_log);
+            cap_known_t3_projects(&mut state.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
+            cap_recent_files(&mut state.recent_files, &self.config.memory_dir);
+
+            let threads_changed = state.active_threads != before_threads;
+            self.save_desk_state_unlocked(&state)?;
+            Ok(threads_changed)
+        })
     }
 
     /// Persist `DeskState` atomically (`0600` on Unix).
@@ -748,26 +841,37 @@ impl MemoryStore {
                 entry.updated_at = now;
                 entry.clone()
             } else {
+                let requested_host = host.and_then(non_empty_trimmed);
+                let normalized_host = self.config.normalize_host(
+                    requested_host
+                        .as_deref()
+                        .unwrap_or(&self.config.default_host),
+                );
+                let is_local_target = requested_host.as_deref().is_none_or(|h| {
+                    h.eq_ignore_ascii_case("local")
+                        || self
+                            .config
+                            .canonical_host_alias()
+                            .is_some_and(|alias| alias.eq_ignore_ascii_case(h))
+                });
+                let resolved_env_id = self
+                    .config
+                    .fleet_meta
+                    .get(&normalized_host)
+                    .and_then(|m| m.t3_environment_id.clone())
+                    .or_else(|| {
+                        is_local_target
+                            .then(|| {
+                                self.config
+                                    .local_t3_environment_id()
+                                    .map(ToString::to_string)
+                            })
+                            .flatten()
+                    });
                 let entry = TrackedThread {
                     thread_id: thread_id.to_string(),
-                    host: self.config.normalize_host(
-                        host.and_then(non_empty_trimmed)
-                            .as_deref()
-                            .unwrap_or(&self.config.default_host),
-                    ),
-                    environment_id: host
-                        .and_then(non_empty_trimmed)
-                        .and_then(|h| {
-                            self.config
-                                .fleet_meta
-                                .get(&h)
-                                .and_then(|m| m.t3_environment_id.clone())
-                        })
-                        .or_else(|| {
-                            self.config
-                                .local_t3_environment_id()
-                                .map(ToString::to_string)
-                        }),
+                    host: normalized_host,
+                    environment_id: resolved_env_id,
                     project: project
                         .and_then(non_empty_trimmed)
                         .unwrap_or_else(|| "unknown".to_string()),
@@ -3310,6 +3414,17 @@ fn collapse_spaces(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn normalize_synced_file_for_host(raw: &str, local_alias: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && prefix.eq_ignore_ascii_case(local_alias)
+        && (rest.starts_with('/') || rest.starts_with('~'))
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
 fn non_empty_trimmed(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -5460,6 +5575,77 @@ mod tests {
         assert!(unsynced_rems[0].uid.is_some());
         assert_eq!(unsynced_rems[0].origin_host.as_deref(), Some("mac-a"));
         assert_eq!(unsynced_rems[0].target_host.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn diff_review_regressions_conflict_copy_not_playbook_and_watch_thread_remote_env_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("agent-desktop").join("copilot");
+        let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        cfg.hub.host_alias = Some("mac-a".into());
+        cfg.fleet_meta.insert(
+            "mac-a".into(),
+            crate::types::FleetHostMeta {
+                t3_environment_id: Some("env-a".into()),
+                ..Default::default()
+            },
+        );
+        let clock = Arc::new(MockClock::new(
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 24, 1, 0, 0)
+                .single()
+                .unwrap(),
+        ));
+        let store = MemoryStore::new(cfg, clock);
+
+        // #5: Conflict copy written next to playbook uses `.bak` and is invisible to `list_playbooks`.
+        let pb_path = store
+            .save_playbook("deploy", "# Deploy\nStep 1\n")
+            .expect("save playbook");
+        let conflict = store
+            .write_conflict_copy(&pb_path, "mac-b", "# Old draft\n")
+            .expect("write conflict copy");
+        assert!(conflict.extension().and_then(|s| s.to_str()) == Some("bak"));
+        assert_eq!(store.list_playbooks().unwrap(), vec!["deploy".to_string()]);
+
+        // #6: Standard .../agent-desktop/copilot layout resolves shared config in parent dir.
+        assert_eq!(
+            crate::types::resolve_shared_config_path(Some(&mem_dir)),
+            tmp.path()
+                .join("agent-desktop")
+                .join(crate::types::SHARED_CONFIG_FILENAME)
+        );
+
+        // #7: `watch_thread` for remote host `mac-b` (missing from fleet_meta) must NOT inherit `env-a`!
+        let remote = store
+            .watch_thread(
+                "t3-remote-99",
+                Some("mac-b"),
+                Some("agent-desktop"),
+                Some("remote build"),
+                Some("running"),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(remote.host, "mac-b");
+        assert_eq!(
+            remote.environment_id, None,
+            "remote host missing from fleet_meta must not inherit local_t3_environment_id"
+        );
+        // Local host watch DOES attach `env-a`.
+        let local = store
+            .watch_thread(
+                "t3-local-1",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("local build"),
+                Some("running"),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(local.host, "mac-a");
+        assert_eq!(local.environment_id.as_deref(), Some("env-a"));
     }
 
     #[test]

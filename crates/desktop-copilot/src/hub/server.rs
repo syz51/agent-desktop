@@ -41,9 +41,20 @@ struct HubState {
     events_tx: broadcast::Sender<HubStreamEvent>,
     connected_hosts: Mutex<HashMap<String, usize>>,
     reminder_notify: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl HubState {
+    fn is_host_connected(&self, host: &str) -> bool {
+        let guard = self
+            .connected_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .any(|(k, &count)| count > 0 && k.eq_ignore_ascii_case(host))
+    }
+
     fn connected_host_list(&self) -> Vec<String> {
         let guard = self
             .connected_hosts
@@ -119,10 +130,16 @@ impl HubServerHandle {
         self.reminder_notify.notify_one();
     }
 
-    /// Shut down the Hub's background reminder scheduler cleanly.
-    pub async fn shutdown(mut self) {
+    /// Signal shutdown to the reminder scheduler and all open `/v1/copilot/stream` clients
+    /// without consuming `self`.
+    pub fn signal_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.reminder_notify.notify_one();
+    }
+
+    /// Shut down the Hub's background reminder scheduler and stream clients cleanly.
+    pub async fn shutdown(mut self) {
+        self.signal_shutdown();
         if let Some(task) = self.reminder_task.take() {
             let _ = task.await;
         }
@@ -175,6 +192,7 @@ pub async fn bind_hub_http(
     let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let (events_tx, _) = broadcast::channel(STREAM_BROADCAST_CAPACITY);
     let reminder_notify = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = Arc::new(HubState {
         store,
         clock,
@@ -184,6 +202,7 @@ pub async fn bind_hub_http(
         events_tx,
         connected_hosts: Mutex::new(HashMap::new()),
         reminder_notify: Arc::clone(&reminder_notify),
+        shutdown_rx: shutdown_rx.clone(),
     });
 
     if hub_cfg.require_tailscale {
@@ -191,7 +210,6 @@ pub async fn bind_hub_http(
         tokio::task::spawn_blocking(move || prewarm.whois.prewarm_self_user_id());
     }
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let reminder_task = spawn_hub_reminder_loop(Arc::clone(&state), shutdown_rx);
     let handle = HubServerHandle {
         reminder_notify,
@@ -252,7 +270,17 @@ pub async fn supervise_hub_http(
             Ok((listener, addr, router, handle)) => {
                 tracing::info!(%addr, "bound desktop-copilot hub");
                 let started = Instant::now();
+                let mut forward_rx = shutdown.clone();
+                let handle_shutdown_tx = handle.shutdown_tx.clone();
+                let handle_notify = Arc::clone(&handle.reminder_notify);
+                let forward_task = tokio::spawn(async move {
+                    if forward_rx.wait_for(|v| *v).await.is_ok() {
+                        let _ = handle_shutdown_tx.send(true);
+                        handle_notify.notify_one();
+                    }
+                });
                 let res = serve_hub_http(listener, router, shutdown.clone()).await;
+                forward_task.abort();
                 handle.shutdown().await;
                 if *shutdown.borrow() {
                     return res;
@@ -579,8 +607,9 @@ async fn handle_push_batch(
         let _ = state.events_tx.send(HubStreamEvent::PresenceUpdated {
             presence: pres.clone(),
         });
-        if !pres.screen_locked {
-            // Drain any queued `"active"` or host-specific deliveries now that this host is unlocked.
+        // Only drain queued deliveries when this host actually holds an open `/v1/copilot/stream`
+        // subscription; otherwise leave them durably queued until `handle_stream` connects.
+        if !pres.screen_locked && state.is_host_connected(&pres.host_alias) {
             let drain_store = Arc::clone(&state.store);
             let alias = pres.host_alias.clone();
             if let Ok(Ok(queued)) = tokio::task::spawn_blocking(move || {
@@ -595,10 +624,12 @@ async fn handle_push_batch(
             }
         }
     }
-    let _ = state.events_tx.send(HubStreamEvent::Delta {
-        hub_seq: ack.hub_seq,
-        origin_host: origin,
-    });
+    if ack.mutated {
+        let _ = state.events_tx.send(HubStreamEvent::Delta {
+            hub_seq: ack.hub_seq,
+            origin_host: origin,
+        });
+    }
 
     Ok(Json(
         serde_json::to_value(ack).unwrap_or_else(|_| json!({})),
@@ -693,34 +724,46 @@ async fn handle_stream(
 
     let initial_iter = initial_events.into_iter();
     let hb_interval = tokio::time::interval(STREAM_HEARTBEAT_INTERVAL);
+    let shutdown_rx = state.shutdown_rx.clone();
     let body_stream = stream::unfold(
-        (initial_iter, rx, hb_interval, guard),
-        |(mut init, mut rx, mut hb, guard)| async move {
-            if let Some(ev) = init.next() {
-                return Some((encode_ndjson_chunk(&ev), (init, rx, hb, guard)));
+        (initial_iter, rx, hb_interval, shutdown_rx, guard),
+        |(mut init, mut rx, mut hb, mut shutdown, guard)| async move {
+            if *shutdown.borrow() {
+                return None;
             }
-            tokio::select! {
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(ev) => Some((encode_ndjson_chunk(&ev), (init, rx, hb, guard))),
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let seq = guard.state.store.current_seq().unwrap_or(0);
-                            let ev = HubStreamEvent::Delta {
-                                hub_seq: seq,
-                                origin_host: "hub".to_string(),
-                            };
-                            Some((encode_ndjson_chunk(&ev), (init, rx, hb, guard)))
+            if let Some(ev) = init.next() {
+                return Some((encode_ndjson_chunk(&ev), (init, rx, hb, shutdown, guard)));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return None;
                         }
-                        Err(broadcast::error::RecvError::Closed) => None,
                     }
-                }
-                _ = hb.tick() => {
-                    let seq = guard.state.store.current_seq().unwrap_or(0);
-                    let ev = HubStreamEvent::Heartbeat {
-                        hub_seq: seq,
-                        timestamp: guard.state.clock.now(),
-                    };
-                    Some((encode_ndjson_chunk(&ev), (init, rx, hb, guard)))
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) => return Some((encode_ndjson_chunk(&ev), (init, rx, hb, shutdown, guard))),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let seq = guard.state.store.current_seq().unwrap_or(0);
+                                let ev = HubStreamEvent::Delta {
+                                    hub_seq: seq,
+                                    origin_host: "hub".to_string(),
+                                };
+                                return Some((encode_ndjson_chunk(&ev), (init, rx, hb, shutdown, guard)));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    _ = hb.tick() => {
+                        let seq = guard.state.store.current_seq().unwrap_or(0);
+                        let ev = HubStreamEvent::Heartbeat {
+                            hub_seq: seq,
+                            timestamp: guard.state.clock.now(),
+                        };
+                        return Some((encode_ndjson_chunk(&ev), (init, rx, hb, shutdown, guard)));
+                    }
                 }
             }
         },
