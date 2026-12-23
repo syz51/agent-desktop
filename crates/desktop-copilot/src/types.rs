@@ -462,6 +462,11 @@ pub struct SttConfig {
     /// when `false`, fills the HUD composer box for review before pressing Enter.
     #[serde(default = "default_true")]
     pub auto_submit: bool,
+    /// When `true` (default), ignore trivial hesitation/filler-only utterances (e.g. `"呃。"`,
+    /// `"嗯."`, `"um..."`) instead of dispatching them to the LLM or composer, while keeping
+    /// genuine short confirmations (`"好"`, `"对"`, `"yes"`, `"ok"`, `"stop"`) intact.
+    #[serde(default = "default_true")]
+    pub filter_filler_utterances: bool,
     /// Global background hotkey to trigger voice input even when HUD is hidden/unfocused
     /// (set `hotkey = ""` in `copilot.toml` to disable).
     #[serde(
@@ -610,6 +615,7 @@ impl Default for SttConfig {
         Self {
             enabled: true,
             auto_submit: true,
+            filter_filler_utterances: true,
             hotkey: default_stt_hotkey(),
             mode: SttInputMode::Hybrid,
             models_dir: default_stt_models_dir(),

@@ -48,8 +48,8 @@ pub use stt::{
     SttStatus, SttTarget, SttTestReport, SttTranscriptEvent, TRAILING_SILENCE_SAMPLES,
     VAD_WINDOW_SAMPLES, VadDetector, VadSegment, VoicePipeline, compute_rms_level,
     decode_wav_bytes_mono_16k, default_audio_input_source, inspect_stt_models,
-    is_local_stt_compiled, read_wav_mono_16k, setup_and_verify_stt_models, transcribe_live_mic,
-    transcribe_wav_file,
+    is_local_stt_compiled, is_trivial_filler_utterance, read_wav_mono_16k,
+    setup_and_verify_stt_models, transcribe_live_mic, transcribe_wav_file,
 };
 pub use t3_runner::{
     LocalT3Runner, build_t3_interrupt_args, build_t3_list_args, build_t3_send_args,
@@ -129,6 +129,7 @@ mod tests {
         assert_eq!(DEFAULT_HOTKEY, "option+space");
         assert_eq!(cfg.stt.hotkey.as_deref(), Some(DEFAULT_STT_HOTKEY));
         assert_eq!(DEFAULT_STT_HOTKEY, "double_option");
+        assert!(cfg.stt.filter_filler_utterances);
         assert_eq!(cfg.stt.min_silence_ms, DEFAULT_STT_MIN_SILENCE_MS);
         assert_eq!(DEFAULT_STT_MIN_SILENCE_MS, 1_000);
         assert_eq!(cfg.stt.pause_grace_ms, DEFAULT_STT_PAUSE_GRACE_MS);
