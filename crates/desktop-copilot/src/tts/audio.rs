@@ -68,6 +68,9 @@ impl TtsEchoGuard {
     }
 }
 
+/// Shared error-callback type invoked on asynchronous audio output failures.
+pub type AudioOutputErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Abstract audio output sink used by [`crate::tts::TtsController`].
 ///
 /// Implemented by `CpalAudioSink` on macOS for live CoreAudio playback and by
@@ -88,6 +91,11 @@ pub trait AudioOutputSink: Send + Sync {
 
     /// Shared echo guard synchronized with this sink's playback state.
     fn echo_guard(&self) -> Arc<TtsEchoGuard>;
+
+    /// Register an optional callback invoked whenever asynchronous audio output
+    /// fails (e.g., missing output device or CoreAudio stream error) so controllers
+    /// can surface playback errors instead of dropping speech silently.
+    fn set_error_callback(&self, _cb: AudioOutputErrorCallback) {}
 
     /// Release any underlying OS audio stream cleanly.
     fn shutdown(&self) {
@@ -315,6 +323,10 @@ struct PcmRingState {
     playing: bool,
     /// True once `shutdown()` has been requested.
     shutdown: bool,
+    /// True when CoreAudio reported a fatal stream error and the active stream must be rebuilt.
+    stream_needs_reset: bool,
+    /// Consecutive stream error resets without audio successfully draining (caps retry loops).
+    consecutive_resets: u32,
     /// Last timestamp when samples were actively played or enqueued.
     last_activity: Instant,
 }
@@ -326,8 +338,70 @@ impl PcmRingState {
             queue: VecDeque::new(),
             playing: false,
             shutdown: false,
+            stream_needs_reset: false,
+            consecutive_resets: 0,
             last_activity: Instant::now(),
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+type AudioErrorCallbackSlot = Arc<Mutex<Option<AudioOutputErrorCallback>>>;
+
+/// Maximum automatic CoreAudio stream rebuilds before dropping the current buffer to avoid
+/// tight rebuild loops on persistent post-start stream errors.
+#[cfg(target_os = "macos")]
+const MAX_STREAM_RESET_RETRIES: u32 = 2;
+
+/// Short interruptible backoff before rebuilding a CoreAudio stream after a fatal error.
+#[cfg(target_os = "macos")]
+const STREAM_RESET_BACKOFF: Duration = Duration::from_millis(50);
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioThreadAction {
+    OpenStream,
+    CloseStream,
+    ResetStream,
+    Shutdown,
+}
+
+#[cfg(target_os = "macos")]
+fn should_reset_stream_on_cpal_error(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
+    )
+}
+
+/// Apply a fatal CoreAudio stream error to `state`.
+///
+/// Always flags `stream_needs_reset` so the audio thread tears down the dead/paused
+/// stream. Drops queued samples on `force_drop_queued` (e.g. `DeviceNotAvailable`) or
+/// once consecutive rebuild retries exceed `MAX_STREAM_RESET_RETRIES`. Returns `true`
+/// when playback is now idle (`queue` empty) so callers clear `TtsEchoGuard`.
+#[cfg(target_os = "macos")]
+fn apply_stream_error_state(state: &mut PcmRingState, force_drop_queued: bool) -> bool {
+    state.stream_needs_reset = true;
+    state.consecutive_resets = state.consecutive_resets.saturating_add(1);
+    state.last_activity = Instant::now();
+    if force_drop_queued || state.consecutive_resets > MAX_STREAM_RESET_RETRIES {
+        state.queue.clear();
+    }
+    if state.queue.is_empty() {
+        state.playing = false;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn report_audio_error(error_cb: &AudioErrorCallbackSlot, msg: String) {
+    tracing::warn!("{msg}");
+    let cb = error_cb.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb(msg);
     }
 }
 
@@ -356,6 +430,7 @@ pub struct CpalAudioSink {
     echo_guard: Arc<TtsEchoGuard>,
     ring: Arc<(Mutex<PcmRingState>, Condvar)>,
     device_rate: Arc<AtomicU64>,
+    error_cb: AudioErrorCallbackSlot,
     thread_started: AtomicBool,
 }
 
@@ -382,6 +457,7 @@ impl CpalAudioSink {
             echo_guard,
             ring: Arc::new((Mutex::new(PcmRingState::new()), Condvar::new())),
             device_rate: Arc::new(AtomicU64::new(u64::from(initial_rate))),
+            error_cb: Arc::new(Mutex::new(None)),
             thread_started: AtomicBool::new(false),
         }
     }
@@ -397,10 +473,11 @@ impl CpalAudioSink {
         let ring = Arc::clone(&self.ring);
         let echo_guard = Arc::clone(&self.echo_guard);
         let device_rate = Arc::clone(&self.device_rate);
+        let error_cb = Arc::clone(&self.error_cb);
         std::thread::Builder::new()
             .name("desktop-copilot-tts-audio".into())
             .spawn(move || {
-                run_cpal_audio_thread(ring, echo_guard, device_rate);
+                run_cpal_audio_thread(ring, echo_guard, device_rate, error_cb);
             })
             .map_err(|err| {
                 self.thread_started.store(false, Ordering::Release);
@@ -428,6 +505,9 @@ impl AudioOutputSink for CpalAudioSink {
         if state.shutdown {
             return Ok(());
         }
+        if !state.playing && state.queue.is_empty() {
+            state.consecutive_resets = 0;
+        }
         state.queue.extend(resampled);
         state.playing = true;
         state.last_activity = Instant::now();
@@ -441,6 +521,7 @@ impl AudioOutputSink for CpalAudioSink {
         if let Ok(mut state) = lock.lock() {
             state.queue.clear();
             state.playing = false;
+            state.consecutive_resets = 0;
             state.last_activity = Instant::now();
             cvar.notify_all();
         }
@@ -478,6 +559,12 @@ impl AudioOutputSink for CpalAudioSink {
         Arc::clone(&self.echo_guard)
     }
 
+    fn set_error_callback(&self, cb: AudioOutputErrorCallback) {
+        if let Ok(mut guard) = self.error_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
     fn shutdown(&self) {
         let (lock, cvar) = &*self.ring;
         if let Ok(mut state) = lock.lock() {
@@ -511,6 +598,7 @@ fn run_cpal_audio_thread(
     ring: Arc<(Mutex<PcmRingState>, Condvar)>,
     echo_guard: Arc<TtsEchoGuard>,
     device_rate: Arc<AtomicU64>,
+    error_cb: AudioErrorCallbackSlot,
 ) {
     use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 
@@ -518,25 +606,27 @@ fn run_cpal_audio_thread(
     let mut active_stream: Option<cpal::Stream> = None;
 
     loop {
-        let should_open = {
+        let action = {
             let Ok(mut state) = lock.lock() else {
                 break;
             };
             loop {
                 if state.shutdown {
-                    drop(active_stream.take());
-                    echo_guard.set_speaking(false);
-                    return;
+                    break AudioThreadAction::Shutdown;
+                }
+                if state.stream_needs_reset {
+                    state.stream_needs_reset = false;
+                    break AudioThreadAction::ResetStream;
                 }
                 if !state.queue.is_empty() && active_stream.is_none() {
-                    break true;
+                    break AudioThreadAction::OpenStream;
                 }
                 if active_stream.is_some()
                     && state.queue.is_empty()
                     && !state.playing
                     && state.last_activity.elapsed() >= CpalAudioSink::STREAM_IDLE_CLOSE
                 {
-                    drop(active_stream.take());
+                    break AudioThreadAction::CloseStream;
                 }
                 let wait_dur = if active_stream.is_some() {
                     Duration::from_millis(150)
@@ -544,19 +634,63 @@ fn run_cpal_audio_thread(
                     Duration::from_secs(5)
                 };
                 let Ok((guard, _)) = cvar.wait_timeout(state, wait_dur) else {
+                    drop(active_stream.take());
+                    echo_guard.set_speaking(false);
                     return;
                 };
                 state = guard;
             }
         };
 
-        if !should_open {
-            continue;
+        match action {
+            AudioThreadAction::Shutdown => {
+                drop(active_stream.take());
+                echo_guard.set_speaking(false);
+                return;
+            }
+            AudioThreadAction::CloseStream => {
+                // Drop CoreAudio stream outside the ring mutex so audio callback teardown
+                // never contends with the ring lock.
+                drop(active_stream.take());
+                if let Ok(mut state) = lock.lock() {
+                    state.consecutive_resets = 0;
+                }
+                continue;
+            }
+            AudioThreadAction::ResetStream => {
+                // Drop CoreAudio stream outside the ring mutex, clear stuck playing state if
+                // the queue is already empty, and apply an interruptible backoff before retry.
+                drop(active_stream.take());
+                let should_backoff = if let Ok(mut state) = lock.lock() {
+                    if state.queue.is_empty() {
+                        if state.playing {
+                            state.playing = false;
+                            cvar.notify_all();
+                        }
+                        false
+                    } else if !state.shutdown {
+                        let _ = cvar.wait_timeout(state, STREAM_RESET_BACKOFF);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !should_backoff {
+                    echo_guard.set_speaking(false);
+                }
+                continue;
+            }
+            AudioThreadAction::OpenStream => {}
         }
 
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
-            tracing::warn!("no macOS audio output device available; dropping queued TTS audio");
+            report_audio_error(
+                &error_cb,
+                "no macOS audio output device available; dropping queued TTS audio".into(),
+            );
             if let Ok(mut state) = lock.lock() {
                 state.queue.clear();
                 state.playing = false;
@@ -566,15 +700,21 @@ fn run_cpal_audio_thread(
             continue;
         };
 
-        let Ok(supported) = device.default_output_config() else {
-            tracing::warn!("failed querying default macOS audio output config");
-            if let Ok(mut state) = lock.lock() {
-                state.queue.clear();
-                state.playing = false;
-                cvar.notify_all();
+        let supported = match device.default_output_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                report_audio_error(
+                    &error_cb,
+                    format!("failed querying default macOS audio output config: {err}"),
+                );
+                if let Ok(mut state) = lock.lock() {
+                    state.queue.clear();
+                    state.playing = false;
+                    cvar.notify_all();
+                }
+                echo_guard.set_speaking(false);
+                continue;
             }
-            echo_guard.set_speaking(false);
-            continue;
         };
 
         let sr = supported.sample_rate();
@@ -595,8 +735,35 @@ fn run_cpal_audio_thread(
         let stream_config: cpal::StreamConfig = supported.into();
         let cb_ring = Arc::clone(&ring);
         let cb_echo = Arc::clone(&echo_guard);
-        let err_fn = |err| {
-            tracing::warn!(error = %err, "CoreAudio TTS playback stream error");
+        let err_ring = Arc::clone(&ring);
+        let err_echo = Arc::clone(&echo_guard);
+        let err_cb_ref = Arc::clone(&error_cb);
+        let err_fn = move |err: cpal::Error| {
+            let kind = err.kind();
+            if !should_reset_stream_on_cpal_error(kind) {
+                tracing::debug!(
+                    error = %err,
+                    kind = ?kind,
+                    "non-fatal CoreAudio TTS playback stream notice"
+                );
+                return;
+            }
+            report_audio_error(
+                &err_cb_ref,
+                format!("CoreAudio TTS playback stream error ({kind:?}): {err}"),
+            );
+            let drop_queued = matches!(kind, cpal::ErrorKind::DeviceNotAvailable);
+            let (lock, cvar) = &*err_ring;
+            let cleared_playing = if let Ok(mut state) = lock.lock() {
+                let idle = apply_stream_error_state(&mut state, drop_queued);
+                cvar.notify_all();
+                idle
+            } else {
+                true
+            };
+            if cleared_playing {
+                err_echo.set_speaking(false);
+            }
         };
 
         let built = match supported.sample_format() {
@@ -634,7 +801,10 @@ fn run_cpal_audio_thread(
                 None,
             ),
             other => {
-                tracing::warn!(format = ?other, "unsupported CoreAudio output sample format");
+                report_audio_error(
+                    &error_cb,
+                    format!("unsupported CoreAudio output sample format: {other:?}"),
+                );
                 if let Ok(mut state) = lock.lock() {
                     state.queue.clear();
                     state.playing = false;
@@ -648,7 +818,10 @@ fn run_cpal_audio_thread(
         match built {
             Ok(stream) => {
                 if let Err(err) = stream.play() {
-                    tracing::warn!(error = %err, "failed starting CoreAudio TTS playback stream");
+                    report_audio_error(
+                        &error_cb,
+                        format!("failed starting CoreAudio TTS playback stream: {err}"),
+                    );
                     if let Ok(mut state) = lock.lock() {
                         state.queue.clear();
                         state.playing = false;
@@ -660,7 +833,10 @@ fn run_cpal_audio_thread(
                 }
             }
             Err(err) => {
-                tracing::warn!(error = %err, "failed building CoreAudio TTS playback stream");
+                report_audio_error(
+                    &error_cb,
+                    format!("failed building CoreAudio TTS playback stream: {err}"),
+                );
                 if let Ok(mut state) = lock.lock() {
                     state.queue.clear();
                     state.playing = false;
@@ -699,6 +875,7 @@ fn fill_audio_output<T: Copy>(
     }
 
     if wrote_any {
+        state.consecutive_resets = 0;
         state.last_activity = Instant::now();
         echo_guard.set_speaking(true);
     } else if state.playing && state.queue.is_empty() {
@@ -767,5 +944,79 @@ mod tests {
         assert!(!guard.is_speaking());
         assert!(sink.chunks().is_empty());
         assert_eq!(sink.flush_count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cpal_stream_error_classification_and_ring_recovery() {
+        assert!(!should_reset_stream_on_cpal_error(
+            cpal::ErrorKind::DeviceChanged
+        ));
+        assert!(!should_reset_stream_on_cpal_error(cpal::ErrorKind::Xrun));
+        assert!(!should_reset_stream_on_cpal_error(
+            cpal::ErrorKind::RealtimeDenied
+        ));
+        assert!(should_reset_stream_on_cpal_error(
+            cpal::ErrorKind::DeviceNotAvailable
+        ));
+        assert!(should_reset_stream_on_cpal_error(
+            cpal::ErrorKind::StreamInvalidated
+        ));
+        assert!(should_reset_stream_on_cpal_error(
+            cpal::ErrorKind::BackendError
+        ));
+
+        // StreamInvalidated marks stream for rebuild while preserving queued samples (within retry cap).
+        let mut state = PcmRingState::new();
+        state.queue.extend([0.1_f32, 0.2, 0.3]);
+        state.playing = true;
+        assert!(!apply_stream_error_state(&mut state, false));
+        assert!(state.stream_needs_reset);
+        assert_eq!(state.consecutive_resets, 1);
+        assert_eq!(state.queue.len(), 3);
+        assert!(state.playing);
+
+        // Second consecutive error still retries within MAX_STREAM_RESET_RETRIES.
+        assert!(!apply_stream_error_state(&mut state, false));
+        assert_eq!(state.consecutive_resets, 2);
+        assert_eq!(state.queue.len(), 3);
+        assert!(state.playing);
+
+        // Exceeding MAX_STREAM_RESET_RETRIES drops queued samples and clears playing to avoid loops.
+        assert!(apply_stream_error_state(&mut state, false));
+        assert!(state.stream_needs_reset);
+        assert!(state.queue.is_empty());
+        assert!(!state.playing);
+
+        // Stream error when queue is already empty (last frame just popped) must clear `playing`
+        // so `echo_guard` and `wait_until_drained` cannot wedge.
+        let mut drained_state = PcmRingState::new();
+        drained_state.playing = true;
+        assert!(apply_stream_error_state(&mut drained_state, false));
+        assert!(drained_state.stream_needs_reset);
+        assert!(!drained_state.playing);
+
+        // DeviceNotAvailable immediately drops queued audio and clears playing state.
+        let mut unplugged_state = PcmRingState::new();
+        unplugged_state.queue.extend([0.1_f32, 0.2]);
+        unplugged_state.playing = true;
+        assert!(apply_stream_error_state(&mut unplugged_state, true));
+        assert!(unplugged_state.stream_needs_reset);
+        assert!(unplugged_state.queue.is_empty());
+        assert!(!unplugged_state.playing);
+
+        // Error callback receives formatted CoreAudio failures.
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cb_seen = Arc::clone(&seen);
+        let error_cb: AudioErrorCallbackSlot = Arc::new(Mutex::new(Some(Arc::new(move |msg| {
+            if let Ok(mut g) = cb_seen.lock() {
+                g.push(msg);
+            }
+        }))));
+        report_audio_error(&error_cb, "device unplugged".into());
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &["device unplugged".to_string()]
+        );
     }
 }

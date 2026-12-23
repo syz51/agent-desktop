@@ -992,6 +992,16 @@ impl TtsController {
         let (status_tx, _status_rx) = watch::channel(TtsStatus::default());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
+        // Surface asynchronous audio-output failures (e.g., missing CoreAudio output device
+        // or stream invalidation) through `TtsStatus` instead of silently dropping speech.
+        let status_for_sink = status_tx.clone();
+        audio_sink.set_error_callback(Arc::new(move |msg| {
+            status_for_sink.send_modify(|s| {
+                s.error_seq = s.error_seq.saturating_add(1);
+                s.last_error = Some(msg);
+            });
+        }));
+
         let controller = Arc::new(Self {
             config: RwLock::new(config.clone()),
             enabled: Arc::clone(&enabled),
@@ -1346,6 +1356,7 @@ async fn run_tts_coordinator(
         let synth_cfg = cfg.clone();
         let synth_gen_ref = Arc::clone(&generation);
         let sink_ref = Arc::clone(&audio_sink);
+        let error_seq_before_synth = status_tx.borrow().error_seq;
 
         let synth_res = tokio::task::spawn_blocking(move || {
             let res = active_worker.synthesize_clause(
@@ -1368,7 +1379,16 @@ async fn run_tts_coordinator(
             Ok((returned_worker, Ok((_route, _samples, _ms)))) => {
                 worker = Some(returned_worker);
                 last_used = Some(Instant::now());
-                status_tx.send_if_modified(|s| s.last_error.take().is_some());
+                // Only clear a prior error if the audio sink did not report a fresh playback
+                // failure while this clause was enqueued (otherwise watch coalescing could
+                // hide `last_error` before HUD subscribers read the new `error_seq`).
+                status_tx.send_if_modified(|s| {
+                    if s.error_seq == error_seq_before_synth {
+                        s.last_error.take().is_some()
+                    } else {
+                        false
+                    }
+                });
             }
             Ok((broken_worker, Err(err))) => {
                 tracing::warn!(error = %err, "OmniVoice clause synthesis failed; recycling worker");
@@ -1409,6 +1429,7 @@ async fn spawn_worker_with_status(
         let _ = tokio::task::spawn_blocking(move || dead.shutdown()).await;
     }
     let expected_epoch = spawn_epoch.load(Ordering::Acquire);
+    let error_seq_before_spawn = status_tx.borrow().error_seq;
     status_tx.send_modify(|s| {
         s.loading = true;
     });
@@ -1436,7 +1457,9 @@ async fn spawn_worker_with_status(
             worker_loaded.store(true, Ordering::Release);
             status_tx.send_modify(|s| {
                 s.loading = false;
-                s.last_error = None;
+                if s.error_seq == error_seq_before_spawn {
+                    s.last_error = None;
+                }
             });
             Some(w)
         }
@@ -1725,6 +1748,7 @@ pub fn synthesize_and_test_tts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tts::audio::AudioOutputErrorCallback;
 
     #[cfg(unix)]
     fn write_mock_worker_script(dir: &Path, delay_ms: u64, log_path: &Path) -> PathBuf {
@@ -2120,5 +2144,83 @@ done
             !ref_branch.contains("language="),
             "cloned ref path should leave OmniVoice language unset (None) like tts-pilot"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_audio_sink_errors_surface_through_tts_status() {
+        struct ErroringAudioSink {
+            echo_guard: Arc<TtsEchoGuard>,
+            cb: Mutex<Option<AudioOutputErrorCallback>>,
+        }
+
+        impl AudioOutputSink for ErroringAudioSink {
+            fn enqueue(&self, samples: Vec<f32>, _sample_rate: u32) -> Result<(), CopilotError> {
+                if !samples.is_empty()
+                    && let Ok(guard) = self.cb.lock()
+                    && let Some(cb) = guard.as_ref()
+                {
+                    cb("no macOS audio output device available".into());
+                }
+                Ok(())
+            }
+            fn flush_immediately(&self) {
+                self.echo_guard.set_speaking(false);
+            }
+            fn is_playing(&self) -> bool {
+                false
+            }
+            fn wait_until_drained(&self, _cancel: &AtomicBool) {}
+            fn echo_guard(&self) -> Arc<TtsEchoGuard> {
+                Arc::clone(&self.echo_guard)
+            }
+            fn set_error_callback(&self, cb: AudioOutputErrorCallback) {
+                if let Ok(mut guard) = self.cb.lock() {
+                    *guard = Some(cb);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("sink_err.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(ErroringAudioSink {
+            echo_guard: Arc::clone(&echo_guard),
+            cb: Mutex::new(None),
+        });
+        let ctrl =
+            TtsController::with_sink_and_launcher(cfg, echo_guard, sink.clone(), Some(launch));
+        let status_rx = ctrl.subscribe_status();
+        assert_eq!(status_rx.borrow().error_seq, 0);
+
+        // Trigger a full synthesis turn where the audio sink fires its async error callback
+        // during `enqueue()`. `run_tts_coordinator` must NOT wipe `last_error` when
+        // `synthesize_clause` subsequently returns `Ok`.
+        let turn = ctrl.begin_turn();
+        turn.push_delta("Audio sink error must survive synthesis completion.");
+        turn.finish(None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status_rx.borrow().error_seq == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Give coordinator a beat to finish post-synthesis `Ok` handling.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let st = status_rx.borrow().clone();
+        assert_eq!(st.error_seq, 1);
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("no macOS audio output device available")
+        );
+        ctrl.shutdown().await;
     }
 }
