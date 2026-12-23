@@ -45,6 +45,14 @@ pub struct CFOpaqueStatic {
 }
 pub type CGContextRef = *mut c_void;
 pub type CGColorSpaceRef = *mut c_void;
+pub type CFMachPortRef = *mut c_void;
+pub type CGEventTapProxy = *mut c_void;
+pub type CGEventTapCallBack = unsafe extern "C" fn(
+    proxy: CGEventTapProxy,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef;
 pub type IOPMAssertionID = u32;
 
 // Carbon HIToolbox global hotkey types & constants (`RegisterEventHotKey`).
@@ -99,6 +107,14 @@ pub const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
 pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 pub const K_CG_HID_EVENT_TAP: u32 = 0;
+pub const K_CG_SESSION_EVENT_TAP: u32 = 1;
+pub const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+pub const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+pub const K_CG_EVENT_KEY_DOWN: u32 = 10;
+pub const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+pub const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+pub const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
+pub const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 pub const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 pub const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 
@@ -186,6 +202,7 @@ unsafe extern "C" {
     pub static kCFTypeArrayCallBacks: CFOpaqueStatic;
 
     pub static kCFRunLoopDefaultMode: CFStringRef;
+    pub static kCFRunLoopCommonModes: CFStringRef;
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
@@ -195,6 +212,12 @@ unsafe extern "C" {
         seconds: f64,
         return_after_source_handled: u8,
     ) -> i32;
+    pub fn CFMachPortCreateRunLoopSource(
+        allocator: CFTypeRef,
+        port: CFMachPortRef,
+        order: CFIndex,
+    ) -> CFRunLoopSourceRef;
+    pub fn CFMachPortInvalidate(port: CFMachPortRef);
 
     pub fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryCreate(
@@ -276,8 +299,16 @@ unsafe extern "C" {
         wheel3: i32,
     ) -> CGEventRef;
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
-    #[cfg(test)]
     pub fn CGEventGetFlags(event: CGEventRef) -> u64;
+    pub fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     pub fn CGEventPost(tap: u32, event: CGEventRef);
