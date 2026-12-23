@@ -4056,17 +4056,16 @@ async fn run_hud_coordinator(
     let mut session = make_session(&active_cfg);
     // OmniVoice 4-bit MLX TTS controller (0 MB RAM when muted; pre-warmed in background when
     // enabled so Turn 1 speaks immediately without waiting on cold model load).
+    // Subscribe BEFORE triggering `prewarm()` so initial `loading` and fast-failure events
+    // cannot be missed.
     let tts = TtsController::new(active_cfg.tts.clone());
-    if active_cfg.tts.enabled {
-        tts.prewarm();
-    }
     let tts_echo_task = {
         let mut echo_rx = tts.echo_guard().subscribe();
         let mut status_rx = tts.subscribe_status();
+        let mut last_error_seq = status_rx.borrow().error_seq;
         let hud_ref = hud.clone();
         let tts_ref = Arc::clone(&tts);
         tokio::spawn(async move {
-            let mut last_error_seq = status_rx.borrow().error_seq;
             loop {
                 tokio::select! {
                     res = echo_rx.changed() => {
@@ -4083,14 +4082,11 @@ async fn run_hud_coordinator(
                         }
                         let status = status_rx.borrow_and_update().clone();
                         let speaking = *echo_rx.borrow();
-                        hud_ref.set_tts_runtime_state(
-                            tts_ref.is_enabled(),
-                            status.loading,
-                            speaking,
-                        );
+                        let enabled = tts_ref.is_enabled();
+                        hud_ref.set_tts_runtime_state(enabled, status.loading, speaking);
                         if status.error_seq > last_error_seq {
                             last_error_seq = status.error_seq;
-                            if let Some(err) = status.last_error {
+                            if enabled && let Some(err) = status.last_error {
                                 hud_ref.show_toast("Voice TTS failed", &err);
                             }
                         }
@@ -4099,6 +4095,9 @@ async fn run_hud_coordinator(
             }
         })
     };
+    if active_cfg.tts.enabled {
+        tts.prewarm();
+    }
     if let Some(saved_model) = persisted_model
         && let Err(err) = session.set_model(&saved_model)
     {
