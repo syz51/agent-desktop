@@ -55,10 +55,10 @@ pub use t3_runner::{
     parse_t3_thread_show, parse_t3_thread_start, truncate_head_tail,
 };
 pub use tts::{
-    AudioOutputSink, ClauseLanguage, ClauseSplitConfig, ClauseSplitter, ClauseVoiceRoute,
-    DualTrackConfig, DualTrackDemuxer, DualTrackFinish, DualTrackMode, DualTrackStep,
-    FALLBACK_TRUNCATION_CUE_EN, FALLBACK_TRUNCATION_CUE_ZH, LoadedVoiceRefs, NullAudioSink,
-    OMNIVOICE_WORKER_SCRIPT, PreparedClause, RecordedAudioChunk, RecordingAudioSink,
+    AudioOutputSink, ClauseKind, ClauseLanguage, ClauseSplitConfig, ClauseSplitter,
+    ClauseVoiceRoute, DualTrackConfig, DualTrackDemuxer, DualTrackFinish, DualTrackMode,
+    DualTrackStep, FALLBACK_TRUNCATION_CUE_EN, FALLBACK_TRUNCATION_CUE_ZH, LoadedVoiceRefs,
+    NullAudioSink, OMNIVOICE_WORKER_SCRIPT, PreparedClause, RecordedAudioChunk, RecordingAudioSink,
     TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupReport, TtsStatus, TtsTestReport,
     TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig, VoiceRefEntry,
     VoiceRefInspection, WorkerReadyInfo, fallback_truncation_cue, inspect_voice_refs,
@@ -73,18 +73,21 @@ pub use types::{
     DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS,
     DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PREROLL_MS,
     DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS,
-    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_IDLE_UNLOAD_SECS,
+    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
+    DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MAX_ACK_CHARS,
     DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
-    DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS,
-    DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV, DeskState,
-    DesktopCallFuture, DesktopTransport, DoubleTapModifier, EpisodicRecord, ExecutionRung,
-    FleetPeerSummary, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_EXTRA_ADD_DIRS,
-    MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS,
-    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_STEPS,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec,
-    MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord,
-    ReminderStatus, RuntimeIdentity, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
-    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsConfig, TtsSpokenMode,
+    DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE,
+    DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV,
+    DeskState, DesktopCallFuture, DesktopTransport, DoubleTapModifier, EpisodicRecord,
+    ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
+    MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
+    MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS,
+    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS,
+    MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_TTS_ACK_FALLBACK_DELAY_MS,
+    MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle,
+    MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus,
+    RuntimeIdentity, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
+    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
     default_stt_models_dir, display_model_name, parse_double_tap_modifier_hotkey,
     resolve_executable,
 };
@@ -656,8 +659,49 @@ mod tests {
         bad_low.max_fallback_chars = MIN_TTS_MAX_FALLBACK_CHARS - 1;
         assert!(matches!(bad_low.validate(), Err(CopilotError::Config(_))));
 
-        let mut bad_high = cfg;
+        let mut bad_high = cfg.clone();
         bad_high.max_fallback_chars = MAX_TTS_MAX_FALLBACK_CHARS + 1;
         assert!(matches!(bad_high.validate(), Err(CopilotError::Config(_))));
+
+        // Validate TtsAckMode defaults, serde, and bounds.
+        assert_eq!(cfg.ack_mode, TtsAckMode::Auto);
+        assert_eq!(cfg.ack_fallback_delay_ms, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS);
+        assert_eq!(cfg.ack_max_age_ms, DEFAULT_TTS_ACK_MAX_AGE_MS);
+        assert_eq!(
+            cfg.progress_cooldown_secs,
+            DEFAULT_TTS_PROGRESS_COOLDOWN_SECS
+        );
+
+        let parsed_ack: CopilotConfig = serde_json::from_str(
+            r#"{"tts":{"ack_mode":"llm_only","ack_fallback_delay_ms":0,"ack_max_age_ms":500,"progress_cooldown_secs":0}}"#,
+        )
+        .expect("parse ack tts config");
+        assert_eq!(parsed_ack.tts.ack_mode, TtsAckMode::LlmOnly);
+        assert_eq!(parsed_ack.tts.ack_fallback_delay_ms, 0);
+        assert_eq!(parsed_ack.tts.ack_max_age_ms, 500);
+        assert_eq!(parsed_ack.tts.progress_cooldown_secs, 0);
+        parsed_ack.validate().expect("0 delay and cooldown valid");
+
+        let mut bad_delay = cfg.clone();
+        bad_delay.ack_fallback_delay_ms = MIN_TTS_ACK_FALLBACK_DELAY_MS - 1;
+        assert!(matches!(bad_delay.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad_delay_hi = cfg.clone();
+        bad_delay_hi.ack_fallback_delay_ms = MAX_TTS_ACK_FALLBACK_DELAY_MS + 1;
+        assert!(matches!(
+            bad_delay_hi.validate(),
+            Err(CopilotError::Config(_))
+        ));
+
+        let mut bad_age = cfg.clone();
+        bad_age.ack_max_age_ms = MIN_TTS_ACK_MAX_AGE_MS - 1;
+        assert!(matches!(bad_age.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad_cooldown = cfg;
+        bad_cooldown.progress_cooldown_secs = MAX_TTS_PROGRESS_COOLDOWN_SECS + 1;
+        assert!(matches!(
+            bad_cooldown.validate(),
+            Err(CopilotError::Config(_))
+        ));
     }
 }

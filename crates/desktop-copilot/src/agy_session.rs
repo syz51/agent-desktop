@@ -69,7 +69,7 @@ use crate::tts::track::{DualTrackConfig, DualTrackDemuxer, DualTrackMode, split_
 pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, McpServerSpec,
-    MemoryBundle, RuntimeIdentity, TrackedThread, TtsSpokenMode, display_model_name,
+    MemoryBundle, RuntimeIdentity, TrackedThread, TtsAckMode, TtsSpokenMode, display_model_name,
     resolve_default_agy, validate_gemini_model,
 };
 
@@ -213,6 +213,12 @@ pub enum StreamTurnEvent {
     /// Signals that the current spoken-track segment closed (`</spoken>` or fallback cutoff)
     /// so TTS can flush its final clause immediately while display text finishes streaming.
     SpokenDone,
+    /// Transient pre-tool spoken acknowledgement emitted at a tool boundary so the HUD can
+    /// render it briefly without appending it to the permanent Markdown reply or `history.db`.
+    SpokenAck(String),
+    /// Signals that post-tool output has started so TTS can drop any queued or in-flight
+    /// ephemeral acknowledgements without interrupting final answer speech.
+    SpokenSupersede,
     Usage(SessionUsage),
     TurnDone {
         reply: String,
@@ -250,6 +256,8 @@ pub struct StreamTurnOptions {
     pub spoken_mode: Option<TtsSpokenMode>,
     /// Optional per-turn override for `[tts].max_fallback_chars` (`None` inherits `config.tts.max_fallback_chars`).
     pub max_fallback_chars: Option<usize>,
+    /// Optional per-turn override for `[tts].ack_mode` (`None` inherits `config.tts.ack_mode`).
+    pub ack_mode: Option<TtsAckMode>,
     /// Optional live progress event callback.
     pub on_event: Option<StreamEventCallback>,
 }
@@ -268,6 +276,7 @@ impl fmt::Debug for StreamTurnOptions {
             .field("voice_mode", &self.voice_mode)
             .field("spoken_mode", &self.spoken_mode)
             .field("max_fallback_chars", &self.max_fallback_chars)
+            .field("ack_mode", &self.ack_mode)
             .field("has_on_event", &self.on_event.is_some())
             .finish()
     }
@@ -911,12 +920,25 @@ pub(crate) fn build_turn1_preamble_at(
     identity: Option<&RuntimeIdentity>,
     now: DateTime<Utc>,
 ) -> String {
+    let spoken_guidance = match config.tts.ack_mode {
+        TtsAckMode::Auto | TtsAckMode::LlmOnly => {
+            "- Spoken voice track: ONLY when `[desktop-context]` includes `voice=on`:\n\
+  - Before calling a tool that may take noticeable time (shell commands, builds, remote hosts, screenshots, T3/board lookups — not trivial instant reads), optionally emit one very short `<spoken>...</spoken>` (<= 8-10 words in the user's language, e.g. \"Checking Air's build now.\" / \"好，我查一下 Air 的构建状态。\") with NO body after `</spoken>`, then invoke the tool(s). For long multi-step tasks, emit at most one brief `<spoken>...</spoken>` progress checkpoint only if something notable changes or takes a while.\n\
+  - After tools complete (or for direct replies), start with `<spoken>...</spoken>` containing 1-2 short, natural conversational sentences in the user's language summarizing the takeaway (no file paths, thread/task IDs, code, or bullet lists), then write the full Markdown display reply after `</spoken>` (for a simple 1-sentence answer with no technical details, `<spoken>...</spoken>` alone is enough).\n\
+  - When `voice=on` is absent, reply normally with no `<spoken>` tag.\n"
+        }
+        TtsAckMode::FallbackOnly | TtsAckMode::Off => {
+            "- Spoken voice track: ONLY when `[desktop-context]` includes `voice=on`, start your reply with `<spoken>...</spoken>` containing 1-2 short, natural conversational sentences in the user's language summarizing the takeaway (no file paths, thread/task IDs, code, or bullet lists), then write the full Markdown display reply after `</spoken>` (for a simple 1-sentence answer with no technical details, `<spoken>...</spoken>` alone is enough). When `voice=on` is absent, reply normally with no `<spoken>` tag.\n"
+        }
+    };
     let mut out = String::from(
         "[copilot-session]\n\
 You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD.\n\
-- Keep replies concise, direct, and HUD-friendly.\n\
-- Spoken voice track: ONLY when `[desktop-context]` includes `voice=on`, start your reply with `<spoken>...</spoken>` containing 1-2 short, natural conversational sentences in the user's language summarizing the takeaway (no file paths, thread/task IDs, code, or bullet lists), then write the full Markdown display reply after `</spoken>` (for a simple 1-sentence answer with no technical details, `<spoken>...</spoken>` alone is enough). When `voice=on` is absent, reply normally with no `<spoken>` tag.\n\
-- Avoid printing \"Open items:\" footers unless actually managing work-board tasks.\n\
+- Keep replies concise, direct, and HUD-friendly.\n",
+    );
+    out.push_str(spoken_guidance);
+    out.push_str(
+        "- Avoid printing \"Open items:\" footers unless actually managing work-board tasks.\n\
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
@@ -4554,6 +4576,7 @@ impl AgyStreamSession {
 
         let mut ttft_ms: Option<u64> = None;
         let mut demuxer = DualTrackDemuxer::new(demux_config);
+        let mut pending_post_tool_supersede = false;
         let mut tool_calls: HashMap<String, ActiveToolCall> = HashMap::new();
         let mut tool_call_order: Vec<String> = Vec::new();
         let mut next_tool_step_index: usize = 1;
@@ -4761,6 +4784,13 @@ impl AgyStreamSession {
                                 }
                                 last_phase.clear();
                                 let step = demuxer.push_delta(&delta);
+                                if pending_post_tool_supersede
+                                    && (!step.spoken_delta.is_empty()
+                                        || !step.display_delta.is_empty())
+                                {
+                                    pending_post_tool_supersede = false;
+                                    emit(StreamTurnEvent::SpokenSupersede);
+                                }
                                 if !step.spoken_delta.is_empty() {
                                     emit(StreamTurnEvent::SpokenDelta(step.spoken_delta));
                                 }
@@ -4875,11 +4905,15 @@ impl AgyStreamSession {
                                 entry.started_emitted = true;
                                 last_phase.clear();
                                 let boundary = demuxer.on_tool_boundary();
+                                pending_post_tool_supersede = true;
                                 if !boundary.spoken_delta.is_empty() {
                                     emit(StreamTurnEvent::SpokenDelta(boundary.spoken_delta));
                                 }
                                 if boundary.spoken_done {
                                     emit(StreamTurnEvent::SpokenDone);
+                                }
+                                if let Some(ack) = boundary.ephemeral_ack {
+                                    emit(StreamTurnEvent::SpokenAck(ack));
                                 }
                                 if !boundary.display_delta.is_empty() {
                                     emit(StreamTurnEvent::TextDelta(boundary.display_delta));
@@ -5176,6 +5210,9 @@ impl AgyStreamSession {
                     }
 
                     let finished = demuxer.finish();
+                    if pending_post_tool_supersede && !finished.spoken_delta.is_empty() {
+                        emit(StreamTurnEvent::SpokenSupersede);
+                    }
                     if !finished.spoken_delta.is_empty() {
                         emit(StreamTurnEvent::SpokenDelta(finished.spoken_delta));
                     }
@@ -9558,5 +9595,131 @@ done
             e,
             StreamTurnEvent::SpokenDelta(_) | StreamTurnEvent::SpokenDone
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_pre_tool_spoken_ack_streams_before_tool_done_and_stays_out_of_history() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stdin_log = tmp.path().join("acp-ack-stdin.log");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+LOG="{stdin_log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-ack-1","models":{{"currentModelId":"gemini-4-hydrogen"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-ack-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"<spoken>Checking Air now.</spoken>"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-ack-1","update":{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"run_command","status":"running","args":{{"CommandLine":"ssh air uptime"}}}}}}}}\n'
+      sleep 0.15
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-ack-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","name":"run_command","status":"completed"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-ack-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"<spoken>Air is online.</spoken>\\n\\n**Air**: online (v0.4.12)"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            stdin_log = stdin_log.display()
+        );
+        let script = write_executable_script(tmp.path(), "fake-agy-ack.sh", &script_body);
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session =
+            AgyStreamSession::new(cfg.clone(), clock, memory.clone()).with_http_mcp_settle_ms(0);
+        let stop = AtomicBool::new(false);
+
+        let events: Arc<Mutex<Vec<StreamTurnEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb = Arc::clone(&events);
+        let out = session
+            .send_turn(
+                "Check Air status",
+                StreamTurnOptions {
+                    host: Some("local".into()),
+                    cwd: Some(tmp.path().to_path_buf()),
+                    voice_mode: true,
+                    on_event: Some(Arc::new(move |ev| {
+                        ev_cb.lock().expect("lock").push(ev);
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("turn succeeds");
+
+        assert_eq!(out.reply, "**Air**: online (v0.4.12)");
+        assert_eq!(out.spoken_reply.as_deref(), Some("Air is online."));
+        assert!(!out.reply.contains("Checking Air now."));
+
+        let captured = events.lock().expect("lock").clone();
+        let idx_ack_delta = captured
+            .iter()
+            .position(|e| matches!(e, StreamTurnEvent::SpokenDelta(s) if s == "Checking Air now."))
+            .expect("pre-tool SpokenDelta");
+        let idx_ack_done = captured
+            .iter()
+            .position(|e| matches!(e, StreamTurnEvent::SpokenDone))
+            .expect("pre-tool SpokenDone");
+        let idx_spoken_ack = captured
+            .iter()
+            .position(|e| matches!(e, StreamTurnEvent::SpokenAck(s) if s == "Checking Air now."))
+            .expect("SpokenAck at tool boundary");
+        let idx_tool_start = captured
+            .iter()
+            .position(
+                |e| matches!(e, StreamTurnEvent::ToolStart { name, .. } if name == "run_command"),
+            )
+            .expect("ToolStart");
+        let idx_tool_done = captured
+            .iter()
+            .position(
+                |e| matches!(e, StreamTurnEvent::ToolDone { name, .. } if name == "run_command"),
+            )
+            .expect("ToolDone");
+        let idx_supersede = captured
+            .iter()
+            .position(|e| matches!(e, StreamTurnEvent::SpokenSupersede))
+            .expect("SpokenSupersede before post-tool answer");
+        let idx_final_delta = captured
+            .iter()
+            .position(|e| matches!(e, StreamTurnEvent::SpokenDelta(s) if s == "Air is online."))
+            .expect("post-tool SpokenDelta");
+
+        assert!(idx_ack_delta < idx_ack_done);
+        assert!(idx_ack_done < idx_spoken_ack);
+        assert!(idx_spoken_ack < idx_tool_start);
+        assert!(idx_tool_start < idx_tool_done);
+        assert!(idx_tool_done < idx_supersede);
+        assert!(idx_supersede < idx_final_delta);
+
+        // Verify history.db stores only the clean post-tool display reply.
+        let recent = memory.recent_episodes(None, 5).expect("list episodes");
+        assert_eq!(recent.len(), 1);
+        assert!(!recent[0].summary.contains("Checking Air now."));
+        assert!(!recent[0].summary.contains("<spoken>"));
+
+        // Verify preamble includes pre-tool ack guidance in Auto mode and omits it in Off mode.
+        let bundle = MemoryBundle::default();
+        let preamble_auto = build_turn1_preamble_at(&bundle, &cfg, None, sample_time());
+        assert!(preamble_auto.contains("Before calling a tool that may take noticeable time"));
+
+        let mut cfg_off = cfg;
+        cfg_off.tts.ack_mode = TtsAckMode::Off;
+        let preamble_off = build_turn1_preamble_at(&bundle, &cfg_off, None, sample_time());
+        assert!(!preamble_off.contains("Before calling a tool that may take noticeable time"));
     }
 }

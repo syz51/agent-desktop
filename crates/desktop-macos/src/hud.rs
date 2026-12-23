@@ -558,6 +558,9 @@ pub struct HudLiveUpdate {
     pub reply_text: Option<String>,
     /// Optional streaming text delta appended to the current reply without replacing it.
     pub append_reply_delta: Option<String>,
+    /// Optional transient pre-tool spoken acknowledgement rendered above `activity_lines`
+    /// only while `working && response_text.is_empty()` (`None` preserves, `Some("")` clears).
+    pub ephemeral_ack: Option<String>,
 }
 
 /// Pending tool-approval request displayed in the HUD's inline Allow / Deny strip.
@@ -1830,6 +1833,7 @@ pub(crate) fn hud_panel_height_for_state_with_permission(
         working,
         &[],
         None,
+        None,
         activity_lines,
         response_text,
         None,
@@ -1846,6 +1850,7 @@ pub(crate) fn hud_panel_height_for_full_state(
     working: bool,
     transcript: &[HudTurn],
     current_prompt: Option<&str>,
+    ephemeral_ack: Option<&str>,
     activity_lines: &[String],
     response_text: &str,
     notice_banner: Option<&str>,
@@ -1873,6 +1878,11 @@ pub(crate) fn hud_panel_height_for_full_state(
     let has_activity = !activity_lines.is_empty();
     let trimmed_reply = response_text.trim();
     let has_reply = !trimmed_reply.is_empty();
+    let active_ack = if working && !has_reply {
+        ephemeral_ack.map(str::trim).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
 
     for turn in transcript {
         if let Some(prompt) = turn
@@ -1916,6 +1926,16 @@ pub(crate) fn hud_panel_height_for_full_state(
         content_h += visual_lines.max(1) as f64 * 19.5 + 10.0;
     }
 
+    if let Some(ack) = active_ack {
+        let ack_lines = ack
+            .chars()
+            .count()
+            .max(1)
+            .div_ceil(body_chars_per_line)
+            .clamp(1, 3);
+        content_h += ack_lines as f64 * 19.0 + if has_activity { 8.0 } else { 4.0 };
+    }
+
     if has_activity {
         let mono_chars_per_line = (usable_width / 7.0).floor().max(24.0) as usize;
         let mut activity_visual_lines = 0usize;
@@ -1941,7 +1961,7 @@ pub(crate) fn hud_panel_height_for_full_state(
         }
         let code_block_overhead = count_fenced_code_blocks(trimmed_reply) as f64 * 32.0;
         content_h += reply_visual_lines.max(1) as f64 * 20.5 + code_block_overhead;
-    } else if !has_activity && working {
+    } else if active_ack.is_none() && !has_activity && working {
         // Working placeholder ("Thinking…") before the first step or token arrives.
         content_h += 24.0;
     }
@@ -2128,6 +2148,7 @@ pub(crate) struct HudViewModel {
     pub unread_notifications: usize,
     pub transcript: Vec<HudTurn>,
     pub current_prompt: Option<String>,
+    pub ephemeral_ack: Option<String>,
     pub activity_lines: Vec<String>,
     pub response_text: String,
     /// Optional quiet notice banner set by explicit `show_toast` calls without touching
@@ -2158,6 +2179,7 @@ impl Default for HudViewModel {
             unread_notifications: 0,
             transcript: Vec::new(),
             current_prompt: None,
+            ephemeral_ack: None,
             activity_lines: Vec::new(),
             response_text: String::new(),
             notice_banner: None,
@@ -2204,6 +2226,7 @@ impl HudViewModel {
             self.working,
             &self.transcript,
             self.current_prompt.as_deref(),
+            self.ephemeral_ack.as_deref(),
             &self.activity_lines,
             &self.response_text,
             self.notice_banner.as_deref(),
@@ -2237,6 +2260,7 @@ impl HudViewModel {
         self.current_prompt = (!cleaned_prompt.is_empty()).then_some(cleaned_prompt);
         self.working = true;
         self.phase_label = Some("Thinking…".to_string());
+        self.ephemeral_ack = None;
         self.activity_lines.clear();
         self.response_text.clear();
         self.notice_banner = None;
@@ -2250,11 +2274,18 @@ impl HudViewModel {
         let mut hasher = DefaultHasher::new();
         self.transcript.hash(&mut hasher);
         self.current_prompt.hash(&mut hasher);
+        let active_ack = if self.working && self.response_text.trim_end().is_empty() {
+            self.ephemeral_ack.as_deref()
+        } else {
+            None
+        };
+        active_ack.hash(&mut hasher);
         self.activity_lines.hash(&mut hasher);
         self.response_text.hash(&mut hasher);
         self.notice_banner.hash(&mut hasher);
         // Only the working placeholder text depends on working/phase_label when reply & activity are empty.
         let show_placeholder = self.working
+            && active_ack.is_none()
             && self.activity_lines.is_empty()
             && self.response_text.trim_end().is_empty();
         show_placeholder.hash(&mut hasher);
@@ -2271,7 +2302,8 @@ impl HudViewModel {
             || update.model_label.is_some()
             || update.activity_lines.is_some()
             || update.reply_text.is_some()
-            || update.append_reply_delta.is_some();
+            || update.append_reply_delta.is_some()
+            || update.ephemeral_ack.is_some();
         if clears_notice {
             self.notice_banner = None;
         }
@@ -2319,6 +2351,13 @@ impl HudViewModel {
         if let Some(delta) = update.append_reply_delta {
             append_sanitized_reply_delta(&mut self.response_text, &delta);
         }
+        if let Some(ack) = update.ephemeral_ack {
+            let trimmed = ack.trim();
+            self.ephemeral_ack = (!trimmed.is_empty()).then(|| sanitize_text(trimmed, 120));
+        }
+        if !self.working || !self.response_text.trim_end().is_empty() {
+            self.ephemeral_ack = None;
+        }
     }
 
     pub(crate) fn apply_status_update(&mut self, status: HudStatusUpdate) {
@@ -2340,9 +2379,13 @@ impl HudViewModel {
         if let Some(reply) = status.reply_text {
             self.response_text = sanitize_multiline_reply(&reply);
         }
+        if !self.working || !self.response_text.trim_end().is_empty() {
+            self.ephemeral_ack = None;
+        }
         if !status.working && clearing_reply {
             self.transcript.clear();
             self.current_prompt = None;
+            self.ephemeral_ack = None;
             self.activity_lines.clear();
             self.notice_banner = None;
         }
@@ -2358,6 +2401,7 @@ impl HudViewModel {
         self.cached_tokens = 0;
         self.transcript.clear();
         self.current_prompt = None;
+        self.ephemeral_ack = None;
         self.activity_lines.clear();
         self.response_text.clear();
         self.notice_banner = None;
@@ -2693,6 +2737,7 @@ pub(crate) enum HudBodySection<'a> {
     Notice(&'a str),
     CurrentPrompt(&'a str),
     CurrentReply(&'a str),
+    EphemeralAck(&'a str),
     WorkingHint(&'a str),
     ActivityLines(&'a [String]),
     EarlierDivider,
@@ -2723,9 +2768,20 @@ pub(crate) fn plan_body_sections(vm: &HudViewModel) -> Vec<HudBodySection<'_>> {
     let has_activity = !vm.activity_lines.is_empty();
     let trimmed_reply = vm.response_text.trim_end();
     let has_reply = !trimmed_reply.is_empty();
-    let has_working_hint = vm.working && !has_activity && !has_reply;
-    let has_current_section =
-        current_prompt.is_some() || has_activity || has_reply || has_working_hint;
+    let ephemeral_ack = if vm.working && !has_reply {
+        vm.ephemeral_ack
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let has_working_hint = vm.working && !has_activity && !has_reply && ephemeral_ack.is_none();
+    let has_current_section = current_prompt.is_some()
+        || has_activity
+        || has_reply
+        || ephemeral_ack.is_some()
+        || has_working_hint;
 
     // 1. Active / latest turn pinned at the top so the newest response is immediately visible.
     if let Some(prompt) = current_prompt {
@@ -2733,6 +2789,8 @@ pub(crate) fn plan_body_sections(vm: &HudViewModel) -> Vec<HudBodySection<'_>> {
     }
     if has_reply {
         sections.push(HudBodySection::CurrentReply(trimmed_reply));
+    } else if let Some(ack) = ephemeral_ack {
+        sections.push(HudBodySection::EphemeralAck(ack));
     } else if has_working_hint {
         let hint_text = vm
             .phase_label
@@ -4583,6 +4641,23 @@ fn build_body_attributed_string(
             }
             HudBodySection::CurrentReply(reply) => {
                 append_markdown_body(&out, &mut decorations, reply, false, has_more);
+            }
+            HudBodySection::EphemeralAck(ack) => {
+                let ack_font = NSFont::systemFontOfSize(12.5);
+                let ack_color = srgb_color(HUD_SECONDARY_TEXT_RGBA);
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(3.0);
+                if has_more {
+                    para.setParagraphSpacing(6.0);
+                }
+                let suffix = if has_more { "\n" } else { "" };
+                let attr = make_attributed_string(
+                    &format!("{ack}{suffix}"),
+                    &ack_font,
+                    &ack_color,
+                    Some(&para),
+                );
+                out.appendAttributedString(&attr);
             }
             HudBodySection::WorkingHint(hint_text) => {
                 let hint_font = NSFont::systemFontOfSize(13.0);
@@ -10138,5 +10213,72 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ephemeral_ack_renders_above_activity_while_working_and_clears_on_reply_or_reset() {
+        let mut vm = HudViewModel::default();
+        vm.begin_user_turn("Check Air status".to_string());
+        let sig_initial = vm.body_content_signature();
+
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            ephemeral_ack: Some("Checking Air now.".to_string()),
+            activity_lines: Some(vec!["⠋ run_command: ssh air uptime".to_string()]),
+            ..HudLiveUpdate::default()
+        });
+        assert_eq!(vm.ephemeral_ack.as_deref(), Some("Checking Air now."));
+        assert_ne!(vm.body_content_signature(), sig_initial);
+
+        let sections = plan_body_sections(&vm);
+        assert_eq!(
+            sections,
+            vec![
+                HudBodySection::CurrentPrompt("Check Air status"),
+                HudBodySection::EphemeralAck("Checking Air now."),
+                HudBodySection::ActivityLines(&vm.activity_lines),
+            ]
+        );
+
+        // First streamed reply delta clears ephemeral_ack automatically.
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            append_reply_delta: Some("**Air**: online".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        assert!(vm.ephemeral_ack.is_none());
+        let after_delta = plan_body_sections(&vm);
+        assert_eq!(
+            after_delta,
+            vec![
+                HudBodySection::CurrentPrompt("Check Air status"),
+                HudBodySection::CurrentReply("**Air**: online"),
+                HudBodySection::ActivityLines(&vm.activity_lines),
+            ]
+        );
+
+        // Setting working = false clears ephemeral_ack even when reply_text stays empty.
+        vm.begin_user_turn("Second question".to_string());
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            ephemeral_ack: Some("Working on that.".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        assert_eq!(vm.ephemeral_ack.as_deref(), Some("Working on that."));
+        vm.apply_live_update(HudLiveUpdate {
+            working: false,
+            ..HudLiveUpdate::default()
+        });
+        assert!(vm.ephemeral_ack.is_none());
+
+        // Local reset clears ephemeral_ack as well.
+        vm.begin_user_turn("Third question".to_string());
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            ephemeral_ack: Some("Checking your screen.".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        vm.apply_local_reset();
+        assert!(vm.ephemeral_ack.is_none());
     }
 }

@@ -288,6 +288,7 @@ mod macos_smoke {
                     ]),
                     reply_text: None,
                     append_reply_delta: None,
+                    ephemeral_ack: None,
                 });
                 driver_handle.set_turn_step_count(4);
                 std::thread::sleep(Duration::from_millis(1250));

@@ -12,10 +12,11 @@ use anyhow::{Context as _, Result};
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
     LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput,
-    RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name,
-    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
-    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
-    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
+    RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, TtsAckMode,
+    display_model_name, format_tool_activity_line, inspect_stt_models, inspect_voice_refs,
+    is_local_stt_compiled, sanitize_notification, send_os_notification,
+    setup_and_verify_stt_models, setup_and_verify_tts, synthesize_and_test_tts,
+    transcribe_live_mic, transcribe_wav_file,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -1709,6 +1710,8 @@ pub async fn run_ask(
             StreamTurnEvent::TextDelta(_)
             | StreamTurnEvent::SpokenDelta(_)
             | StreamTurnEvent::SpokenDone
+            | StreamTurnEvent::SpokenAck(_)
+            | StreamTurnEvent::SpokenSupersede
             | StreamTurnEvent::Usage(_)
             | StreamTurnEvent::TurnDone { .. }
             | StreamTurnEvent::Error(_) => {}
@@ -1987,12 +1990,84 @@ fn await_hud_permission_decision(
 }
 
 /// Bridge ACP `session/request_permission` callbacks to the native macOS HUD
+/// Map a running tool name to a concise, language-matched spoken fallback cue
+/// used when a tool runs past `ack_fallback_delay_ms` with no pre-tool LLM speech.
+#[cfg(any(target_os = "macos", test))]
+fn tool_status_phrase(tool_name: &str, is_cjk: bool) -> &'static str {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower == "run_command"
+        || lower.contains("command")
+        || lower.contains("shell")
+        || lower.contains("bash")
+    {
+        if is_cjk {
+            "正在执行命令。"
+        } else {
+            "Running that command."
+        }
+    } else if lower.contains("screenshot")
+        || lower.contains("snapshot")
+        || lower.contains("find")
+        || lower.contains("list_windows")
+        || lower.contains("read_text")
+    {
+        if is_cjk {
+            "正在查看屏幕。"
+        } else {
+            "Checking your screen."
+        }
+    } else if lower.starts_with("t3_") || lower.contains("t3_") || lower.contains("t3-code") {
+        if is_cjk {
+            "正在查看 T3。"
+        } else {
+            "Checking T3."
+        }
+    } else if lower.starts_with("task_") || lower.contains("board") {
+        if is_cjk {
+            "正在查看任务板。"
+        } else {
+            "Checking the board."
+        }
+    } else if is_cjk {
+        "正在处理。"
+    } else {
+        "Working on that."
+    }
+}
+
+/// Concise language-matched spoken cue when a tool pauses on `Waiting for approval: ...`.
+#[cfg(any(target_os = "macos", test))]
+fn approval_spoken_cue(phase: &str, is_cjk: bool) -> &'static str {
+    let lower = phase.to_ascii_lowercase();
+    if lower.contains("command") || lower.contains("shell") || lower.contains("bash") {
+        if is_cjk {
+            "需要你确认执行命令。"
+        } else {
+            "Approval needed to run a command."
+        }
+    } else if is_cjk {
+        "需要你确认后继续。"
+    } else {
+        "Approval needed to continue."
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cancel_fallback_timer(slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(handle) = guard.take()
+    {
+        handle.abort();
+    }
+}
+
 /// inline Allow / Deny strip without coupling `desktop-macos` to `desktop-copilot`.
 #[cfg(target_os = "macos")]
 fn make_hud_permission_handler(
     hud: desktop_macos::hud::HudHandle,
     prompt_gate: Arc<PermissionPromptGate>,
     interrupt_epoch: Arc<std::sync::atomic::AtomicU64>,
+    tts: Arc<desktop_copilot::TtsController>,
 ) -> desktop_copilot::PermissionPromptHandler {
     use desktop_copilot::{PermissionDecision, PermissionRequest};
     use desktop_macos::hud::HudPermissionRequest;
@@ -2014,7 +2089,7 @@ fn make_hud_permission_handler(
                 let _ = tx.send(allow);
             });
         });
-        await_hud_permission_decision(
+        let decision = await_hud_permission_decision(
             &rx,
             &stop,
             &interrupt_epoch,
@@ -2025,7 +2100,9 @@ fn make_hud_permission_handler(
                     hud.clear_permission_prompt();
                 });
             },
-        )
+        );
+        tts.supersede_ephemeral();
+        decision
     })
 }
 
@@ -4312,6 +4389,11 @@ async fn run_hud_coordinator(
     let interrupt_epoch = Arc::new(AtomicU64::new(0));
     let active_turn_stop_shared: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
+    // OmniVoice 4-bit MLX TTS controller (0 MB RAM when muted; pre-warmed in background when
+    // enabled so Turn 1 speaks immediately without waiting on cold model load).
+    // Subscribe BEFORE triggering `prewarm()` so initial `loading` and fast-failure events
+    // cannot be missed.
+    let tts = TtsController::new(active_cfg.tts.clone());
     let make_session = |cfg_for_session: &CopilotConfig| {
         let mcp_servers: Vec<McpServerSpec> =
             build_copilot_mcp_server_spec(cfg_for_session, &control_sock_path)
@@ -4324,16 +4406,12 @@ async fn run_hud_coordinator(
                     hud.clone(),
                     Arc::clone(&prompt_gate),
                     Arc::clone(&interrupt_epoch),
+                    Arc::clone(&tts),
                 )),
         )
     };
 
     let mut session = make_session(&active_cfg);
-    // OmniVoice 4-bit MLX TTS controller (0 MB RAM when muted; pre-warmed in background when
-    // enabled so Turn 1 speaks immediately without waiting on cold model load).
-    // Subscribe BEFORE triggering `prewarm()` so initial `loading` and fast-failure events
-    // cannot be missed.
-    let tts = TtsController::new(active_cfg.tts.clone());
     let tts_echo_task = {
         let mut echo_rx = tts.echo_guard().subscribe();
         let mut status_rx = tts.subscribe_status();
@@ -4458,6 +4536,7 @@ async fn run_hud_coordinator(
         activity_lines: Some(Vec::new()),
         reply_text: None,
         append_reply_delta: None,
+        ephemeral_ack: None,
     });
 
     // Zero-token background pre-warm: complete ACP `initialize` + `session/new`
@@ -4572,6 +4651,7 @@ async fn run_hud_coordinator(
                 activity_lines: Some(vec![format!("⠋ Wakeup: {}", wake.title)]),
                 reply_text: Some(String::new()),
                 append_reply_delta: None,
+                ephemeral_ack: None,
             });
 
             let session_ref = Arc::clone(&session);
@@ -4611,6 +4691,7 @@ async fn run_hud_coordinator(
                     voice_mode: false,
                     spoken_mode: None,
                     max_fallback_chars: None,
+                    ack_mode: None,
                     on_event: Some(Arc::new(move |ev| match ev {
                         StreamTurnEvent::Phase(phase) => {
                             let lines = cb_tracker
@@ -4695,6 +4776,8 @@ async fn run_hud_coordinator(
                         StreamTurnEvent::Init { .. }
                         | StreamTurnEvent::SpokenDelta(_)
                         | StreamTurnEvent::SpokenDone
+                        | StreamTurnEvent::SpokenAck(_)
+                        | StreamTurnEvent::SpokenSupersede
                         | StreamTurnEvent::TurnDone { .. }
                         | StreamTurnEvent::Error(_) => {}
                     })),
@@ -4728,6 +4811,7 @@ async fn run_hud_coordinator(
                             activity_lines: Some(lines),
                             reply_text: Some(outcome.reply.clone()),
                             append_reply_delta: None,
+                            ephemeral_ack: None,
                         });
                         hud_ref.increment_unread_badge();
                         let reply_preview = desktop_proto::sanitize_text(&outcome.reply, 200);
@@ -4874,6 +4958,7 @@ async fn run_hud_coordinator(
                 activity_lines: $clear_reply.then(Vec::new),
                 reply_text: $clear_reply.then(String::new),
                 append_reply_delta: None,
+                ephemeral_ack: None,
             });
             // Pre-warm a fresh 0-token ACP session (picking up updated MCPs & profile.md).
             prewarm_stop = Arc::new(AtomicBool::new(false));
@@ -4955,6 +5040,7 @@ async fn run_hud_coordinator(
                             activity_lines: Some(initial_lines),
                             reply_text: Some(String::new()),
                             append_reply_delta: None,
+                            ephemeral_ack: None,
                         });
 
                         let is_local_host = host.eq_ignore_ascii_case("local");
@@ -4985,9 +5071,14 @@ async fn run_hud_coordinator(
                         let notifier_ref = watcher_notifier.clone();
                         let gate_ref = Arc::clone(&prompt_gate);
                         let tts_turn = Arc::new(tts.begin_turn());
+                        let tts_ref = Arc::clone(&tts);
+                        let stt_ref = Arc::clone(&stt);
                         let turn_voice_mode = tts.is_enabled();
                         let turn_spoken_mode = active_cfg.tts.spoken_mode;
                         let turn_max_fallback_chars = active_cfg.tts.max_fallback_chars;
+                        let turn_ack_mode = active_cfg.tts.ack_mode;
+                        let turn_ack_fallback_delay_ms = active_cfg.tts.ack_fallback_delay_ms;
+                        let turn_is_cjk = desktop_copilot::tts::contains_cjk(&prompt);
 
                         active_turn_task = Some(tokio::spawn(async move {
                             let needs_identity = session_ref.needs_turn1_preamble();
@@ -5023,6 +5114,18 @@ async fn run_hud_coordinator(
                             let streamed_any = Arc::new(AtomicBool::new(false));
                             let cb_streamed = Arc::clone(&streamed_any);
                             let cb_tts_turn = Arc::clone(&tts_turn);
+                            let cb_tts = Arc::clone(&tts_ref);
+                            let cb_stt = Arc::clone(&stt_ref);
+                            let cb_turn_stop = Arc::clone(&turn_stop);
+                            let spoke_any_this_turn = Arc::new(AtomicBool::new(false));
+                            let cb_spoke_any = Arc::clone(&spoke_any_this_turn);
+                            let final_started = Arc::new(AtomicBool::new(false));
+                            let cb_final_started = Arc::clone(&final_started);
+                            let fallback_scheduled = Arc::new(AtomicBool::new(false));
+                            let cb_fallback_scheduled = Arc::clone(&fallback_scheduled);
+                            let fallback_timer: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+                                Arc::new(Mutex::new(None));
+                            let cb_fallback_timer = Arc::clone(&fallback_timer);
 
                             let opts = StreamTurnOptions {
                                 host: Some(host_ref),
@@ -5036,8 +5139,10 @@ async fn run_hud_coordinator(
                                 voice_mode: turn_voice_mode,
                                 spoken_mode: Some(turn_spoken_mode),
                                 max_fallback_chars: Some(turn_max_fallback_chars),
+                                ack_mode: Some(turn_ack_mode),
                                 on_event: Some(Arc::new(move |ev| match ev {
                                     StreamTurnEvent::Phase(phase) => {
+                                        let is_approval = phase.starts_with("Waiting for approval:");
                                         let lines = cb_tracker
                                             .lock()
                                             .map(|mut t| {
@@ -5045,10 +5150,24 @@ async fn run_hud_coordinator(
                                                 t.lines()
                                             })
                                             .unwrap_or_default();
+                                        let mut approval_ack = None;
+                                        if is_approval
+                                            && turn_voice_mode
+                                            && turn_ack_mode != TtsAckMode::Off
+                                        {
+                                            cancel_fallback_timer(&cb_fallback_timer);
+                                            cb_tts_turn.supersede_ephemeral();
+                                            let cue = approval_spoken_cue(&phase, turn_is_cjk);
+                                            if cb_tts_turn.push_ephemeral_ack_priority(cue) {
+                                                cb_spoke_any.store(true, Ordering::Release);
+                                                approval_ack = Some(cue.to_string());
+                                            }
+                                        }
                                         cb_hud.push_live_update(HudLiveUpdate {
                                             working: true,
                                             phase_label: Some(phase),
                                             activity_lines: Some(lines),
+                                            ephemeral_ack: approval_ack,
                                             ..HudLiveUpdate::default()
                                         });
                                     }
@@ -5095,6 +5214,61 @@ async fn run_hud_coordinator(
                                             activity_lines: Some(lines),
                                             ..HudLiveUpdate::default()
                                         });
+
+                                        if turn_voice_mode
+                                            && matches!(
+                                                turn_ack_mode,
+                                                TtsAckMode::Auto | TtsAckMode::FallbackOnly
+                                            )
+                                            && turn_ack_fallback_delay_ms > 0
+                                            && !cb_spoke_any.load(Ordering::Acquire)
+                                            && !cb_final_started.load(Ordering::Acquire)
+                                            && cb_tts.is_worker_loaded()
+                                            && !cb_fallback_scheduled.swap(true, Ordering::AcqRel)
+                                        {
+                                            let timer_stop = Arc::clone(&cb_turn_stop);
+                                            let timer_spoke_any = Arc::clone(&cb_spoke_any);
+                                            let timer_final_started = Arc::clone(&cb_final_started);
+                                            let timer_tts = Arc::clone(&cb_tts);
+                                            let timer_stt = Arc::clone(&cb_stt);
+                                            let timer_tts_turn = Arc::clone(&cb_tts_turn);
+                                            let timer_hud = cb_hud.clone();
+                                            let tool_name_for_cue = name.clone();
+                                            let handle = tokio::spawn(async move {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(
+                                                        turn_ack_fallback_delay_ms,
+                                                    ),
+                                                )
+                                                .await;
+                                                if timer_stop.load(Ordering::Acquire)
+                                                    || timer_spoke_any.load(Ordering::Acquire)
+                                                    || timer_final_started.load(Ordering::Acquire)
+                                                    || timer_stt.is_listening()
+                                                    || !timer_tts.is_enabled()
+                                                    || !timer_tts.is_worker_loaded()
+                                                {
+                                                    return;
+                                                }
+                                                let phrase = tool_status_phrase(
+                                                    &tool_name_for_cue,
+                                                    turn_is_cjk,
+                                                );
+                                                if timer_tts_turn.push_ephemeral_ack(phrase) {
+                                                    timer_spoke_any.store(true, Ordering::Release);
+                                                    timer_hud.push_live_update(HudLiveUpdate {
+                                                        working: true,
+                                                        ephemeral_ack: Some(phrase.to_string()),
+                                                        ..HudLiveUpdate::default()
+                                                    });
+                                                }
+                                            });
+                                            if let Ok(mut guard) = cb_fallback_timer.lock()
+                                                && let Some(prev) = guard.replace(handle)
+                                            {
+                                                prev.abort();
+                                            }
+                                        }
                                     }
                                     StreamTurnEvent::ToolDone {
                                         step_index,
@@ -5124,6 +5298,8 @@ async fn run_hud_coordinator(
                                     }
                                     StreamTurnEvent::TextDelta(delta) => {
                                         cb_streamed.store(true, Ordering::Relaxed);
+                                        cb_final_started.store(true, Ordering::Release);
+                                        cancel_fallback_timer(&cb_fallback_timer);
                                         cb_hud.push_live_update(HudLiveUpdate {
                                             working: true,
                                             phase_label: Some("Responding…".into()),
@@ -5132,10 +5308,35 @@ async fn run_hud_coordinator(
                                         });
                                     }
                                     StreamTurnEvent::SpokenDelta(delta) => {
+                                        cb_spoke_any.store(true, Ordering::Release);
+                                        cancel_fallback_timer(&cb_fallback_timer);
                                         cb_tts_turn.push_delta(&delta);
                                     }
                                     StreamTurnEvent::SpokenDone => {
                                         cb_tts_turn.flush();
+                                    }
+                                    StreamTurnEvent::SpokenAck(ack) => {
+                                        cb_spoke_any.store(true, Ordering::Release);
+                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        if matches!(
+                                            turn_ack_mode,
+                                            TtsAckMode::Auto | TtsAckMode::LlmOnly
+                                        ) {
+                                            if cb_tts_turn.mark_streamed_ack(&ack) {
+                                                cb_hud.push_live_update(HudLiveUpdate {
+                                                    working: true,
+                                                    ephemeral_ack: Some(ack),
+                                                    ..HudLiveUpdate::default()
+                                                });
+                                            }
+                                        } else {
+                                            cb_tts_turn.mark_streamed_ack(&ack);
+                                            cb_tts_turn.supersede_ephemeral();
+                                        }
+                                    }
+                                    StreamTurnEvent::SpokenSupersede => {
+                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        cb_tts_turn.supersede_ephemeral();
                                     }
                                     StreamTurnEvent::Usage(u) => {
                                         cb_ctx.store(u.context_tokens, Ordering::Relaxed);
@@ -5148,11 +5349,14 @@ async fn run_hud_coordinator(
                                         });
                                     }
                                     StreamTurnEvent::TurnDone { .. }
-                                    | StreamTurnEvent::Error(_) => {}
+                                    | StreamTurnEvent::Error(_) => {
+                                        cancel_fallback_timer(&cb_fallback_timer);
+                                    }
                                 })),
                             };
 
                             let res = session_ref.send_turn(&prompt, opts, &turn_stop).await;
+                            cancel_fallback_timer(&fallback_timer);
                             // Defensively clear any active inline approval strip once the turn ends.
                             gate_ref.clear_any(|| hud_ref.clear_permission_prompt());
                             // Wake ThreadWatcher in case the turn added or updated tracked T3 threads.
@@ -5183,6 +5387,7 @@ async fn run_hud_coordinator(
                                         activity_lines: Some(lines),
                                         reply_text: Some(outcome.reply),
                                         append_reply_delta: None,
+                                        ephemeral_ack: None,
                                     });
                                 }
                                 Err(CopilotError::Cancelled(_)) => {
@@ -5315,6 +5520,7 @@ async fn run_hud_coordinator(
                                     activity_lines: None,
                                     reply_text: None,
                                     append_reply_delta: None,
+                                    ephemeral_ack: None,
                                 });
                             }
                             Err(err) => {
@@ -5377,6 +5583,9 @@ async fn run_hud_coordinator(
                     }
                     MacHudCommand::StartVoiceInput { auto_stop_on_pause } => {
                         tts.barge_in();
+                        if tts.is_enabled() {
+                            tts.prewarm();
+                        }
                         hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                         stt.start_listening(auto_stop_on_pause);
                     }
@@ -8093,5 +8302,48 @@ done
         assert_eq!(resp.action, HudControlAction::StopSpeaking);
         assert!(!resp.deferred);
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn tool_status_phrase_and_approval_cue_match_tool_and_language() {
+        assert_eq!(
+            tool_status_phrase("run_command", false),
+            "Running that command."
+        );
+        assert_eq!(tool_status_phrase("run_command", true), "正在执行命令。");
+        assert_eq!(
+            tool_status_phrase("screenshot", false),
+            "Checking your screen."
+        );
+        assert_eq!(tool_status_phrase("snapshot", true), "正在查看屏幕。");
+        assert_eq!(tool_status_phrase("t3_thread_read", false), "Checking T3.");
+        assert_eq!(tool_status_phrase("t3_thread_list", true), "正在查看 T3。");
+        assert_eq!(
+            tool_status_phrase("task_list", false),
+            "Checking the board."
+        );
+        assert_eq!(tool_status_phrase("board_status", true), "正在查看任务板。");
+        assert_eq!(
+            tool_status_phrase("unknown_tool", false),
+            "Working on that."
+        );
+        assert_eq!(tool_status_phrase("unknown_tool", true), "正在处理。");
+
+        assert_eq!(
+            approval_spoken_cue("Waiting for approval: run_command", false),
+            "Approval needed to run a command."
+        );
+        assert_eq!(
+            approval_spoken_cue("Waiting for approval: run_command", true),
+            "需要你确认执行命令。"
+        );
+        assert_eq!(
+            approval_spoken_cue("Waiting for approval: write_file", false),
+            "Approval needed to continue."
+        );
+        assert_eq!(
+            approval_spoken_cue("Waiting for approval: write_file", true),
+            "需要你确认后继续。"
+        );
     }
 }
