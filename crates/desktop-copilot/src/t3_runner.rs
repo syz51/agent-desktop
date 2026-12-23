@@ -1048,7 +1048,7 @@ fn parse_thread_object(
     let thread_id = first_non_empty_str(map, &["threadId", "thread_id", "id"])
         .or(fallback_id)
         .map(ToOwned::to_owned)?;
-    let status = first_non_empty_str(map, &["status", "state"])
+    let status = first_non_empty_str(map, &["status", "workState", "work_state", "state"])
         .or(fallback_status)
         .unwrap_or("unknown")
         .to_string();

@@ -845,3 +845,190 @@ async fn acp_session_e2e_prewarm_reuses_pid_with_zero_settle_after_window() {
         .collect();
     assert_eq!(arg_lines.len(), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_session_e2e_t3_launch_active_threads_project_cache_rung_and_schedule_guard() {
+    let tmp = TempDir::new().unwrap();
+    let mem_dir = tmp.path().join("copilot-core-fixes-e2e");
+    let stdin_log = tmp.path().join("acp-stdin.log");
+    let script_path = tmp.path().join("fake-agy-core-fixes.sh");
+    let mcp_tid = "mcp:7cf0a061-1111-2222-3333-444444444444";
+
+    let body = format!(
+        r###"#!/bin/sh
+set -u
+SESSION_ID="acp-core-$$"
+
+extract_id() {{
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+extract_str() {{
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"
+}}
+
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '%s\n' "$line" >> "{stdin_log}"
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s"}}}}\n' "$ID" "$SESSION_ID"
+      ;;
+    session/set_config_option)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$ID"
+      ;;
+    session/prompt)
+      case "$line" in
+        *"E2E_LAUNCH_T3"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-proj","name":"call_mcp_tool","status":"in_progress","rawInput":{{"ServerName":"t3-code","ToolName":"t3_project_list","Arguments":{{"limit":20}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-proj","name":"call_mcp_tool","status":"completed","rawOutput":{{"output":"{{\\"projects\\":[{{\\"id\\":\\"proj-desk\\",\\"name\\":\\"agent-desktop\\"}}]}}" }}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-launch","name":"call_mcp_tool","status":"in_progress","rawInput":{{"ServerName":"t3-code","ToolName":"t3_thread_launch","Arguments":{{"projectId":"proj-desk","title":"Fix HUD auto-registration","message":"Run fixes"}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-launch","name":"call_mcp_tool","status":"completed","rawOutput":{{"output":"{{\\"threadId\\":\\"{mcp_tid}\\",\\"link\\":\\"t3-thread://{mcp_tid}\\",\\"projectId\\":\\"proj-desk\\",\\"runId\\":\\"run-1\\",\\"status\\":\\"preparing\\"}}" }}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Launched thread."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":500,"outputTokens":10,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":510}}}}}}\n' "$ID"
+          ;;
+        *"E2E_SCHEMA_READ"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-rd","name":"read_file","status":"completed","rawInput":{{"Path":"/Users/alice/.gemini/antigravity-cli/mcp/t3-code/t3_thread_update.json"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Read schema."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":120,"outputTokens":6,"cachedReadTokens":400,"thoughtTokens":0,"totalTokens":126}}}}}}\n' "$ID"
+          ;;
+        *"E2E_GREP_OFFLOADED"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-grep","name":"grep_search","status":"completed","rawInput":{{"SearchPath":"/tmp/steps/43/output.txt","Query":"agent-desktop"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Matched offloaded output."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":100,"outputTokens":6,"cachedReadTokens":400,"thoughtTokens":0,"totalTokens":106}}}}}}\n' "$ID"
+          ;;
+        *"E2E_SCHEDULE_PERM"*)
+          printf '{{"jsonrpc":"2.0","id":"sched-1","method":"session/request_permission","params":{{"sessionId":"%s","toolCall":{{"toolCallId":"tc-sched","name":"schedule","title":"Schedule timer","args":{{"DurationSeconds":180,"Prompt":"check"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n' "$SESSION_ID"
+          IFS= read -r perm_resp
+          OPT_ID="$(extract_str "$perm_resp" "optionId")"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"schedule_perm=%s"}}}}}}}}\n' "$SESSION_ID" "$OPT_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":100,"outputTokens":6,"cachedReadTokens":400,"thoughtTokens":0,"totalTokens":106}}}}}}\n' "$ID"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Fresh session ok."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":200,"outputTokens":6,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":206}}}}}}\n' "$ID"
+          ;;
+      esac
+      ;;
+  esac
+done
+"###,
+        stdin_log = stdin_log.display(),
+        mcp_tid = mcp_tid,
+    );
+    fs::write(&script_path, body).expect("write fake core-fixes script");
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).unwrap();
+
+    let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+    cfg.agy_bin = script_path;
+    let clock = Arc::new(MockClock::new(sample_time()));
+    let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+    let session = Arc::new(
+        AgyStreamSession::new(cfg, clock.clone(), memory.clone()).with_http_mcp_settle_ms(0),
+    );
+    let opts = || StreamTurnOptions {
+        cwd: Some(tmp.path().to_path_buf()),
+        timeout_ms: Some(10_000),
+        ..StreamTurnOptions::default()
+    };
+    let stop = AtomicBool::new(false);
+
+    // 1. Launch T3 thread via `call_mcp_tool` returning JSON-encoded string + `status: "preparing"`.
+    let t1 = session
+        .send_turn("E2E_LAUNCH_T3", opts(), &stop)
+        .await
+        .expect("turn 1 launch");
+    assert_eq!(t1.reply, "Launched thread.");
+
+    let ds = memory.load_desk_state().unwrap();
+    assert_eq!(
+        ds.known_t3_projects
+            .get("agent-desktop")
+            .map(String::as_str),
+        Some("proj-desk"),
+        "t3_project_list output must populate known_t3_projects"
+    );
+    assert_eq!(
+        ds.active_threads.len(),
+        1,
+        "t3_thread_launch with status=preparing must auto-register active_threads"
+    );
+    assert_eq!(ds.active_threads[0].thread_id, mcp_tid);
+    assert_eq!(ds.active_threads[0].project, "agent-desktop");
+    assert_eq!(ds.active_threads[0].topic, "Fix HUD auto-registration");
+    assert_eq!(ds.active_threads[0].status, "preparing");
+    assert_eq!(ds.active_threads[0].host, "local");
+
+    // 2. ThreadWatcher polls the auto-registered `mcp:<uuid>` thread until terminal completion.
+    let t3 = Arc::new(MockT3Runner::new());
+    t3.enqueue_show(mcp_tid, "running", None);
+    t3.enqueue_show(mcp_tid, "completed", Some("Core fixes verified."));
+    let watcher = ThreadWatcher::new(
+        memory.clone(),
+        t3,
+        clock,
+        WatcherConfig {
+            poll_interval: Duration::from_millis(20),
+            ..WatcherConfig::default()
+        },
+    );
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    let (handle, mut rx) = watcher.spawn(watcher_stop.clone());
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("watcher should emit completion for auto-registered mcp:<uuid> thread")
+        .expect("watcher channel open");
+    assert_eq!(ev.thread_id, mcp_tid);
+    assert_eq!(ev.status, "completed");
+    assert!(ev.notification.contains(mcp_tid));
+    assert!(ev.notification.contains("Core fixes verified."));
+    watcher_stop.store(true, Ordering::Relaxed);
+    handle.shutdown().await;
+
+    // 3. Pure MCP schema `read_file` -> AsyncAgent; pure `grep_search` -> DirectReply (never Cli).
+    session
+        .send_turn("E2E_SCHEMA_READ", opts(), &stop)
+        .await
+        .expect("turn 2 schema read");
+    let ds2 = memory.load_desk_state().unwrap();
+    assert_eq!(
+        ds2.recent_actions.last().unwrap().rung,
+        desktop_copilot::ExecutionRung::AsyncAgent
+    );
+
+    session
+        .send_turn("E2E_GREP_OFFLOADED", opts(), &stop)
+        .await
+        .expect("turn 3 grep offloaded");
+    let ds3 = memory.load_desk_state().unwrap();
+    assert_eq!(
+        ds3.recent_actions.last().unwrap().rung,
+        desktop_copilot::ExecutionRung::DirectReply
+    );
+
+    // 4. Blocking `schedule` tool is never auto-allowed silently (denied headless).
+    let t4 = session
+        .send_turn("E2E_SCHEDULE_PERM", opts(), &stop)
+        .await
+        .expect("turn 4 schedule perm");
+    assert_eq!(t4.reply, "schedule_perm=deny");
+
+    // 5. After Reset, Turn 1 preamble on the fresh session includes cached `Known T3 Projects`.
+    session.reset().expect("reset session");
+    session
+        .send_turn("E2E_FRESH_AFTER_RESET", opts(), &stop)
+        .await
+        .expect("turn 5 fresh session");
+    let stdin_all = fs::read_to_string(&stdin_log).unwrap();
+    assert!(
+        stdin_all.contains("Known T3 Projects: agent-desktop=proj-desk"),
+        "fresh Turn 1 preamble must include cached known_t3_projects"
+    );
+}
