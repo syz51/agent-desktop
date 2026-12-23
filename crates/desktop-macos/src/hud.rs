@@ -119,8 +119,11 @@ const BODY_TEXT_INSET_Y: f64 = 10.0;
 
 const STOP_BTN_WIDTH: f64 = 72.0;
 const STOP_BTN_HEIGHT: f64 = 26.0;
+const BAR_MIC_BTN_WIDTH: f64 = 58.0;
 const BAR_TTS_BTN_WIDTH: f64 = 66.0;
 const BAR_TTS_BTN_HEIGHT: f64 = 24.0;
+/// Tap-vs-hold threshold for hybrid voice activation (`< 350 ms` = tap-to-toggle, `>= 350 ms` = PTT).
+const VOICE_TAP_THRESHOLD: Duration = Duration::from_millis(350);
 const MIN_SHORTCUT_HINT_WIDTH: f64 = 46.0;
 const MAX_SHORTCUT_HINT_WIDTH: f64 = 128.0;
 const FOOTER_BTN_HEIGHT: f64 = 22.0;
@@ -236,6 +239,27 @@ impl HudModifiers {
 }
 
 impl HudHotkey {
+    /// Default global background voice input hotkey (`Option+Shift+Space`).
+    #[must_use]
+    pub const fn default_voice() -> Self {
+        Self {
+            key_code: KEY_CODE_SPACE,
+            command: false,
+            option: true,
+            control: false,
+            shift: true,
+        }
+    }
+
+    /// True if all modifiers required by this hotkey are currently held.
+    #[must_use]
+    pub(crate) const fn required_modifiers_held(&self, mods: HudModifiers) -> bool {
+        (!self.command || mods.command)
+            && (!self.option || mods.option)
+            && (!self.control || mods.control)
+            && (!self.shift || mods.shift)
+    }
+
     /// Format a compact human-readable macOS shortcut label (e.g. `"⌥Space"`, `"⌘⇧Space"`).
     #[must_use]
     pub fn display_shortcut(&self) -> String {
@@ -284,6 +308,37 @@ impl HudHotkey {
     }
 }
 
+/// Live speech-to-text phase rendered in the HUD command bar and menu bar icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudSttPhase {
+    #[default]
+    Idle,
+    Loading,
+    Listening,
+    Transcribing,
+}
+
+impl HudSttPhase {
+    /// True while voice capture is opening or actively streaming from the microphone.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Loading | Self::Listening)
+    }
+}
+
+/// Activation gesture mode for the global background voice hotkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudVoiceMode {
+    /// Short tap (`< 350 ms`) toggles listening until pause or second tap; holding (`>= 350 ms`)
+    /// acts as push-to-talk and transcribes on release.
+    #[default]
+    Hybrid,
+    /// Press once to start listening until pause or second press.
+    Toggle,
+    /// Hold hotkey while speaking; release to finalize and transcribe.
+    PushToTalk,
+}
+
 /// Configuration for the native macOS Menu-Bar + Floating Copilot HUD.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudConfig {
@@ -291,6 +346,13 @@ pub struct HudConfig {
     pub menu_bar_title: String,
     /// Global hotkey to summon/hide the HUD from any application (default: `Option+Space`).
     pub hotkey: HudHotkey,
+    /// Optional global background hotkey for local voice input (default: `Option+Shift+Space`).
+    /// Works even while the HUD is hidden/unfocused without stealing foreground focus.
+    pub voice_hotkey: Option<HudHotkey>,
+    /// Gesture mode for `voice_hotkey` (`Hybrid`, `Toggle`, or `PushToTalk`).
+    pub voice_mode: HudVoiceMode,
+    /// Whether local STT voice input controls are shown in the HUD and menu bar (default: `true`).
+    pub stt_enabled: bool,
     /// Preferred floating panel width in logical points (default: `680.0`).
     pub panel_width: f64,
     /// Placeholder text shown inside the command input field.
@@ -308,6 +370,9 @@ impl Default for HudConfig {
         Self {
             menu_bar_title: "◈".to_string(),
             hotkey: HudHotkey::default(),
+            voice_hotkey: Some(HudHotkey::default_voice()),
+            voice_mode: HudVoiceMode::Hybrid,
+            stt_enabled: true,
             panel_width: DEFAULT_PANEL_WIDTH,
             input_placeholder: "Ask Copilot…".to_string(),
             ready_hint: "Air/Pro ready".to_string(),
@@ -331,6 +396,14 @@ pub enum HudCommand {
     SetTtsEnabled(bool),
     /// User pressed `Esc` or triggered instant TTS audio barge-in without necessarily stopping a turn.
     BargeInTts,
+    /// User activated local voice input via the Mic pill, menu bar, or global background hotkey.
+    StartVoiceInput { auto_stop_on_pause: bool },
+    /// Hybrid hotkey quick-tap released (`< 350 ms`): upgrade active recording to auto-stop on pause.
+    SetVoiceAutoStop(bool),
+    /// User released push-to-talk or tapped again to finalize and transcribe active voice capture.
+    StopVoiceInput,
+    /// User cancelled active voice capture (`Esc` / Option-click) and discarded buffered audio.
+    CancelVoiceInput,
     /// User triggered Stop (HUD button or menu bar item).
     StopActiveTurn,
     /// User triggered hard self-restart of the Copilot HUD from the menu bar.
@@ -511,6 +584,33 @@ impl HudHandle {
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 set_tts_state_on_main(mtm, enabled, loading, speaking);
+            }
+        });
+    }
+
+    /// Update the live local STT mic pill, RMS meter, and menu-bar indicator without stealing
+    /// focus or disrupting body scroll position. Safe to call from any thread.
+    pub fn set_stt_state(&self, phase: HudSttPhase, rms_level: f32) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_stt_state_on_main(mtm, phase, rms_level);
+            }
+        });
+    }
+
+    /// Populate the HUD composer text field (for example when `[stt].auto_submit = false`),
+    /// optionally summoning and focusing the HUD so the user can review or edit before sending.
+    pub fn set_input_text(&self, text: impl Into<String>, focus_hud: bool) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let text = text.into();
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_input_text_on_main(mtm, &text, focus_hud);
             }
         });
     }
@@ -904,6 +1004,8 @@ pub(crate) fn is_cmd_period_key(
 pub(crate) enum LocalEscapeAction {
     /// Deny an active inline permission prompt (and silence active TTS if speaking).
     DenyPermission { barge_in_tts: bool },
+    /// Cancel active voice capture without closing the HUD.
+    CancelStt,
     /// Stop active TTS playback without closing the HUD so the user can keep reading.
     StopTtsOnly,
     /// Dismiss/hide the HUD panel (even when pinned).
@@ -911,18 +1013,140 @@ pub(crate) enum LocalEscapeAction {
 }
 
 #[must_use]
-pub(crate) const fn resolve_local_escape_action(
+pub(crate) const fn resolve_local_escape_action_with_stt(
     has_permission: bool,
+    stt_active: bool,
     tts_speaking: bool,
 ) -> LocalEscapeAction {
     if has_permission {
         LocalEscapeAction::DenyPermission {
             barge_in_tts: tts_speaking,
         }
+    } else if stt_active {
+        LocalEscapeAction::CancelStt
     } else if tts_speaking {
         LocalEscapeAction::StopTtsOnly
     } else {
         LocalEscapeAction::HideHud
+    }
+}
+
+/// Visual label for the command-bar Mic pill (`bar_mic_button`), including a live 4-step
+/// perceptual RMS meter while actively listening.
+#[must_use]
+pub(crate) fn mic_pill_label(phase: HudSttPhase, rms_level: f32) -> &'static str {
+    match phase {
+        HudSttPhase::Idle => "Mic",
+        HudSttPhase::Loading => "Mic…",
+        HudSttPhase::Transcribing => "STT…",
+        HudSttPhase::Listening => {
+            if rms_level < 0.08 {
+                "● ▁"
+            } else if rms_level < 0.25 {
+                "● ▃"
+            } else if rms_level < 0.55 {
+                "● ▅"
+            } else {
+                "● ▇"
+            }
+        }
+    }
+}
+
+/// Resolve clicking the command-bar Mic pill (`bar_mic_button`):
+/// - Idle: start listening with pause auto-stop.
+/// - Loading / Listening: left-click stops & transcribes; Option-click cancels & discards.
+/// - Transcribing: ignore until decode finishes.
+#[must_use]
+pub(crate) const fn resolve_bar_mic_click_action(
+    phase: HudSttPhase,
+    option_held: bool,
+) -> Option<HudCommand> {
+    match phase {
+        HudSttPhase::Idle => Some(HudCommand::StartVoiceInput {
+            auto_stop_on_pause: true,
+        }),
+        HudSttPhase::Loading | HudSttPhase::Listening => {
+            if option_held {
+                Some(HudCommand::CancelVoiceInput)
+            } else {
+                Some(HudCommand::StopVoiceInput)
+            }
+        }
+        HudSttPhase::Transcribing => None,
+    }
+}
+
+/// Pure-Rust state machine implementing hybrid tap-to-toggle (`< 350 ms`) + hold push-to-talk
+/// (`>= 350 ms`) as well as explicit `Toggle` and `PushToTalk` modes for the global voice hotkey.
+#[derive(Debug, Default)]
+pub(crate) struct VoiceHotkeyMachine {
+    pressed_at: Option<Instant>,
+    key_down_active: bool,
+}
+
+impl VoiceHotkeyMachine {
+    pub(crate) fn on_key_down(
+        &mut self,
+        mode: HudVoiceMode,
+        stt_phase: HudSttPhase,
+        now: Instant,
+    ) -> Option<HudCommand> {
+        match stt_phase {
+            HudSttPhase::Loading | HudSttPhase::Listening => {
+                // Second press while already recording stops and transcribes immediately.
+                self.pressed_at = None;
+                self.key_down_active = false;
+                Some(HudCommand::StopVoiceInput)
+            }
+            HudSttPhase::Transcribing => None,
+            HudSttPhase::Idle => {
+                self.key_down_active = true;
+                match mode {
+                    HudVoiceMode::Toggle => {
+                        self.pressed_at = None;
+                        Some(HudCommand::StartVoiceInput {
+                            auto_stop_on_pause: true,
+                        })
+                    }
+                    HudVoiceMode::PushToTalk | HudVoiceMode::Hybrid => {
+                        self.pressed_at = Some(now);
+                        Some(HudCommand::StartVoiceInput {
+                            auto_stop_on_pause: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_release(&mut self, mode: HudVoiceMode, now: Instant) -> Option<HudCommand> {
+        if !self.key_down_active {
+            return None;
+        }
+        self.key_down_active = false;
+        let down_at = self.pressed_at.take()?;
+        match mode {
+            HudVoiceMode::Toggle => None,
+            HudVoiceMode::PushToTalk => Some(HudCommand::StopVoiceInput),
+            HudVoiceMode::Hybrid => {
+                if now.saturating_duration_since(down_at) < VOICE_TAP_THRESHOLD {
+                    Some(HudCommand::SetVoiceAutoStop(true))
+                } else {
+                    Some(HudCommand::StopVoiceInput)
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_key_down_active(&self) -> bool {
+        self.key_down_active
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.pressed_at = None;
+        self.key_down_active = false;
     }
 }
 
@@ -1626,6 +1850,36 @@ pub(crate) fn short_model_label(slug: &str, explicit_label: Option<&str>) -> Str
     }
 }
 
+/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈🎙` while listening for voice,
+/// `◈·` while working, `◈•N` when unread notifications are waiting while idle).
+#[must_use]
+pub(crate) fn format_menu_bar_title_with_voice(
+    base_title: &str,
+    working: bool,
+    unread_notifications: usize,
+    stt_phase: HudSttPhase,
+) -> String {
+    let base = base_title.trim();
+    let glyph = if base.is_empty() { "◈" } else { base };
+    match stt_phase {
+        HudSttPhase::Listening => format!("{glyph}🎙"),
+        HudSttPhase::Loading | HudSttPhase::Transcribing => format!("{glyph}…"),
+        HudSttPhase::Idle => {
+            if working {
+                format!("{glyph}·")
+            } else if unread_notifications > 0 {
+                if unread_notifications > 9 {
+                    format!("{glyph}•9+")
+                } else {
+                    format!("{glyph}•{unread_notifications}")
+                }
+            } else {
+                glyph.to_string()
+            }
+        }
+    }
+}
+
 /// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working,
 /// `◈•N` when unread notifications are waiting while idle).
 #[must_use]
@@ -1634,19 +1888,7 @@ pub(crate) fn format_menu_bar_title_with_badge(
     working: bool,
     unread_notifications: usize,
 ) -> String {
-    let base = base_title.trim();
-    let glyph = if base.is_empty() { "◈" } else { base };
-    if working {
-        format!("{glyph}·")
-    } else if unread_notifications > 0 {
-        if unread_notifications > 9 {
-            format!("{glyph}•9+")
-        } else {
-            format!("{glyph}•{unread_notifications}")
-        }
-    } else {
-        glyph.to_string()
-    }
+    format_menu_bar_title_with_voice(base_title, working, unread_notifications, HudSttPhase::Idle)
 }
 
 /// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working).
@@ -1714,6 +1956,9 @@ pub(crate) struct HudViewModel {
     pub tts_enabled: bool,
     pub tts_loading: bool,
     pub tts_speaking: bool,
+    pub stt_phase: HudSttPhase,
+    /// Quantized normalized mic RMS amplitude (`0..=100` -> `0.0..=1.0`).
+    pub stt_rms_pct: u8,
 }
 
 impl Default for HudViewModel {
@@ -1739,6 +1984,8 @@ impl Default for HudViewModel {
             tts_enabled: false,
             tts_loading: false,
             tts_speaking: false,
+            stt_phase: HudSttPhase::Idle,
+            stt_rms_pct: 0,
         }
     }
 }
@@ -4467,6 +4714,26 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onBarMicClicked:))]
+        fn on_bar_mic_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                click_bar_mic_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onToggleVoiceInput:))]
+        fn on_toggle_voice_input(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            toggle_voice_input_on_main();
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onCenterWindow:))]
         fn on_center_window(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -4673,6 +4940,7 @@ struct HudState {
     input_height: f64,
     bar_model_button: Retained<HudPillButton>,
     bar_tts_button: Retained<HudPillButton>,
+    bar_mic_button: Retained<HudPillButton>,
     shortcut_hint: Retained<NSTextField>,
     stop_button: Retained<HudPillButton>,
     permission_title_label: Retained<NSTextField>,
@@ -4698,6 +4966,7 @@ struct HudState {
     menu_neon_item: Retained<NSMenuItem>,
     menu_tts_item: Retained<NSMenuItem>,
     menu_stop_tts_item: Retained<NSMenuItem>,
+    menu_voice_item: Retained<NSMenuItem>,
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
@@ -4705,6 +4974,7 @@ struct HudState {
     local_monitor: Option<Retained<AnyObject>>,
     previous_app: Option<Retained<NSRunningApplication>>,
     vm: HudViewModel,
+    voice_hotkey_machine: VoiceHotkeyMachine,
     last_body_signature: Option<u64>,
     last_layout_signature: Option<HudLayoutSignature>,
     /// Remembered top-left panel corner in AppKit coordinates after the user drags the panel.
@@ -4934,6 +5204,25 @@ pub fn install_hud_on_main(
         "Toggle local OmniVoice spoken replies (Speak / Mute)",
     )));
 
+    let bar_mic_button = HudPillButton::new(
+        mtm,
+        "Mic",
+        11.5,
+        &bar_model_color,
+        PillStyle::ghost(),
+        target_obj,
+        sel!(onBarMicClicked:),
+    );
+    let voice_tip = match config.voice_hotkey {
+        Some(vk) => format!(
+            "Local voice input ({}) · Tap to toggle or hold to talk · Option-click to cancel",
+            vk.display_shortcut()
+        ),
+        None => "Local voice input · Click to speak · Option-click to cancel".to_string(),
+    };
+    bar_mic_button.setToolTip(Some(&NSString::from_str(&voice_tip)));
+    bar_mic_button.setHidden(!config.stt_enabled);
+
     let shortcut_hint =
         NSTextField::labelWithString(&NSString::from_str(&config.hotkey.display_shortcut()), mtm);
     // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
@@ -5109,6 +5398,7 @@ pub fn install_hud_on_main(
     chrome.addSubview(&input_scroll);
     chrome.addSubview(&bar_model_button);
     chrome.addSubview(&bar_tts_button);
+    chrome.addSubview(&bar_mic_button);
     chrome.addSubview(&shortcut_hint);
     chrome.addSubview(&stop_button);
     chrome.addSubview(&permission_title_label);
@@ -5203,6 +5493,19 @@ pub fn install_hud_on_main(
     menu_stop_tts_item.setEnabled(false);
     menu.addItem(&menu_stop_tts_item);
 
+    let voice_menu_title = match config.voice_hotkey {
+        Some(vk) => format!("Voice Input ({})", vk.display_shortcut()),
+        None => "Voice Input".to_string(),
+    };
+    let menu_voice_item = make_menu_item(
+        mtm,
+        &voice_menu_title,
+        Some(sel!(onToggleVoiceInput:)),
+        Some(target_obj),
+    );
+    menu_voice_item.setEnabled(config.stt_enabled);
+    menu.addItem(&menu_voice_item);
+
     let menu_pin_item = make_menu_item(
         mtm,
         "Pin Floating Window",
@@ -5253,51 +5556,118 @@ pub fn install_hud_on_main(
 
     status_item.setMenu(Some(&menu));
 
-    // Register global + local `KeyDown` monitors for the configured toggle hotkey.
+    // Register global + local monitors for the HUD toggle hotkey and background voice hotkey.
+    // Global voice events operate strictly in the background without stealing foreground focus.
     let hotkey = config.hotkey;
+    let voice_hotkey = if config.stt_enabled {
+        config.voice_hotkey
+    } else {
+        None
+    };
+    let voice_mode = config.voice_mode;
+    let monitor_mask = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
     let global_block = RcBlock::new(move |event: NonNull<NSEvent>| {
         // SAFETY: `event` is a valid `NSEvent` reference delivered by AppKit's global monitor.
         let ev = unsafe { event.as_ref() };
-        if ev.r#type() != NSEventType::KeyDown {
+        let ev_type = ev.r#type();
+        let mods = HudModifiers::from_ns_flags(ev.modifierFlags());
+        let synthetic = is_synthetic_event(ev);
+        if synthetic {
             return;
         }
-        let mods = HudModifiers::from_ns_flags(ev.modifierFlags());
-        let repeat = ev.isARepeat();
-        let synthetic = is_synthetic_event(ev);
-        if hotkey.matches_event(ev.keyCode(), mods, repeat, synthetic)
-            && let Some(mtm) = MainThreadMarker::new()
-        {
-            toggle_hud_on_main(mtm);
-        } else if is_bare_escape_key(ev.keyCode(), mods, repeat, synthetic)
-            && is_tts_speaking_on_main()
-        {
-            emit_barge_in_tts_on_main();
+        match ev_type {
+            NSEventType::KeyDown => {
+                let repeat = ev.isARepeat();
+                let key_code = ev.keyCode();
+                if let Some(vk) = voice_hotkey
+                    && vk.matches_event(key_code, mods, repeat, synthetic)
+                {
+                    handle_voice_hotkey_down_on_main(voice_mode);
+                    return;
+                }
+                if hotkey.matches_event(key_code, mods, repeat, synthetic)
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
+                    toggle_hud_on_main(mtm);
+                } else if is_bare_escape_key(key_code, mods, repeat, synthetic) {
+                    if is_stt_active_on_main() {
+                        emit_cancel_voice_input_on_main();
+                    } else if is_tts_speaking_on_main() {
+                        emit_barge_in_tts_on_main();
+                    }
+                }
+            }
+            NSEventType::KeyUp => {
+                if let Some(vk) = voice_hotkey
+                    && ev.keyCode() == vk.key_code
+                {
+                    handle_voice_hotkey_release_on_main(voice_mode);
+                }
+            }
+            NSEventType::FlagsChanged => {
+                if let Some(vk) = voice_hotkey
+                    && !vk.required_modifiers_held(mods)
+                {
+                    handle_voice_hotkey_release_on_main(voice_mode);
+                }
+            }
+            _ => {}
         }
     });
     let global_monitor =
-        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &global_block);
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(monitor_mask, &global_block);
 
     let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: `event` is a valid `NSEvent` reference delivered by AppKit's local monitor.
         let ev = unsafe { event.as_ref() };
-        if ev.r#type() != NSEventType::KeyDown {
+        let ev_type = ev.r#type();
+        let mods = HudModifiers::from_ns_flags(ev.modifierFlags());
+        let synthetic = is_synthetic_event(ev);
+        if synthetic {
             return event.as_ptr();
         }
-        let mods = HudModifiers::from_ns_flags(ev.modifierFlags());
+        match ev_type {
+            NSEventType::KeyUp => {
+                if let Some(vk) = voice_hotkey
+                    && ev.keyCode() == vk.key_code
+                    && handle_voice_hotkey_release_on_main(voice_mode)
+                {
+                    return ptr::null_mut();
+                }
+                return event.as_ptr();
+            }
+            NSEventType::FlagsChanged => {
+                if let Some(vk) = voice_hotkey
+                    && !vk.required_modifiers_held(mods)
+                {
+                    handle_voice_hotkey_release_on_main(voice_mode);
+                }
+                return event.as_ptr();
+            }
+            NSEventType::KeyDown => {}
+            _ => return event.as_ptr(),
+        }
         let repeat = ev.isARepeat();
-        let synthetic = is_synthetic_event(ev);
-        if hotkey.matches_event(ev.keyCode(), mods, repeat, synthetic) {
+        let key_code = ev.keyCode();
+        if let Some(vk) = voice_hotkey
+            && vk.matches_event(key_code, mods, repeat, synthetic)
+        {
+            handle_voice_hotkey_down_on_main(voice_mode);
+            return ptr::null_mut();
+        }
+        if hotkey.matches_event(key_code, mods, repeat, synthetic) {
             if let Some(mtm) = MainThreadMarker::new() {
                 toggle_hud_on_main(mtm);
             }
             return ptr::null_mut();
         }
-        if is_bare_escape_key(ev.keyCode(), mods, repeat, synthetic)
+        if is_bare_escape_key(key_code, mods, repeat, synthetic)
             && is_hud_key_window_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
-            match resolve_local_escape_action(
+            match resolve_local_escape_action_with_stt(
                 has_active_permission_prompt_on_main(),
+                is_stt_active_on_main(),
                 is_tts_speaking_on_main(),
             ) {
                 LocalEscapeAction::DenyPermission { barge_in_tts } => {
@@ -5306,6 +5676,10 @@ pub fn install_hud_on_main(
                     }
                     // Resolve active permission prompt as Deny rather than leaving the agent hung.
                     resolve_permission_prompt_on_main(mtm, false);
+                }
+                LocalEscapeAction::CancelStt => {
+                    // First Esc cancels active voice capture cleanly without hiding the HUD.
+                    emit_cancel_voice_input_on_main();
                 }
                 LocalEscapeAction::StopTtsOnly => {
                     // First Esc silences active TTS without closing the HUD so the user can keep reading.
@@ -5318,7 +5692,7 @@ pub fn install_hud_on_main(
             }
             return ptr::null_mut();
         }
-        if is_cmd_period_key(ev.keyCode(), mods, repeat, synthetic)
+        if is_cmd_period_key(key_code, mods, repeat, synthetic)
             && is_hud_key_window_on_main()
             && let Some(action) =
                 resolve_cmd_period_action(is_tts_speaking_on_main(), is_working_on_main())
@@ -5334,7 +5708,7 @@ pub fn install_hud_on_main(
             }
             return ptr::null_mut();
         }
-        if is_bare_return_key(ev.keyCode(), mods, repeat, synthetic)
+        if is_bare_return_key(key_code, mods, repeat, synthetic)
             && is_hud_key_window_on_main()
             && has_active_permission_prompt_on_main()
             && is_input_field_empty_on_main()
@@ -5348,7 +5722,7 @@ pub fn install_hud_on_main(
     // SAFETY: `local_block` returns either the original valid `NSEvent` pointer or `null` to
     // consume the handled shortcut, matching AppKit's local monitor contract.
     let local_monitor = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &local_block)
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(monitor_mask, &local_block)
     };
 
     let start_visible = config.start_visible;
@@ -5366,6 +5740,7 @@ pub fn install_hud_on_main(
         input_height: MIN_INPUT_HEIGHT,
         bar_model_button,
         bar_tts_button,
+        bar_mic_button,
         shortcut_hint,
         stop_button,
         permission_title_label,
@@ -5391,12 +5766,14 @@ pub fn install_hud_on_main(
         menu_neon_item,
         menu_tts_item,
         menu_stop_tts_item,
+        menu_voice_item,
         menu_pin_item,
         _target: target,
         global_monitor,
         local_monitor,
         previous_app: None,
         vm: initial_vm,
+        voice_hotkey_machine: VoiceHotkeyMachine::default(),
         last_body_signature: None,
         last_layout_signature: None,
         saved_top_left: None,
@@ -5818,7 +6195,18 @@ fn layout_hud_subviews(mtm: MainThreadMarker, st: &mut HudState, width: f64, hei
             NSSize::new(BAR_TTS_BTN_WIDTH, BAR_TTS_BTN_HEIGHT),
         ));
         st.bar_tts_button.setHidden(false);
-        tts_x - 10.0
+        if st.config.stt_enabled {
+            let mic_x = tts_x - 8.0 - BAR_MIC_BTN_WIDTH;
+            st.bar_mic_button.setFrame(NSRect::new(
+                NSPoint::new(mic_x, (COMMAND_BAR_HEIGHT - BAR_TTS_BTN_HEIGHT) * 0.5),
+                NSSize::new(BAR_MIC_BTN_WIDTH, BAR_TTS_BTN_HEIGHT),
+            ));
+            st.bar_mic_button.setHidden(false);
+            mic_x - 10.0
+        } else {
+            st.bar_mic_button.setHidden(true);
+            tts_x - 10.0
+        }
     } else {
         st.stop_button.setHidden(true);
         let shortcut_label = st.config.hotkey.display_shortcut();
@@ -5844,7 +6232,18 @@ fn layout_hud_subviews(mtm: MainThreadMarker, st: &mut HudState, width: f64, hei
             NSSize::new(BAR_TTS_BTN_WIDTH, BAR_TTS_BTN_HEIGHT),
         ));
         st.bar_tts_button.setHidden(false);
-        tts_x - 10.0
+        if st.config.stt_enabled {
+            let mic_x = tts_x - 8.0 - BAR_MIC_BTN_WIDTH;
+            st.bar_mic_button.setFrame(NSRect::new(
+                NSPoint::new(mic_x, (COMMAND_BAR_HEIGHT - BAR_TTS_BTN_HEIGHT) * 0.5),
+                NSSize::new(BAR_MIC_BTN_WIDTH, BAR_TTS_BTN_HEIGHT),
+            ));
+            st.bar_mic_button.setHidden(false);
+            mic_x - 10.0
+        } else {
+            st.bar_mic_button.setHidden(true);
+            tts_x - 10.0
+        }
     };
 
     // Multi-line auto-growing composer scroll view derived directly from the placed
@@ -6082,6 +6481,77 @@ fn update_tts_visuals(st: &HudState) {
         )));
         st.menu_tts_item.setState(NSControlStateValueOff);
         st.menu_stop_tts_item.setEnabled(false);
+    }
+}
+
+fn update_mic_visuals(mtm: MainThreadMarker, st: &HudState) {
+    let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
+    let title = mic_pill_label(st.vm.stt_phase, rms);
+    match st.vm.stt_phase {
+        HudSttPhase::Listening => {
+            let crimson = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
+            st.bar_mic_button.set_pill_style(PillStyle::stop_crimson());
+            st.bar_mic_button.set_styled_title(title, 11.5, &crimson);
+            st.bar_mic_button.setToolTip(Some(&NSString::from_str(
+                "Listening · Click to stop & send · Option-click or Esc to cancel",
+            )));
+            st.menu_voice_item
+                .setTitle(&NSString::from_str("Stop Voice Input"));
+            st.menu_voice_item.setState(NSControlStateValueOn);
+        }
+        HudSttPhase::Loading => {
+            let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
+            st.bar_mic_button.set_pill_style(PillStyle::pinned_blue());
+            st.bar_mic_button
+                .set_styled_title(title, 11.0, &active_blue);
+            st.bar_mic_button.setToolTip(Some(&NSString::from_str(
+                "Loading local SenseVoice + Silero VAD · Click to stop · Esc to cancel",
+            )));
+            st.menu_voice_item
+                .setTitle(&NSString::from_str("Stop Voice Input"));
+            st.menu_voice_item.setState(NSControlStateValueOn);
+        }
+        HudSttPhase::Transcribing => {
+            let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
+            st.bar_mic_button.set_pill_style(PillStyle::pinned_blue());
+            st.bar_mic_button
+                .set_styled_title(title, 11.0, &active_blue);
+            st.bar_mic_button
+                .setToolTip(Some(&NSString::from_str("Transcribing local voice input…")));
+            st.menu_voice_item
+                .setTitle(&NSString::from_str("Transcribing Voice…"));
+            st.menu_voice_item.setState(NSControlStateValueOn);
+        }
+        HudSttPhase::Idle => {
+            let muted = srgb_color(HUD_CONTROL_TEXT_RGBA);
+            st.bar_mic_button.set_pill_style(PillStyle::ghost());
+            st.bar_mic_button.set_styled_title(title, 11.5, &muted);
+            let tip = match st.config.voice_hotkey {
+                Some(vk) => format!(
+                    "Local voice input ({}) · Tap to toggle or hold to talk",
+                    vk.display_shortcut()
+                ),
+                None => "Local voice input · Click to speak".to_string(),
+            };
+            st.bar_mic_button
+                .setToolTip(Some(&NSString::from_str(&tip)));
+            let menu_label = match st.config.voice_hotkey {
+                Some(vk) => format!("Voice Input ({})", vk.display_shortcut()),
+                None => "Voice Input".to_string(),
+            };
+            st.menu_voice_item
+                .setTitle(&NSString::from_str(&menu_label));
+            st.menu_voice_item.setState(NSControlStateValueOff);
+        }
+    }
+    if let Some(button) = st.status_item.button(mtm) {
+        let bar_title = format_menu_bar_title_with_voice(
+            &st.config.menu_bar_title,
+            st.vm.working,
+            st.vm.unread_notifications,
+            st.vm.stt_phase,
+        );
+        button.setTitle(&NSString::from_str(&bar_title));
     }
 }
 
@@ -6352,12 +6822,13 @@ fn effective_panel_height_on_main(st: &HudState, effective_w: f64) -> f64 {
 }
 
 fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_top: bool) {
-    // Update menu bar busy glyph (`◈` vs `◈·` vs `◈•N`) and dropdown live status line.
+    // Update menu bar busy glyph (`◈`, `◈🎙`, `◈·`, `◈•N`) and dropdown live status line.
     if let Some(button) = st.status_item.button(mtm) {
-        let bar_title = format_menu_bar_title_with_badge(
+        let bar_title = format_menu_bar_title_with_voice(
             &st.config.menu_bar_title,
             st.vm.working,
             st.vm.unread_notifications,
+            st.vm.stt_phase,
         );
         button.setTitle(&NSString::from_str(&bar_title));
     }
@@ -6377,6 +6848,7 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
 
     update_model_visuals(st);
     update_tts_visuals(st);
+    update_mic_visuals(mtm, st);
     update_pin_visuals(st);
     update_copy_visuals(st);
     update_permission_visuals(st);
@@ -6850,6 +7322,140 @@ fn is_tts_speaking_on_main() -> bool {
     HUD_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.vm.tts_speaking))
 }
 
+fn is_stt_active_on_main() -> bool {
+    HUD_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.vm.stt_phase.is_active())
+    })
+}
+
+fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f32) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let clamped_pct = (rms_level.clamp(0.0, 1.0) * 100.0).round() as u8;
+        if st.vm.stt_phase == phase && st.vm.stt_rms_pct == clamped_pct {
+            return;
+        }
+        st.vm.stt_phase = phase;
+        st.vm.stt_rms_pct = clamped_pct;
+        if phase == HudSttPhase::Idle {
+            st.voice_hotkey_machine.reset();
+        }
+        update_mic_visuals(mtm, st);
+    });
+}
+
+fn set_input_text_on_main(mtm: MainThreadMarker, text: &str, focus_hud: bool) {
+    let resized = HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return false;
+        };
+        st.input_view.setString(&NSString::from_str(text));
+        let typing_attrs = make_composer_typing_attributes();
+        // SAFETY: `typing_attrs` maps valid AppKit attributed-string keys to matching objects.
+        unsafe { st.input_view.setTypingAttributes(&typing_attrs) };
+        st.input_placeholder.setHidden(!text.is_empty());
+        let scroll_w = st.input_scroll.contentSize().width.max(120.0);
+        st.input_height = measure_composer_height(&st.input_view, scroll_w);
+        true
+    });
+    if resized {
+        if focus_hud {
+            show_hud_on_main(mtm);
+        } else {
+            on_composer_text_changed_on_main(mtm);
+        }
+    }
+}
+
+fn click_bar_mic_on_main(mtm: MainThreadMarker) {
+    let option_held = NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|ev| ev.modifierFlags().contains(NSEventModifierFlags::Option));
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.stt_enabled {
+            return;
+        }
+        if let Some(cmd) = resolve_bar_mic_click_action(st.vm.stt_phase, option_held) {
+            if matches!(cmd, HudCommand::CancelVoiceInput) {
+                st.voice_hotkey_machine.reset();
+            }
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
+fn toggle_voice_input_on_main() {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.stt_enabled {
+            return;
+        }
+        if let Some(cmd) = resolve_bar_mic_click_action(st.vm.stt_phase, false) {
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
+fn handle_voice_hotkey_down_on_main(mode: HudVoiceMode) {
+    let now = Instant::now();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.stt_enabled {
+            return;
+        }
+        if let Some(cmd) = st
+            .voice_hotkey_machine
+            .on_key_down(mode, st.vm.stt_phase, now)
+        {
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
+fn handle_voice_hotkey_release_on_main(mode: HudVoiceMode) -> bool {
+    let now = Instant::now();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return false;
+        };
+        if !st.voice_hotkey_machine.is_key_down_active() {
+            return false;
+        }
+        if let Some(cmd) = st.voice_hotkey_machine.on_release(mode, now) {
+            let _ = st.command_tx.send(cmd);
+        }
+        true
+    })
+}
+
+fn emit_cancel_voice_input_on_main() {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.voice_hotkey_machine.reset();
+        let _ = st.command_tx.send(HudCommand::CancelVoiceInput);
+    });
+}
+
 fn is_working_on_main() -> bool {
     HUD_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.vm.working))
 }
@@ -7206,10 +7812,11 @@ fn increment_unread_badge_on_main(mtm: MainThreadMarker) {
         }
         st.vm.unread_notifications = st.vm.unread_notifications.saturating_add(1);
         if let Some(button) = st.status_item.button(mtm) {
-            let bar_title = format_menu_bar_title_with_badge(
+            let bar_title = format_menu_bar_title_with_voice(
                 &st.config.menu_bar_title,
                 st.vm.working,
                 st.vm.unread_notifications,
+                st.vm.stt_phase,
             );
             button.setTitle(&NSString::from_str(&bar_title));
         }
@@ -7227,10 +7834,11 @@ fn clear_unread_badge_on_main(mtm: MainThreadMarker) {
         }
         st.vm.unread_notifications = 0;
         if let Some(button) = st.status_item.button(mtm) {
-            let bar_title = format_menu_bar_title_with_badge(
+            let bar_title = format_menu_bar_title_with_voice(
                 &st.config.menu_bar_title,
                 st.vm.working,
                 st.vm.unread_notifications,
+                st.vm.stt_phase,
             );
             button.setTitle(&NSString::from_str(&bar_title));
         }
@@ -7329,6 +7937,7 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         unsafe {
             st.bar_model_button.setTarget(None);
             st.bar_tts_button.setTarget(None);
+            st.bar_mic_button.setTarget(None);
             st.stop_button.setTarget(None);
             st.permission_allow_button.setTarget(None);
             st.permission_deny_button.setTarget(None);
@@ -8750,15 +9359,15 @@ mod tests {
 
         // Two-stage local Esc: stop TTS first without hiding HUD, then hide on second Esc.
         assert_eq!(
-            resolve_local_escape_action(false, true),
+            resolve_local_escape_action_with_stt(false, false, true),
             LocalEscapeAction::StopTtsOnly
         );
         assert_eq!(
-            resolve_local_escape_action(false, false),
+            resolve_local_escape_action_with_stt(false, false, false),
             LocalEscapeAction::HideHud
         );
         assert_eq!(
-            resolve_local_escape_action(true, true),
+            resolve_local_escape_action_with_stt(true, false, true),
             LocalEscapeAction::DenyPermission { barge_in_tts: true }
         );
 
@@ -8786,5 +9395,127 @@ mod tests {
         assert_eq!(tts_pill_label(true, true, false, false), "Loading…");
         assert_eq!(tts_pill_label(true, false, false, false), "Speak");
         assert_eq!(tts_pill_label(false, false, false, false), "Muted");
+    }
+
+    #[test]
+    fn hud_stt_voice_hotkey_machine_mic_meter_and_escape_priority() {
+        let cfg = HudConfig::default();
+        assert!(cfg.stt_enabled);
+        assert_eq!(cfg.voice_hotkey, Some(HudHotkey::default_voice()));
+        assert_eq!(cfg.voice_mode, HudVoiceMode::Hybrid);
+        assert_eq!(HudHotkey::default_voice().display_shortcut(), "⌥⇧Space");
+
+        // Mic pill RMS level meter buckets.
+        assert_eq!(mic_pill_label(HudSttPhase::Idle, 0.0), "Mic");
+        assert_eq!(mic_pill_label(HudSttPhase::Loading, 0.5), "Mic…");
+        assert_eq!(mic_pill_label(HudSttPhase::Transcribing, 0.5), "STT…");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.02), "● ▁");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.15), "● ▃");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.40), "● ▅");
+        assert_eq!(mic_pill_label(HudSttPhase::Listening, 0.85), "● ▇");
+
+        // Menu-bar indicator shows live voice status even when HUD is hidden in background.
+        assert_eq!(
+            format_menu_bar_title_with_voice("◈", false, 0, HudSttPhase::Listening),
+            "◈🎙"
+        );
+        assert_eq!(
+            format_menu_bar_title_with_voice("◈", true, 2, HudSttPhase::Listening),
+            "◈🎙"
+        );
+        assert_eq!(
+            format_menu_bar_title_with_voice("◈", false, 0, HudSttPhase::Transcribing),
+            "◈…"
+        );
+
+        // Bar Mic pill click resolution.
+        assert_eq!(
+            resolve_bar_mic_click_action(HudSttPhase::Idle, false),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: true
+            })
+        );
+        assert_eq!(
+            resolve_bar_mic_click_action(HudSttPhase::Listening, false),
+            Some(HudCommand::StopVoiceInput)
+        );
+        assert_eq!(
+            resolve_bar_mic_click_action(HudSttPhase::Listening, true),
+            Some(HudCommand::CancelVoiceInput)
+        );
+        assert_eq!(
+            resolve_bar_mic_click_action(HudSttPhase::Transcribing, false),
+            None
+        );
+
+        // Local Esc priority: permission -> active STT -> active TTS -> hide HUD.
+        assert_eq!(
+            resolve_local_escape_action_with_stt(false, true, true),
+            LocalEscapeAction::CancelStt
+        );
+        assert_eq!(
+            resolve_local_escape_action_with_stt(true, true, true),
+            LocalEscapeAction::DenyPermission { barge_in_tts: true }
+        );
+
+        // Hybrid hotkey state machine: short tap (< 350ms) upgrades to toggle auto-stop;
+        // second press stops immediately; long hold (>= 350ms) acts as push-to-talk.
+        let t0 = Instant::now();
+        let mut machine = VoiceHotkeyMachine::default();
+        assert_eq!(
+            machine.on_key_down(HudVoiceMode::Hybrid, HudSttPhase::Idle, t0),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            machine.on_release(HudVoiceMode::Hybrid, t0 + Duration::from_millis(120)),
+            Some(HudCommand::SetVoiceAutoStop(true))
+        );
+        assert_eq!(
+            machine.on_key_down(
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(800)
+            ),
+            Some(HudCommand::StopVoiceInput)
+        );
+        // Long hold (>= 350ms) stops on release.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            machine.on_key_down(HudVoiceMode::Hybrid, HudSttPhase::Idle, t1),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            machine.on_release(HudVoiceMode::Hybrid, t1 + Duration::from_millis(500)),
+            Some(HudCommand::StopVoiceInput)
+        );
+
+        // Explicit Toggle & PushToTalk modes.
+        let mut toggle_machine = VoiceHotkeyMachine::default();
+        assert_eq!(
+            toggle_machine.on_key_down(HudVoiceMode::Toggle, HudSttPhase::Idle, t0),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: true
+            })
+        );
+        assert_eq!(
+            toggle_machine.on_release(HudVoiceMode::Toggle, t0 + Duration::from_millis(500)),
+            None
+        );
+
+        let mut ptt_machine = VoiceHotkeyMachine::default();
+        assert_eq!(
+            ptt_machine.on_key_down(HudVoiceMode::PushToTalk, HudSttPhase::Idle, t0),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            ptt_machine.on_release(HudVoiceMode::PushToTalk, t0 + Duration::from_millis(100)),
+            Some(HudCommand::StopVoiceInput)
+        );
     }
 }

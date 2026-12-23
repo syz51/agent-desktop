@@ -54,7 +54,13 @@ CERT_SHA1="$(
 )"
 
 echo "Building release workspace..."
-cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin desktopd --bin desktop
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p desktop-daemon --bin desktopd
+if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
+    echo "Building Copilot CLI/HUD with local SenseVoice + Silero VAD STT support..."
+    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p desktop --bin desktop --features local-stt
+else
+    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p desktop --bin desktop
+fi
 
 STAGE_APP="$(mktemp -d "${TMPDIR:-/tmp}/AgentDesktop.XXXXXX")/AgentDesktop.app"
 trap 'rm -rf "$(dirname "$STAGE_APP")"' EXIT

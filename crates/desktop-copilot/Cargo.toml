@@ -9,6 +9,9 @@ repository.workspace = true
 
 [features]
 testing = ["desktop-core/testing"]
+# Statically link `sherpa-onnx` for 100% local SenseVoice + Silero VAD speech-to-text.
+# Opt-in so Linux CI and default workspace builds remain free of ONNX binary downloads.
+local-stt = ["dep:sherpa-onnx"]
 
 [dependencies]
 base64.workspace = true
@@ -19,6 +22,7 @@ dirs.workspace = true
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 serde.workspace = true
 serde_json.workspace = true
+sherpa-onnx = { version = "2.0.4", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

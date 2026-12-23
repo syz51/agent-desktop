@@ -13,8 +13,9 @@ use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
     LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput,
     RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name,
-    format_tool_activity_line, inspect_voice_refs, sanitize_notification, send_os_notification,
-    setup_and_verify_tts, synthesize_and_test_tts,
+    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
+    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
+    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -171,68 +172,229 @@ pub fn persist_tts_enabled(memory_dir: Option<&Path>, enabled: bool) -> Result<P
     Ok(path)
 }
 
-/// Handler for `desktop copilot voice setup`: provisions and verifies the local
-/// OmniVoice 4-bit MLX runtime and private voice reference directory.
+/// Handler for `desktop copilot voice setup`: provisions and verifies local
+/// OmniVoice 4-bit MLX TTS and SenseVoice INT8 + Silero VAD STT runtimes/models.
 pub fn run_voice_setup(
     cfg: &CopilotConfig,
     skip_model_download: bool,
+    stt_only: bool,
+    tts_only: bool,
+    models_dir_override: Option<&Path>,
     json_out: bool,
 ) -> Result<()> {
-    let report = setup_and_verify_tts(&cfg.tts, skip_model_download, None)?;
+    if stt_only && tts_only {
+        anyhow::bail!("cannot combine `--stt-only` and `--tts-only`");
+    }
+
+    let tts_report = if !stt_only {
+        Some(setup_and_verify_tts(&cfg.tts, skip_model_download, None)?)
+    } else {
+        None
+    };
+
+    let stt_report = if !tts_only {
+        let mut stt_cfg = cfg.stt.clone();
+        if let Some(dir) = models_dir_override {
+            stt_cfg.models_dir = dir.to_path_buf();
+        }
+        stt_cfg.validate()?;
+        Some(setup_and_verify_stt_models(
+            &stt_cfg.models_dir,
+            skip_model_download,
+        )?)
+    } else {
+        None
+    };
+
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let payload = serde_json::json!({
+            "tts": tts_report,
+            "stt": stt_report,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
-    println!("Copilot Voice (OmniVoice 4-bit MLX TTS) Setup");
-    println!(
-        "  uv:          {} ({})",
-        report.uv_bin.display(),
-        if report.uv_available { "ok" } else { "missing" }
-    );
-    println!("  python:      {}", report.python_version);
-    println!("  model:       {}", report.model);
-    println!("  voice dir:   {}", report.voice_refs.voice_dir.display());
-    println!("  voice mode:  {}", report.voice_refs.mode);
-    if let Some(ref ready) = report.worker_ready {
+
+    if let Some(ref report) = tts_report {
+        println!("Copilot Voice — Local TTS (OmniVoice 4-bit MLX)");
         println!(
-            "  worker:      verified ({}, {} Hz, refs={:?}, load={}ms)",
-            ready.mode, ready.sample_rate, ready.refs_loaded, ready.load_ms
+            "  uv:          {} ({})",
+            report.uv_bin.display(),
+            if report.uv_available { "ok" } else { "missing" }
         );
-    } else if report.skipped_model_download {
-        println!("  worker:      skipped (--skip-model-download)");
+        println!("  python:      {}", report.python_version);
+        println!("  model:       {}", report.model);
+        println!("  voice dir:   {}", report.voice_refs.voice_dir.display());
+        println!("  voice mode:  {}", report.voice_refs.mode);
+        if let Some(ref ready) = report.worker_ready {
+            println!(
+                "  worker:      verified ({}, {} Hz, refs={:?}, load={}ms)",
+                ready.mode, ready.sample_rate, ready.refs_loaded, ready.load_ms
+            );
+        } else if report.skipped_model_download {
+            println!("  worker:      skipped (--skip-model-download)");
+        }
+        for warn in &report.voice_refs.warnings {
+            println!("  warning:     {warn}");
+        }
+        if !report.voice_refs.loaded_refs.is_dual_ref() {
+            println!();
+            println!("  Optional Auto Dual-Ref voice cloning:");
+            println!(
+                "    Place ~3s `ref-en.wav` and `ref-zh.wav` clips + `voice-refs.json` (0600) in {}",
+                report.voice_refs.voice_dir.display()
+            );
+            println!(
+                "    Format: {{\"en\":{{\"file\":\"ref-en.wav\",\"text\":\"...\"}},\"zh\":{{\"file\":\"ref-zh.wav\",\"text\":\"...\"}}}}"
+            );
+            println!(
+                "    When omitted, OmniVoice automatically uses Voice Design fallback (`{}`).",
+                cfg.tts.voice_design_instruct
+            );
+        }
     }
-    for warn in &report.voice_refs.warnings {
-        println!("  warning:     {warn}");
-    }
-    if !report.voice_refs.loaded_refs.is_dual_ref() {
-        println!();
-        println!("  Optional Auto Dual-Ref voice cloning:");
+
+    if let Some(ref report) = stt_report {
+        if tts_report.is_some() {
+            println!();
+        }
+        println!("Copilot Voice — Local STT (SenseVoice INT8 + Silero VAD)");
+        println!("  compiled:    {}", report.local_stt_compiled);
+        println!("  models dir:  {}", report.models_dir.display());
         println!(
-            "    Place ~3s `ref-en.wav` and `ref-zh.wav` clips + `voice-refs.json` (0600) in {}",
-            report.voice_refs.voice_dir.display()
+            "  sensevoice:  {} ({})",
+            report.sensevoice_model_path.display(),
+            if report.sensevoice_ready {
+                "ok"
+            } else {
+                "missing"
+            }
         );
         println!(
-            "    Format: {{\"en\":{{\"file\":\"ref-en.wav\",\"text\":\"...\"}},\"zh\":{{\"file\":\"ref-zh.wav\",\"text\":\"...\"}}}}"
+            "  silero vad:  {} ({})",
+            report.silero_vad_path.display(),
+            if report.silero_vad_ready {
+                "ok"
+            } else {
+                "missing"
+            }
         );
         println!(
-            "    When omitted, OmniVoice automatically uses Voice Design fallback (`{}`).",
-            cfg.tts.voice_design_instruct
+            "  status:      {}",
+            if report.all_ready {
+                "ready"
+            } else if skip_model_download {
+                "incomplete (--skip-model-download)"
+            } else {
+                "incomplete"
+            }
         );
+        for warn in &report.warnings {
+            println!("  warning:     {warn}");
+        }
     }
     Ok(())
 }
 
-/// Handler for `desktop copilot voice test --tts-text "..."`: runs the full
-/// sanitizer + clause splitter + digit normalizer + OmniVoice 4-bit MLX pipeline.
+/// Handler for `desktop copilot voice test`: supports local TTS synthesis (`--tts-text`),
+/// deterministic WAV STT transcription (`--wav`), or live microphone STT (`--mic`).
+#[allow(clippy::too_many_arguments)]
 pub fn run_voice_test(
     cfg: &CopilotConfig,
-    tts_text: &str,
+    tts_text: Option<&str>,
+    wav_path: Option<&Path>,
+    live_mic: bool,
+    duration_secs: Option<u64>,
+    models_dir_override: Option<&Path>,
     steps_override: Option<u32>,
     no_normalize_digits: bool,
     no_audio: bool,
     out_wav: Option<&Path>,
     json_out: bool,
 ) -> Result<()> {
+    let mode_count =
+        usize::from(tts_text.is_some()) + usize::from(wav_path.is_some()) + usize::from(live_mic);
+    if mode_count == 0 {
+        anyhow::bail!(
+            "specify one test mode: `--tts-text \"...\"`, `--wav <PATH>`, or `--mic [--duration <SECS>]`"
+        );
+    }
+    if mode_count > 1 {
+        anyhow::bail!("choose only one of `--tts-text`, `--wav`, or `--mic`");
+    }
+
+    if let Some(path) = wav_path {
+        let mut stt_cfg = cfg.stt.clone();
+        if let Some(dir) = models_dir_override {
+            stt_cfg.models_dir = dir.to_path_buf();
+        }
+        stt_cfg.validate()?;
+        let report = transcribe_wav_file(&stt_cfg, path, None)?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        let rtf = if report.audio_ms > 0 {
+            report.decode_ms as f64 / report.audio_ms as f64
+        } else {
+            0.0
+        };
+        println!("SenseVoice STT WAV Test ({})", path.display());
+        println!(
+            "  load: {}ms · audio: {}ms · decode: {}ms · RTF: {:.3}x · segments: {}",
+            report.model_load_ms,
+            report.audio_ms,
+            report.decode_ms,
+            rtf,
+            report.segments.len()
+        );
+        println!("  text:  {}", report.text);
+        for (idx, seg) in report.segments.iter().enumerate() {
+            println!(
+                "  seg #{}: {}ms audio · {}ms decode · \"{}\"",
+                idx + 1,
+                seg.audio_ms,
+                seg.decode_ms,
+                seg.text
+            );
+        }
+        return Ok(());
+    }
+
+    if live_mic {
+        let mut stt_cfg = cfg.stt.clone();
+        if let Some(dir) = models_dir_override {
+            stt_cfg.models_dir = dir.to_path_buf();
+        }
+        stt_cfg.validate()?;
+        let secs = duration_secs.unwrap_or(5).clamp(1, 60);
+        if !json_out {
+            eprintln!("Listening on default microphone for {secs}s (speak EN/ZH)...");
+        }
+        let report = transcribe_live_mic(&stt_cfg, secs as f64)?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        let rtf = if report.audio_ms > 0 {
+            report.decode_ms as f64 / report.audio_ms as f64
+        } else {
+            0.0
+        };
+        println!("SenseVoice Live Mic Test ({secs}s)");
+        println!(
+            "  load: {}ms · audio: {}ms · decode: {}ms · RTF: {:.3}x · segments: {}",
+            report.model_load_ms,
+            report.audio_ms,
+            report.decode_ms,
+            rtf,
+            report.segments.len()
+        );
+        println!("  text:  {}", report.text);
+        return Ok(());
+    }
+
+    let text = tts_text.expect("checked above");
     let mut tts_cfg = cfg.tts.clone();
     if let Some(steps) = steps_override {
         tts_cfg.steps = steps;
@@ -242,7 +404,7 @@ pub fn run_voice_test(
     }
     tts_cfg.validate()?;
 
-    let report = synthesize_and_test_tts(&tts_cfg, tts_text, !no_audio, out_wav, None)?;
+    let report = synthesize_and_test_tts(&tts_cfg, text, !no_audio, out_wav, None)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -281,18 +443,22 @@ pub fn run_voice_test(
     Ok(())
 }
 
-/// Handler for `desktop copilot voice status`: read-only summary of TTS config and voice refs.
+/// Handler for `desktop copilot voice status`: read-only summary of TTS & STT config and models.
 pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     let refs = inspect_voice_refs(&cfg.tts.voice_dir);
+    let stt_models = inspect_stt_models(&cfg.stt.models_dir);
     let payload = serde_json::json!({
         "tts": cfg.tts,
         "voice_refs": refs,
+        "stt": cfg.stt,
+        "stt_models": stt_models,
+        "local_stt_compiled": is_local_stt_compiled(),
     });
     if json_out {
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
-    println!("Copilot Voice Status");
+    println!("Copilot Voice Status — TTS (OmniVoice 4-bit MLX)");
     println!("  enabled:            {}", cfg.tts.enabled);
     println!("  spoken_mode:        {:?}", cfg.tts.spoken_mode);
     println!("  max_fallback_chars: {}", cfg.tts.max_fallback_chars);
@@ -304,6 +470,24 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("  voice_dir:          {}", refs.voice_dir.display());
     println!("  voice_mode:         {}", refs.mode);
     for warn in &refs.warnings {
+        println!("  warning:            {warn}");
+    }
+    println!();
+    println!("Copilot Voice Status — STT (SenseVoice INT8 + Silero VAD)");
+    println!("  enabled:            {}", cfg.stt.enabled);
+    println!("  local_stt_compiled: {}", stt_models.local_stt_compiled);
+    println!(
+        "  hotkey:             {}",
+        cfg.stt.hotkey.as_deref().unwrap_or("(disabled)")
+    );
+    println!("  mode:               {:?}", cfg.stt.mode);
+    println!("  auto_submit:        {}", cfg.stt.auto_submit);
+    println!("  threads:            {}", cfg.stt.threads);
+    println!("  preroll_ms:         {}", cfg.stt.preroll_ms);
+    println!("  idle_unload_secs:   {}", cfg.stt.idle_unload_secs);
+    println!("  models_dir:         {}", stt_models.models_dir.display());
+    println!("  models_ready:       {}", stt_models.all_ready);
+    for warn in &stt_models.warnings {
         println!("  warning:            {warn}");
     }
     Ok(())
@@ -3768,17 +3952,40 @@ pub fn run_hud(
     cwd_override: Option<PathBuf>,
 ) -> Result<()> {
     use desktop_macos::hud::{
-        HudCommand as MacHudCommand, HudConfig, HudHandle, HudHotkey, run_hud_main_loop,
+        HudCommand as MacHudCommand, HudConfig, HudHandle, HudHotkey, HudVoiceMode,
+        run_hud_main_loop,
     };
 
     let hotkey = match hotkey_override {
         Some(combo) => parse_hud_hotkey(&combo)?,
         None => HudHotkey::default(),
     };
+    let voice_hotkey = match cfg.stt.hotkey.as_deref() {
+        Some(combo) => match parse_hud_hotkey(combo) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                tracing::warn!(
+                    hotkey = combo,
+                    error = %err,
+                    "invalid [stt].hotkey in copilot.toml; falling back to default Option+Shift+Space"
+                );
+                Some(HudHotkey::default_voice())
+            }
+        },
+        None => None,
+    };
+    let voice_mode = match cfg.stt.mode {
+        desktop_copilot::SttInputMode::Hybrid => HudVoiceMode::Hybrid,
+        desktop_copilot::SttInputMode::Toggle => HudVoiceMode::Toggle,
+        desktop_copilot::SttInputMode::PushToTalk => HudVoiceMode::PushToTalk,
+    };
 
     let ready_hint = format!("{host} ready");
     let hud_config = HudConfig {
         hotkey,
+        voice_hotkey,
+        voice_mode,
+        stt_enabled: cfg.stt.enabled,
         ready_hint,
         tts_enabled: cfg.tts.enabled,
         ..HudConfig::default()
@@ -3871,10 +4078,12 @@ async fn run_hud_coordinator(
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use desktop_copilot::{
-        CopilotError, LocalT3Runner, ReminderScheduler, ThreadWatcher, TtsController,
-        WatcherConfig, count_active_tracked_threads,
+        CopilotError, LocalT3Runner, ReminderScheduler, SttController, SttPhase, ThreadWatcher,
+        TtsController, WatcherConfig, count_active_tracked_threads,
     };
-    use desktop_macos::hud::{HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction};
+    use desktop_macos::hud::{
+        HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction, HudSttPhase,
+    };
 
     const MAX_PENDING_WAKEUPS: usize = 8;
 
@@ -4138,6 +4347,36 @@ async fn run_hud_coordinator(
     if active_cfg.tts.enabled {
         tts.prewarm();
     }
+    // SenseVoice INT8 + Silero VAD STT controller: zero idle CPU (mic stays closed until
+    // activated), lazy ONNX model load on first activation, automatic idle unload, and
+    // lock-free TTS echo gating via `tts.echo_guard()`.
+    let (stt, mut stt_transcript_rx) = SttController::new(active_cfg.stt.clone(), tts.echo_guard());
+    let stt_status_task = {
+        let mut status_rx = stt.subscribe_status();
+        let mut last_error_seq = status_rx.borrow().error_seq;
+        let hud_ref = hud.clone();
+        tokio::spawn(async move {
+            loop {
+                if status_rx.changed().await.is_err() {
+                    break;
+                }
+                let status = status_rx.borrow_and_update().clone();
+                let hud_phase = match status.phase {
+                    SttPhase::Idle => HudSttPhase::Idle,
+                    SttPhase::Loading => HudSttPhase::Loading,
+                    SttPhase::Listening => HudSttPhase::Listening,
+                    SttPhase::Transcribing => HudSttPhase::Transcribing,
+                };
+                hud_ref.set_stt_state(hud_phase, status.rms_level);
+                if status.error_seq > last_error_seq {
+                    last_error_seq = status.error_seq;
+                    if let Some(err) = status.last_error {
+                        hud_ref.show_toast("Voice input failed", &err);
+                    }
+                }
+            }
+        })
+    };
     if let Some(saved_model) = persisted_model
         && let Err(err) = session.set_model(&saved_model)
     {
@@ -4202,6 +4441,7 @@ async fn run_hud_coordinator(
     // the active turn's stop flag on interrupting commands so a concurrent permission prompt
     // cleared by AppKit on the main thread resolves as `Cancel` rather than `Deny`.
     let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let voice_cmd_tx = async_cmd_tx.clone();
     let cmd_active_model = Arc::clone(&active_model_shared);
     let cmd_interrupt_epoch = Arc::clone(&interrupt_epoch);
     let cmd_active_stop = Arc::clone(&active_turn_stop_shared);
@@ -4219,6 +4459,7 @@ async fn run_hud_coordinator(
                         | MacHudCommand::Quit
                         | MacHudCommand::BargeInTts
                         | MacHudCommand::SetTtsEnabled(false)
+                        | MacHudCommand::StartVoiceInput { .. }
                 );
                 let interrupts_turn = match &cmd {
                     MacHudCommand::Submit(_)
@@ -4226,7 +4467,12 @@ async fn run_hud_coordinator(
                     | MacHudCommand::StopActiveTurn
                     | MacHudCommand::RestartHud
                     | MacHudCommand::Quit => true,
-                    MacHudCommand::SetTtsEnabled(_) | MacHudCommand::BargeInTts => false,
+                    MacHudCommand::SetTtsEnabled(_)
+                    | MacHudCommand::BargeInTts
+                    | MacHudCommand::StartVoiceInput { .. }
+                    | MacHudCommand::SetVoiceAutoStop(_)
+                    | MacHudCommand::StopVoiceInput
+                    | MacHudCommand::CancelVoiceInput => false,
                     MacHudCommand::SelectModel(slug) => cmd_active_model
                         .lock()
                         .map(|cur| !slug.trim().eq_ignore_ascii_case(&cur))
@@ -4257,6 +4503,7 @@ async fn run_hud_coordinator(
     let mut restart_requested = false;
     let mut watcher_open = true;
     let mut reminder_open = true;
+    let mut stt_open = true;
 
     macro_rules! start_wakeup_turn {
         ($wakeup:expr) => {{
@@ -4557,6 +4804,7 @@ async fn run_hud_coordinator(
                 tts.prewarm();
             }
             hud.set_tts_runtime_state(active_cfg.tts.enabled, tts.is_loading(), false);
+            stt.update_config(active_cfg.stt.clone());
             if let Ok(mut guard) = active_model_shared.lock() {
                 *guard = session.model();
             }
@@ -5093,6 +5341,20 @@ async fn run_hud_coordinator(
                         tts.barge_in();
                         hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                     }
+                    MacHudCommand::StartVoiceInput { auto_stop_on_pause } => {
+                        tts.barge_in();
+                        hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
+                        stt.start_listening(auto_stop_on_pause);
+                    }
+                    MacHudCommand::SetVoiceAutoStop(val) => {
+                        stt.set_auto_stop_on_pause(val);
+                    }
+                    MacHudCommand::StopVoiceInput => {
+                        stt.stop_listening();
+                    }
+                    MacHudCommand::CancelVoiceInput => {
+                        stt.cancel_listening();
+                    }
                     MacHudCommand::StopActiveTurn => {
                         tts.barge_in();
                         pending_wakeups.clear();
@@ -5147,6 +5409,39 @@ async fn run_hud_coordinator(
                         }
                         break;
                     }
+                }
+            }
+            maybe_stt = stt_transcript_rx.recv(), if stt_open => {
+                let Some(ev) = maybe_stt else {
+                    stt_open = false;
+                    continue;
+                };
+                let text = ev.text.trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                tracing::info!(
+                    chars = text.chars().count(),
+                    audio_ms = ev.audio_ms,
+                    decode_ms = ev.decode_ms,
+                    auto_submit = ev.auto_submit,
+                    "local SenseVoice STT transcript ready"
+                );
+                if ev.auto_submit {
+                    tts.barge_in();
+                    interrupt_epoch.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(guard) = active_turn_stop_shared.lock()
+                        && let Some(stop_flag) = guard.as_ref()
+                    {
+                        stop_flag.store(true, Ordering::Release);
+                    }
+                    // Record user's spoken prompt in HUD transcript silently without stealing
+                    // focus when triggered in the background, then submit straight to the warm session.
+                    hud.begin_background_turn(&text);
+                    let _ = voice_cmd_tx.send(MacHudCommand::Submit(text));
+                } else {
+                    // Populate the HUD composer and summon focus so the user can edit before sending.
+                    hud.set_input_text(text, true);
                 }
             }
             maybe_ctrl = async {
@@ -5515,6 +5810,8 @@ async fn run_hud_coordinator(
     // Dropping `session` terminates any warm `agy acp` child process cleanly via Drop
     // without wiping persisted `desk_state.json` transient pointers.
     drop(session);
+    stt_status_task.abort();
+    stt.shutdown().await;
     tts_echo_task.abort();
     tts.shutdown().await;
     if let Err(err) = memory.checkpoint_wal() {

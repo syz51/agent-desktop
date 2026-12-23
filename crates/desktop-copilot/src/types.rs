@@ -75,6 +75,45 @@ pub const MIN_TTS_MAX_FALLBACK_CHARS: usize = 40;
 pub const MAX_TTS_MAX_FALLBACK_CHARS: usize = 2_000;
 /// Default OmniVoice Voice Design instruction used when no private cloning clips are configured.
 pub const DEFAULT_TTS_VOICE_DESIGN_INSTRUCT: &str = "female, young adult, clear, warm, natural";
+/// Default global background voice input hotkey (`Option+Shift+Space`).
+pub const DEFAULT_STT_HOTKEY: &str = "option+shift+space";
+/// Default idle unload timeout (seconds) for local SenseVoice + Silero VAD ONNX models (10 minutes).
+pub const DEFAULT_STT_IDLE_UNLOAD_SECS: u64 = 600;
+/// Default ONNX Runtime CPU thread count for SenseVoice decoding.
+pub const DEFAULT_STT_THREADS: u32 = 4;
+/// Maximum permitted ONNX Runtime CPU threads for SenseVoice decoding.
+pub const MAX_STT_THREADS: u32 = 16;
+/// Default Silero VAD probability threshold expressed as integer percent (`30` => `0.30`).
+pub const DEFAULT_STT_VAD_THRESHOLD_PERCENT: u8 = 30;
+/// Default Silero VAD minimum trailing silence duration (ms) before finalizing an utterance.
+pub const DEFAULT_STT_MIN_SILENCE_MS: u32 = 450;
+/// Default Silero VAD minimum speech duration (ms) to accept an utterance.
+pub const DEFAULT_STT_MIN_SPEECH_MS: u32 = 200;
+/// Default Silero VAD maximum single-segment speech duration (ms).
+pub const DEFAULT_STT_MAX_SPEECH_MS: u32 = 15_000;
+/// Default onset pre-roll ring buffer duration (ms) prepended at VAD onset (`400 ms` = 6,400 samples @ 16 kHz).
+pub const DEFAULT_STT_PREROLL_MS: u32 = 400;
+/// Environment variable overriding the local STT ONNX models directory.
+pub const DESKTOP_COPILOT_MODELS_DIR_ENV: &str = "DESKTOP_COPILOT_MODELS_DIR";
+/// SenseVoice multilingual INT8 model directory name inside `models_dir`.
+pub const DEFAULT_STT_SENSEVOICE_DIR_NAME: &str =
+    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
+/// Silero VAD ONNX file name inside `models_dir`.
+pub const DEFAULT_STT_SILERO_VAD_FILE_NAME: &str = "silero_vad.onnx";
+
+/// Activation gesture mode for Copilot HUD local voice input (`[stt].mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttInputMode {
+    /// Short tap (`< 350 ms`) toggles listening until pause or second tap; holding (`>= 350 ms`)
+    /// acts as push-to-talk and transcribes immediately on release.
+    #[default]
+    Hybrid,
+    /// Press once to start listening (auto-finishes on pause or second press).
+    Toggle,
+    /// Hold hotkey while speaking; release to finalize and transcribe.
+    PushToTalk,
+}
 
 /// Spoken-track strategy for Copilot HUD TTS talk-back (`[tts].spoken_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -218,6 +257,212 @@ pub struct CopilotConfig {
     /// Local OmniVoice 4-bit MLX Text-to-Speech talk-back configuration (`[tts]` in `copilot.toml`).
     #[serde(default)]
     pub tts: TtsConfig,
+    /// Local SenseVoice + Silero VAD Speech-to-Text voice input configuration (`[stt]` in `copilot.toml`).
+    #[serde(default)]
+    pub stt: SttConfig,
+}
+
+/// Configuration for local SenseVoice + Silero VAD voice input (`[stt]` in `copilot.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttConfig {
+    /// Whether local voice input controls & hotkey are enabled (0 MB RAM & 0% CPU until invoked).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// When `true` (default), transcribed utterances dispatch directly into `AgyStreamSession`;
+    /// when `false`, fills the HUD composer box for review before pressing Enter.
+    #[serde(default = "default_true")]
+    pub auto_submit: bool,
+    /// Global background hotkey to trigger voice input even when HUD is hidden/unfocused.
+    #[serde(default = "default_stt_hotkey")]
+    pub hotkey: Option<String>,
+    /// Gesture mode for the global voice hotkey (`"hybrid"`, `"toggle"`, or `"push_to_talk"`).
+    #[serde(default)]
+    pub mode: SttInputMode,
+    /// Directory containing SenseVoice INT8 folder and `silero_vad.onnx`
+    /// (default `~/.local/share/agent-desktop/models`, overridable via `DESKTOP_COPILOT_MODELS_DIR`).
+    #[serde(default = "default_stt_models_dir")]
+    pub models_dir: PathBuf,
+    /// ONNX Runtime CPU threads used by SenseVoice (`1..=16`, default `4`).
+    #[serde(default = "default_stt_threads")]
+    pub threads: u32,
+    /// Idle timeout (seconds) before unloading SenseVoice + Silero VAD to reclaim ~570 MB RSS.
+    #[serde(default = "default_stt_idle_unload_secs")]
+    pub idle_unload_secs: u64,
+    /// Silero VAD speech probability threshold in percent (`1..=99`; default `30` => `0.30`).
+    #[serde(default = "default_stt_vad_threshold_percent")]
+    pub vad_threshold_percent: u8,
+    /// Trailing silence duration (ms) before Silero VAD finalizes a phrase (default `450`).
+    #[serde(default = "default_stt_min_silence_ms")]
+    pub min_silence_ms: u32,
+    /// Minimum speech duration (ms) for Silero VAD to emit a segment (default `200`).
+    #[serde(default = "default_stt_min_speech_ms")]
+    pub min_speech_ms: u32,
+    /// Maximum single-segment duration (ms) before Silero VAD forces a split (default `15000`).
+    #[serde(default = "default_stt_max_speech_ms")]
+    pub max_speech_ms: u32,
+    /// Pre-roll ring buffer duration (ms) prepended at VAD onset (default `400` = 6,400 samples @ 16 kHz).
+    #[serde(default = "default_stt_preroll_ms")]
+    pub preroll_ms: u32,
+}
+
+fn default_stt_hotkey() -> Option<String> {
+    Some(DEFAULT_STT_HOTKEY.to_string())
+}
+
+/// Resolve the default local STT models directory (`DESKTOP_COPILOT_MODELS_DIR` if set,
+/// else `~/.local/share/agent-desktop/models`).
+#[must_use]
+pub fn default_stt_models_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var(DESKTOP_COPILOT_MODELS_DIR_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_home_dir()
+        .join(".local")
+        .join("share")
+        .join("agent-desktop")
+        .join("models")
+}
+
+const fn default_stt_threads() -> u32 {
+    DEFAULT_STT_THREADS
+}
+
+const fn default_stt_idle_unload_secs() -> u64 {
+    DEFAULT_STT_IDLE_UNLOAD_SECS
+}
+
+const fn default_stt_vad_threshold_percent() -> u8 {
+    DEFAULT_STT_VAD_THRESHOLD_PERCENT
+}
+
+const fn default_stt_min_silence_ms() -> u32 {
+    DEFAULT_STT_MIN_SILENCE_MS
+}
+
+const fn default_stt_min_speech_ms() -> u32 {
+    DEFAULT_STT_MIN_SPEECH_MS
+}
+
+const fn default_stt_max_speech_ms() -> u32 {
+    DEFAULT_STT_MAX_SPEECH_MS
+}
+
+const fn default_stt_preroll_ms() -> u32 {
+    DEFAULT_STT_PREROLL_MS
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_submit: true,
+            hotkey: default_stt_hotkey(),
+            mode: SttInputMode::Hybrid,
+            models_dir: default_stt_models_dir(),
+            threads: DEFAULT_STT_THREADS,
+            idle_unload_secs: DEFAULT_STT_IDLE_UNLOAD_SECS,
+            vad_threshold_percent: DEFAULT_STT_VAD_THRESHOLD_PERCENT,
+            min_silence_ms: DEFAULT_STT_MIN_SILENCE_MS,
+            min_speech_ms: DEFAULT_STT_MIN_SPEECH_MS,
+            max_speech_ms: DEFAULT_STT_MAX_SPEECH_MS,
+            preroll_ms: DEFAULT_STT_PREROLL_MS,
+        }
+    }
+}
+
+impl SttConfig {
+    /// Idle unload timeout as a [`Duration`].
+    #[must_use]
+    pub fn idle_unload_duration(&self) -> Duration {
+        Duration::from_secs(self.idle_unload_secs)
+    }
+
+    /// Silero VAD probability threshold as `f32` (`0.01..=0.99`).
+    #[must_use]
+    pub fn vad_threshold(&self) -> f32 {
+        f32::from(self.vad_threshold_percent) / 100.0
+    }
+
+    /// Minimum silence duration in seconds (`min_silence_ms / 1000.0`).
+    #[must_use]
+    pub fn min_silence_secs(&self) -> f32 {
+        (self.min_silence_ms as f32) / 1000.0
+    }
+
+    /// Minimum speech duration in seconds (`min_speech_ms / 1000.0`).
+    #[must_use]
+    pub fn min_speech_secs(&self) -> f32 {
+        (self.min_speech_ms as f32) / 1000.0
+    }
+
+    /// Maximum single-segment speech duration in seconds (`max_speech_ms / 1000.0`).
+    #[must_use]
+    pub fn max_speech_secs(&self) -> f32 {
+        (self.max_speech_ms as f32) / 1000.0
+    }
+
+    /// Pre-roll ring buffer length in 16 kHz mono samples (`400 ms` => `6,400`).
+    #[must_use]
+    pub fn preroll_samples(&self) -> usize {
+        ((u64::from(self.preroll_ms) * 16_000) / 1_000) as usize
+    }
+
+    /// Validate STT configuration invariants at startup or config-load boundaries.
+    pub fn validate(&self) -> Result<(), CopilotError> {
+        validate_non_empty_path("stt.models_dir", &self.models_dir)?;
+        if let Some(hotkey) = &self.hotkey {
+            desktop_proto::parse_key_combo(hotkey, cfg!(target_os = "macos")).map_err(|err| {
+                CopilotError::Config(format!("invalid stt.hotkey {hotkey:?}: {err}"))
+            })?;
+        }
+        if self.threads == 0 || self.threads > MAX_STT_THREADS {
+            return Err(CopilotError::Config(format!(
+                "stt.threads must be within 1..={MAX_STT_THREADS} (got {})",
+                self.threads
+            )));
+        }
+        if self.idle_unload_secs == 0 {
+            return Err(CopilotError::Config(
+                "stt.idle_unload_secs must be greater than 0".into(),
+            ));
+        }
+        if !(1..=99).contains(&self.vad_threshold_percent) {
+            return Err(CopilotError::Config(format!(
+                "stt.vad_threshold_percent must be within 1..=99 (got {})",
+                self.vad_threshold_percent
+            )));
+        }
+        if !(50..=5_000).contains(&self.min_silence_ms) {
+            return Err(CopilotError::Config(format!(
+                "stt.min_silence_ms must be within 50..=5000 (got {})",
+                self.min_silence_ms
+            )));
+        }
+        if !(50..=5_000).contains(&self.min_speech_ms) {
+            return Err(CopilotError::Config(format!(
+                "stt.min_speech_ms must be within 50..=5000 (got {})",
+                self.min_speech_ms
+            )));
+        }
+        if !(1_000..=60_000).contains(&self.max_speech_ms)
+            || self.max_speech_ms <= self.min_speech_ms
+        {
+            return Err(CopilotError::Config(format!(
+                "stt.max_speech_ms must be within 1000..=60000 and > min_speech_ms (got {})",
+                self.max_speech_ms
+            )));
+        }
+        if self.preroll_ms > 2_000 {
+            return Err(CopilotError::Config(format!(
+                "stt.preroll_ms must be <= 2000 (got {})",
+                self.preroll_ms
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for local OmniVoice 4-bit MLX TTS talk-back (`[tts]` in `copilot.toml`).
@@ -450,6 +695,7 @@ impl Default for CopilotConfig {
             notify_on_thread_events: true,
             extra_add_dirs: Vec::new(),
             tts: TtsConfig::default(),
+            stt: SttConfig::default(),
         }
     }
 }
@@ -538,6 +784,7 @@ impl CopilotConfig {
             validate_non_empty_path(&format!("extra_add_dirs[{idx}]"), dir)?;
         }
         self.tts.validate()?;
+        self.stt.validate()?;
         Ok(())
     }
 }
@@ -599,6 +846,8 @@ struct CopilotConfigDef {
     extra_add_dirs: Option<Vec<PathBuf>>,
     #[serde(default)]
     tts: Option<TtsConfig>,
+    #[serde(default)]
+    stt: Option<SttConfig>,
 }
 
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -680,6 +929,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(tts) = raw.tts {
             cfg.tts = tts;
+        }
+        if let Some(stt) = raw.stt {
+            cfg.stt = stt;
         }
         cfg
     }
@@ -1208,6 +1460,8 @@ pub enum CopilotError {
     T3(String),
     #[error("tts error: {0}")]
     Tts(String),
+    #[error("stt error: {0}")]
+    Stt(String),
     #[error("cancelled: {0}")]
     Cancelled(String),
     #[error("policy denied: {0}")]
