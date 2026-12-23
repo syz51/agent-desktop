@@ -292,6 +292,49 @@ enum Command {
         #[command(subcommand)]
         action: CopilotSubcommand,
     },
+    /// Standalone system-wide speech-to-text dictation (records locally via SenseVoice + Silero VAD
+    /// and inserts recognized text directly at the focused cursor without touching Copilot HUD).
+    Dictate {
+        /// Print standalone dictation config and local STT model readiness without recording.
+        #[arg(long)]
+        status: bool,
+        /// Transcribe speech and print it to stdout without pasting/typing at the focused cursor.
+        #[arg(long)]
+        dry_run: bool,
+        /// Recording duration in seconds for one-shot CLI capture (`1..=60`, default `5`).
+        #[arg(long = "duration")]
+        duration_secs: Option<u64>,
+        /// Override cursor insertion strategy (`paste` or `type`).
+        #[arg(long, value_enum)]
+        method: Option<CliDictationMethod>,
+        /// Leave the dictated text on the clipboard instead of restoring the previous clipboard.
+        #[arg(long)]
+        no_restore_clipboard: bool,
+        /// Append a single trailing space after non-empty inserted text.
+        #[arg(long)]
+        trailing_space: bool,
+        /// Override local STT ONNX models directory (`~/.local/share/agent-desktop/models`).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// Override copilot config directory (`~/.config/agent-desktop/copilot`).
+        #[arg(long, env = "DESKTOP_COPILOT_DIR")]
+        memory_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliDictationMethod {
+    Paste,
+    Type,
+}
+
+impl From<CliDictationMethod> for desktop_copilot::DictationInsertMethod {
+    fn from(v: CliDictationMethod) -> Self {
+        match v {
+            CliDictationMethod::Paste => Self::Paste,
+            CliDictationMethod::Type => Self::Type,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -2064,6 +2107,33 @@ async fn run_cli_command(
                 }
             }
         },
+        Command::Dictate {
+            status,
+            dry_run,
+            duration_secs,
+            method,
+            no_restore_clipboard,
+            trailing_space,
+            models_dir,
+            memory_dir,
+        } => {
+            let cfg =
+                desktop::copilot::build_copilot_config(desktop::copilot::CopilotConfigOverrides {
+                    memory_dir,
+                    ..desktop::copilot::CopilotConfigOverrides::default()
+                })?;
+            desktop::copilot::run_dictate(
+                &cfg,
+                status,
+                dry_run,
+                duration_secs,
+                method.map(Into::into),
+                no_restore_clipboard,
+                trailing_space.then_some(true),
+                models_dir.as_deref(),
+                json_out,
+            )?;
+        }
     }
 
     Ok(())
@@ -3237,6 +3307,39 @@ mod tests {
                 action: CopilotSubcommand::Voice {
                     action: CopilotVoiceSubcommand::Stop
                 },
+                ..
+            }
+        ));
+
+        let dictate_status = Cli::try_parse_from(["desktop", "dictate", "--status"]).unwrap();
+        assert!(matches!(
+            dictate_status.command,
+            Command::Dictate {
+                status: true,
+                dry_run: false,
+                ..
+            }
+        ));
+
+        let dictate_once = Cli::try_parse_from([
+            "desktop",
+            "dictate",
+            "--dry-run",
+            "--duration",
+            "8",
+            "--method",
+            "type",
+            "--trailing-space",
+        ])
+        .unwrap();
+        assert!(matches!(
+            dictate_once.command,
+            Command::Dictate {
+                status: false,
+                dry_run: true,
+                duration_secs: Some(8),
+                method: Some(CliDictationMethod::Type),
+                trailing_space: true,
                 ..
             }
         ));

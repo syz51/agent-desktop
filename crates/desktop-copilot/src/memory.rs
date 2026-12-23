@@ -1430,6 +1430,92 @@ impl MemoryStore {
         Ok(out)
     }
 
+    /// Return up to `limit` most recent episodic records in reverse
+    /// chronological order (`timestamp DESC, id DESC`) with optional
+    /// case-insensitive `app` and `host` filters.
+    ///
+    /// Returns an empty `Vec` without creating an empty DB file on disk if
+    /// `limit == 0` or `history.db` does not exist yet.
+    pub fn list_recent_episodes(
+        &self,
+        app: Option<&str>,
+        host: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EpisodicRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let app_filter = app.and_then(non_empty_trimmed);
+        let host_filter = host.and_then(non_empty_trimmed);
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, uid, timestamp, app, host, summary, thread_id, pr_url, board_id, hub_seq
+             FROM episodes
+             WHERE (?1 IS NULL OR LOWER(app) = LOWER(?1))
+               AND (?2 IS NULL OR LOWER(host) = LOWER(?2))
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?3",
+        )?;
+
+        let rows = stmt.query_map(params![app_filter, host_filter, limit_i64], |row| {
+            let id: i64 = row.get(0)?;
+            let uid: Option<String> = row.get(1)?;
+            let ts_raw: String = row.get(2)?;
+            let app: Option<String> = row.get(3)?;
+            let host: String = row.get(4)?;
+            let summary: String = row.get(5)?;
+            let thread_id: Option<String> = row.get(6)?;
+            let pr_url: Option<String> = row.get(7)?;
+            let board_id: Option<String> = row.get(8)?;
+            let hub_seq: Option<i64> = row.get(9)?;
+            Ok((
+                id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, uid, ts_raw, app, host, summary, thread_id, pr_url, board_id, hub_seq) = row?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid episode timestamp {ts_raw:?} for row {id}: {err}"
+                    ))
+                })?;
+            out.push(EpisodicRecord {
+                id,
+                uid,
+                timestamp,
+                app,
+                host,
+                summary,
+                thread_id,
+                pr_url,
+                board_id,
+                hub_seq,
+            });
+        }
+
+        Ok(out)
+    }
+
     /// Persist a structured background event into `history.db` (`events` table)
     /// so incoming status updates remain inspectable later without appearing in
     /// the user's HUD chat transcript.
@@ -5374,5 +5460,75 @@ mod tests {
         assert!(unsynced_rems[0].uid.is_some());
         assert_eq!(unsynced_rems[0].origin_host.as_deref(), Some("mac-a"));
         assert_eq!(unsynced_rems[0].target_host.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn list_recent_episodes_filters_by_app_and_host_without_creating_db() {
+        let (_dir, clock, store) = make_store();
+        assert!(!store.config().history_db_path.exists());
+        assert!(
+            store
+                .list_recent_episodes(None, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store.config().history_db_path.exists(),
+            "list_recent_episodes must not create an empty history.db on disk"
+        );
+
+        let entries = [
+            ("Terminal", "local", "First terminal turn"),
+            ("Safari", "local", "Browser lookup"),
+            ("Terminal", "remote-mac", "Remote build check"),
+            ("Terminal", "local", "Latest terminal turn"),
+        ];
+        for (idx, (app, host, summary)) in entries.into_iter().enumerate() {
+            if idx > 0 {
+                clock.advance(Duration::seconds(10));
+            }
+            store
+                .record_episode(&EpisodicRecord {
+                    id: 0,
+                    uid: None,
+                    timestamp: clock.now(),
+                    app: Some(app.into()),
+                    host: host.into(),
+                    summary: summary.into(),
+                    thread_id: None,
+                    pr_url: None,
+                    board_id: None,
+                    hub_seq: None,
+                })
+                .expect("record episode");
+        }
+
+        // Unfiltered returns newest-first up to limit.
+        let latest2 = store.list_recent_episodes(None, None, 2).unwrap();
+        assert_eq!(
+            latest2
+                .iter()
+                .map(|e| e.summary.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Latest terminal turn", "Remote build check"]
+        );
+
+        // Case-insensitive app + host filters.
+        let filtered = store
+            .list_recent_episodes(Some("terminal"), Some("LOCAL"), 10)
+            .unwrap();
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|e| e.summary.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Latest terminal turn", "First terminal turn"]
+        );
+        assert!(
+            store
+                .list_recent_episodes(None, None, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

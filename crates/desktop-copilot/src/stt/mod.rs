@@ -52,16 +52,34 @@ pub enum SttPhase {
     Transcribing,
 }
 
+/// Destination for a local STT capture session.
+///
+/// Bound to each active capture inside [`SttController`] so concurrent transitions never misroute
+/// a standalone dictation utterance into Copilot HUD or vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttTarget {
+    /// Route completed speech to the Copilot HUD conversation flow (default).
+    #[default]
+    Copilot,
+    /// Insert completed speech directly at the current cursor position in the focused app.
+    Dictation,
+}
+
 /// Observable runtime state emitted via [`SttController::subscribe_status`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SttStatus {
     pub phase: SttPhase,
+    /// Active destination owning the current capture (`Copilot` when idle).
+    pub target: SttTarget,
     /// Normalized perceptual mic RMS amplitude (`0.0..=1.0`) while [`SttPhase::Listening`].
     pub rms_level: f32,
     /// True while SenseVoice + Silero VAD ONNX models are currently resident in RAM.
     pub model_loaded: bool,
     /// Monotonic counter incremented on every new error so UI layers can deduplicate toasts.
     pub error_seq: u64,
+    /// Target (`Copilot` vs `Dictation`) that produced `last_error`.
+    pub last_error_target: SttTarget,
     /// Most recent STT error; cleared once a capture starts or completes cleanly.
     pub last_error: Option<String>,
 }
@@ -69,7 +87,7 @@ pub struct SttStatus {
 /// Completed speech utterance emitted by [`SttController`] to the HUD coordinator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SttTranscriptEvent {
-    /// Combined transcribed text ready for submission or composer insertion.
+    /// Combined transcribed text ready for submission, composer insertion, or cursor paste.
     pub text: String,
     /// Individual decoded VAD segments that formed this utterance.
     pub segments: Vec<SttSegment>,
@@ -77,8 +95,11 @@ pub struct SttTranscriptEvent {
     pub decode_ms: u64,
     /// Cumulative decoded speech audio duration in milliseconds.
     pub audio_ms: u64,
-    /// Snapshot of `stt.auto_submit` at the time the utterance completed.
+    /// Snapshot of `stt.auto_submit` at the time the utterance completed (Copilot target only).
     pub auto_submit: bool,
+    /// Destination bound when the capture started (`Copilot` vs standalone `Dictation`).
+    #[serde(default)]
+    pub target: SttTarget,
 }
 
 /// End-to-end STT test report returned by `desktop copilot voice test --wav | --mic`.
@@ -98,7 +119,10 @@ enum SttControlMsg {
     /// Start listening; `auto_stop_on_pause = true` stops automatically after Silero VAD closes
     /// a spoken segment and the configured `pause_grace_ms` continuation window elapses without
     /// resumed speech (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
-    Start { auto_stop_on_pause: bool },
+    Start {
+        auto_stop_on_pause: bool,
+        target: SttTarget,
+    },
     /// Upgrade an active capture session between tap-to-toggle and push-to-talk mode.
     SetAutoStopOnPause(bool),
     /// Stop recording, flush trailing silence + decode remaining audio, and emit transcript.
@@ -119,6 +143,7 @@ struct ActiveCapture {
     chunk_rx: std::sync::mpsc::Receiver<Vec<f32>>,
     rms_rx: watch::Receiver<f32>,
     auto_stop_on_pause: bool,
+    target: SttTarget,
     segments: Vec<SttSegment>,
     /// Armed after Silero VAD closes a segment in hands-free toggle mode (`auto_stop_on_pause`)
     /// so natural mid-sentence continuation pauses do not prematurely submit the turn.
@@ -233,16 +258,22 @@ impl SttController {
         self.listening.load(Ordering::Acquire)
     }
 
-    /// Begin voice capture.
+    /// Begin voice capture routed to the Copilot HUD conversation flow.
     ///
     /// When `auto_stop_on_pause` is `true`, recording stops automatically once Silero VAD closes
     /// a spoken segment and `stt.pause_grace_ms` elapses without resumed speech (joining any
     /// continuation segments spoken during the grace window); when `false` (push-to-talk),
     /// recording continues until [`Self::stop_listening`] is called.
     pub fn start_listening(&self, auto_stop_on_pause: bool) {
-        let _ = self
-            .cmd_tx
-            .send(SttControlMsg::Start { auto_stop_on_pause });
+        self.start_listening_for(auto_stop_on_pause, SttTarget::Copilot);
+    }
+
+    /// Begin voice capture bound to an explicit [`SttTarget`] (`Copilot` vs standalone `Dictation`).
+    pub fn start_listening_for(&self, auto_stop_on_pause: bool, target: SttTarget) {
+        let _ = self.cmd_tx.send(SttControlMsg::Start {
+            auto_stop_on_pause,
+            target,
+        });
     }
 
     /// Update whether the currently active capture stops automatically on a VAD pause.
@@ -326,8 +357,11 @@ async fn run_stt_coordinator(
                         break;
                     };
                     match msg {
-                        SttControlMsg::Start { auto_stop_on_pause } => {
-                            if !cfg.enabled {
+                        SttControlMsg::Start {
+                            auto_stop_on_pause,
+                            target,
+                        } => {
+                            if target == SttTarget::Copilot && !cfg.enabled {
                                 continue;
                             }
                             // Open the mic BEFORE lazily loading ONNX models so early words
@@ -345,7 +379,12 @@ async fn run_stt_coordinator(
                                 Ok(h) => h,
                                 Err(err) => {
                                     tracing::warn!(error = %err, "failed starting STT audio capture");
-                                    publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                                    publish_stt_error(
+                                        &status_tx,
+                                        &model_loaded,
+                                        target,
+                                        err.to_string(),
+                                    );
                                     continue;
                                 }
                             };
@@ -355,6 +394,7 @@ async fn run_stt_coordinator(
                             if pipeline.is_none() {
                                 status_tx.send_modify(|s| {
                                     s.phase = SttPhase::Loading;
+                                    s.target = target;
                                     s.rms_level = 0.0;
                                     s.last_error = None;
                                 });
@@ -377,7 +417,12 @@ async fn run_stt_coordinator(
                                         handle.stop();
                                         listening.store(false, Ordering::Release);
                                         tracing::warn!(error = %err, "failed loading local SenseVoice/VAD models");
-                                        publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                                        publish_stt_error(
+                                            &status_tx,
+                                            &model_loaded,
+                                            target,
+                                            err.to_string(),
+                                        );
                                         continue;
                                     }
                                     Err(err) => {
@@ -386,6 +431,7 @@ async fn run_stt_coordinator(
                                         publish_stt_error(
                                             &status_tx,
                                             &model_loaded,
+                                            target,
                                             format!("STT model loader task failed: {err}"),
                                         );
                                         continue;
@@ -397,6 +443,7 @@ async fn run_stt_coordinator(
 
                             status_tx.send_modify(|s| {
                                 s.phase = SttPhase::Listening;
+                                s.target = target;
                                 s.model_loaded = true;
                                 s.rms_level = 0.0;
                                 s.last_error = None;
@@ -407,6 +454,7 @@ async fn run_stt_coordinator(
                                 chunk_rx,
                                 rms_rx,
                                 auto_stop_on_pause,
+                                target,
                                 segments: Vec::new(),
                                 pause_deadline: None,
                                 last_rms_publish: Instant::now(),
@@ -437,6 +485,7 @@ async fn run_stt_coordinator(
                             listening.store(false, Ordering::Release);
                             status_tx.send_modify(|s| {
                                 s.phase = SttPhase::Idle;
+                                s.target = SttTarget::Copilot;
                                 s.rms_level = 0.0;
                                 s.model_loaded = false;
                             });
@@ -528,6 +577,7 @@ async fn run_stt_coordinator(
             if let Some(reply) = shutdown_reply {
                 status_tx.send_modify(|s| {
                     s.phase = SttPhase::Idle;
+                    s.target = SttTarget::Copilot;
                     s.rms_level = 0.0;
                     s.model_loaded = false;
                 });
@@ -537,6 +587,7 @@ async fn run_stt_coordinator(
             let is_loaded = model_loaded.load(Ordering::Acquire);
             status_tx.send_modify(|s| {
                 s.phase = SttPhase::Idle;
+                s.target = SttTarget::Copilot;
                 s.rms_level = 0.0;
                 s.model_loaded = is_loaded;
             });
@@ -545,6 +596,7 @@ async fn run_stt_coordinator(
 
         // Abort capture cleanly if the OS audio backend reported a fatal disconnect.
         if let Some(err_msg) = active.as_ref().and_then(|cap| cap.handle.take_error()) {
+            let err_target = active.as_ref().map_or(SttTarget::Copilot, |cap| cap.target);
             if let Some(cap) = active.take() {
                 cap.stop_flag.store(true, Ordering::Release);
                 cap.handle.stop();
@@ -558,7 +610,7 @@ async fn run_stt_coordinator(
             }
             listening.store(false, Ordering::Release);
             last_used = Some(Instant::now());
-            publish_stt_error(&status_tx, &model_loaded, err_msg);
+            publish_stt_error(&status_tx, &model_loaded, err_target, err_msg);
             continue;
         }
 
@@ -630,16 +682,18 @@ async fn run_stt_coordinator(
                 }
                 Ok((returned, Err(err))) => {
                     pipeline = Some(returned);
+                    let err_target = active.as_ref().map_or(SttTarget::Copilot, |cap| cap.target);
                     if let Some(cap) = active.take() {
                         cap.stop_flag.store(true, Ordering::Release);
                         cap.handle.stop();
                     }
                     listening.store(false, Ordering::Release);
                     last_used = Some(Instant::now());
-                    publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                    publish_stt_error(&status_tx, &model_loaded, err_target, err.to_string());
                     continue;
                 }
                 Err(err) => {
+                    let err_target = active.as_ref().map_or(SttTarget::Copilot, |cap| cap.target);
                     if let Some(cap) = active.take() {
                         cap.stop_flag.store(true, Ordering::Release);
                         cap.handle.stop();
@@ -649,6 +703,7 @@ async fn run_stt_coordinator(
                     publish_stt_error(
                         &status_tx,
                         &model_loaded,
+                        err_target,
                         format!("STT decode task failed: {err}"),
                     );
                     continue;
@@ -756,6 +811,7 @@ async fn run_stt_coordinator(
                         last_used = Some(Instant::now());
                         status_tx.send_modify(|s| {
                             s.phase = SttPhase::Idle;
+                            s.target = SttTarget::Copilot;
                             s.rms_level = 0.0;
                             s.model_loaded = model_loaded.load(Ordering::Acquire);
                         });
@@ -778,6 +834,7 @@ async fn run_stt_coordinator(
                         listening.store(false, Ordering::Release);
                         status_tx.send_modify(|s| {
                             s.phase = SttPhase::Idle;
+                            s.target = SttTarget::Copilot;
                             s.rms_level = 0.0;
                             s.model_loaded = false;
                         });
@@ -820,6 +877,7 @@ async fn finalize_active_capture(
 
     status_tx.send_modify(|s| {
         s.phase = SttPhase::Transcribing;
+        s.target = cap.target;
         s.rms_level = 0.0;
     });
 
@@ -851,7 +909,7 @@ async fn finalize_active_capture(
                 *pipeline = Some(returned);
                 listening.store(false, Ordering::Release);
                 *last_used = Some(Instant::now());
-                publish_stt_error(status_tx, model_loaded, err.to_string());
+                publish_stt_error(status_tx, model_loaded, cap.target, err.to_string());
                 return;
             }
             Err(err) => {
@@ -860,6 +918,7 @@ async fn finalize_active_capture(
                 publish_stt_error(
                     status_tx,
                     model_loaded,
+                    cap.target,
                     format!("STT finalize task failed: {err}"),
                 );
                 return;
@@ -869,8 +928,10 @@ async fn finalize_active_capture(
 
     listening.store(false, Ordering::Release);
     *last_used = Some(Instant::now());
+    let target = cap.target;
     status_tx.send_modify(|s| {
         s.phase = SttPhase::Idle;
+        s.target = SttTarget::Copilot;
         s.rms_level = 0.0;
     });
 
@@ -885,6 +946,7 @@ async fn finalize_active_capture(
                 decode_ms,
                 audio_ms,
                 auto_submit,
+                target,
             });
         }
     }
@@ -941,13 +1003,16 @@ fn stt_config_requires_reload(old: &SttConfig, new: &SttConfig) -> bool {
 fn publish_stt_error(
     status_tx: &watch::Sender<SttStatus>,
     model_loaded: &Arc<AtomicBool>,
+    target: SttTarget,
     message: String,
 ) {
     status_tx.send_modify(|s| {
         s.phase = SttPhase::Idle;
+        s.target = SttTarget::Copilot;
         s.rms_level = 0.0;
         s.model_loaded = model_loaded.load(Ordering::Acquire);
         s.error_seq = s.error_seq.saturating_add(1);
+        s.last_error_target = target;
         s.last_error = Some(message);
     });
 }
@@ -959,6 +1024,106 @@ fn join_segment_texts(segments: &[SttSegment]) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Returns `true` for whitespace and ASCII/CJK/typographic punctuation stripped when checking
+/// whether an STT utterance contains only hesitation fillers.
+fn is_ignorable_stt_punct(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            // CJK & fullwidth punctuation
+            '。' | '，' | '、' | '！' | '？' | '；' | '：'
+                | '（' | '）' | '【' | '】' | '《' | '》' | '〈' | '〉'
+                | '「' | '」' | '『' | '』' | '〔' | '〕'
+                | '～' | '〜' | '－' | '＿' | '／' | '＼'
+                // Halfwidth CJK punctuation
+                | '｡' | '､' | '･' | '｢' | '｣'
+                // General typographic punctuation (ellipsis, middle dots, dashes, curly quotes)
+                | '…' | '‥' | '·' | '・' | '•' | '—' | '–' | '―' | '‐' | '‑'
+                | '‘' | '’' | '“' | '”' | '‹' | '›' | '«' | '»'
+                // Zero-width / BOM invisible separators
+                | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+        )
+}
+
+/// Narrow Chinese hesitation/noise interjection characters (`嗯嗯`, `呃呃`, etc. are combinations
+/// of these characters). Genuine short answers/confirmations (`好`, `对`, `是`, `行`, `不`, `停`,
+/// `谢`, etc.) are intentionally excluded so they are never dropped.
+fn is_zh_filler_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '呃' | '额' | '嗯' | '唔' | '啊' | '哦' | '噢' | '诶' | '唉' | '哎'
+    )
+}
+
+/// Narrow lowercase English hesitation/noise interjection tokens. Genuine short answers and
+/// confirmations (`yes`, `no`, `ok`, `stop`, `thanks`, `hello`, `hi`, `hey`, etc.) are
+/// intentionally excluded so they are never dropped.
+fn is_en_filler_token(token: &str) -> bool {
+    matches!(
+        token,
+        "uh" | "uhh"
+            | "uhhh"
+            | "um"
+            | "umm"
+            | "ummm"
+            | "er"
+            | "erm"
+            | "hm"
+            | "hmm"
+            | "hmmm"
+            | "ah"
+            | "ahh"
+            | "ahhh"
+            | "mm"
+            | "mmm"
+            | "mhm"
+    )
+}
+
+/// Return `true` when `text` is empty after stripping whitespace/punctuation or consists solely
+/// of trivial Chinese/English hesitation filler interjections (e.g. `"呃。"`, `"嗯."`,
+/// `"呃，嗯。"`, `"uh, um..."`, `"hmm?"`).
+///
+/// The stoplist is intentionally narrow so genuine short answers, confirmations, greetings, and
+/// real sentences containing fillers (e.g. `"好"`, `"对"`, `"谢谢"`, `"停"`, `"yes"`, `"no"`,
+/// `"ok"`, `"stop"`, `"hello"`, `"uh-uh"`, `"uh-huh"`, `"mm-hmm"`, `"呃，帮我查一下"`,
+/// `"um check the build"`) always return `false`.
+#[must_use]
+pub fn is_trivial_filler_utterance(text: &str) -> bool {
+    let mut ascii_word = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '-' | '‐' | '‑')
+            && !ascii_word.is_empty()
+            && chars.peek().is_some_and(char::is_ascii_alphabetic)
+        {
+            // Preserve interior word hyphens so hyphenated English answers/negations like
+            // `"uh-uh"`, `"uh-huh"`, and `"mm-hmm"` stay intact instead of splitting into fillers.
+            ascii_word.push('-');
+        } else if is_ignorable_stt_punct(ch) {
+            if !ascii_word.is_empty() {
+                if !is_en_filler_token(&ascii_word) {
+                    return false;
+                }
+                ascii_word.clear();
+            }
+        } else if ch.is_ascii_alphabetic() {
+            ascii_word.push(ch.to_ascii_lowercase());
+        } else if is_zh_filler_char(ch) {
+            if !ascii_word.is_empty() {
+                if !is_en_filler_token(&ascii_word) {
+                    return false;
+                }
+                ascii_word.clear();
+            }
+        } else {
+            return false;
+        }
+    }
+    ascii_word.is_empty() || is_en_filler_token(&ascii_word)
 }
 
 /// Deterministically transcribe a WAV file through the full SenseVoice + Silero VAD pipeline
@@ -1741,6 +1906,358 @@ mod tests {
         assert!(!ctrl.is_listening());
 
         drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn filler_filter_drops_empty_punctuation_and_pure_hesitation_fillers() {
+        for filler in [
+            "",
+            "   \t\n ",
+            "...",
+            "。",
+            "。，、！？…·—,.!?",
+            "呃",
+            "呃。",
+            "额",
+            "额...",
+            "嗯",
+            "嗯.",
+            "唔",
+            "啊",
+            "啊！",
+            "哦",
+            "哦？",
+            "噢",
+            "诶",
+            "唉",
+            "哎",
+            "嗯嗯",
+            "嗯嗯。",
+            "呃呃",
+            "呃，嗯。",
+            "嗯、啊、哦…",
+            "唉，嗯。",
+            "uh",
+            "um",
+            "umm",
+            "uhh",
+            "er",
+            "erm",
+            "hmm",
+            "hm",
+            "ah",
+            "ahh",
+            "mm",
+            "mhm",
+            "Uh.",
+            "Um...",
+            "HMM?!",
+            "uh, um...",
+            "Uhh, erm!",
+            "mm, mhm.",
+            "-um-",
+            "um — uh",
+            "uh - um",
+            "呃，um...",
+            "uh 嗯。",
+            "呃um",
+        ] {
+            assert!(
+                is_trivial_filler_utterance(filler),
+                "expected filler utterance {filler:?} to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn filler_filter_preserves_short_confirmations_and_real_sentences() {
+        for real in [
+            // Chinese short confirmations, negations, courtesies, and commands
+            "好",
+            "好的",
+            "好。",
+            "对",
+            "对的",
+            "对。",
+            "是",
+            "是的",
+            "行",
+            "可以",
+            "不",
+            "不是",
+            "不要",
+            "谢谢",
+            "谢了",
+            "停",
+            "停！",
+            "别说了",
+            "那个",
+            "嗯，好的。",
+            "哦好",
+            "对啊",
+            // English short confirmations, greetings, courtesies, and commands
+            "yes",
+            "Yes.",
+            "yeah",
+            "yep",
+            "no",
+            "No!",
+            "nope",
+            "ok",
+            "OK.",
+            "okay",
+            "stop",
+            "Stop!",
+            "thanks",
+            "thank you",
+            "hello",
+            "hi",
+            "hey",
+            "uh-huh",
+            "uh-uh",
+            "mm-hmm",
+            "mm-hm",
+            "uh yes",
+            "um ok",
+            // Real sentences containing fillers
+            "呃，帮我查一下",
+            "嗯，看看这个 PR",
+            "um check the build",
+            "uh, run cargo test",
+            "um好",
+            "yes呃",
+            // Short numeric/single-letter replies
+            "1",
+            "2",
+            "〇",
+            "a",
+            "y",
+            "n",
+            "u.m.",
+            "err",
+        ] {
+            assert!(
+                !is_trivial_filler_utterance(real),
+                "expected real utterance {real:?} NOT to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn stt_config_filter_filler_utterances_defaults_true_and_supports_override() {
+        let default_cfg = SttConfig::default();
+        assert!(default_cfg.filter_filler_utterances);
+
+        // Omitting the field keeps backward compatibility with existing configs (default true).
+        let omitted: SttConfig = serde_json::from_str(r#"{"auto_submit": true}"#).expect("omitted");
+        assert!(omitted.filter_filler_utterances);
+
+        let disabled: SttConfig =
+            serde_json::from_str(r#"{"filter_filler_utterances": false}"#).expect("disabled");
+        assert!(!disabled.filter_filler_utterances);
+    }
+
+    #[tokio::test]
+    async fn controller_manual_stop_mid_speech_in_auto_stop_mode_flushes_immediately() {
+        let cfg = SttConfig {
+            pause_grace_ms: 2_500,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Check PR 85".into(), "right now".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        // Start in hands-free auto-send mode (`auto_stop_on_pause = true`).
+        ctrl.start_listening(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // First clause closes VAD segment 1 and enters the 2.5s pause grace window; then user
+        // immediately begins speaking clause 2 with ZERO trailing silence (VAD still active).
+        let mut clause1 = vec![0.7_f32; 2_048];
+        clause1.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(clause1).expect("send clause 1");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let clause2_mid_speech = vec![0.7_f32; 2_048];
+        pcm_tx
+            .send(clause2_mid_speech)
+            .expect("send mid-speech clause 2");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(ctrl.is_listening());
+        assert!(
+            rx.try_recv().is_err(),
+            "utterance must still be open before manual early-send stop"
+        );
+
+        // Manual early-send (`Option`/`Alt` tap -> `StopVoiceInput` -> `stop_listening()`) must
+        // immediately flush both the prior segment and the open mid-speech buffer without waiting
+        // for VAD silence or pause_grace_ms.
+        let stop_t0 = Instant::now();
+        ctrl.stop_listening();
+        let ev = tokio::time::timeout(Duration::from_millis(600), rx.recv())
+            .await
+            .expect("early-send mid-speech transcript timeout")
+            .expect("early-send mid-speech transcript");
+        assert_eq!(ev.text, "Check PR 85 right now");
+        assert_eq!(ev.segments.len(), 2);
+        assert!(ev.auto_submit);
+        assert_eq!(ev.target, SttTarget::Copilot);
+        assert!(!ctrl.is_listening());
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(500),
+            "early-send stop must flush immediately without waiting for silence timeout"
+        );
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_tags_dictation_target_and_works_when_copilot_stt_disabled() {
+        let cfg = SttConfig {
+            enabled: false,
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Hello dictation 你好".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+        let mut status_rx = ctrl.subscribe_status();
+
+        // Copilot voice is ignored when `stt.enabled = false`.
+        ctrl.start_listening(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!ctrl.is_listening());
+
+        // Standalone Dictation still activates cleanly on the shared STT pipeline.
+        ctrl.start_listening_for(true, SttTarget::Dictation);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while status_rx.borrow().phase != SttPhase::Listening && Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(50), status_rx.changed()).await;
+        }
+        assert_eq!(status_rx.borrow().phase, SttPhase::Listening);
+        assert_eq!(status_rx.borrow().target, SttTarget::Dictation);
+
+        let mut seg = vec![0.7_f32; 2_048];
+        seg.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(seg).expect("send dictation speech");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("dictation transcript timeout")
+            .expect("dictation transcript");
+        assert_eq!(ev.text, "Hello dictation 你好");
+        assert_eq!(ev.target, SttTarget::Dictation);
+        assert_eq!(status_rx.borrow().phase, SttPhase::Idle);
+        assert_eq!(status_rx.borrow().target, SttTarget::Copilot);
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_preserves_distinct_targets_across_alternating_captures() {
+        let mut samples = vec![0.7_f32; 2_048];
+        samples.extend(vec![0.0_f32; 2_560]);
+
+        let cfg = SttConfig {
+            enabled: true,
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(InMemoryPcmSource::new(samples));
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Copilot prompt".into(), "Dictated sentence".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        // Turn 1: Copilot voice.
+        ctrl.start_listening_for(true, SttTarget::Copilot);
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("copilot ev timeout")
+            .expect("copilot ev");
+        assert_eq!(ev1.text, "Copilot prompt");
+        assert_eq!(ev1.target, SttTarget::Copilot);
+
+        // Turn 2: Dictation on the same already-loaded pipeline.
+        ctrl.start_listening_for(true, SttTarget::Dictation);
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("dictation ev timeout")
+            .expect("dictation ev");
+        assert_eq!(ev2.text, "Dictated sentence");
+        assert_eq!(ev2.target, SttTarget::Dictation);
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_attributes_audio_start_error_to_failing_target() {
+        struct FailingAudioSource;
+        impl AudioInputSource for FailingAudioSource {
+            fn start(
+                &self,
+                _echo_guard: Arc<TtsEchoGuard>,
+                _chunk_tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+                _rms_tx: watch::Sender<f32>,
+                _stop_flag: Arc<AtomicBool>,
+            ) -> Result<Box<dyn AudioInputHandle>, CopilotError> {
+                Err(CopilotError::Stt("microphone permission denied".into()))
+            }
+        }
+
+        let cfg = SttConfig::default();
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(FailingAudioSource);
+        let factory = Arc::new(MockFactory {
+            reply: "unused".into(),
+        });
+        let (ctrl, _rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+        let mut status_rx = ctrl.subscribe_status();
+
+        // Dictation mic-open error must stamp `last_error_target == Dictation`.
+        ctrl.start_listening_for(true, SttTarget::Dictation);
+        tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
+            .await
+            .expect("dictation error status timeout")
+            .expect("status channel");
+        let st1 = status_rx.borrow().clone();
+        assert_eq!(st1.error_seq, 1);
+        assert_eq!(st1.last_error_target, SttTarget::Dictation);
+        assert!(
+            st1.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("microphone permission denied"))
+        );
+
+        // Subsequent Copilot mic-open error must stamp `last_error_target == Copilot`.
+        ctrl.start_listening_for(true, SttTarget::Copilot);
+        tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
+            .await
+            .expect("copilot error status timeout")
+            .expect("status channel");
+        let st2 = status_rx.borrow().clone();
+        assert_eq!(st2.error_seq, 2);
+        assert_eq!(st2.last_error_target, SttTarget::Copilot);
+
         ctrl.shutdown().await;
     }
 }

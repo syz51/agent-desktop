@@ -122,6 +122,14 @@ pub const DEFAULT_TTS_MAX_ACK_CHARS: usize = 90;
 pub const DEFAULT_TTS_VOICE_DESIGN_INSTRUCT: &str = "female, young adult, clear, warm, natural";
 /// Default global background voice input hotkey (double-tap `Option` / `Alt`, displayed as `⌥⌥`).
 pub const DEFAULT_STT_HOTKEY: &str = "double_option";
+/// Default global hotkey for standalone system-wide dictation (double-tap `Control`, displayed as `⌃⌃`).
+pub const DEFAULT_DICTATION_HOTKEY: &str = "double_control";
+/// Default settle delay (ms) after `Cmd+V` before restoring the previous clipboard string.
+pub const DEFAULT_DICTATION_PASTE_SETTLE_MS: u64 = 180;
+/// Minimum permitted `dictation.paste_settle_ms`.
+pub const MIN_DICTATION_PASTE_SETTLE_MS: u64 = 50;
+/// Maximum permitted `dictation.paste_settle_ms`.
+pub const MAX_DICTATION_PASTE_SETTLE_MS: u64 = 1_500;
 /// Default idle unload timeout (seconds) for local SenseVoice + Silero VAD ONNX models (10 minutes).
 pub const DEFAULT_STT_IDLE_UNLOAD_SECS: u64 = 600;
 /// Default ONNX Runtime CPU thread count for SenseVoice decoding.
@@ -326,6 +334,12 @@ pub struct CopilotConfig {
     /// Local SenseVoice + Silero VAD Speech-to-Text voice input configuration (`[stt]` in `copilot.toml`).
     #[serde(default)]
     pub stt: SttConfig,
+    /// Standalone system-wide speech-to-text dictation configuration (`[dictation]` in `copilot.toml`).
+    #[serde(default)]
+    pub dictation: DictationConfig,
+    /// Background thread watcher preferences (`[watcher]` in `copilot.toml`).
+    #[serde(default)]
+    pub watcher: CopilotWatcherConfig,
     /// Fleet Hub synchronization & server role configuration (`[hub]` in `copilot.local.toml`).
     #[serde(default)]
     pub hub: HubConfig,
@@ -333,6 +347,142 @@ pub struct CopilotConfig {
     /// board device names, and capabilities (`[fleet_meta.<alias>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fleet_meta: BTreeMap<String, FleetHostMeta>,
+}
+
+/// Background T3 thread watcher preferences (`[watcher]` in `copilot.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotWatcherConfig {
+    /// Default value for `notify_on_settle` when `threads(action:"watch")` omits
+    /// `notify_on_settle` (default `false`).
+    #[serde(default)]
+    pub notify_on_settle_default: bool,
+}
+
+/// Strategy used by standalone dictation to insert transcribed text at the focused cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationInsertMethod {
+    /// Write text to clipboard, send `Cmd+V`, wait `paste_settle_ms`, and optionally restore the
+    /// previous clipboard string. Fastest and most reliable across CJK, Unicode, Electron, and
+    /// native macOS apps.
+    #[default]
+    Paste,
+    /// Inject text directly as chunked Unicode `CGEvent` keystrokes without touching the clipboard.
+    Type,
+}
+
+/// Configuration for standalone system-wide dictation (`[dictation]` in `copilot.toml`).
+///
+/// Shares the lazy local SenseVoice + Silero VAD STT pipeline (`[stt]`) without loading a second
+/// model copy, while keeping its hotkey, visual indicator, and output target completely separate
+/// from the Copilot HUD conversation flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictationConfig {
+    /// Whether standalone system-wide dictation is enabled (`0 MB` idle RAM).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Dedicated global hotkey to trigger system-wide dictation without conflicting with Copilot
+    /// HUD (`option+space`) or Copilot Voice (`double_option`). Set `""` / `"none"` to disable.
+    #[serde(
+        default = "default_dictation_hotkey",
+        deserialize_with = "deserialize_optional_stt_hotkey"
+    )]
+    pub hotkey: Option<String>,
+    /// Gesture mode for the global dictation hotkey (`"hybrid"`, `"toggle"`, or `"push_to_talk"`).
+    #[serde(default)]
+    pub mode: SttInputMode,
+    /// Text insertion mechanism at the focused cursor (`"paste"` or `"type"`).
+    #[serde(default)]
+    pub insert_method: DictationInsertMethod,
+    /// Restore the previous plain-text clipboard contents after `Cmd+V` settles (`paste` mode).
+    #[serde(default = "default_true")]
+    pub restore_clipboard: bool,
+    /// Delay (ms) after posting `Cmd+V` before restoring the clipboard (`50..=1500`; default `180`).
+    #[serde(default = "default_dictation_paste_settle_ms")]
+    pub paste_settle_ms: u64,
+    /// Append a single trailing space after each non-empty dictated insertion.
+    #[serde(default)]
+    pub trailing_space: bool,
+}
+
+fn default_dictation_hotkey() -> Option<String> {
+    Some(DEFAULT_DICTATION_HOTKEY.to_string())
+}
+
+const fn default_dictation_paste_settle_ms() -> u64 {
+    DEFAULT_DICTATION_PASTE_SETTLE_MS
+}
+
+impl Default for DictationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: default_dictation_hotkey(),
+            mode: SttInputMode::Hybrid,
+            insert_method: DictationInsertMethod::Paste,
+            restore_clipboard: true,
+            paste_settle_ms: DEFAULT_DICTATION_PASTE_SETTLE_MS,
+            trailing_space: false,
+        }
+    }
+}
+
+impl DictationConfig {
+    /// Validate standalone dictation configuration invariants at config-load boundaries.
+    pub fn validate(&self) -> Result<(), CopilotError> {
+        if let Some(hotkey) = normalize_optional_stt_hotkey(self.hotkey.clone())
+            && parse_double_tap_modifier_hotkey(&hotkey).is_none()
+        {
+            desktop_proto::parse_key_combo(&hotkey, cfg!(target_os = "macos")).map_err(|err| {
+                CopilotError::Config(format!("invalid dictation.hotkey {hotkey:?}: {err}"))
+            })?;
+        }
+        if !(MIN_DICTATION_PASTE_SETTLE_MS..=MAX_DICTATION_PASTE_SETTLE_MS)
+            .contains(&self.paste_settle_ms)
+        {
+            return Err(CopilotError::Config(format!(
+                "dictation.paste_settle_ms must be within {MIN_DICTATION_PASTE_SETTLE_MS}..={MAX_DICTATION_PASTE_SETTLE_MS} (got {})",
+                self.paste_settle_ms
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Return `true` when two user-facing hotkey specs resolve to the exact same trigger
+/// (handling aliases such as `"alt+space"` vs `"option+space"` and `"double_opt"` vs `"double-alt"`).
+#[must_use]
+pub fn hotkeys_conflict(lhs: &str, rhs: &str) -> bool {
+    if let (Some(a), Some(b)) = (
+        parse_double_tap_modifier_hotkey(lhs),
+        parse_double_tap_modifier_hotkey(rhs),
+    ) {
+        return a == b;
+    }
+    if let (Ok(a), Ok(b)) = (
+        desktop_proto::parse_key_combo(lhs, cfg!(target_os = "macos")),
+        desktop_proto::parse_key_combo(rhs, cfg!(target_os = "macos")),
+    ) {
+        return a == b;
+    }
+    false
+}
+
+/// Normalize a recognized dictation utterance prior to cursor insertion.
+///
+/// Trims leading/trailing whitespace, returns `None` when nothing remains, and optionally
+/// appends a single trailing space when `trailing_space` is enabled.
+#[must_use]
+pub fn format_dictated_text(raw: &str, trailing_space: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trailing_space {
+        Some(format!("{trimmed} "))
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Participation role for fleet-wide Copilot memory and state synchronization.
@@ -564,6 +714,11 @@ pub struct SttConfig {
     /// when `false`, fills the HUD composer box for review before pressing Enter.
     #[serde(default = "default_true")]
     pub auto_submit: bool,
+    /// When `true` (default), ignore trivial hesitation/filler-only utterances (e.g. `"呃。"`,
+    /// `"嗯."`, `"um..."`) instead of dispatching them to the LLM or composer, while keeping
+    /// genuine short confirmations (`"好"`, `"对"`, `"yes"`, `"ok"`, `"stop"`) intact.
+    #[serde(default = "default_true")]
+    pub filter_filler_utterances: bool,
     /// Global background hotkey to trigger voice input even when HUD is hidden/unfocused
     /// (set `hotkey = ""` in `copilot.toml` to disable).
     #[serde(
@@ -712,6 +867,7 @@ impl Default for SttConfig {
         Self {
             enabled: true,
             auto_submit: true,
+            filter_filler_utterances: true,
             hotkey: default_stt_hotkey(),
             mode: SttInputMode::Hybrid,
             models_dir: default_stt_models_dir(),
@@ -1158,6 +1314,8 @@ impl Default for CopilotConfig {
             extra_add_dirs: Vec::new(),
             tts: TtsConfig::default(),
             stt: SttConfig::default(),
+            dictation: DictationConfig::default(),
+            watcher: CopilotWatcherConfig::default(),
             hub: HubConfig::default(),
             fleet_meta: BTreeMap::new(),
         }
@@ -1249,6 +1407,26 @@ impl CopilotConfig {
         }
         self.tts.validate()?;
         self.stt.validate()?;
+        self.dictation.validate()?;
+        if self.dictation.enabled
+            && let Some(dict_hotkey) = normalize_optional_stt_hotkey(self.dictation.hotkey.clone())
+        {
+            if let Some(hud_hotkey) = self.hotkey.as_deref()
+                && hotkeys_conflict(&dict_hotkey, hud_hotkey)
+            {
+                return Err(CopilotError::Config(format!(
+                    "dictation.hotkey {dict_hotkey:?} conflicts with Copilot HUD hotkey {hud_hotkey:?}"
+                )));
+            }
+            if self.stt.enabled
+                && let Some(stt_hotkey) = normalize_optional_stt_hotkey(self.stt.hotkey.clone())
+                && hotkeys_conflict(&dict_hotkey, &stt_hotkey)
+            {
+                return Err(CopilotError::Config(format!(
+                    "dictation.hotkey {dict_hotkey:?} conflicts with stt.hotkey {stt_hotkey:?}"
+                )));
+            }
+        }
         self.hub.validate()?;
         Ok(())
     }
@@ -1341,16 +1519,19 @@ pub fn load_layered_copilot_config(
 ) -> Result<Option<LayeredConfigLoad>, CopilotError> {
     let default_mem = CopilotConfig::default().memory_dir;
     let config_root = match memory_dir_override {
-        Some(dir) => dir.to_path_buf(),
+        Some(dir) => crate::agy_session::infer_agent_desktop_config_dir(dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.to_path_buf()),
         None => default_mem
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| default_mem.clone()),
     };
 
-    let legacy_in_mem = memory_dir_override
-        .is_none()
-        .then(|| default_mem.join(LEGACY_CONFIG_FILENAME));
+    let legacy_in_mem = match memory_dir_override {
+        Some(dir) => (dir != config_root).then(|| dir.join(LEGACY_CONFIG_FILENAME)),
+        None => Some(default_mem.join(LEGACY_CONFIG_FILENAME)),
+    };
     let legacy_path = config_root.join(LEGACY_CONFIG_FILENAME);
     let shared_path = config_root.join(SHARED_CONFIG_FILENAME);
     let local_path = config_root.join(LOCAL_CONFIG_FILENAME);
@@ -1418,7 +1599,9 @@ pub fn load_layered_copilot_config(
 pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> PathBuf {
     let default_mem = CopilotConfig::default().memory_dir;
     let config_root = match memory_dir_override {
-        Some(dir) => dir.to_path_buf(),
+        Some(dir) => crate::agy_session::infer_agent_desktop_config_dir(dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.to_path_buf()),
         None => default_mem
             .parent()
             .map(Path::to_path_buf)
@@ -1431,11 +1614,14 @@ pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> Pa
         return local_path;
     }
 
-    if memory_dir_override.is_none() {
-        let legacy_in_mem = default_mem.join(LEGACY_CONFIG_FILENAME);
-        if legacy_in_mem.is_file() {
-            return legacy_in_mem;
-        }
+    let legacy_in_mem = match memory_dir_override {
+        Some(dir) => (dir != config_root).then(|| dir.join(LEGACY_CONFIG_FILENAME)),
+        None => Some(default_mem.join(LEGACY_CONFIG_FILENAME)),
+    };
+    if let Some(legacy_mem) = legacy_in_mem
+        && legacy_mem.is_file()
+    {
+        return legacy_mem;
     }
     let legacy_root = config_root.join(LEGACY_CONFIG_FILENAME);
     if legacy_root.is_file() {
@@ -1503,6 +1689,10 @@ struct CopilotConfigDef {
     tts: Option<TtsConfig>,
     #[serde(default)]
     stt: Option<SttConfig>,
+    #[serde(default)]
+    dictation: Option<DictationConfig>,
+    #[serde(default)]
+    watcher: Option<CopilotWatcherConfig>,
     #[serde(default)]
     hub: Option<HubConfig>,
     #[serde(default)]
@@ -1591,6 +1781,12 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(stt) = raw.stt {
             cfg.stt = stt;
+        }
+        if let Some(dictation) = raw.dictation {
+            cfg.dictation = dictation;
+        }
+        if let Some(watcher) = raw.watcher {
+            cfg.watcher = watcher;
         }
         if let Some(hub) = raw.hub {
             cfg.hub = hub;
