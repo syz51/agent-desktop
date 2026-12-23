@@ -84,7 +84,8 @@ pub use types::{
     MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
     PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, SttConfig,
     SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, TrackedThread,
-    TtsConfig, TtsSpokenMode, default_stt_models_dir, display_model_name, resolve_executable,
+    TtsConfig, TtsSpokenMode, default_stt_models_dir, display_model_name,
+    is_double_tap_modifier_hotkey, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
