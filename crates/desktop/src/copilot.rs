@@ -486,6 +486,7 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     );
     println!("  mode:               {:?}", cfg.stt.mode);
     println!("  auto_submit:        {}", cfg.stt.auto_submit);
+    println!("  filter_fillers:     {}", cfg.stt.filter_filler_utterances);
     println!("  threads:            {}", cfg.stt.threads);
     println!("  min_silence_ms:     {}", cfg.stt.min_silence_ms);
     println!("  pause_grace_ms:     {}", cfg.stt.pause_grace_ms);
@@ -4456,6 +4457,35 @@ fn reload_copilot_config_from_disk(
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SttTranscriptAction {
+    IgnoreEmpty,
+    IgnoreFiller(String),
+    AutoSubmit(String),
+    PopulateComposer(String),
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn decide_stt_transcript_action(
+    raw_text: &str,
+    auto_submit: bool,
+    filter_filler_utterances: bool,
+) -> SttTranscriptAction {
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return SttTranscriptAction::IgnoreEmpty;
+    }
+    if filter_filler_utterances && desktop_copilot::is_trivial_filler_utterance(text) {
+        return SttTranscriptAction::IgnoreFiller(text.to_string());
+    }
+    if auto_submit {
+        SttTranscriptAction::AutoSubmit(text.to_string())
+    } else {
+        SttTranscriptAction::PopulateComposer(text.to_string())
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_hud_coordinator(
@@ -6071,32 +6101,57 @@ async fn run_hud_coordinator(
                         let _ = dictation_insert_tx.send((insert_text, insert_method));
                     }
                     SttTarget::Copilot => {
-                        let text = ev.text.trim().to_string();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        tracing::info!(
-                            chars = text.chars().count(),
-                            audio_ms = ev.audio_ms,
-                            decode_ms = ev.decode_ms,
-                            auto_submit = ev.auto_submit,
-                            "local SenseVoice STT transcript ready"
-                        );
-                        if ev.auto_submit {
-                            tts.barge_in();
-                            interrupt_epoch.fetch_add(1, Ordering::AcqRel);
-                            if let Ok(guard) = active_turn_stop_shared.lock()
-                                && let Some(stop_flag) = guard.as_ref()
-                            {
-                                stop_flag.store(true, Ordering::Release);
+                        match decide_stt_transcript_action(
+                            &ev.text,
+                            ev.auto_submit,
+                            active_cfg.stt.filter_filler_utterances,
+                        ) {
+                            SttTranscriptAction::IgnoreEmpty => continue,
+                            SttTranscriptAction::IgnoreFiller(text) => {
+                                tracing::debug!(
+                                    text = %text,
+                                    audio_ms = ev.audio_ms,
+                                    decode_ms = ev.decode_ms,
+                                    auto_submit = ev.auto_submit,
+                                    "ignoring trivial STT filler-only utterance"
+                                );
+                                let turn_running =
+                                    active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                                if !turn_running {
+                                    hud.set_idle_phase_hint("Ignored filler");
+                                }
                             }
-                            // Record user's spoken prompt in HUD transcript silently without stealing
-                            // focus when triggered in the background, then submit straight to the warm session.
-                            hud.begin_background_turn(&text);
-                            let _ = voice_cmd_tx.send(MacHudCommand::Submit(text));
-                        } else {
-                            // Populate the HUD composer and summon focus so the user can edit before sending.
-                            hud.set_input_text(text, true);
+                            SttTranscriptAction::AutoSubmit(text) => {
+                                tracing::info!(
+                                    chars = text.chars().count(),
+                                    audio_ms = ev.audio_ms,
+                                    decode_ms = ev.decode_ms,
+                                    auto_submit = true,
+                                    "local SenseVoice STT transcript ready"
+                                );
+                                tts.barge_in();
+                                interrupt_epoch.fetch_add(1, Ordering::AcqRel);
+                                if let Ok(guard) = active_turn_stop_shared.lock()
+                                    && let Some(stop_flag) = guard.as_ref()
+                                {
+                                    stop_flag.store(true, Ordering::Release);
+                                }
+                                // Record user's spoken prompt in HUD transcript silently without stealing
+                                // focus when triggered in the background, then submit straight to the warm session.
+                                hud.begin_background_turn(&text);
+                                let _ = voice_cmd_tx.send(MacHudCommand::Submit(text));
+                            }
+                            SttTranscriptAction::PopulateComposer(text) => {
+                                tracing::info!(
+                                    chars = text.chars().count(),
+                                    audio_ms = ev.audio_ms,
+                                    decode_ms = ev.decode_ms,
+                                    auto_submit = false,
+                                    "local SenseVoice STT transcript ready"
+                                );
+                                // Populate the HUD composer and summon focus so the user can edit before sending.
+                                hud.set_input_text(text, true);
+                            }
                         }
                     }
                 }
@@ -8910,5 +8965,80 @@ done
         gate.close();
         assert!(gate.closed);
         assert!(gate.timer_handle.is_none());
+    }
+
+    #[test]
+    fn stt_transcript_dispatch_filters_fillers_when_enabled_and_preserves_confirmations() {
+        // Default filter enabled: trivial fillers are ignored in both auto_submit and composer modes.
+        assert_eq!(
+            decide_stt_transcript_action("   ", true, true),
+            SttTranscriptAction::IgnoreEmpty
+        );
+        assert_eq!(
+            decide_stt_transcript_action("呃。", true, true),
+            SttTranscriptAction::IgnoreFiller("呃。".into())
+        );
+        assert_eq!(
+            decide_stt_transcript_action("  um... ", false, true),
+            SttTranscriptAction::IgnoreFiller("um...".into())
+        );
+        assert_eq!(
+            decide_stt_transcript_action("呃，嗯。", true, true),
+            SttTranscriptAction::IgnoreFiller("呃，嗯。".into())
+        );
+
+        // Genuine short confirmations and real sentences with fillers pass through.
+        assert_eq!(
+            decide_stt_transcript_action("好的", true, true),
+            SttTranscriptAction::AutoSubmit("好的".into())
+        );
+        assert_eq!(
+            decide_stt_transcript_action("yes", false, true),
+            SttTranscriptAction::PopulateComposer("yes".into())
+        );
+        assert_eq!(
+            decide_stt_transcript_action("呃，帮我查一下", true, true),
+            SttTranscriptAction::AutoSubmit("呃，帮我查一下".into())
+        );
+        assert_eq!(
+            decide_stt_transcript_action("um check the build", true, true),
+            SttTranscriptAction::AutoSubmit("um check the build".into())
+        );
+
+        // Filter disabled: fillers pass through normally.
+        assert_eq!(
+            decide_stt_transcript_action("呃。", true, false),
+            SttTranscriptAction::AutoSubmit("呃。".into())
+        );
+        assert_eq!(
+            decide_stt_transcript_action("um...", false, false),
+            SttTranscriptAction::PopulateComposer("um...".into())
+        );
+    }
+
+    #[test]
+    fn copilot_toml_stt_filter_filler_utterances_default_and_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mem_dir = tmp.path().join("copilot");
+        std::fs::create_dir_all(&mem_dir).expect("mkdir");
+        let toml_path = mem_dir.join("copilot.toml");
+        let base_overrides = CopilotConfigOverrides {
+            memory_dir: Some(mem_dir),
+            ..Default::default()
+        };
+
+        // Backward compatibility: existing copilot.toml without `filter_filler_utterances` defaults true.
+        std::fs::write(&toml_path, "[stt]\nauto_submit = true\n").expect("write toml");
+        let loaded = build_copilot_config(base_overrides.clone()).expect("load default stt");
+        assert!(loaded.stt.filter_filler_utterances);
+
+        // Explicit override in copilot.toml disables filler filtering.
+        std::fs::write(
+            &toml_path,
+            "[stt]\nauto_submit = true\nfilter_filler_utterances = false\n",
+        )
+        .expect("write disabled toml");
+        let disabled = reload_copilot_config_from_disk(&loaded, &base_overrides);
+        assert!(!disabled.stt.filter_filler_utterances);
     }
 }
