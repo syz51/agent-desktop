@@ -52,10 +52,26 @@ pub enum SttPhase {
     Transcribing,
 }
 
+/// Destination for a local STT capture session.
+///
+/// Bound to each active capture inside [`SttController`] so concurrent transitions never misroute
+/// a standalone dictation utterance into Copilot HUD or vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttTarget {
+    /// Route completed speech to the Copilot HUD conversation flow (default).
+    #[default]
+    Copilot,
+    /// Insert completed speech directly at the current cursor position in the focused app.
+    Dictation,
+}
+
 /// Observable runtime state emitted via [`SttController::subscribe_status`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SttStatus {
     pub phase: SttPhase,
+    /// Active destination owning the current capture (`Copilot` when idle).
+    pub target: SttTarget,
     /// Normalized perceptual mic RMS amplitude (`0.0..=1.0`) while [`SttPhase::Listening`].
     pub rms_level: f32,
     /// True while SenseVoice + Silero VAD ONNX models are currently resident in RAM.
@@ -69,7 +85,7 @@ pub struct SttStatus {
 /// Completed speech utterance emitted by [`SttController`] to the HUD coordinator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SttTranscriptEvent {
-    /// Combined transcribed text ready for submission or composer insertion.
+    /// Combined transcribed text ready for submission, composer insertion, or cursor paste.
     pub text: String,
     /// Individual decoded VAD segments that formed this utterance.
     pub segments: Vec<SttSegment>,
@@ -77,8 +93,11 @@ pub struct SttTranscriptEvent {
     pub decode_ms: u64,
     /// Cumulative decoded speech audio duration in milliseconds.
     pub audio_ms: u64,
-    /// Snapshot of `stt.auto_submit` at the time the utterance completed.
+    /// Snapshot of `stt.auto_submit` at the time the utterance completed (Copilot target only).
     pub auto_submit: bool,
+    /// Destination bound when the capture started (`Copilot` vs standalone `Dictation`).
+    #[serde(default)]
+    pub target: SttTarget,
 }
 
 /// End-to-end STT test report returned by `desktop copilot voice test --wav | --mic`.
@@ -98,7 +117,10 @@ enum SttControlMsg {
     /// Start listening; `auto_stop_on_pause = true` stops automatically after Silero VAD closes
     /// a spoken segment and the configured `pause_grace_ms` continuation window elapses without
     /// resumed speech (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
-    Start { auto_stop_on_pause: bool },
+    Start {
+        auto_stop_on_pause: bool,
+        target: SttTarget,
+    },
     /// Upgrade an active capture session between tap-to-toggle and push-to-talk mode.
     SetAutoStopOnPause(bool),
     /// Stop recording, flush trailing silence + decode remaining audio, and emit transcript.
@@ -119,6 +141,7 @@ struct ActiveCapture {
     chunk_rx: std::sync::mpsc::Receiver<Vec<f32>>,
     rms_rx: watch::Receiver<f32>,
     auto_stop_on_pause: bool,
+    target: SttTarget,
     segments: Vec<SttSegment>,
     /// Armed after Silero VAD closes a segment in hands-free toggle mode (`auto_stop_on_pause`)
     /// so natural mid-sentence continuation pauses do not prematurely submit the turn.
@@ -233,16 +256,22 @@ impl SttController {
         self.listening.load(Ordering::Acquire)
     }
 
-    /// Begin voice capture.
+    /// Begin voice capture routed to the Copilot HUD conversation flow.
     ///
     /// When `auto_stop_on_pause` is `true`, recording stops automatically once Silero VAD closes
     /// a spoken segment and `stt.pause_grace_ms` elapses without resumed speech (joining any
     /// continuation segments spoken during the grace window); when `false` (push-to-talk),
     /// recording continues until [`Self::stop_listening`] is called.
     pub fn start_listening(&self, auto_stop_on_pause: bool) {
-        let _ = self
-            .cmd_tx
-            .send(SttControlMsg::Start { auto_stop_on_pause });
+        self.start_listening_for(auto_stop_on_pause, SttTarget::Copilot);
+    }
+
+    /// Begin voice capture bound to an explicit [`SttTarget`] (`Copilot` vs standalone `Dictation`).
+    pub fn start_listening_for(&self, auto_stop_on_pause: bool, target: SttTarget) {
+        let _ = self.cmd_tx.send(SttControlMsg::Start {
+            auto_stop_on_pause,
+            target,
+        });
     }
 
     /// Update whether the currently active capture stops automatically on a VAD pause.
@@ -326,8 +355,11 @@ async fn run_stt_coordinator(
                         break;
                     };
                     match msg {
-                        SttControlMsg::Start { auto_stop_on_pause } => {
-                            if !cfg.enabled {
+                        SttControlMsg::Start {
+                            auto_stop_on_pause,
+                            target,
+                        } => {
+                            if target == SttTarget::Copilot && !cfg.enabled {
                                 continue;
                             }
                             // Open the mic BEFORE lazily loading ONNX models so early words
@@ -355,6 +387,7 @@ async fn run_stt_coordinator(
                             if pipeline.is_none() {
                                 status_tx.send_modify(|s| {
                                     s.phase = SttPhase::Loading;
+                                    s.target = target;
                                     s.rms_level = 0.0;
                                     s.last_error = None;
                                 });
@@ -397,6 +430,7 @@ async fn run_stt_coordinator(
 
                             status_tx.send_modify(|s| {
                                 s.phase = SttPhase::Listening;
+                                s.target = target;
                                 s.model_loaded = true;
                                 s.rms_level = 0.0;
                                 s.last_error = None;
@@ -407,6 +441,7 @@ async fn run_stt_coordinator(
                                 chunk_rx,
                                 rms_rx,
                                 auto_stop_on_pause,
+                                target,
                                 segments: Vec::new(),
                                 pause_deadline: None,
                                 last_rms_publish: Instant::now(),
@@ -437,6 +472,7 @@ async fn run_stt_coordinator(
                             listening.store(false, Ordering::Release);
                             status_tx.send_modify(|s| {
                                 s.phase = SttPhase::Idle;
+                                s.target = SttTarget::Copilot;
                                 s.rms_level = 0.0;
                                 s.model_loaded = false;
                             });
@@ -528,6 +564,7 @@ async fn run_stt_coordinator(
             if let Some(reply) = shutdown_reply {
                 status_tx.send_modify(|s| {
                     s.phase = SttPhase::Idle;
+                    s.target = SttTarget::Copilot;
                     s.rms_level = 0.0;
                     s.model_loaded = false;
                 });
@@ -537,6 +574,7 @@ async fn run_stt_coordinator(
             let is_loaded = model_loaded.load(Ordering::Acquire);
             status_tx.send_modify(|s| {
                 s.phase = SttPhase::Idle;
+                s.target = SttTarget::Copilot;
                 s.rms_level = 0.0;
                 s.model_loaded = is_loaded;
             });
@@ -756,6 +794,7 @@ async fn run_stt_coordinator(
                         last_used = Some(Instant::now());
                         status_tx.send_modify(|s| {
                             s.phase = SttPhase::Idle;
+                            s.target = SttTarget::Copilot;
                             s.rms_level = 0.0;
                             s.model_loaded = model_loaded.load(Ordering::Acquire);
                         });
@@ -778,6 +817,7 @@ async fn run_stt_coordinator(
                         listening.store(false, Ordering::Release);
                         status_tx.send_modify(|s| {
                             s.phase = SttPhase::Idle;
+                            s.target = SttTarget::Copilot;
                             s.rms_level = 0.0;
                             s.model_loaded = false;
                         });
@@ -820,6 +860,7 @@ async fn finalize_active_capture(
 
     status_tx.send_modify(|s| {
         s.phase = SttPhase::Transcribing;
+        s.target = cap.target;
         s.rms_level = 0.0;
     });
 
@@ -869,8 +910,10 @@ async fn finalize_active_capture(
 
     listening.store(false, Ordering::Release);
     *last_used = Some(Instant::now());
+    let target = cap.target;
     status_tx.send_modify(|s| {
         s.phase = SttPhase::Idle;
+        s.target = SttTarget::Copilot;
         s.rms_level = 0.0;
     });
 
@@ -885,6 +928,7 @@ async fn finalize_active_capture(
                 decode_ms,
                 audio_ms,
                 auto_submit,
+                target,
             });
         }
     }
@@ -945,6 +989,7 @@ fn publish_stt_error(
 ) {
     status_tx.send_modify(|s| {
         s.phase = SttPhase::Idle;
+        s.target = SttTarget::Copilot;
         s.rms_level = 0.0;
         s.model_loaded = model_loaded.load(Ordering::Acquire);
         s.error_seq = s.error_seq.saturating_add(1);
@@ -1741,6 +1786,94 @@ mod tests {
         assert!(!ctrl.is_listening());
 
         drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_tags_dictation_target_and_works_when_copilot_stt_disabled() {
+        let cfg = SttConfig {
+            enabled: false,
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Hello dictation 你好".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+        let mut status_rx = ctrl.subscribe_status();
+
+        // Copilot voice is ignored when `stt.enabled = false`.
+        ctrl.start_listening(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!ctrl.is_listening());
+
+        // Standalone Dictation still activates cleanly on the shared STT pipeline.
+        ctrl.start_listening_for(true, SttTarget::Dictation);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while status_rx.borrow().phase != SttPhase::Listening && Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(50), status_rx.changed()).await;
+        }
+        assert_eq!(status_rx.borrow().phase, SttPhase::Listening);
+        assert_eq!(status_rx.borrow().target, SttTarget::Dictation);
+
+        let mut seg = vec![0.7_f32; 2_048];
+        seg.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(seg).expect("send dictation speech");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("dictation transcript timeout")
+            .expect("dictation transcript");
+        assert_eq!(ev.text, "Hello dictation 你好");
+        assert_eq!(ev.target, SttTarget::Dictation);
+        assert_eq!(status_rx.borrow().phase, SttPhase::Idle);
+        assert_eq!(status_rx.borrow().target, SttTarget::Copilot);
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_preserves_distinct_targets_across_alternating_captures() {
+        let mut samples = vec![0.7_f32; 2_048];
+        samples.extend(vec![0.0_f32; 2_560]);
+
+        let cfg = SttConfig {
+            enabled: true,
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(InMemoryPcmSource::new(samples));
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Copilot prompt".into(), "Dictated sentence".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        // Turn 1: Copilot voice.
+        ctrl.start_listening_for(true, SttTarget::Copilot);
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("copilot ev timeout")
+            .expect("copilot ev");
+        assert_eq!(ev1.text, "Copilot prompt");
+        assert_eq!(ev1.target, SttTarget::Copilot);
+
+        // Turn 2: Dictation on the same already-loaded pipeline.
+        ctrl.start_listening_for(true, SttTarget::Dictation);
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("dictation ev timeout")
+            .expect("dictation ev");
+        assert_eq!(ev2.text, "Dictated sentence");
+        assert_eq!(ev2.target, SttTarget::Dictation);
+
         ctrl.shutdown().await;
     }
 }

@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use desktop_copilot::{
-    AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
-    LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput,
-    RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name,
-    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
-    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
+    AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationConfig,
+    DictationInsertMethod, FleetPeerSummary, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore,
+    NotificationRequest, ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions,
+    SystemClock, display_model_name, format_dictated_text, format_tool_activity_line,
+    inspect_stt_models, inspect_voice_refs, is_local_stt_compiled, sanitize_notification,
+    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
     synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
@@ -451,6 +452,7 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
         "tts": cfg.tts,
         "voice_refs": refs,
         "stt": cfg.stt,
+        "dictation": cfg.dictation,
         "stt_models": stt_models,
         "local_stt_compiled": is_local_stt_compiled(),
     });
@@ -491,6 +493,138 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("  models_ready:       {}", stt_models.all_ready);
     for warn in &stt_models.warnings {
         println!("  warning:            {warn}");
+    }
+    println!();
+    println!("Standalone System-Wide Dictation ([dictation])");
+    println!("  enabled:            {}", cfg.dictation.enabled);
+    println!(
+        "  hotkey:             {}",
+        cfg.dictation.hotkey.as_deref().unwrap_or("(disabled)")
+    );
+    println!("  mode:               {:?}", cfg.dictation.mode);
+    println!("  insert_method:      {:?}", cfg.dictation.insert_method);
+    println!("  restore_clipboard:  {}", cfg.dictation.restore_clipboard);
+    println!("  paste_settle_ms:    {}", cfg.dictation.paste_settle_ms);
+    println!("  trailing_space:     {}", cfg.dictation.trailing_space);
+    Ok(())
+}
+
+/// Standalone CLI handler for `desktop dictate`: inspect dictation config/readiness (`--status`)
+/// or record one local speech utterance via SenseVoice + Silero VAD and insert it directly at the
+/// focused cursor (without opening or sending anything to Copilot HUD).
+#[allow(clippy::too_many_arguments)]
+pub fn run_dictate(
+    cfg: &CopilotConfig,
+    status_only: bool,
+    dry_run: bool,
+    duration_secs: Option<u64>,
+    method_override: Option<DictationInsertMethod>,
+    no_restore_clipboard: bool,
+    trailing_space_override: Option<bool>,
+    models_dir_override: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let mut stt_cfg = cfg.stt.clone();
+    if let Some(dir) = models_dir_override {
+        stt_cfg.models_dir = dir.to_path_buf();
+    }
+    stt_cfg.validate()?;
+
+    let mut dict_cfg = cfg.dictation.clone();
+    if let Some(m) = method_override {
+        dict_cfg.insert_method = m;
+    }
+    if no_restore_clipboard {
+        dict_cfg.restore_clipboard = false;
+    }
+    if let Some(ts) = trailing_space_override {
+        dict_cfg.trailing_space = ts;
+    }
+    dict_cfg.validate()?;
+
+    if status_only {
+        let stt_models = inspect_stt_models(&stt_cfg.models_dir);
+        let payload = serde_json::json!({
+            "dictation": dict_cfg,
+            "stt_models": stt_models,
+            "local_stt_compiled": is_local_stt_compiled(),
+        });
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        println!("Standalone System-Wide Dictation");
+        println!("  enabled:            {}", dict_cfg.enabled);
+        println!(
+            "  hotkey:             {}",
+            dict_cfg.hotkey.as_deref().unwrap_or("(disabled)")
+        );
+        println!("  mode:               {:?}", dict_cfg.mode);
+        println!("  insert_method:      {:?}", dict_cfg.insert_method);
+        println!("  restore_clipboard:  {}", dict_cfg.restore_clipboard);
+        println!("  paste_settle_ms:    {}", dict_cfg.paste_settle_ms);
+        println!("  trailing_space:     {}", dict_cfg.trailing_space);
+        println!("  local_stt_compiled: {}", stt_models.local_stt_compiled);
+        println!("  models_dir:         {}", stt_models.models_dir.display());
+        println!("  models_ready:       {}", stt_models.all_ready);
+        for warn in &stt_models.warnings {
+            println!("  warning:            {warn}");
+        }
+        return Ok(());
+    }
+
+    let secs = duration_secs.unwrap_or(5).clamp(1, 60);
+    if !json_out {
+        eprintln!(
+            "Dictating from default microphone for {secs}s (speak EN/ZH; press Ctrl-C to abort)..."
+        );
+    }
+    let report = transcribe_live_mic(&stt_cfg, secs as f64)?;
+    let formatted = format_dictated_text(&report.text, dict_cfg.trailing_space);
+
+    let insert_detail: Option<String> = match (dry_run, formatted.as_deref()) {
+        (true, _) | (_, None) => None,
+        (false, Some(text)) => {
+            #[cfg(target_os = "macos")]
+            {
+                let detail =
+                    desktop_macos::insert_text_at_cursor(text, to_macos_insert_method(&dict_cfg))
+                        .map_err(|err| anyhow::anyhow!("failed inserting dictated text: {err}"))?;
+                Some(detail)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = text;
+                anyhow::bail!(
+                    "direct cursor insertion via `desktop dictate` is currently macOS-only (re-run with `--dry-run` to print recognized text)"
+                );
+            }
+        }
+    };
+
+    if json_out {
+        let payload = serde_json::json!({
+            "text": formatted.as_deref().unwrap_or(""),
+            "inserted": insert_detail.is_some(),
+            "insert_detail": insert_detail,
+            "dry_run": dry_run,
+            "audio_ms": report.audio_ms,
+            "decode_ms": report.decode_ms,
+            "model_load_ms": report.model_load_ms,
+            "segments": report.segments.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    match (formatted.as_deref(), insert_detail.as_deref()) {
+        (None, _) => println!("No speech detected."),
+        (Some(text), Some(detail)) => {
+            println!("Dictated ({detail}, {}ms decode): {text}", report.decode_ms);
+        }
+        (Some(text), None) => {
+            println!("{text}");
+        }
     }
     Ok(())
 }
@@ -3974,6 +4108,63 @@ pub fn parse_hud_voice_trigger(raw: &str) -> Result<desktop_macos::hud::HudVoice
     parse_hud_hotkey(raw).map(HudVoiceTrigger::KeyCombo)
 }
 
+#[cfg(target_os = "macos")]
+fn to_macos_insert_method(cfg: &DictationConfig) -> desktop_macos::TextInsertMethod {
+    match cfg.insert_method {
+        DictationInsertMethod::Paste => desktop_macos::TextInsertMethod::Paste {
+            restore_clipboard: cfg.restore_clipboard,
+            settle_ms: cfg.paste_settle_ms,
+        },
+        DictationInsertMethod::Type => desktop_macos::TextInsertMethod::Type,
+    }
+}
+
+/// Resolve the runtime macOS dictation trigger from `[dictation]` config, falling back to
+/// `Double-Control` (`⌃⌃`) on unparseable values and returning `None` with a warning if it
+/// conflicts with the active HUD toggle hotkey (including `--hotkey` CLI overrides) or the
+/// active Copilot voice hotkey.
+#[cfg(target_os = "macos")]
+fn resolve_dictation_trigger(
+    cfg: &DictationConfig,
+    hud_hotkey: desktop_macos::hud::HudHotkey,
+    voice_hotkey: Option<desktop_macos::hud::HudVoiceTrigger>,
+    stt_enabled: bool,
+) -> Option<desktop_macos::hud::HudVoiceTrigger> {
+    use desktop_macos::hud::HudVoiceTrigger;
+
+    if !cfg.enabled {
+        return None;
+    }
+    let combo = cfg.hotkey.as_deref()?;
+    let parsed = match parse_hud_voice_trigger(combo) {
+        Ok(trigger) => trigger,
+        Err(err) => {
+            tracing::warn!(
+                hotkey = combo,
+                error = %err,
+                "invalid [dictation].hotkey in copilot.toml; falling back to default Double-Control"
+            );
+            HudVoiceTrigger::default_dictation()
+        }
+    };
+
+    if parsed == HudVoiceTrigger::KeyCombo(hud_hotkey) {
+        tracing::warn!(
+            shortcut = %parsed.display_shortcut(),
+            "disabling [dictation].hotkey because it conflicts with Copilot HUD toggle hotkey"
+        );
+        return None;
+    }
+    if stt_enabled && voice_hotkey == Some(parsed) {
+        tracing::warn!(
+            shortcut = %parsed.display_shortcut(),
+            "disabling [dictation].hotkey because it conflicts with Copilot voice hotkey"
+        );
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Launch the native macOS Menu-Bar + Floating Copilot HUD on the main thread,
 /// bridged to a background multi-thread Tokio runtime hosting a warm persistent
 /// [`AgyStreamSession`] and the zero-token [`desktop_copilot::ThreadWatcher`].
@@ -4032,6 +4223,13 @@ pub fn run_hud(
         desktop_copilot::SttInputMode::Toggle => HudVoiceMode::Toggle,
         desktop_copilot::SttInputMode::PushToTalk => HudVoiceMode::PushToTalk,
     };
+    let dictation_hotkey =
+        resolve_dictation_trigger(&cfg.dictation, hotkey, voice_hotkey, cfg.stt.enabled);
+    let dictation_mode = match cfg.dictation.mode {
+        desktop_copilot::SttInputMode::Hybrid => HudVoiceMode::Hybrid,
+        desktop_copilot::SttInputMode::Toggle => HudVoiceMode::Toggle,
+        desktop_copilot::SttInputMode::PushToTalk => HudVoiceMode::PushToTalk,
+    };
 
     let ready_hint = format!("{host} ready");
     let hud_config = HudConfig {
@@ -4039,6 +4237,9 @@ pub fn run_hud(
         voice_hotkey,
         voice_mode,
         stt_enabled: cfg.stt.enabled,
+        dictation_hotkey,
+        dictation_mode,
+        dictation_enabled: cfg.dictation.enabled,
         ready_hint,
         tts_enabled: cfg.tts.enabled,
         ..HudConfig::default()
@@ -4131,11 +4332,11 @@ async fn run_hud_coordinator(
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use desktop_copilot::{
-        CopilotError, LocalT3Runner, ReminderScheduler, SttController, SttPhase, ThreadWatcher,
-        TtsController, WatcherConfig, count_active_tracked_threads,
+        CopilotError, LocalT3Runner, ReminderScheduler, SttController, SttPhase, SttTarget,
+        ThreadWatcher, TtsController, WatcherConfig, count_active_tracked_threads,
     };
     use desktop_macos::hud::{
-        HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction, HudSttPhase,
+        HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction, HudSttPhase, HudSttTarget,
     };
 
     const MAX_PENDING_WAKEUPS: usize = 8;
@@ -4407,6 +4608,7 @@ async fn run_hud_coordinator(
     let stt_status_task = {
         let mut status_rx = stt.subscribe_status();
         let mut last_error_seq = status_rx.borrow().error_seq;
+        let mut last_active_target = SttTarget::Copilot;
         let hud_ref = hud.clone();
         tokio::spawn(async move {
             loop {
@@ -4414,17 +4616,28 @@ async fn run_hud_coordinator(
                     break;
                 }
                 let status = status_rx.borrow_and_update().clone();
+                if status.phase != SttPhase::Idle {
+                    last_active_target = status.target;
+                }
                 let hud_phase = match status.phase {
                     SttPhase::Idle => HudSttPhase::Idle,
                     SttPhase::Loading => HudSttPhase::Loading,
                     SttPhase::Listening => HudSttPhase::Listening,
                     SttPhase::Transcribing => HudSttPhase::Transcribing,
                 };
-                hud_ref.set_stt_state(hud_phase, status.rms_level);
+                let hud_target = match status.target {
+                    SttTarget::Copilot => HudSttTarget::Copilot,
+                    SttTarget::Dictation => HudSttTarget::Dictation,
+                };
+                hud_ref.set_stt_state_with_target(hud_phase, status.rms_level, hud_target);
                 if status.error_seq > last_error_seq {
                     last_error_seq = status.error_seq;
                     if let Some(err) = status.last_error {
-                        hud_ref.show_toast("Voice input failed", &err);
+                        let toast_title = match last_active_target {
+                            SttTarget::Copilot => "Voice input failed",
+                            SttTarget::Dictation => "Dictation failed",
+                        };
+                        hud_ref.show_toast(toast_title, &err);
                     }
                 }
             }
@@ -4513,6 +4726,7 @@ async fn run_hud_coordinator(
                         | MacHudCommand::BargeInTts
                         | MacHudCommand::SetTtsEnabled(false)
                         | MacHudCommand::StartVoiceInput { .. }
+                        | MacHudCommand::StartDictation { .. }
                 );
                 let interrupts_turn = match &cmd {
                     MacHudCommand::Submit(_)
@@ -4523,6 +4737,7 @@ async fn run_hud_coordinator(
                     MacHudCommand::SetTtsEnabled(_)
                     | MacHudCommand::BargeInTts
                     | MacHudCommand::StartVoiceInput { .. }
+                    | MacHudCommand::StartDictation { .. }
                     | MacHudCommand::SetVoiceAutoStop(_)
                     | MacHudCommand::StopVoiceInput
                     | MacHudCommand::CancelVoiceInput => false,
@@ -5397,7 +5612,14 @@ async fn run_hud_coordinator(
                     MacHudCommand::StartVoiceInput { auto_stop_on_pause } => {
                         tts.barge_in();
                         hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
-                        stt.start_listening(auto_stop_on_pause);
+                        stt.start_listening_for(auto_stop_on_pause, SttTarget::Copilot);
+                    }
+                    MacHudCommand::StartDictation { auto_stop_on_pause } => {
+                        if active_cfg.dictation.enabled {
+                            tts.barge_in();
+                            hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
+                            stt.start_listening_for(auto_stop_on_pause, SttTarget::Dictation);
+                        }
                     }
                     MacHudCommand::SetVoiceAutoStop(val) => {
                         stt.set_auto_stop_on_pause(val);
@@ -5469,32 +5691,64 @@ async fn run_hud_coordinator(
                     stt_open = false;
                     continue;
                 };
-                let text = ev.text.trim().to_string();
-                if text.is_empty() {
-                    continue;
-                }
-                tracing::info!(
-                    chars = text.chars().count(),
-                    audio_ms = ev.audio_ms,
-                    decode_ms = ev.decode_ms,
-                    auto_submit = ev.auto_submit,
-                    "local SenseVoice STT transcript ready"
-                );
-                if ev.auto_submit {
-                    tts.barge_in();
-                    interrupt_epoch.fetch_add(1, Ordering::AcqRel);
-                    if let Ok(guard) = active_turn_stop_shared.lock()
-                        && let Some(stop_flag) = guard.as_ref()
-                    {
-                        stop_flag.store(true, Ordering::Release);
+                match ev.target {
+                    SttTarget::Dictation => {
+                        let Some(insert_text) = format_dictated_text(
+                            &ev.text,
+                            active_cfg.dictation.trailing_space,
+                        ) else {
+                            continue;
+                        };
+                        let insert_method = to_macos_insert_method(&active_cfg.dictation);
+                        tracing::info!(
+                            chars = insert_text.chars().count(),
+                            audio_ms = ev.audio_ms,
+                            decode_ms = ev.decode_ms,
+                            method = ?active_cfg.dictation.insert_method,
+                            "standalone local dictation transcript ready; inserting at focused cursor"
+                        );
+                        let hud_ref = hud.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(err) =
+                                desktop_macos::insert_text_at_cursor(&insert_text, insert_method)
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed inserting dictated text at focused cursor"
+                                );
+                                hud_ref.show_toast("Dictation insert failed", &err.to_string());
+                            }
+                        });
                     }
-                    // Record user's spoken prompt in HUD transcript silently without stealing
-                    // focus when triggered in the background, then submit straight to the warm session.
-                    hud.begin_background_turn(&text);
-                    let _ = voice_cmd_tx.send(MacHudCommand::Submit(text));
-                } else {
-                    // Populate the HUD composer and summon focus so the user can edit before sending.
-                    hud.set_input_text(text, true);
+                    SttTarget::Copilot => {
+                        let text = ev.text.trim().to_string();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        tracing::info!(
+                            chars = text.chars().count(),
+                            audio_ms = ev.audio_ms,
+                            decode_ms = ev.decode_ms,
+                            auto_submit = ev.auto_submit,
+                            "local SenseVoice STT transcript ready"
+                        );
+                        if ev.auto_submit {
+                            tts.barge_in();
+                            interrupt_epoch.fetch_add(1, Ordering::AcqRel);
+                            if let Ok(guard) = active_turn_stop_shared.lock()
+                                && let Some(stop_flag) = guard.as_ref()
+                            {
+                                stop_flag.store(true, Ordering::Release);
+                            }
+                            // Record user's spoken prompt in HUD transcript silently without stealing
+                            // focus when triggered in the background, then submit straight to the warm session.
+                            hud.begin_background_turn(&text);
+                            let _ = voice_cmd_tx.send(MacHudCommand::Submit(text));
+                        } else {
+                            // Populate the HUD composer and summon focus so the user can edit before sending.
+                            hud.set_input_text(text, true);
+                        }
+                    }
                 }
             }
             maybe_ctrl = async {
@@ -6456,6 +6710,67 @@ done
             desktop_macos::hud::HudVoiceTrigger::KeyCombo(
                 parse_hud_hotkey("option+shift+space").unwrap()
             )
+        );
+        assert_eq!(
+            parse_hud_voice_trigger("double_control").expect("double_control"),
+            desktop_macos::hud::HudVoiceTrigger::default_dictation()
+        );
+
+        // Dictation trigger conflict resolution against HUD hotkey (including CLI overrides) and
+        // Copilot voice hotkey.
+        let hud_hk = desktop_macos::hud::HudHotkey::default();
+        let voice_hk = Some(desktop_macos::hud::HudVoiceTrigger::default_voice());
+        let default_dict = DictationConfig::default();
+        assert_eq!(
+            resolve_dictation_trigger(&default_dict, hud_hk, voice_hk, true),
+            Some(desktop_macos::hud::HudVoiceTrigger::default_dictation())
+        );
+
+        // Conflicts with Copilot voice hotkey -> disabled safely.
+        let mut collide_voice = default_dict.clone();
+        collide_voice.hotkey = Some("double_option".into());
+        assert_eq!(
+            resolve_dictation_trigger(&collide_voice, hud_hk, voice_hk, true),
+            None
+        );
+        // Allowed when Copilot STT is disabled.
+        assert_eq!(
+            resolve_dictation_trigger(&collide_voice, hud_hk, voice_hk, false),
+            voice_hk
+        );
+
+        // Conflicts with CLI-overridden HUD toggle hotkey -> disabled safely.
+        let custom_hud = parse_hud_hotkey("ctrl+shift+d").unwrap();
+        let mut collide_hud = default_dict.clone();
+        collide_hud.hotkey = Some("ctrl+shift+d".into());
+        assert_eq!(
+            resolve_dictation_trigger(&collide_hud, custom_hud, voice_hk, true),
+            None
+        );
+
+        // Disabled dictation returns None.
+        let mut disabled = default_dict.clone();
+        disabled.enabled = false;
+        assert_eq!(
+            resolve_dictation_trigger(&disabled, hud_hk, voice_hk, true),
+            None
+        );
+
+        // DictationInsertMethod maps cleanly to macOS TextInsertMethod.
+        assert_eq!(
+            to_macos_insert_method(&default_dict),
+            desktop_macos::TextInsertMethod::Paste {
+                restore_clipboard: true,
+                settle_ms: desktop_copilot::DEFAULT_DICTATION_PASTE_SETTLE_MS,
+            }
+        );
+        let type_dict = DictationConfig {
+            insert_method: DictationInsertMethod::Type,
+            ..default_dict
+        };
+        assert_eq!(
+            to_macos_insert_method(&type_dict),
+            desktop_macos::TextInsertMethod::Type
         );
     }
 
