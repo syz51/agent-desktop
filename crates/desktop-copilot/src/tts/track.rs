@@ -164,20 +164,9 @@ impl FallbackGuard {
             }
             self.line_buf.push(ch);
 
-            // If we already emitted enough prose on the current single line, cut cleanly at a
-            // sentence/clause/whitespace boundary without waiting for a newline.
-            if !self.in_code_fence && self.emitted_chars == 0 {
-                // While on line 1, allow streaming through once we know it's not a fence/table/rule.
-                let line_chars = self.line_buf.chars().count();
-                if line_chars > max_chars + 40 {
-                    self.flush_line_prefix_and_truncate(
-                        max_chars,
-                        spoken_accum,
-                        spoken_out,
-                        spoken_done,
-                    );
-                }
-            } else if !self.in_code_fence
+            // If the current single line already exceeds the fallback budget, cut cleanly
+            // without waiting for a trailing newline (checking structured Markdown prefixes first).
+            if !self.in_code_fence
                 && self.emitted_chars + self.line_buf.chars().count() > max_chars + 40
             {
                 self.flush_line_prefix_and_truncate(
@@ -288,13 +277,22 @@ impl FallbackGuard {
         spoken_done: &mut bool,
     ) {
         let raw = std::mem::take(&mut self.line_buf);
-        let remaining = max_chars.saturating_sub(self.emitted_chars);
-        if remaining >= 20 {
-            let cleaned = sanitize_for_speech(raw.trim());
-            let prefix = slice_clean_spoken_prefix(&cleaned, remaining);
-            if !prefix.is_empty() {
-                append_spoken_piece(spoken_accum, spoken_out, &prefix);
-                self.emitted_chars += prefix.chars().count();
+        let trimmed = raw.trim();
+        // Never speak a prefix of structured Markdown (code fence, table, horizontal rule,
+        // or bullet/numbered list after an existing lead) when truncating mid-line.
+        let is_structured_cutoff = detect_fence_line(&raw, self.in_code_fence).is_some()
+            || is_horizontal_rule_or_table(trimmed)
+            || is_partial_table_row(trimmed)
+            || (is_list_item_line(trimmed) && self.emitted_chars >= 12);
+        if !is_structured_cutoff {
+            let remaining = max_chars.saturating_sub(self.emitted_chars);
+            if remaining >= 20 {
+                let cleaned = sanitize_for_speech(trimmed);
+                let prefix = slice_clean_spoken_prefix(&cleaned, remaining);
+                if !prefix.is_empty() {
+                    append_spoken_piece(spoken_accum, spoken_out, &prefix);
+                    self.emitted_chars += prefix.chars().count();
+                }
             }
         }
         self.trigger_truncation(spoken_accum, spoken_out, spoken_done);
@@ -333,6 +331,12 @@ pub struct DualTrackDemuxer {
     state: DemuxState,
     display_accum: String,
     spoken_accum: String,
+    /// Per-segment spoken buffer used to promote spoken-only `<spoken>...</spoken>`
+    /// segments into display output even when an earlier pre-tool segment emitted display text.
+    segment_spoken_accum: String,
+    segment_display_emitted: bool,
+    segment_saw_explicit_spoken: bool,
+    need_spoken_separator: bool,
     saw_explicit_spoken: bool,
     any_fallback_truncated: bool,
     fallback: FallbackGuard,
@@ -349,6 +353,10 @@ impl DualTrackDemuxer {
             },
             display_accum: String::new(),
             spoken_accum: String::new(),
+            segment_spoken_accum: String::new(),
+            segment_display_emitted: false,
+            segment_saw_explicit_spoken: false,
+            need_spoken_separator: false,
             saw_explicit_spoken: false,
             any_fallback_truncated: false,
             fallback: FallbackGuard::default(),
@@ -421,11 +429,21 @@ impl DualTrackDemuxer {
             DemuxState::AfterSpokenLeadingWs | DemuxState::InDisplay => {}
         }
 
+        // If this segment emitted only `<spoken>...</spoken>` with no separate display body,
+        // promote it into the display stream before moving past the tool boundary.
+        self.promote_segment_spoken_if_display_empty(&mut step);
+
         // Preserve a clean paragraph break if another display segment follows later.
         if !self.display_accum.is_empty() && !self.display_accum.ends_with('\n') {
             self.display_accum.push('\n');
             step.display_delta.push('\n');
         }
+        if !self.spoken_accum.is_empty() && !self.spoken_accum.ends_with(char::is_whitespace) {
+            self.need_spoken_separator = true;
+        }
+        self.segment_spoken_accum.clear();
+        self.segment_display_emitted = false;
+        self.segment_saw_explicit_spoken = false;
         self.fallback.reset_segment();
         self.state = DemuxState::DetectStart {
             pending: String::new(),
@@ -434,7 +452,7 @@ impl DualTrackDemuxer {
     }
 
     /// Finalize the turn, flushing any buffered prefix/fallback text and promoting
-    /// spoken-only replies into `display_reply` so the HUD is never left blank.
+    /// spoken-only segments into `display_reply` so the HUD is never missing an answer.
     pub fn finish(&mut self) -> DualTrackFinish {
         let mut step = DualTrackStep::default();
 
@@ -471,9 +489,9 @@ impl DualTrackDemuxer {
         }
 
         self.state = DemuxState::InDisplay;
+        self.promote_segment_spoken_if_display_empty(&mut step);
 
-        // If the model emitted only `<spoken>...</spoken>` with no separate display body,
-        // promote the spoken text into the display reply so the HUD renders cleanly.
+        // Final safety net if display is still empty while spoken text exists.
         let mut display_reply = self.display_accum.trim().to_string();
         if display_reply.is_empty() {
             let promoted = self.spoken_accum.trim().to_string();
@@ -526,6 +544,7 @@ impl DualTrackDemuxer {
                         {
                             let rest = trimmed[OPEN_TAG.len()..].to_string();
                             self.saw_explicit_spoken = true;
+                            self.segment_saw_explicit_spoken = true;
                             self.state = DemuxState::InSpoken {
                                 close_buf: String::new(),
                             };
@@ -590,6 +609,9 @@ impl DualTrackDemuxer {
                 DemuxState::InDisplay => {
                     self.display_accum.push_str(&chunk);
                     step.display_delta.push_str(&chunk);
+                    if !chunk.trim().is_empty() {
+                        self.segment_display_emitted = true;
+                    }
                     break;
                 }
                 DemuxState::FallbackMirror => {
@@ -609,22 +631,57 @@ impl DualTrackDemuxer {
     }
 
     fn emit_spoken(&mut self, text: &str, step: &mut DualTrackStep) {
+        if self.need_spoken_separator && !text.is_empty() {
+            self.need_spoken_separator = false;
+            if !text.starts_with(char::is_whitespace) {
+                self.spoken_accum.push(' ');
+            }
+        }
         self.spoken_accum.push_str(text);
+        self.segment_spoken_accum.push_str(text);
         if self.config.mode != DualTrackMode::DisplayOnly {
             step.spoken_delta.push_str(text);
         }
     }
 
+    fn promote_segment_spoken_if_display_empty(&mut self, step: &mut DualTrackStep) {
+        if !self.segment_saw_explicit_spoken || self.segment_display_emitted {
+            return;
+        }
+        let promoted = self.segment_spoken_accum.trim().to_string();
+        if promoted.is_empty() {
+            return;
+        }
+        if !self.display_accum.is_empty() && !self.display_accum.ends_with('\n') {
+            self.display_accum.push('\n');
+            step.display_delta.push('\n');
+        }
+        self.display_accum.push_str(&promoted);
+        step.display_delta.push_str(&promoted);
+        self.segment_display_emitted = true;
+    }
+
     fn emit_fallback_or_display(&mut self, text: &str, step: &mut DualTrackStep) {
         self.display_accum.push_str(text);
         step.display_delta.push_str(text);
+        if !text.trim().is_empty() {
+            self.segment_display_emitted = true;
+        }
         match self.config.mode {
             DualTrackMode::DisplayOnly => {}
             DualTrackMode::Verbatim => {
+                if self.need_spoken_separator && !text.is_empty() {
+                    self.need_spoken_separator = false;
+                    if !text.starts_with(char::is_whitespace) {
+                        self.spoken_accum.push(' ');
+                        step.spoken_delta.push(' ');
+                    }
+                }
                 self.spoken_accum.push_str(text);
                 step.spoken_delta.push_str(text);
             }
             DualTrackMode::Summary => {
+                self.need_spoken_separator = false;
                 self.fallback.push(
                     text,
                     self.config.max_fallback_chars,
@@ -737,6 +794,10 @@ fn is_horizontal_rule_or_table(trimmed: &str) -> bool {
         && (no_ws.chars().all(|c| c == '-')
             || no_ws.chars().all(|c| c == '*')
             || no_ws.chars().all(|c| c == '_'))
+}
+
+fn is_partial_table_row(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed[1..].contains('|')
 }
 
 fn is_list_item_line(trimmed: &str) -> bool {
@@ -987,8 +1048,73 @@ mod tests {
         assert_eq!(s2.display_delta, "**Air**: online (v0.4.11)");
 
         let fin = demux.finish();
-        assert_eq!(fin.display_reply, "**Air**: online (v0.4.11)");
-        assert!(fin.spoken_reply.unwrap().contains("Air is online."));
+        assert_eq!(
+            fin.display_reply,
+            "Checking Air now.\n**Air**: online (v0.4.11)"
+        );
+        assert_eq!(
+            fin.spoken_reply.as_deref(),
+            Some("Checking Air now. Air is online.")
+        );
+    }
+
+    #[test]
+    fn demuxer_promotes_post_tool_spoken_only_answer_when_pre_tool_display_exists() {
+        let mut demux = DualTrackDemuxer::new(DualTrackConfig {
+            mode: DualTrackMode::Summary,
+            max_fallback_chars: 220,
+        });
+
+        let _ = demux.push_delta("Checking Air...");
+        let _ = demux.on_tool_boundary();
+        let s2 = demux.push_delta("<spoken>Air is online.</spoken>");
+        assert_eq!(s2.spoken_delta, "Air is online.");
+        assert!(s2.spoken_done);
+
+        let fin = demux.finish();
+        assert_eq!(fin.display_reply, "Checking Air...\nAir is online.");
+        assert_eq!(fin.display_delta, "Air is online.");
+        assert_eq!(
+            fin.spoken_reply.as_deref(),
+            Some("Checking Air... Air is online.")
+        );
+    }
+
+    #[test]
+    fn demuxer_fallback_mid_line_overflow_does_not_speak_long_bullet_or_table_row() {
+        let long_bullet = format!(
+            "All checks passed cleanly.\n- {}",
+            "very detailed item text ".repeat(15)
+        );
+        let fin = split_dual_track_reply(
+            &long_bullet,
+            DualTrackConfig {
+                mode: DualTrackMode::Summary,
+                max_fallback_chars: 120,
+            },
+        );
+        assert!(fin.fallback_truncated);
+        assert_eq!(
+            fin.spoken_reply.as_deref(),
+            Some("All checks passed cleanly. More details on screen.")
+        );
+
+        let long_table = format!(
+            "Summary ready.\n| Host | Status | Details {} |",
+            "extra ".repeat(30)
+        );
+        let fin_table = split_dual_track_reply(
+            &long_table,
+            DualTrackConfig {
+                mode: DualTrackMode::Summary,
+                max_fallback_chars: 120,
+            },
+        );
+        assert!(fin_table.fallback_truncated);
+        assert_eq!(
+            fin_table.spoken_reply.as_deref(),
+            Some("Summary ready. More details on screen.")
+        );
     }
 
     #[test]

@@ -1179,8 +1179,10 @@ impl TtsController {
     /// 2. Immediately flushes the CoreAudio / playback ring and resets [`TtsEchoGuard`].
     /// 3. Clears all queued clauses in the background coordinator.
     pub fn barge_in(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.audio_sink.flush_immediately();
+        // Serialized through `status_tx`'s internal lock with `enqueue_clause` and
+        // `run_tts_coordinator`, which re-check `generation` inside `send_if_modified`.
         self.status_tx.send_if_modified(|s| {
             if s.synthesizing {
                 s.synthesizing = false;
@@ -1224,7 +1226,12 @@ impl TtsController {
         if !self.is_enabled() || self.current_generation() != generation {
             return;
         }
+        let mut accepted = false;
         self.status_tx.send_if_modified(|s| {
+            if !self.is_enabled() || self.generation.load(Ordering::SeqCst) != generation {
+                return false;
+            }
+            accepted = true;
             if !s.synthesizing {
                 s.synthesizing = true;
                 true
@@ -1232,6 +1239,9 @@ impl TtsController {
                 false
             }
         });
+        if !accepted {
+            return;
+        }
         let _ = self
             .cmd_tx
             .send(ControllerMsg::SpeakClause { clause, generation });
@@ -1349,6 +1359,16 @@ async fn run_tts_coordinator(
 
         if pending_clauses.is_empty() && prewarm_requested {
             prewarm_requested = false;
+            // No clauses are queued or synthesizing during a cold prewarm; ensure
+            // `synthesizing` is cleared so UI displays `"Loading…"` instead of `"■ Stop"`.
+            status_tx.send_if_modified(|s| {
+                if s.synthesizing {
+                    s.synthesizing = false;
+                    true
+                } else {
+                    false
+                }
+            });
             if !enabled.load(Ordering::Acquire) {
                 continue;
             }
@@ -1415,16 +1435,15 @@ async fn run_tts_coordinator(
             }
         }
 
-        // Re-check barge-in right after cold start before running synthesis.
-        if generation.load(Ordering::Acquire) != clause_gen {
-            last_used = Some(Instant::now());
-            continue;
-        }
-
-        let Some(mut active_worker) = worker.take() else {
-            continue;
-        };
+        // Atomically verify `clause_gen` under `status_tx`'s lock so a concurrent
+        // `barge_in()` can never be overwritten by `synthesizing = true` or launch
+        // synthesis for a cancelled generation.
+        let mut gen_valid = false;
         status_tx.send_if_modified(|s| {
+            if generation.load(Ordering::SeqCst) != clause_gen {
+                return false;
+            }
+            gen_valid = true;
             if !s.synthesizing {
                 s.synthesizing = true;
                 true
@@ -1432,6 +1451,14 @@ async fn run_tts_coordinator(
                 false
             }
         });
+        if !gen_valid {
+            last_used = Some(Instant::now());
+            continue;
+        }
+
+        let Some(mut active_worker) = worker.take() else {
+            continue;
+        };
         let synth_cfg = cfg.clone();
         let synth_gen_ref = Arc::clone(&generation);
         let sink_ref = Arc::clone(&audio_sink);

@@ -947,6 +947,29 @@ pub(crate) const fn resolve_bar_tts_click_action(
     }
 }
 
+/// Visual label for the command-bar TTS pill.
+///
+/// While actively speaking/synthesizing: shows `"■ Stop"` when idle (`stop_button` is hidden),
+/// and `"■ Voice"` while a turn is also running (`stop_button` is shown right beside it) so
+/// users never see two identical crimson `"■ Stop"` pills side by side.
+#[must_use]
+pub(crate) const fn tts_pill_label(
+    tts_enabled: bool,
+    tts_loading: bool,
+    tts_speaking: bool,
+    working: bool,
+) -> &'static str {
+    if tts_enabled && tts_speaking {
+        if working { "■ Voice" } else { "■ Stop" }
+    } else if tts_enabled && tts_loading {
+        "Loading…"
+    } else if tts_enabled {
+        "Speak"
+    } else {
+        "Muted"
+    }
+}
+
 /// Resolve `Cmd+.` inside the HUD: silence active TTS first, otherwise stop an active turn.
 #[must_use]
 pub(crate) const fn resolve_cmd_period_action(
@@ -6006,11 +6029,25 @@ fn update_pin_visuals(st: &HudState) {
 }
 
 fn update_tts_visuals(st: &HudState) {
+    let title = tts_pill_label(
+        st.vm.tts_enabled,
+        st.vm.tts_loading,
+        st.vm.tts_speaking,
+        st.vm.working,
+    );
     if st.vm.tts_enabled && st.vm.tts_speaking {
-        let crimson_text = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
-        st.bar_tts_button.set_pill_style(PillStyle::stop_crimson());
-        st.bar_tts_button
-            .set_styled_title("■ Stop", 11.5, &crimson_text);
+        if st.vm.working {
+            // Distinct emerald accent beside crimson turn-`■ Stop` button while both are visible.
+            let emerald = srgb_color(HUD_COPIED_TEXT_RGBA);
+            st.bar_tts_button
+                .set_pill_style(PillStyle::copied_emerald());
+            st.bar_tts_button.set_styled_title(title, 11.5, &emerald);
+        } else {
+            let crimson_text = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
+            st.bar_tts_button.set_pill_style(PillStyle::stop_crimson());
+            st.bar_tts_button
+                .set_styled_title(title, 11.5, &crimson_text);
+        }
         st.bar_tts_button.setToolTip(Some(&NSString::from_str(
             "Stop speaking (Esc / ⌘.) · Option-click to mute",
         )));
@@ -6020,7 +6057,7 @@ fn update_tts_visuals(st: &HudState) {
         let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
         st.bar_tts_button
-            .set_styled_title("Loading…", 11.0, &active_blue);
+            .set_styled_title(title, 11.0, &active_blue);
         st.bar_tts_button.setToolTip(Some(&NSString::from_str(
             "Loading local OmniVoice TTS · Click to mute",
         )));
@@ -6030,7 +6067,7 @@ fn update_tts_visuals(st: &HudState) {
         let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
         st.bar_tts_button
-            .set_styled_title("Speak", 11.5, &active_blue);
+            .set_styled_title(title, 11.5, &active_blue);
         st.bar_tts_button.setToolTip(Some(&NSString::from_str(
             "Toggle local OmniVoice spoken replies (Speak / Mute)",
         )));
@@ -6039,7 +6076,7 @@ fn update_tts_visuals(st: &HudState) {
     } else {
         let muted = srgb_color(HUD_CONTROL_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::ghost());
-        st.bar_tts_button.set_styled_title("Muted", 11.5, &muted);
+        st.bar_tts_button.set_styled_title(title, 11.5, &muted);
         st.bar_tts_button.setToolTip(Some(&NSString::from_str(
             "Toggle local OmniVoice spoken replies (Speak / Mute)",
         )));
@@ -8742,5 +8779,12 @@ mod tests {
             Some(HudCommand::StopActiveTurn)
         );
         assert_eq!(resolve_cmd_period_action(false, false), None);
+
+        // Active TTS pill shows "■ Stop" when idle and "■ Voice" beside turn Stop when working.
+        assert_eq!(tts_pill_label(true, false, true, false), "■ Stop");
+        assert_eq!(tts_pill_label(true, false, true, true), "■ Voice");
+        assert_eq!(tts_pill_label(true, true, false, false), "Loading…");
+        assert_eq!(tts_pill_label(true, false, false, false), "Speak");
+        assert_eq!(tts_pill_label(false, false, false, false), "Muted");
     }
 }

@@ -564,8 +564,34 @@ mod tests {
         bad.idle_unload_secs = 0;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
-        let mut bad = cfg;
+        let mut bad = cfg.clone();
         bad.voice_design_instruct = "   ".into();
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        // Validate TtsSpokenMode serde and max_fallback_chars bounds.
+        assert_eq!(cfg.spoken_mode, TtsSpokenMode::Summary);
+        assert_eq!(cfg.max_fallback_chars, DEFAULT_TTS_MAX_FALLBACK_CHARS);
+
+        let parsed_verbatim: CopilotConfig =
+            serde_json::from_str(r#"{"tts":{"spoken_mode":"verbatim","max_fallback_chars":40}}"#)
+                .expect("parse verbatim tts config");
+        assert_eq!(parsed_verbatim.tts.spoken_mode, TtsSpokenMode::Verbatim);
+        assert_eq!(parsed_verbatim.tts.max_fallback_chars, 40);
+        parsed_verbatim.validate().expect("min boundary valid");
+
+        let parsed_summary: CopilotConfig =
+            serde_json::from_str(r#"{"tts":{"spoken_mode":"summary","max_fallback_chars":2000}}"#)
+                .expect("parse summary tts config");
+        assert_eq!(parsed_summary.tts.spoken_mode, TtsSpokenMode::Summary);
+        assert_eq!(parsed_summary.tts.max_fallback_chars, 2000);
+        parsed_summary.validate().expect("max boundary valid");
+
+        let mut bad_low = cfg.clone();
+        bad_low.max_fallback_chars = MIN_TTS_MAX_FALLBACK_CHARS - 1;
+        assert!(matches!(bad_low.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad_high = cfg;
+        bad_high.max_fallback_chars = MAX_TTS_MAX_FALLBACK_CHARS + 1;
+        assert!(matches!(bad_high.validate(), Err(CopilotError::Config(_))));
     }
 }

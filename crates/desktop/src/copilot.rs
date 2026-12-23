@@ -7677,7 +7677,7 @@ done
         let toml_path = tmp.path().join("copilot.toml");
         std::fs::write(
             &toml_path,
-            "model = \"gemini-4-neon\"\n\n[tts]\nsteps = 12\nnormalize_digits = false\nidle_unload_secs = 300\n",
+            "model = \"gemini-4-neon\"\n\n[tts]\nsteps = 12\nnormalize_digits = false\nidle_unload_secs = 300\nspoken_mode = \"verbatim\"\nmax_fallback_chars = 180\n",
         )
         .unwrap();
 
@@ -7694,6 +7694,11 @@ done
         assert_eq!(loaded.tts.steps, 12);
         assert!(!loaded.tts.normalize_digits);
         assert_eq!(loaded.tts.idle_unload_secs, 300);
+        assert_eq!(
+            loaded.tts.spoken_mode,
+            desktop_copilot::TtsSpokenMode::Verbatim
+        );
+        assert_eq!(loaded.tts.max_fallback_chars, 180);
 
         persist_tts_enabled(Some(tmp.path()), false).unwrap();
         let reloaded = build_copilot_config(CopilotConfigOverrides {

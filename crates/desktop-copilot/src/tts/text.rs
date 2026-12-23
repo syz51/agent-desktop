@@ -670,10 +670,14 @@ fn strip_inline_markdown_and_artifacts(line: &str) -> String {
     let html_stripped = strip_html_tags(&links_stripped);
     // 3. Process inline code spans `` `...` ``: drop paths/URLs/SHAs/commands, keep short readable words.
     let code_cleaned = process_inline_code(&html_stripped);
-    // 4. Strip emphasis / strikethrough markers (`**`, `__`, `~~`, `*`, `_`).
-    let emph_stripped = strip_emphasis_markers(&code_cleaned);
-    // 5. Filter out raw URLs, file paths, and commit SHAs token-by-token.
-    filter_non_spoken_tokens(&emph_stripped)
+    // 4. Strip outer emphasis / strikethrough markers (`**`, `__`, `~~`, `*`, and outer `_`)
+    //    while preserving internal `word_word` underscores so technical tokens such as
+    //    `DESKTOP_COPILOT_CONTROL_SOCK` or `--cli_flag` remain intact for step 5.
+    let emph_stripped = strip_outer_emphasis_markers(&code_cleaned);
+    // 5. Filter out raw URLs, file paths, commit SHAs, and technical IDs token-by-token.
+    let filtered = filter_non_spoken_tokens(&emph_stripped);
+    // 6. Turn any remaining internal underscores in spoken identifiers into spaces (`foo_bar` -> `foo bar`).
+    replace_internal_underscores(&filtered)
 }
 
 fn strip_markdown_links(input: &str) -> String {
@@ -797,9 +801,9 @@ fn should_speak_inline_code(inner: &str) -> bool {
     true
 }
 
-fn strip_emphasis_markers(input: &str) -> String {
-    // Strip `**`, `__`, `~~`, and standalone `*` / `_` emphasis delimiters while
-    // preserving underscores inside identifiers (e.g. `foo_bar`).
+fn strip_outer_emphasis_markers(input: &str) -> String {
+    // Strip `**`, `__`, `~~`, `*`, and non-internal `_` emphasis delimiters while
+    // preserving internal `word_word` underscores until after token filtering.
     let s = input.replace("**", "").replace("__", "").replace("~~", "");
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -807,6 +811,23 @@ fn strip_emphasis_markers(input: &str) -> String {
         if ch == '*' {
             continue;
         }
+        if ch == '_' {
+            let prev_word = idx > 0 && chars[idx - 1].is_alphanumeric();
+            let next_word = idx + 1 < chars.len() && chars[idx + 1].is_alphanumeric();
+            if prev_word && next_word {
+                out.push('_');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn replace_internal_underscores(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    for (idx, &ch) in chars.iter().enumerate() {
         if ch == '_' {
             let prev_word = idx > 0 && chars[idx - 1].is_alphanumeric();
             let next_word = idx + 1 < chars.len() && chars[idx + 1].is_alphanumeric();
@@ -1009,9 +1030,13 @@ pub fn is_technical_id_token(tok: &str) -> bool {
     }
     let lower = tok.to_ascii_lowercase();
     // T3 thread/agent IDs (`t3:6b54`, `t3:mcp:...`, `thread:subagent:...`, `thread-abc123`).
+    // Require a digit after `thread-` so common English terms like `thread-safe` or
+    // `thread-local` are preserved in speech.
     if lower.starts_with("t3:")
         || lower.starts_with("thread:")
-        || (lower.starts_with("thread-") && lower.len() > 7)
+        || lower
+            .strip_prefix("thread-")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().any(|b| b.is_ascii_digit()))
     {
         return true;
     }
@@ -1626,26 +1651,36 @@ fn secret_code() {
     fn sanitizer_strips_technical_ids_uuids_flags_and_env_vars() {
         assert!(is_technical_id_token("t3:6b54"));
         assert!(is_technical_id_token("thread:subagent:abc"));
+        assert!(is_technical_id_token("thread-abc123"));
         assert!(is_technical_id_token(
             "550e8400-e29b-41d4-a716-446655440000"
         ));
         assert!(is_technical_id_token("agent-desktop-89"));
         assert!(is_technical_id_token("@e12"));
         assert!(is_technical_id_token("--max-width"));
+        assert!(is_technical_id_token("--cli_flag"));
         assert!(is_technical_id_token("DESKTOP_COPILOT_CONTROL_SOCK"));
+        assert!(!is_technical_id_token("thread-safe"));
+        assert!(!is_technical_id_token("thread-local"));
         assert!(!is_technical_id_token("4-bit"));
         assert!(!is_technical_id_token("PR-53"));
         assert!(!is_technical_id_token("v0.4.2"));
 
         let out = sanitize_for_speech(
-            "Finished task agent-desktop-89 on t3:6b54 (550e8400-e29b-41d4-a716-446655440000) with --max-width and DESKTOP_COPILOT_CONTROL_SOCK.",
+            "Finished task agent-desktop-89 on t3:6b54 (550e8400-e29b-41d4-a716-446655440000) with --max-width, --cli_flag, and DESKTOP_COPILOT_CONTROL_SOCK. The cache is thread-safe and thread-local.",
         );
         assert!(out.contains("Finished task"));
+        assert!(out.contains("thread-safe"));
+        assert!(out.contains("thread-local"));
         assert!(!out.contains("agent-desktop-89"));
         assert!(!out.contains("t3:6b54"));
         assert!(!out.contains("550e8400"));
         assert!(!out.contains("--max-width"));
-        assert!(!out.contains("DESKTOP_COPILOT_CONTROL_SOCK"));
+        assert!(!out.contains("cli"));
+        assert!(!out.contains("DESKTOP"));
+        assert!(!out.contains("COPILOT"));
+        assert!(!out.contains("CONTROL"));
+        assert!(!out.contains("SOCK"));
     }
 
     #[test]
