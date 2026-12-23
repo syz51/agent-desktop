@@ -311,6 +311,18 @@ pub struct CopilotConfig {
     /// Standalone system-wide speech-to-text dictation configuration (`[dictation]` in `copilot.toml`).
     #[serde(default)]
     pub dictation: DictationConfig,
+    /// Background thread watcher preferences (`[watcher]` in `copilot.toml`).
+    #[serde(default)]
+    pub watcher: CopilotWatcherConfig,
+}
+
+/// Background T3 thread watcher preferences (`[watcher]` in `copilot.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotWatcherConfig {
+    /// Default value for `notify_on_settle` when `threads(action:"watch")` omits
+    /// `notify_on_settle` (default `false`).
+    #[serde(default)]
+    pub notify_on_settle_default: bool,
 }
 
 /// Strategy used by standalone dictation to insert transcribed text at the focused cursor.
@@ -1051,6 +1063,7 @@ impl Default for CopilotConfig {
             tts: TtsConfig::default(),
             stt: SttConfig::default(),
             dictation: DictationConfig::default(),
+            watcher: CopilotWatcherConfig::default(),
         }
     }
 }
@@ -1225,6 +1238,8 @@ struct CopilotConfigDef {
     stt: Option<SttConfig>,
     #[serde(default)]
     dictation: Option<DictationConfig>,
+    #[serde(default)]
+    watcher: Option<CopilotWatcherConfig>,
 }
 
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -1312,6 +1327,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(dictation) = raw.dictation {
             cfg.dictation = dictation;
+        }
+        if let Some(watcher) = raw.watcher {
+            cfg.watcher = watcher;
         }
         cfg
     }

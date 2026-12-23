@@ -82,7 +82,11 @@ pub struct CopilotConfigOverrides {
 /// Resolve candidate `copilot.toml` locations for a given optional `--memory-dir`.
 fn copilot_toml_candidates(memory_dir: Option<&Path>) -> Vec<PathBuf> {
     if let Some(dir) = memory_dir {
-        return vec![dir.join("copilot.toml")];
+        let mut candidates = vec![dir.join("copilot.toml")];
+        if let Some(parent) = desktop_copilot::infer_agent_desktop_config_dir(dir) {
+            candidates.push(parent.join("copilot.toml"));
+        }
+        return candidates;
     }
     let default_dir = CopilotConfig::default().memory_dir;
     let mut candidates = vec![default_dir.join("copilot.toml")];
@@ -112,8 +116,9 @@ fn load_copilot_toml_if_present(
 /// (such as `[tts].enabled` toggled from the HUD bar).
 ///
 /// Updates an existing config file if present; otherwise defaults to
-/// `~/.config/agent-desktop/copilot.toml` (or `<memory_dir>/copilot.toml` when
-/// `--memory-dir` is explicitly set).
+/// `~/.config/agent-desktop/copilot.toml` (or the parent `agent-desktop/copilot.toml`
+/// when `--memory-dir` uses the standard `.../agent-desktop/copilot` layout, and
+/// `<memory_dir>/copilot.toml` for other custom `--memory-dir` paths).
 fn resolve_copilot_toml_write_path(memory_dir: Option<&Path>) -> PathBuf {
     let candidates = copilot_toml_candidates(memory_dir);
     for path in &candidates {
@@ -7429,6 +7434,46 @@ done
         std::fs::write(&toml_path, "model = [invalid toml").expect("corrupt toml");
         let fallback = reload_copilot_config_from_disk(&reloaded, &base_overrides);
         assert_eq!(fallback, reloaded);
+    }
+
+    #[test]
+    fn copilot_toml_watcher_config_loads_from_parent_agent_desktop_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_dir = tmp.path().join("agent-desktop");
+        let mem_dir = config_dir.join("copilot");
+        std::fs::create_dir_all(&mem_dir).expect("mkdir");
+
+        // Without copilot.toml, watcher.notify_on_settle_default defaults to false.
+        let default_cfg = build_copilot_config(CopilotConfigOverrides {
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("default config");
+        assert!(!default_cfg.watcher.notify_on_settle_default);
+
+        // Parent .../agent-desktop/copilot.toml is picked up when --memory-dir is .../agent-desktop/copilot.
+        std::fs::write(
+            config_dir.join("copilot.toml"),
+            "[watcher]\nnotify_on_settle_default = true\n",
+        )
+        .expect("write parent copilot.toml");
+        let loaded = build_copilot_config(CopilotConfigOverrides {
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("load parent copilot.toml");
+        assert!(loaded.watcher.notify_on_settle_default);
+        assert_eq!(loaded.memory_dir, mem_dir);
+
+        // Backward-compatible empty [watcher] section keeps default false.
+        std::fs::write(config_dir.join("copilot.toml"), "[watcher]\n")
+            .expect("write empty watcher");
+        let empty_watcher = build_copilot_config(CopilotConfigOverrides {
+            memory_dir: Some(mem_dir),
+            ..Default::default()
+        })
+        .expect("load empty watcher");
+        assert!(!empty_watcher.watcher.notify_on_settle_default);
     }
 
     #[test]
