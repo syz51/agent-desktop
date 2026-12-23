@@ -5842,19 +5842,7 @@ async fn run_hud_coordinator(
                         let turn_running =
                             active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                         if !turn_running {
-                            hud.push_live_update(HudLiveUpdate {
-                                working: false,
-                                phase_label: Some("Ignored filler".into()),
-                                model_slug: None,
-                                model_label: None,
-                                context_tokens: None,
-                                cached_tokens: None,
-                                tracked_threads: None,
-                                activity_lines: None,
-                                reply_text: None,
-                                append_reply_delta: None,
-                                ephemeral_ack: None,
-                            });
+                            hud.set_idle_phase_hint("Ignored filler");
                         }
                     }
                     SttTranscriptAction::AutoSubmit(text) => {

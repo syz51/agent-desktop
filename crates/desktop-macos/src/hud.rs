@@ -735,6 +735,21 @@ impl HudHandle {
         });
     }
 
+    /// Set a subtle idle status hint (for example `"Ignored filler"`) only when the HUD is not
+    /// actively running a turn, without revealing a hidden HUD, stealing focus, or clearing any
+    /// active `notice_banner` toast. Safe to call from any thread.
+    pub fn set_idle_phase_hint(&self, label: impl Into<String>) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let label = label.into();
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_idle_phase_hint_on_main(mtm, &label);
+            }
+        });
+    }
+
     /// Update the live step counter displayed in the HUD status footer while a turn is active
     /// (e.g. `"Working · 12s · step 4"`). Safe to call from any thread.
     pub fn set_turn_step_count(&self, step_count: usize) {
@@ -2629,6 +2644,20 @@ impl HudViewModel {
         if !self.working || !self.response_text.trim_end().is_empty() {
             self.ephemeral_ack = None;
         }
+    }
+
+    /// Update `phase_label` with a subtle status hint only when idle (`!self.working`),
+    /// intentionally preserving any active `notice_banner` toast.
+    pub(crate) fn apply_idle_phase_hint(&mut self, label: &str) -> bool {
+        if self.working {
+            return false;
+        }
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.phase_label = Some(sanitize_text(trimmed, 48));
+        true
     }
 
     pub(crate) fn apply_status_update(&mut self, status: HudStatusUpdate) {
@@ -9515,6 +9544,18 @@ fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
     });
 }
 
+fn set_idle_phase_hint_on_main(mtm: MainThreadMarker, label: &str) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.vm.apply_idle_phase_hint(label) {
+            refresh_hud_visuals_on_main(mtm, st, false);
+        }
+    });
+}
+
 fn begin_background_turn_on_main(mtm: MainThreadMarker, label: String) {
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -10891,6 +10932,16 @@ mod tests {
             ..HudLiveUpdate::default()
         });
         assert!(vm.notice_banner.is_some());
+
+        // Idle phase hint (e.g. ignored STT filler) updates phase_label without wiping active
+        // notice_banner, and is ignored while a turn is actively working.
+        assert!(vm.apply_idle_phase_hint("Ignored filler"));
+        assert_eq!(vm.phase_label.as_deref(), Some("Ignored filler"));
+        assert!(vm.notice_banner.is_some());
+        vm.working = true;
+        assert!(!vm.apply_idle_phase_hint("Should not clobber"));
+        assert_eq!(vm.phase_label.as_deref(), Some("Ignored filler"));
+        vm.working = false;
 
         // Subsequent valid model switch clears the stale error banner and collapses empty HUD.
         vm.apply_live_update(HudLiveUpdate {

@@ -1024,13 +1024,21 @@ fn is_en_filler_token(token: &str) -> bool {
 ///
 /// The stoplist is intentionally narrow so genuine short answers, confirmations, greetings, and
 /// real sentences containing fillers (e.g. `"好"`, `"对"`, `"谢谢"`, `"停"`, `"yes"`, `"no"`,
-/// `"ok"`, `"stop"`, `"hello"`, `"呃，帮我查一下"`, `"um check the build"`) always return
-/// `false`.
+/// `"ok"`, `"stop"`, `"hello"`, `"uh-uh"`, `"uh-huh"`, `"mm-hmm"`, `"呃，帮我查一下"`,
+/// `"um check the build"`) always return `false`.
 #[must_use]
 pub fn is_trivial_filler_utterance(text: &str) -> bool {
     let mut ascii_word = String::new();
-    for ch in text.chars() {
-        if is_ignorable_stt_punct(ch) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '-' | '‐' | '‑')
+            && !ascii_word.is_empty()
+            && chars.peek().is_some_and(char::is_ascii_alphabetic)
+        {
+            // Preserve interior word hyphens so hyphenated English answers/negations like
+            // `"uh-uh"`, `"uh-huh"`, and `"mm-hmm"` stay intact instead of splitting into fillers.
+            ascii_word.push('-');
+        } else if is_ignorable_stt_punct(ch) {
             if !ascii_word.is_empty() {
                 if !is_en_filler_token(&ascii_word) {
                     return false;
@@ -1883,6 +1891,9 @@ mod tests {
             "uh, um...",
             "Uhh, erm!",
             "mm, mhm.",
+            "-um-",
+            "um — uh",
+            "uh - um",
             "呃，um...",
             "uh 嗯。",
             "呃um",
@@ -1939,6 +1950,9 @@ mod tests {
             "hi",
             "hey",
             "uh-huh",
+            "uh-uh",
+            "mm-hmm",
+            "mm-hm",
             "uh yes",
             "um ok",
             // Real sentences containing fillers
