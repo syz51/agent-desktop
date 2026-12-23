@@ -26,6 +26,9 @@ pub const MAX_KNOWN_T3_PROJECTS: usize = 32;
 pub const MAX_ACTIVE_THREADS: usize = 8;
 /// Retention window (seconds) for terminal threads in `DeskState::active_threads` (10 minutes).
 pub const TERMINAL_THREAD_RETENTION_SECS: u64 = 10 * 60;
+/// Maximum age (seconds) a non-pinned thread may remain unchanged in transient `"waiting"` status
+/// before automatic stale expiration and polling stop (24 hours).
+pub const WAITING_THREAD_STALE_TTL_SECS: u64 = 24 * 60 * 60;
 /// Maximum number of recently touched working files retained in `DeskState::recent_files`.
 pub const MAX_RECENT_FILES: usize = 5;
 /// Maximum number of extra `--add-dir` paths permitted in [`CopilotConfig::extra_add_dirs`].
@@ -1937,6 +1940,28 @@ pub(crate) fn resolve_default_board(configured: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 // Memory types
 // ---------------------------------------------------------------------------
+
+/// Returns `true` when `raw` represents the local T3 environment (empty,
+/// `"local"`, or `"environment-local"`).
+#[must_use]
+pub fn is_local_t3_environment_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.eq_ignore_ascii_case("environment-local")
+}
+
+/// Normalize an optional T3 `environmentId`, returning `None` for local/empty
+/// values and `Some(trimmed)` for remote linked environments.
+#[must_use]
+pub(crate) fn normalize_remote_environment_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_local_t3_environment_id(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 /// Summary of an active or recently touched asynchronous coding thread (e.g. T3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

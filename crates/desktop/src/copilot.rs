@@ -3576,6 +3576,9 @@ pub fn run_threads_list(cfg: &CopilotConfig, include_archived: bool, json_out: b
             if t.archived {
                 tags.push_str(" [archived]");
             }
+            if let Some(env_id) = t.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                tags.push_str(&format!(" [env={env_id}]"));
+            }
             if t.wake_prompt.is_some() {
                 tags.push_str(" [wake]");
             } else if t.notify_on_settle {
@@ -4354,8 +4357,9 @@ fn watcher_notifications_enabled() -> bool {
 }
 
 /// Returns `true` when a `ThreadWatcher` status transition enters a terminal or
-/// user-attention state (`completed`, `done`, `failed`, `error`, `blocked`,
-/// `waiting`, etc.) from a different prior status.
+/// explicit user-attention state (`completed`, `done`, `failed`, `error`,
+/// `blocked`, `needs_input`, `awaiting_approval`, `permission_required`, etc.)
+/// from a different prior status. Transient `"waiting"` stays quiet.
 #[must_use]
 pub fn should_notify_for_watcher_event(previous_status: &str, status: &str) -> bool {
     let prev = previous_status.trim();
@@ -4373,9 +4377,10 @@ pub fn should_notify_for_watcher_event(previous_status: &str, status: &str) -> b
             | "error"
             | "errored"
             | "blocked"
-            | "waiting"
             | "waiting_for_user"
             | "needs_input"
+            | "awaiting_approval"
+            | "permission_required"
             | "attention"
     )
 }
@@ -8381,9 +8386,10 @@ done
             "error",
             "errored",
             "blocked",
-            "waiting",
             "waiting_for_user",
             "needs_input",
+            "awaiting_approval",
+            "permission_required",
             "attention",
         ] {
             assert!(
@@ -8400,17 +8406,20 @@ done
             );
         }
 
-        // Non-terminal, idle, cancelled, or empty transitions stay quiet.
+        // Non-terminal, transient waiting, idle, cancelled, unreachable, or empty transitions stay quiet.
         for quiet in [
             "running",
             "working",
             "queued",
             "pending",
+            "waiting",
+            "waiting_for_children",
             "idle",
             "cancelled",
             "canceled",
             "interrupted",
             "stopped",
+            "unreachable",
             "",
             "   ",
         ] {
@@ -8422,6 +8431,7 @@ done
 
         // First-seen terminal state with empty previous_status still notifies.
         assert!(should_notify_for_watcher_event("", "completed"));
+        assert!(should_notify_for_watcher_event("waiting", "completed"));
         assert!(!should_notify_for_watcher_event("FAILED", "failed"));
     }
 
