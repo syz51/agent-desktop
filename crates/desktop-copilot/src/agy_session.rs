@@ -913,6 +913,7 @@ pub(crate) fn build_turn1_preamble(
 
 /// Deterministic clock-injected variant of [`build_turn1_preamble`] so
 /// `active_threads` pruning uses the session's [`Clock`].
+#[cfg(test)]
 #[must_use]
 pub(crate) fn build_turn1_preamble_at(
     memory: &MemoryBundle,
@@ -920,7 +921,18 @@ pub(crate) fn build_turn1_preamble_at(
     identity: Option<&RuntimeIdentity>,
     now: DateTime<Utc>,
 ) -> String {
-    let spoken_guidance = match config.tts.ack_mode {
+    build_turn1_preamble_with_ack_mode(memory, config, identity, now, config.tts.ack_mode)
+}
+
+#[must_use]
+fn build_turn1_preamble_with_ack_mode(
+    memory: &MemoryBundle,
+    config: &CopilotConfig,
+    identity: Option<&RuntimeIdentity>,
+    now: DateTime<Utc>,
+    ack_mode: TtsAckMode,
+) -> String {
+    let spoken_guidance = match ack_mode {
         TtsAckMode::Auto | TtsAckMode::LlmOnly => {
             "- Spoken voice track: ONLY when `[desktop-context]` includes `voice=on`:\n\
   - Before calling a tool that may take noticeable time (shell commands, builds, remote hosts, screenshots, T3/board lookups — not trivial instant reads), optionally emit one very short `<spoken>...</spoken>` (<= 8-10 words in the user's language, e.g. \"Checking Air's build now.\" / \"好，我查一下 Air 的构建状态。\") with NO body after `</spoken>`, then invoke the tool(s). For long multi-step tasks, emit at most one brief `<spoken>...</spoken>` progress checkpoint only if something notable changes or takes a while.\n\
@@ -1163,8 +1175,7 @@ fn split_action_status_and_body(ok: bool, summary: &str) -> (&'static str, &str)
 }
 
 fn compose_turn_payload(
-    is_first_turn: bool,
-    memory_bundle: Option<&MemoryBundle>,
+    first_turn_preamble: Option<(&MemoryBundle, TtsAckMode)>,
     config: &CopilotConfig,
     identity: Option<&RuntimeIdentity>,
     now: DateTime<Utc>,
@@ -1172,8 +1183,10 @@ fn compose_turn_payload(
     user_prompt: &str,
 ) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(3);
-    if is_first_turn && let Some(bundle) = memory_bundle {
-        parts.push(build_turn1_preamble_at(bundle, config, identity, now));
+    if let Some((bundle, ack_mode)) = first_turn_preamble {
+        parts.push(build_turn1_preamble_with_ack_mode(
+            bundle, config, identity, now, ack_mode,
+        ));
     }
     if let Some(header) = context_header
         && !header.trim().is_empty()
@@ -4304,6 +4317,7 @@ impl AgyStreamSession {
         let effective_max_fallback = opts
             .max_fallback_chars
             .unwrap_or(self.config.tts.max_fallback_chars);
+        let effective_ack_mode = opts.ack_mode.unwrap_or(self.config.tts.ack_mode);
         let demux_config = DualTrackConfig {
             mode: DualTrackMode::from_options(opts.voice_mode, effective_spoken_mode),
             max_fallback_chars: effective_max_fallback,
@@ -4365,8 +4379,10 @@ impl AgyStreamSession {
             None
         };
         let mut payload = compose_turn_payload(
-            is_first_turn,
-            memory_bundle.as_ref(),
+            is_first_turn
+                .then_some(memory_bundle.as_ref())
+                .flatten()
+                .map(|b| (b, effective_ack_mode)),
             &self.config,
             Some(&effective_identity),
             self.clock.now(),
@@ -4493,8 +4509,7 @@ impl AgyStreamSession {
 
                         let fresh_bundle = load_bundle();
                         payload = compose_turn_payload(
-                            true,
-                            Some(&fresh_bundle),
+                            Some((&fresh_bundle, effective_ack_mode)),
                             &self.config,
                             Some(&effective_identity),
                             self.clock.now(),
@@ -9717,9 +9732,51 @@ done
         let preamble_auto = build_turn1_preamble_at(&bundle, &cfg, None, sample_time());
         assert!(preamble_auto.contains("Before calling a tool that may take noticeable time"));
 
-        let mut cfg_off = cfg;
+        let mut cfg_off = cfg.clone();
         cfg_off.tts.ack_mode = TtsAckMode::Off;
         let preamble_off = build_turn1_preamble_at(&bundle, &cfg_off, None, sample_time());
         assert!(!preamble_off.contains("Before calling a tool that may take noticeable time"));
+
+        // Verify per-turn `StreamTurnOptions::ack_mode` override takes effect on Turn 1 preamble.
+        let stdin_log_override = tmp.path().join("acp-ack-override-stdin.log");
+        let override_script_body = script_body.replace(
+            &stdin_log.display().to_string(),
+            &stdin_log_override.display().to_string(),
+        );
+        let override_script = write_executable_script(
+            tmp.path(),
+            "fake-agy-ack-override.sh",
+            &override_script_body,
+        );
+        let mut cfg_override = cfg;
+        cfg_override.agy_bin = override_script;
+        cfg_override.tts.ack_mode = TtsAckMode::Auto;
+        let override_clock = Arc::new(MockClock::new(sample_time()));
+        let override_memory = Arc::new(MemoryStore::new(
+            cfg_override.clone(),
+            override_clock.clone(),
+        ));
+        let override_session = AgyStreamSession::new(cfg_override, override_clock, override_memory)
+            .with_http_mcp_settle_ms(0);
+        let _ = override_session
+            .send_turn(
+                "Check with ack_mode override off",
+                StreamTurnOptions {
+                    host: Some("local".into()),
+                    cwd: Some(tmp.path().to_path_buf()),
+                    voice_mode: true,
+                    ack_mode: Some(TtsAckMode::Off),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("override turn succeeds");
+        let sent_override =
+            fs::read_to_string(&stdin_log_override).expect("read override stdin log");
+        assert!(
+            !sent_override.contains("Before calling a tool that may take noticeable time"),
+            "StreamTurnOptions::ack_mode = Some(Off) must suppress pre-tool ack guidance in Turn 1 preamble"
+        );
     }
 }

@@ -7078,6 +7078,7 @@ fn resolve_permission_prompt_on_main(mtm: MainThreadMarker, allow: bool) {
         let resolved = st.permission_slot.resolve(allow);
         st.vm.pending_permission = None;
         if had_prompt {
+            st.vm.ephemeral_ack = None;
             if st.vm.working
                 && let Some(started_at) = st.turn_started_at
             {

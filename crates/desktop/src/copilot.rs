@@ -1989,7 +1989,6 @@ fn await_hud_permission_decision(
     }
 }
 
-/// Bridge ACP `session/request_permission` callbacks to the native macOS HUD
 /// Map a running tool name to a concise, language-matched spoken fallback cue
 /// used when a tool runs past `ack_fallback_delay_ms` with no pre-tool LLM speech.
 #[cfg(any(target_os = "macos", test))]
@@ -2053,14 +2052,30 @@ fn approval_spoken_cue(phase: &str, is_cjk: bool) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-fn cancel_fallback_timer(slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>) {
-    if let Ok(mut guard) = slot.lock()
-        && let Some(handle) = guard.take()
-    {
-        handle.abort();
+#[derive(Default)]
+struct FallbackAckGate {
+    active_tools: usize,
+    timer_epoch: u64,
+    timer_handle: Option<tokio::task::JoinHandle<()>>,
+    closed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl FallbackAckGate {
+    fn cancel_timer(&mut self) {
+        self.timer_epoch = self.timer_epoch.saturating_add(1);
+        if let Some(handle) = self.timer_handle.take() {
+            handle.abort();
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.cancel_timer();
     }
 }
 
+/// Bridge ACP `session/request_permission` callbacks to the native macOS HUD
 /// inline Allow / Deny strip without coupling `desktop-macos` to `desktop-copilot`.
 #[cfg(target_os = "macos")]
 fn make_hud_permission_handler(
@@ -5121,11 +5136,9 @@ async fn run_hud_coordinator(
                             let cb_spoke_any = Arc::clone(&spoke_any_this_turn);
                             let final_started = Arc::new(AtomicBool::new(false));
                             let cb_final_started = Arc::clone(&final_started);
-                            let fallback_scheduled = Arc::new(AtomicBool::new(false));
-                            let cb_fallback_scheduled = Arc::clone(&fallback_scheduled);
-                            let fallback_timer: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
-                                Arc::new(Mutex::new(None));
-                            let cb_fallback_timer = Arc::clone(&fallback_timer);
+                            let fallback_gate: Arc<Mutex<FallbackAckGate>> =
+                                Arc::new(Mutex::new(FallbackAckGate::default()));
+                            let cb_fallback_gate = Arc::clone(&fallback_gate);
 
                             let opts = StreamTurnOptions {
                                 host: Some(host_ref),
@@ -5155,7 +5168,9 @@ async fn run_hud_coordinator(
                                             && turn_voice_mode
                                             && turn_ack_mode != TtsAckMode::Off
                                         {
-                                            cancel_fallback_timer(&cb_fallback_timer);
+                                            if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                                gate.cancel_timer();
+                                            }
                                             cb_tts_turn.supersede_ephemeral();
                                             let cue = approval_spoken_cue(&phase, turn_is_cjk);
                                             if cb_tts_turn.push_ephemeral_ack_priority(cue) {
@@ -5215,58 +5230,71 @@ async fn run_hud_coordinator(
                                             ..HudLiveUpdate::default()
                                         });
 
-                                        if turn_voice_mode
-                                            && matches!(
-                                                turn_ack_mode,
-                                                TtsAckMode::Auto | TtsAckMode::FallbackOnly
-                                            )
-                                            && turn_ack_fallback_delay_ms > 0
-                                            && !cb_spoke_any.load(Ordering::Acquire)
-                                            && !cb_final_started.load(Ordering::Acquire)
-                                            && cb_tts.is_worker_loaded()
-                                            && !cb_fallback_scheduled.swap(true, Ordering::AcqRel)
-                                        {
-                                            let timer_stop = Arc::clone(&cb_turn_stop);
-                                            let timer_spoke_any = Arc::clone(&cb_spoke_any);
-                                            let timer_final_started = Arc::clone(&cb_final_started);
-                                            let timer_tts = Arc::clone(&cb_tts);
-                                            let timer_stt = Arc::clone(&cb_stt);
-                                            let timer_tts_turn = Arc::clone(&cb_tts_turn);
-                                            let timer_hud = cb_hud.clone();
-                                            let tool_name_for_cue = name.clone();
-                                            let handle = tokio::spawn(async move {
-                                                tokio::time::sleep(
-                                                    std::time::Duration::from_millis(
-                                                        turn_ack_fallback_delay_ms,
-                                                    ),
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.active_tools = gate.active_tools.saturating_add(1);
+                                            if !gate.closed
+                                                && gate.timer_handle.is_none()
+                                                && turn_voice_mode
+                                                && matches!(
+                                                    turn_ack_mode,
+                                                    TtsAckMode::Auto | TtsAckMode::FallbackOnly
                                                 )
-                                                .await;
-                                                if timer_stop.load(Ordering::Acquire)
-                                                    || timer_spoke_any.load(Ordering::Acquire)
-                                                    || timer_final_started.load(Ordering::Acquire)
-                                                    || timer_stt.is_listening()
-                                                    || !timer_tts.is_enabled()
-                                                    || !timer_tts.is_worker_loaded()
-                                                {
-                                                    return;
-                                                }
-                                                let phrase = tool_status_phrase(
-                                                    &tool_name_for_cue,
-                                                    turn_is_cjk,
-                                                );
-                                                if timer_tts_turn.push_ephemeral_ack(phrase) {
-                                                    timer_spoke_any.store(true, Ordering::Release);
-                                                    timer_hud.push_live_update(HudLiveUpdate {
-                                                        working: true,
-                                                        ephemeral_ack: Some(phrase.to_string()),
-                                                        ..HudLiveUpdate::default()
-                                                    });
-                                                }
-                                            });
-                                            if let Ok(mut guard) = cb_fallback_timer.lock()
-                                                && let Some(prev) = guard.replace(handle)
+                                                && turn_ack_fallback_delay_ms > 0
+                                                && !cb_spoke_any.load(Ordering::Acquire)
+                                                && !cb_final_started.load(Ordering::Acquire)
+                                                && cb_tts.is_worker_loaded()
                                             {
-                                                prev.abort();
+                                                gate.timer_epoch =
+                                                    gate.timer_epoch.saturating_add(1);
+                                                let expected_epoch = gate.timer_epoch;
+                                                let timer_gate = Arc::clone(&cb_fallback_gate);
+                                                let timer_stop = Arc::clone(&cb_turn_stop);
+                                                let timer_spoke_any = Arc::clone(&cb_spoke_any);
+                                                let timer_final_started =
+                                                    Arc::clone(&cb_final_started);
+                                                let timer_tts = Arc::clone(&cb_tts);
+                                                let timer_stt = Arc::clone(&cb_stt);
+                                                let timer_tts_turn = Arc::clone(&cb_tts_turn);
+                                                let timer_hud = cb_hud.clone();
+                                                let tool_name_for_cue = name.clone();
+                                                let handle = tokio::spawn(async move {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(
+                                                            turn_ack_fallback_delay_ms,
+                                                        ),
+                                                    )
+                                                    .await;
+                                                    let Ok(gate_guard) = timer_gate.lock() else {
+                                                        return;
+                                                    };
+                                                    if gate_guard.closed
+                                                        || gate_guard.active_tools == 0
+                                                        || gate_guard.timer_epoch != expected_epoch
+                                                        || timer_stop.load(Ordering::Acquire)
+                                                        || timer_spoke_any.load(Ordering::Acquire)
+                                                        || timer_final_started
+                                                            .load(Ordering::Acquire)
+                                                        || timer_stt.is_listening()
+                                                        || !timer_tts.is_enabled()
+                                                        || !timer_tts.is_worker_loaded()
+                                                    {
+                                                        return;
+                                                    }
+                                                    let phrase = tool_status_phrase(
+                                                        &tool_name_for_cue,
+                                                        turn_is_cjk,
+                                                    );
+                                                    if timer_tts_turn.push_ephemeral_ack(phrase) {
+                                                        timer_spoke_any
+                                                            .store(true, Ordering::Release);
+                                                        timer_hud.push_live_update(HudLiveUpdate {
+                                                            working: true,
+                                                            ephemeral_ack: Some(phrase.to_string()),
+                                                            ..HudLiveUpdate::default()
+                                                        });
+                                                    }
+                                                });
+                                                gate.timer_handle = Some(handle);
                                             }
                                         }
                                     }
@@ -5277,6 +5305,12 @@ async fn run_hud_coordinator(
                                         duration_secs,
                                         failed,
                                     } => {
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.active_tools = gate.active_tools.saturating_sub(1);
+                                            if gate.active_tools == 0 {
+                                                gate.cancel_timer();
+                                            }
+                                        }
                                         let lines = cb_tracker
                                             .lock()
                                             .map(|mut t| {
@@ -5299,7 +5333,10 @@ async fn run_hud_coordinator(
                                     StreamTurnEvent::TextDelta(delta) => {
                                         cb_streamed.store(true, Ordering::Relaxed);
                                         cb_final_started.store(true, Ordering::Release);
-                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.cancel_timer();
+                                        }
+                                        cb_tts_turn.commit_final_segment();
                                         cb_hud.push_live_update(HudLiveUpdate {
                                             working: true,
                                             phase_label: Some("Responding…".into()),
@@ -5309,20 +5346,24 @@ async fn run_hud_coordinator(
                                     }
                                     StreamTurnEvent::SpokenDelta(delta) => {
                                         cb_spoke_any.store(true, Ordering::Release);
-                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.cancel_timer();
+                                        }
                                         cb_tts_turn.push_delta(&delta);
                                     }
                                     StreamTurnEvent::SpokenDone => {
                                         cb_tts_turn.flush();
                                     }
                                     StreamTurnEvent::SpokenAck(ack) => {
-                                        cb_spoke_any.store(true, Ordering::Release);
-                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.cancel_timer();
+                                        }
                                         if matches!(
                                             turn_ack_mode,
                                             TtsAckMode::Auto | TtsAckMode::LlmOnly
                                         ) {
                                             if cb_tts_turn.mark_streamed_ack(&ack) {
+                                                cb_spoke_any.store(true, Ordering::Release);
                                                 cb_hud.push_live_update(HudLiveUpdate {
                                                     working: true,
                                                     ephemeral_ack: Some(ack),
@@ -5332,11 +5373,21 @@ async fn run_hud_coordinator(
                                         } else {
                                             cb_tts_turn.mark_streamed_ack(&ack);
                                             cb_tts_turn.supersede_ephemeral();
+                                            // Allow FallbackOnly to still trigger the deterministic
+                                            // tool-status timer on the immediately following ToolStart.
+                                            cb_spoke_any.store(false, Ordering::Release);
                                         }
                                     }
                                     StreamTurnEvent::SpokenSupersede => {
-                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.cancel_timer();
+                                        }
                                         cb_tts_turn.supersede_ephemeral();
+                                        cb_hud.push_live_update(HudLiveUpdate {
+                                            working: true,
+                                            ephemeral_ack: Some(String::new()),
+                                            ..HudLiveUpdate::default()
+                                        });
                                     }
                                     StreamTurnEvent::Usage(u) => {
                                         cb_ctx.store(u.context_tokens, Ordering::Relaxed);
@@ -5350,13 +5401,17 @@ async fn run_hud_coordinator(
                                     }
                                     StreamTurnEvent::TurnDone { .. }
                                     | StreamTurnEvent::Error(_) => {
-                                        cancel_fallback_timer(&cb_fallback_timer);
+                                        if let Ok(mut gate) = cb_fallback_gate.lock() {
+                                            gate.close();
+                                        }
                                     }
                                 })),
                             };
 
                             let res = session_ref.send_turn(&prompt, opts, &turn_stop).await;
-                            cancel_fallback_timer(&fallback_timer);
+                            if let Ok(mut gate) = fallback_gate.lock() {
+                                gate.close();
+                            }
                             // Defensively clear any active inline approval strip once the turn ends.
                             gate_ref.clear_any(|| hud_ref.clear_permission_prompt());
                             // Wake ThreadWatcher in case the turn added or updated tracked T3 threads.

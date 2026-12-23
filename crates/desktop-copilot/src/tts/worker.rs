@@ -875,14 +875,14 @@ enum ControllerMsg {
     SpeakClause(QueuedClause),
     DemotePendingToEphemeral {
         generation: u64,
-        max_seq: u64,
+        seqs: Vec<u64>,
         ack_epoch: u64,
         enqueued_at: Instant,
     },
     CancelEphemeral {
         generation: u64,
         min_ack_epoch: u64,
-        superseded_seq: u64,
+        superseded_seqs: Vec<u64>,
     },
     CancelPending,
     UpdateConfig(TtsConfig),
@@ -890,14 +890,67 @@ enum ControllerMsg {
     Shutdown(oneshot::Sender<()>),
 }
 
+/// Exact per-sequence ephemeral overrides for clauses that started streaming before
+/// `on_tool_boundary()` classified their segment as a pre-tool ack. Keeps earlier
+/// `ClauseKind::Final` clauses strictly untouched.
+#[derive(Debug, Default)]
+struct EphemeralSeqOverrides {
+    demoted: Vec<(u64, u64, Instant)>,
+    superseded: Vec<u64>,
+}
+
+impl EphemeralSeqOverrides {
+    fn record_demoted(&mut self, seqs: &[u64], ack_epoch: u64, enqueued_at: Instant) {
+        for &seq in seqs {
+            if let Some(existing) = self.demoted.iter_mut().find(|(s, _, _)| *s == seq) {
+                existing.1 = ack_epoch;
+                existing.2 = enqueued_at;
+            } else {
+                self.demoted.push((seq, ack_epoch, enqueued_at));
+            }
+        }
+    }
+
+    fn record_superseded(&mut self, seqs: &[u64]) {
+        for &seq in seqs {
+            if !self.superseded.contains(&seq) {
+                self.superseded.push(seq);
+            }
+        }
+    }
+
+    fn should_drop(&self, seq: u64, current_ack_epoch: u64, max_ack_age: Duration) -> bool {
+        if self.superseded.contains(&seq) {
+            return true;
+        }
+        if let Some((_, expected_epoch, enqueued_at)) =
+            self.demoted.iter().find(|(s, _, _)| *s == seq)
+        {
+            return current_ack_epoch != *expected_epoch || enqueued_at.elapsed() > max_ack_age;
+        }
+        false
+    }
+
+    fn is_demoted(&self, seq: u64) -> bool {
+        self.demoted.iter().any(|(s, _, _)| *s == seq)
+    }
+
+    fn clear(&mut self) {
+        self.demoted.clear();
+        self.superseded.clear();
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnAckState {
     last_ack_at: Option<Instant>,
     last_ack_normalized: Option<String>,
-    /// Highest `clause_seq` enqueued during this turn.
-    last_enqueued_seq: u64,
-    /// Highest `clause_seq` tagged as an ephemeral acknowledgement during this turn.
-    ephemeral_max_seq: u64,
+    /// Exact `clause_seq`s streamed by `push_delta`/`flush` in the current unclassified
+    /// segment (cleared whenever display text or post-tool final speech confirms the segment
+    /// is final, so earlier `Final` clauses are never demoted or superseded).
+    unclassified_segment_seqs: Vec<u64>,
+    /// Exact `clause_seq`s previously demoted by `mark_streamed_ack` in this turn.
+    demoted_streamed_seqs: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -945,7 +998,7 @@ impl TtsTurnStream {
                     .enqueue_clause(clause, self.generation, ClauseKind::Final)
                 && let Ok(mut st) = self.ack_state.lock()
             {
-                st.last_enqueued_seq = st.last_enqueued_seq.max(seq);
+                st.unclassified_segment_seqs.push(seq);
             }
         }
     }
@@ -970,8 +1023,17 @@ impl TtsTurnStream {
                     .enqueue_clause(clause, self.generation, ClauseKind::Final)
                 && let Ok(mut st) = self.ack_state.lock()
             {
-                st.last_enqueued_seq = st.last_enqueued_seq.max(seq);
+                st.unclassified_segment_seqs.push(seq);
             }
+        }
+    }
+
+    /// Mark any clauses already streamed in the current segment as committed `Final` speech
+    /// (called when display text arrives so earlier `Final` clauses can never be demoted or
+    /// superseded by a later tool boundary or approval cue).
+    pub fn commit_final_segment(&self) {
+        if let Ok(mut st) = self.ack_state.lock() {
+            st.unclassified_segment_seqs.clear();
         }
     }
 
@@ -1012,8 +1074,8 @@ impl TtsTurnStream {
 
         let now = Instant::now();
         let cooldown = cfg.progress_cooldown_duration();
-        let (ack_epoch, prev_ephemeral_seq) = {
-            let Ok(st) = self.ack_state.lock() else {
+        let (ack_epoch, prev_demoted_seqs) = {
+            let Ok(mut st) = self.ack_state.lock() else {
                 return false;
             };
             if !bypass_cooldown {
@@ -1028,20 +1090,20 @@ impl TtsTurnStream {
                 }
             }
             let epoch = self.controller.advance_ack_epoch();
-            let prev_seq = st.ephemeral_max_seq;
-            (epoch, prev_seq)
+            let prev_seqs = std::mem::take(&mut st.demoted_streamed_seqs);
+            (epoch, prev_seqs)
         };
 
-        if prev_ephemeral_seq > 0 {
-            self.controller.mark_superseded_up_to(prev_ephemeral_seq);
+        if !prev_demoted_seqs.is_empty() {
+            self.controller.record_superseded_seqs(&prev_demoted_seqs);
         }
         let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
             generation: self.generation,
             min_ack_epoch: ack_epoch,
-            superseded_seq: prev_ephemeral_seq,
+            superseded_seqs: prev_demoted_seqs,
         });
 
-        let Some(seq) = self.controller.enqueue_clause(
+        let Some(_seq) = self.controller.enqueue_clause(
             clause,
             self.generation,
             ClauseKind::Ephemeral {
@@ -1055,18 +1117,17 @@ impl TtsTurnStream {
         if let Ok(mut st) = self.ack_state.lock() {
             st.last_ack_at = Some(now);
             st.last_ack_normalized = Some(norm);
-            st.last_enqueued_seq = st.last_enqueued_seq.max(seq);
-            st.ephemeral_max_seq = st.ephemeral_max_seq.max(seq);
         }
         true
     }
 
     /// Classify clauses streamed immediately prior to a tool boundary as ephemeral acks.
     ///
-    /// Enforces `progress_cooldown_secs` and deduplication against earlier acks in this turn:
-    /// if throttled or duplicate, supersedes those queued/in-flight clauses immediately and
-    /// returns `false`; otherwise marks them ephemeral so a fast tool completion can supersede
-    /// them before playback without disturbing later `Final` speech.
+    /// Enforces cold-worker skip, `progress_cooldown_secs`, and deduplication against earlier
+    /// acks in this turn: if cold, throttled, or duplicate, supersedes only those segment
+    /// clauses immediately and returns `false`; otherwise demotes them to `ClauseKind::Ephemeral`
+    /// so a fast tool completion or staleness TTL can drop them without affecting any `Final`
+    /// speech.
     pub fn mark_streamed_ack(&self, ack_text: &str) -> bool {
         if self.finished.load(Ordering::Acquire)
             || !self.controller.is_enabled()
@@ -1078,47 +1139,51 @@ impl TtsTurnStream {
         let norm = normalize_ack_key(ack_text);
         let now = Instant::now();
         let cooldown = cfg.progress_cooldown_duration();
+        let worker_loaded = self.controller.is_worker_loaded();
 
-        let (throttled, max_seq, ack_epoch) = {
+        let (drop_now, segment_seqs, ack_epoch) = {
             let Ok(mut st) = self.ack_state.lock() else {
                 return false;
             };
-            let max_seq = st.last_enqueued_seq;
-            let is_throttled = st
-                .last_ack_at
-                .is_some_and(|last| !cooldown.is_zero() && now.duration_since(last) < cooldown)
+            let segment_seqs = std::mem::take(&mut st.unclassified_segment_seqs);
+            let is_throttled = !worker_loaded
+                || st
+                    .last_ack_at
+                    .is_some_and(|last| !cooldown.is_zero() && now.duration_since(last) < cooldown)
                 || (!norm.is_empty() && st.last_ack_normalized.as_deref() == Some(norm.as_str()));
-            st.ephemeral_max_seq = st.ephemeral_max_seq.max(max_seq);
             if is_throttled {
-                (true, max_seq, self.controller.advance_ack_epoch())
+                (true, segment_seqs, self.controller.advance_ack_epoch())
             } else {
                 st.last_ack_at = Some(now);
                 if !norm.is_empty() {
                     st.last_ack_normalized = Some(norm);
                 }
-                (false, max_seq, self.controller.advance_ack_epoch())
+                st.demoted_streamed_seqs.extend_from_slice(&segment_seqs);
+                (false, segment_seqs, self.controller.advance_ack_epoch())
             }
         };
 
-        if throttled {
-            if max_seq > 0 {
-                self.controller.mark_superseded_up_to(max_seq);
+        if drop_now {
+            if !segment_seqs.is_empty() {
+                self.controller.record_superseded_seqs(&segment_seqs);
+                let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
+                    generation: self.generation,
+                    min_ack_epoch: ack_epoch,
+                    superseded_seqs: segment_seqs,
+                });
             }
-            let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
-                generation: self.generation,
-                min_ack_epoch: ack_epoch,
-                superseded_seq: max_seq,
-            });
             return false;
         }
 
-        if max_seq > 0 {
+        if !segment_seqs.is_empty() {
+            self.controller
+                .record_demoted_seqs(&segment_seqs, ack_epoch, now);
             let _ = self
                 .controller
                 .cmd_tx
                 .send(ControllerMsg::DemotePendingToEphemeral {
                     generation: self.generation,
-                    max_seq,
+                    seqs: segment_seqs,
                     ack_epoch,
                     enqueued_at: now,
                 });
@@ -1127,22 +1192,25 @@ impl TtsTurnStream {
     }
 
     /// Supersede any queued or in-flight ephemeral acknowledgement clauses for this turn
-    /// without advancing `generation` or flushing already-audible speaker audio, so
-    /// subsequent `Final` answer speech plays cleanly.
+    /// without advancing `generation`, flushing already-audible speaker audio, or dropping
+    /// any `ClauseKind::Final` speech.
     pub fn supersede_ephemeral(&self) {
         let new_epoch = self.controller.advance_ack_epoch();
-        let superseded_seq = self
+        let superseded_seqs = self
             .ack_state
             .lock()
-            .map(|st| st.ephemeral_max_seq)
-            .unwrap_or(0);
-        if superseded_seq > 0 {
-            self.controller.mark_superseded_up_to(superseded_seq);
+            .map(|mut st| {
+                st.unclassified_segment_seqs.clear();
+                std::mem::take(&mut st.demoted_streamed_seqs)
+            })
+            .unwrap_or_default();
+        if !superseded_seqs.is_empty() {
+            self.controller.record_superseded_seqs(&superseded_seqs);
         }
         let _ = self.controller.cmd_tx.send(ControllerMsg::CancelEphemeral {
             generation: self.generation,
             min_ack_epoch: new_epoch,
-            superseded_seq,
+            superseded_seqs,
         });
     }
 
@@ -1169,13 +1237,9 @@ impl TtsTurnStream {
             clauses.extend(s.finish());
         }
         for clause in clauses {
-            if let Some(seq) =
-                self.controller
-                    .enqueue_clause(clause, self.generation, ClauseKind::Final)
-                && let Ok(mut st) = self.ack_state.lock()
-            {
-                st.last_enqueued_seq = st.last_enqueued_seq.max(seq);
-            }
+            let _ = self
+                .controller
+                .enqueue_clause(clause, self.generation, ClauseKind::Final);
         }
     }
 
@@ -1196,7 +1260,8 @@ pub struct TtsController {
     generation: Arc<AtomicU64>,
     ack_epoch: Arc<AtomicU64>,
     next_clause_seq: AtomicU64,
-    superseded_seq: Arc<AtomicU64>,
+    has_ephemeral_overrides: Arc<AtomicBool>,
+    ephemeral_overrides: Arc<Mutex<EphemeralSeqOverrides>>,
     spawn_epoch: Arc<AtomicU64>,
     echo_guard: Arc<TtsEchoGuard>,
     audio_sink: Arc<dyn AudioOutputSink>,
@@ -1247,7 +1312,8 @@ impl TtsController {
         let enabled = Arc::new(AtomicBool::new(config.enabled));
         let generation = Arc::new(AtomicU64::new(1));
         let ack_epoch = Arc::new(AtomicU64::new(1));
-        let superseded_seq = Arc::new(AtomicU64::new(0));
+        let has_ephemeral_overrides = Arc::new(AtomicBool::new(false));
+        let ephemeral_overrides = Arc::new(Mutex::new(EphemeralSeqOverrides::default()));
         let spawn_epoch = Arc::new(AtomicU64::new(1));
         let worker_loaded = Arc::new(AtomicBool::new(false));
         let (status_tx, _status_rx) = watch::channel(TtsStatus::default());
@@ -1269,7 +1335,8 @@ impl TtsController {
             generation: Arc::clone(&generation),
             ack_epoch: Arc::clone(&ack_epoch),
             next_clause_seq: AtomicU64::new(1),
-            superseded_seq: Arc::clone(&superseded_seq),
+            has_ephemeral_overrides: Arc::clone(&has_ephemeral_overrides),
+            ephemeral_overrides: Arc::clone(&ephemeral_overrides),
             spawn_epoch: Arc::clone(&spawn_epoch),
             echo_guard: Arc::clone(&echo_guard),
             audio_sink: Arc::clone(&audio_sink),
@@ -1289,7 +1356,8 @@ impl TtsController {
                 enabled,
                 generation,
                 ack_epoch,
-                superseded_seq,
+                has_ephemeral_overrides,
+                ephemeral_overrides,
                 spawn_epoch,
                 audio_sink,
                 worker_loaded,
@@ -1378,11 +1446,24 @@ impl TtsController {
         self.ack_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn mark_superseded_up_to(&self, seq: u64) {
-        if seq == 0 {
+    fn record_demoted_seqs(&self, seqs: &[u64], ack_epoch: u64, enqueued_at: Instant) {
+        if seqs.is_empty() {
             return;
         }
-        self.superseded_seq.fetch_max(seq, Ordering::SeqCst);
+        if let Ok(mut guard) = self.ephemeral_overrides.lock() {
+            guard.record_demoted(seqs, ack_epoch, enqueued_at);
+            self.has_ephemeral_overrides.store(true, Ordering::Release);
+        }
+    }
+
+    fn record_superseded_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.ephemeral_overrides.lock() {
+            guard.record_superseded(seqs);
+            self.has_ephemeral_overrides.store(true, Ordering::Release);
+        }
     }
 
     /// Supersede any queued or in-flight ephemeral clauses (e.g. an approval cue once
@@ -1392,7 +1473,7 @@ impl TtsController {
         let _ = self.cmd_tx.send(ControllerMsg::CancelEphemeral {
             generation: self.current_generation(),
             min_ack_epoch: new_epoch,
-            superseded_seq: 0,
+            superseded_seqs: Vec::new(),
         });
     }
 
@@ -1449,6 +1530,10 @@ impl TtsController {
     pub fn barge_in(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.ack_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.ephemeral_overrides.lock() {
+            guard.clear();
+            self.has_ephemeral_overrides.store(false, Ordering::Release);
+        }
         self.audio_sink.flush_immediately();
         // Serialized through `status_tx`'s internal lock with `enqueue_clause` and
         // `run_tts_coordinator`, which re-check `generation` inside `send_if_modified`.
@@ -1566,7 +1651,8 @@ async fn run_tts_coordinator(
     enabled: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     ack_epoch: Arc<AtomicU64>,
-    superseded_seq: Arc<AtomicU64>,
+    has_ephemeral_overrides: Arc<AtomicBool>,
+    ephemeral_overrides: Arc<Mutex<EphemeralSeqOverrides>>,
     spawn_epoch: Arc<AtomicU64>,
     audio_sink: Arc<dyn AudioOutputSink>,
     worker_loaded: Arc<AtomicBool>,
@@ -1724,21 +1810,34 @@ async fn run_tts_coordinator(
         } = queued;
 
         // Drop stale clauses immediately if barge-in or ephemeral superseding fired while queued.
-        if generation.load(Ordering::Acquire) != clause_gen
-            || clause_seq <= superseded_seq.load(Ordering::Acquire)
-        {
+        if generation.load(Ordering::Acquire) != clause_gen {
             continue;
+        }
+        let mut is_ephemeral_effective = matches!(clause_kind, ClauseKind::Ephemeral { .. });
+        if has_ephemeral_overrides.load(Ordering::Acquire)
+            && let Ok(guard) = ephemeral_overrides.lock()
+        {
+            if guard.should_drop(
+                clause_seq,
+                ack_epoch.load(Ordering::Acquire),
+                cfg.ack_max_age_duration(),
+            ) {
+                continue;
+            }
+            if guard.is_demoted(clause_seq) {
+                is_ephemeral_effective = true;
+            }
         }
         if let ClauseKind::Ephemeral {
             ack_epoch: expected_epoch,
             enqueued_at,
         } = clause_kind
+            && (ack_epoch.load(Ordering::Acquire) != expected_epoch
+                || enqueued_at.elapsed() > cfg.ack_max_age_duration())
         {
-            if ack_epoch.load(Ordering::Acquire) != expected_epoch
-                || enqueued_at.elapsed() > cfg.ack_max_age_duration()
-            {
-                continue;
-            }
+            continue;
+        }
+        if is_ephemeral_effective {
             // Never trigger a cold 3-6 s worker load just to speak an ephemeral ack.
             let worker_alive = worker.as_mut().is_some_and(TtsWorkerProcess::is_alive);
             if !worker_alive || !worker_loaded.load(Ordering::Acquire) {
@@ -1773,7 +1872,14 @@ async fn run_tts_coordinator(
         }
 
         // Re-check superseding/expiry after any cold-spawn delay.
-        if clause_seq <= superseded_seq.load(Ordering::Acquire) {
+        if has_ephemeral_overrides.load(Ordering::Acquire)
+            && let Ok(guard) = ephemeral_overrides.lock()
+            && guard.should_drop(
+                clause_seq,
+                ack_epoch.load(Ordering::Acquire),
+                cfg.ack_max_age_duration(),
+            )
+        {
             last_used = Some(Instant::now());
             continue;
         }
@@ -1815,7 +1921,8 @@ async fn run_tts_coordinator(
         let synth_cfg = cfg.clone();
         let synth_gen_ref = Arc::clone(&generation);
         let synth_ack_epoch_ref = Arc::clone(&ack_epoch);
-        let synth_superseded_seq_ref = Arc::clone(&superseded_seq);
+        let synth_has_overrides_ref = Arc::clone(&has_ephemeral_overrides);
+        let synth_overrides_ref = Arc::clone(&ephemeral_overrides);
         let sink_ref = Arc::clone(&audio_sink);
         let error_seq_before_synth = status_tx.borrow().error_seq;
 
@@ -1827,8 +1934,13 @@ async fn run_tts_coordinator(
                 &synth_cfg,
                 &synth_gen_ref,
                 &mut |chunk| {
-                    if synth_gen_ref.load(Ordering::Acquire) != clause_gen
-                        || clause_seq <= synth_superseded_seq_ref.load(Ordering::Acquire)
+                    if synth_gen_ref.load(Ordering::Acquire) != clause_gen {
+                        return Ok(());
+                    }
+                    let current_epoch = synth_ack_epoch_ref.load(Ordering::Acquire);
+                    if synth_has_overrides_ref.load(Ordering::Acquire)
+                        && let Ok(guard) = synth_overrides_ref.lock()
+                        && guard.should_drop(clause_seq, current_epoch, max_ack_age)
                     {
                         return Ok(());
                     }
@@ -1836,8 +1948,7 @@ async fn run_tts_coordinator(
                         ack_epoch: expected_epoch,
                         enqueued_at,
                     } = clause_kind
-                        && (synth_ack_epoch_ref.load(Ordering::Acquire) != expected_epoch
-                            || enqueued_at.elapsed() > max_ack_age)
+                        && (current_epoch != expected_epoch || enqueued_at.elapsed() > max_ack_age)
                     {
                         return Ok(());
                     }
@@ -1990,12 +2101,12 @@ fn handle_control_msg(
         }
         ControllerMsg::DemotePendingToEphemeral {
             generation: target_gen,
-            max_seq,
+            seqs,
             ack_epoch,
             enqueued_at,
         } => {
             for item in pending_clauses.iter_mut() {
-                if item.generation == target_gen && item.seq <= max_seq {
+                if item.generation == target_gen && seqs.contains(&item.seq) {
                     item.kind = ClauseKind::Ephemeral {
                         ack_epoch,
                         enqueued_at,
@@ -2007,13 +2118,13 @@ fn handle_control_msg(
         ControllerMsg::CancelEphemeral {
             generation: target_gen,
             min_ack_epoch,
-            superseded_seq,
+            superseded_seqs,
         } => {
             pending_clauses.retain(|item| {
                 if item.generation != target_gen {
                     return true;
                 }
-                if superseded_seq > 0 && item.seq <= superseded_seq {
+                if superseded_seqs.contains(&item.seq) {
                     return false;
                 }
                 match item.kind {
@@ -2979,6 +3090,101 @@ done
             "normalized duplicate ack must be suppressed"
         );
         assert!(dedup_turn.push_ephemeral_ack("Checking T3."));
+
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mark_streamed_ack_and_controller_supersede_preserve_earlier_final_clauses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("streamed_ack.log");
+        // 160 ms delay so clauses remain queued/in-flight while demoting & superseding.
+        let script = write_mock_worker_script(dir.path(), 160, &log_path);
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            ack_max_age_ms: 5_000,
+            progress_cooldown_secs: 60,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let ctrl =
+            TtsController::with_sink_and_launcher(cfg, echo_guard, sink.clone(), Some(launch));
+
+        ctrl.prewarm();
+        let warm_deadline = Instant::now() + Duration::from_secs(5);
+        while !ctrl.is_worker_loaded() && Instant::now() < warm_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ctrl.is_worker_loaded());
+
+        // Scenario A: Pre-tool Final display clause (seq=1) MUST NOT be dropped when a later
+        // approval cue (seq=2) is superseded by TtsController::supersede_ephemeral().
+        let turn1 = ctrl.begin_turn();
+        turn1.push_delta("Keeping this committed final sentence.");
+        turn1.flush();
+        turn1.commit_final_segment();
+        assert!(turn1.push_ephemeral_ack_priority("Approval needed to run a command."));
+        // Immediately supersede the approval cue at controller level (simulating Allow/Deny).
+        ctrl.supersede_ephemeral();
+        turn1.finish(None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (sink.chunks().is_empty() || ctrl.is_synthesizing()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            sink.chunks().len(),
+            1,
+            "committed Final clause (seq=1) must play while superseded approval cue (seq=2) is dropped"
+        );
+        let log1 = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(log1.contains("Keeping this committed final sentence."));
+        assert!(
+            !log1.contains("Approval needed to run a command."),
+            "queued approval cue should be cancelled before synthesis: {log1}"
+        );
+
+        // Scenario B: mark_streamed_ack demotes a streamed pre-tool ack so supersede_ephemeral
+        // drops it before playback, and rapid 2nd streamed ack is throttled by cooldown.
+        sink.flush_immediately();
+        let turn2 = ctrl.begin_turn();
+        turn2.push_delta("Checking Air status now.");
+        turn2.flush();
+        assert!(
+            turn2.mark_streamed_ack("Checking Air status now."),
+            "first streamed ack should be accepted and demoted"
+        );
+        // Fast tool completes -> supersede the demoted streamed ack before synthesis finishes.
+        turn2.supersede_ephemeral();
+
+        // A rapid second streamed ack within cooldown is rejected and superseded immediately.
+        turn2.push_delta("Checking Pro status now.");
+        turn2.flush();
+        assert!(
+            !turn2.mark_streamed_ack("Checking Pro status now."),
+            "second streamed ack within cooldown must be throttled and dropped"
+        );
+
+        // Final post-tool answer plays cleanly.
+        turn2.push_delta("Both hosts are healthy.");
+        turn2.finish(None);
+
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while (sink.chunks().is_empty() || ctrl.is_synthesizing()) && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            sink.chunks().len(),
+            1,
+            "only the post-tool Final clause should enqueue audio after demoted/throttled acks are dropped"
+        );
+        let log2 = std::fs::read_to_string(&log_path).expect("read log 2");
+        assert!(log2.contains("Both hosts are healthy."));
 
         ctrl.shutdown().await;
     }
