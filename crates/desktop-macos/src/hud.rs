@@ -146,6 +146,16 @@ pub(crate) const HUD_ARCHIVED_PROMPT_RGBA: (f64, f64, f64, f64) = (0.90, 0.93, 0
 pub(crate) const HUD_ARCHIVED_REPLY_RGBA: (f64, f64, f64, f64) = (0.84, 0.88, 0.95, 0.90);
 pub(crate) const HUD_EARLIER_LABEL_RGBA: (f64, f64, f64, f64) = (0.84, 0.88, 0.95, 0.82);
 pub(crate) const HUD_NOTICE_RGBA: (f64, f64, f64, f64) = (0.86, 0.90, 0.97, 0.94);
+pub(crate) const HUD_ACTIVITY_SUCCESS_RGBA: (f64, f64, f64, f64) = (0.58, 0.96, 0.74, 0.98);
+pub(crate) const HUD_ACTIVITY_ERROR_RGBA: (f64, f64, f64, f64) = (1.0, 0.74, 0.64, 0.98);
+pub(crate) const HUD_ACTIVITY_ACTIVE_RGBA: (f64, f64, f64, f64) = (0.70, 0.90, 1.0, 0.98);
+pub(crate) const HUD_STOP_DENY_TEXT_RGBA: (f64, f64, f64, f64) = (1.0, 0.84, 0.85, 1.0);
+pub(crate) const HUD_ALLOW_TEXT_RGBA: (f64, f64, f64, f64) = (0.76, 1.0, 0.86, 1.0);
+pub(crate) const HUD_PINNED_TEXT_RGBA: (f64, f64, f64, f64) = (0.74, 0.91, 1.0, 1.0);
+pub(crate) const HUD_COPIED_TEXT_RGBA: (f64, f64, f64, f64) = (0.74, 0.99, 0.85, 1.0);
+pub(crate) const HUD_PERMISSION_STRIP_RGBA: (f64, f64, f64, f64) = (0.88, 0.58, 0.14, 0.18);
+pub(crate) const HUD_PERMISSION_TITLE_RGBA: (f64, f64, f64, f64) = (1.0, 0.97, 0.90, 0.98);
+pub(crate) const HUD_PERMISSION_DETAIL_RGBA: (f64, f64, f64, f64) = (0.95, 0.91, 0.82, 0.94);
 const HUD_BRAND_ICON_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.94);
 const HUD_CARET_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.96);
 
@@ -2175,20 +2185,32 @@ fn composite_rgba_over_rgb(fg: (f64, f64, f64, f64), bg: (f64, f64, f64)) -> (f6
     )
 }
 
-/// Compute the WCAG 2.1 contrast ratio of `fg` painted over `scrim` over an opaque `backdrop`
+/// Compute the WCAG 2.1 contrast ratio of `fg` painted over `scrim` (and any optional stacked
+/// intermediate surface fills such as a pill or permission-strip tint) over an opaque `backdrop`
 /// (e.g. pure white `(1.0, 1.0, 1.0)` for bright slides or pure black `(0.0, 0.0, 0.0)`).
+#[cfg(test)]
+pub(crate) fn composited_contrast_ratio_over_layers(
+    fg: (f64, f64, f64, f64),
+    layers: &[(f64, f64, f64, f64)],
+    backdrop: (f64, f64, f64),
+) -> f64 {
+    let surface = layers
+        .iter()
+        .fold(backdrop, |bg, &layer| composite_rgba_over_rgb(layer, bg));
+    let blended_fg = composite_rgba_over_rgb(fg, surface);
+    let l1 = relative_luminance_srgb(blended_fg);
+    let l2 = relative_luminance_srgb(surface);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 #[cfg(test)]
 pub(crate) fn composited_contrast_ratio_over_backdrop(
     fg: (f64, f64, f64, f64),
     scrim: (f64, f64, f64, f64),
     backdrop: (f64, f64, f64),
 ) -> f64 {
-    let surface = composite_rgba_over_rgb(scrim, backdrop);
-    let blended_fg = composite_rgba_over_rgb(fg, surface);
-    let l1 = relative_luminance_srgb(blended_fg);
-    let l2 = relative_luminance_srgb(surface);
-    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
+    composited_contrast_ratio_over_layers(fg, &[scrim], backdrop)
 }
 
 // ---------------------------------------------------------------------------
@@ -2562,7 +2584,7 @@ define_class!(
                         NSPoint::new(1.0, bar_h + 1.0),
                         NSSize::new((bounds.size.width - 2.0).max(1.0), (perm_h - 1.0).max(1.0)),
                     );
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.66, 0.18, 0.16).setFill();
+                    srgb_color(HUD_PERMISSION_STRIP_RGBA).setFill();
                     NSBezierPath::fillRect(strip_rect);
 
                     // Amber status indicator dot aligned on the left of the prompt strip.
@@ -2669,36 +2691,36 @@ impl PillStyle {
 
     const fn stop_crimson() -> Self {
         Self {
-            fill: (0.94, 0.27, 0.30, 0.24),
-            highlight_fill: (0.94, 0.27, 0.30, 0.36),
-            border: (1.0, 0.42, 0.44, 0.46),
+            fill: (0.76, 0.16, 0.20, 0.30),
+            highlight_fill: (0.76, 0.16, 0.20, 0.42),
+            border: (1.0, 0.48, 0.50, 0.54),
             radius: 7.0,
         }
     }
 
     const fn pinned_blue() -> Self {
         Self {
-            fill: (0.24, 0.56, 1.0, 0.26),
-            highlight_fill: (0.24, 0.56, 1.0, 0.38),
-            border: (0.46, 0.78, 1.0, 0.48),
+            fill: (0.18, 0.48, 0.92, 0.28),
+            highlight_fill: (0.18, 0.48, 0.92, 0.40),
+            border: (0.48, 0.80, 1.0, 0.50),
             radius: 6.0,
         }
     }
 
     const fn copied_emerald() -> Self {
         Self {
-            fill: (0.22, 0.78, 0.52, 0.24),
-            highlight_fill: (0.22, 0.78, 0.52, 0.36),
-            border: (0.42, 0.90, 0.66, 0.46),
+            fill: (0.16, 0.68, 0.44, 0.26),
+            highlight_fill: (0.16, 0.68, 0.44, 0.38),
+            border: (0.44, 0.92, 0.68, 0.48),
             radius: 6.0,
         }
     }
 
     const fn allow_emerald() -> Self {
         Self {
-            fill: (0.18, 0.76, 0.46, 0.28),
-            highlight_fill: (0.18, 0.76, 0.46, 0.42),
-            border: (0.38, 0.90, 0.62, 0.56),
+            fill: (0.14, 0.66, 0.38, 0.30),
+            highlight_fill: (0.14, 0.66, 0.38, 0.44),
+            border: (0.40, 0.92, 0.64, 0.58),
             radius: 7.0,
         }
     }
@@ -2980,15 +3002,9 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
 
                 for (idx, line) in lines.iter().enumerate() {
                     let color = match classify_activity_line(line) {
-                        ActivityTone::Success => {
-                            NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.92, 0.66, 0.98)
-                        }
-                        ActivityTone::Error => {
-                            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.60, 0.48, 0.98)
-                        }
-                        ActivityTone::Active => {
-                            NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.88, 1.0, 0.98)
-                        }
+                        ActivityTone::Success => srgb_color(HUD_ACTIVITY_SUCCESS_RGBA),
+                        ActivityTone::Error => srgb_color(HUD_ACTIVITY_ERROR_RGBA),
+                        ActivityTone::Active => srgb_color(HUD_ACTIVITY_ACTIVE_RGBA),
                         ActivityTone::Neutral => srgb_color(HUD_SECONDARY_TEXT_RGBA),
                     };
                     let para = NSMutableParagraphStyle::new();
@@ -3657,7 +3673,7 @@ pub fn install_hud_on_main(
     shortcut_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     shortcut_hint.setMaximumNumberOfLines(1);
 
-    let stop_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.62, 0.64, 1.0);
+    let stop_color = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
     let stop_button = HudPillButton::new(
         mtm,
         "■ Stop",
@@ -3675,9 +3691,7 @@ pub fn install_hud_on_main(
     permission_title_label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
         NSFontWeightMedium
     })));
-    permission_title_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 0.97, 0.90, 0.98,
-    )));
+    permission_title_label.setTextColor(Some(&srgb_color(HUD_PERMISSION_TITLE_RGBA)));
     permission_title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     permission_title_label.setMaximumNumberOfLines(1);
     permission_title_label.setHidden(true);
@@ -3687,14 +3701,12 @@ pub fn install_hud_on_main(
     permission_detail_label.setFont(Some(&NSFont::systemFontOfSize_weight(11.5, unsafe {
         NSFontWeightRegular
     })));
-    permission_detail_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.94, 0.89, 0.78, 0.92,
-    )));
+    permission_detail_label.setTextColor(Some(&srgb_color(HUD_PERMISSION_DETAIL_RGBA)));
     permission_detail_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     permission_detail_label.setMaximumNumberOfLines(1);
     permission_detail_label.setHidden(true);
 
-    let allow_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.98, 0.78, 1.0);
+    let allow_color = srgb_color(HUD_ALLOW_TEXT_RGBA);
     let permission_allow_button = HudPillButton::new(
         mtm,
         "Allow",
@@ -3707,7 +3719,7 @@ pub fn install_hud_on_main(
     permission_allow_button.setToolTip(Some(&NSString::from_str("Allow tool request (Return)")));
     permission_allow_button.setHidden(true);
 
-    let deny_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.62, 0.64, 1.0);
+    let deny_color = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
     let permission_deny_button = HudPillButton::new(
         mtm,
         "Deny",
@@ -4577,7 +4589,7 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
 
 fn update_pin_visuals(st: &HudState) {
     if st.vm.pinned {
-        let active_blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.56, 0.84, 1.0, 1.0);
+        let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
         st.pin_button.set_pill_style(PillStyle::pinned_blue());
         st.pin_button.set_styled_title("Pinned", 11.5, &active_blue);
         st.menu_pin_item.setState(NSControlStateValueOn);
@@ -4591,7 +4603,7 @@ fn update_pin_visuals(st: &HudState) {
 
 fn update_copy_visuals(st: &HudState) {
     if st.copy_feedback_active {
-        let emerald = NSColor::colorWithSRGBRed_green_blue_alpha(0.54, 0.94, 0.72, 1.0);
+        let emerald = srgb_color(HUD_COPIED_TEXT_RGBA);
         st.copy_button.set_pill_style(PillStyle::copied_emerald());
         st.copy_button.set_styled_title("Copied", 11.5, &emerald);
     } else {
@@ -6608,12 +6620,84 @@ mod tests {
             ("placeholder", HUD_PLACEHOLDER_RGBA, 4.5),
             ("shortcut hint", HUD_SHORTCUT_HINT_RGBA, 4.5),
             ("earlier label", HUD_EARLIER_LABEL_RGBA, 4.5),
+            ("activity success", HUD_ACTIVITY_SUCCESS_RGBA, 4.5),
+            ("activity error", HUD_ACTIVITY_ERROR_RGBA, 4.5),
+            ("activity active", HUD_ACTIVITY_ACTIVE_RGBA, 4.5),
         ];
 
         for (backdrop_name, backdrop) in backdrops {
             for (token_name, fg, min_ratio) in checks {
                 let ratio =
                     composited_contrast_ratio_over_backdrop(fg, HUD_SURFACE_SCRIM_RGBA, backdrop);
+                assert!(
+                    ratio >= min_ratio,
+                    "{token_name} contrast over {backdrop_name} was {ratio:.2}:1 (expected >= {min_ratio:.1}:1)"
+                );
+            }
+
+            // Also check colored pill labels and permission-strip copy composited over their
+            // actual stacked surface fills (scrim + tint/pill fill).
+            type Rgba = (f64, f64, f64, f64);
+            let layered_checks: &[(&str, Rgba, &[Rgba], f64)] = &[
+                (
+                    "bar model chip",
+                    HUD_CONTROL_TEXT_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, PillStyle::subtle_chip().fill],
+                    4.5,
+                ),
+                (
+                    "stop button",
+                    HUD_STOP_DENY_TEXT_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, PillStyle::stop_crimson().fill],
+                    4.5,
+                ),
+                (
+                    "deny button (permission strip)",
+                    HUD_STOP_DENY_TEXT_RGBA,
+                    &[
+                        HUD_SURFACE_SCRIM_RGBA,
+                        HUD_PERMISSION_STRIP_RGBA,
+                        PillStyle::stop_crimson().fill,
+                    ],
+                    4.5,
+                ),
+                (
+                    "allow button (permission strip)",
+                    HUD_ALLOW_TEXT_RGBA,
+                    &[
+                        HUD_SURFACE_SCRIM_RGBA,
+                        HUD_PERMISSION_STRIP_RGBA,
+                        PillStyle::allow_emerald().fill,
+                    ],
+                    4.5,
+                ),
+                (
+                    "pinned button",
+                    HUD_PINNED_TEXT_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, PillStyle::pinned_blue().fill],
+                    4.5,
+                ),
+                (
+                    "copied button",
+                    HUD_COPIED_TEXT_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, PillStyle::copied_emerald().fill],
+                    4.5,
+                ),
+                (
+                    "permission title",
+                    HUD_PERMISSION_TITLE_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, HUD_PERMISSION_STRIP_RGBA],
+                    6.0,
+                ),
+                (
+                    "permission detail",
+                    HUD_PERMISSION_DETAIL_RGBA,
+                    &[HUD_SURFACE_SCRIM_RGBA, HUD_PERMISSION_STRIP_RGBA],
+                    4.5,
+                ),
+            ];
+            for &(token_name, fg, layers, min_ratio) in layered_checks {
+                let ratio = composited_contrast_ratio_over_layers(fg, layers, backdrop);
                 assert!(
                     ratio >= min_ratio,
                     "{token_name} contrast over {backdrop_name} was {ratio:.2}:1 (expected >= {min_ratio:.1}:1)"

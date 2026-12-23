@@ -424,10 +424,15 @@ mod macos_smoke {
                         "metadata-only update must preserve manual scroll (got y={preserved_y})"
                     );
                 });
-                // Delivering a newer reply must snap back to the top immediately.
+                // Delivering a newer overflowing reply must snap back to y=0 actively (not merely
+                // via document shrinking) while keeping document height > viewport height.
+                let newer_long_reply = (1..=35)
+                    .map(|i| format!("Brand-new top-pinned reply line {i}: still overflows viewport."))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 driver_handle.push_live_update(HudLiveUpdate {
                     working: false,
-                    reply_text: Some("Brand-new top-pinned reply.".to_string()),
+                    reply_text: Some(newer_long_reply),
                     ..HudLiveUpdate::default()
                 });
                 sync_on_main(|mtm| {
@@ -435,14 +440,20 @@ mod macos_smoke {
                     assert!(
                         tv.string()
                             .to_string()
-                            .starts_with("Brand-new top-pinned reply."),
+                            .starts_with("Brand-new top-pinned reply line 1:"),
                         "newest reply must start at top of body, got: {:?}",
                         tv.string().to_string()
+                    );
+                    let clip_h = scroll.contentView().bounds().size.height;
+                    let doc_h = tv.frame().size.height;
+                    assert!(
+                        doc_h > clip_h + 40.0,
+                        "replacement reply must overflow viewport so snap-to-top is genuinely exercised (doc_h={doc_h}, clip_h={clip_h})"
                     );
                     let top_y = scroll.contentView().bounds().origin.y;
                     assert!(
                         top_y <= 1.0,
-                        "new reply must snap scroll back to top (got y={top_y})"
+                        "new overflowing reply must snap scroll back to top (got y={top_y})"
                     );
                 });
 
