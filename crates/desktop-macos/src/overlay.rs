@@ -87,6 +87,9 @@ pub fn daemon_owned_window_ids() -> Vec<u32> {
     if let Some(hud_id) = crate::hud::hud_panel_window_id() {
         ids.push(hud_id);
     }
+    if let Some(voice_pill_id) = crate::hud::hud_voice_pill_window_id() {
+        ids.push(voice_pill_id);
+    }
     ids.extend(external_excluded_window_ids());
     ids.sort_unstable();
     ids.dedup();
