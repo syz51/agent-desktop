@@ -1,14 +1,20 @@
 //! Injectable microphone / PCM audio capture sources with lock-free
 //! [`TtsEchoGuard`] gating and zero-idle-CPU macOS CoreAudio capture (`#![forbid(unsafe_code)]`).
 
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
-use crate::stt::engine::{STT_TARGET_SAMPLE_RATE, compute_rms_level};
-use crate::tts::audio::{TtsEchoGuard, resample_mono_linear};
+#[cfg(target_os = "macos")]
+use crate::stt::engine::STT_TARGET_SAMPLE_RATE;
+use crate::stt::engine::compute_rms_level;
+use crate::tts::audio::TtsEchoGuard;
+#[cfg(target_os = "macos")]
+use crate::tts::audio::resample_mono_linear;
 use crate::types::CopilotError;
 
 /// Active capture handle returned by [`AudioInputSource::start`].
