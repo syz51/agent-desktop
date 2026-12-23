@@ -2,20 +2,39 @@
 //! [`DesktopClient`], and the native macOS HUD + warm [`AgyStreamSession`] +
 //! zero-token [`desktop_copilot::ThreadWatcher`] runtime coordinator.
 
+#[cfg(any(target_os = "macos", test))]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
     LlmEffort, MemoryStore, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
     display_model_name, format_tool_activity_line,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::client::DesktopClient;
+
+/// Environment variable overriding the local `0600` Unix control socket for a
+/// running Copilot HUD instance (`~/.local/state/agent-desktop/copilot-hud.sock`).
+pub const HUD_CONTROL_SOCKET_ENV: &str = "DESKTOP_COPILOT_CONTROL_SOCK";
+
+/// Non-zero exit code used when a LaunchAgent-managed Copilot HUD performs a
+/// hard self-restart (`EX_TEMPFAIL`), so `KeepAlive.SuccessfulExit = false`
+/// respawns the signed `.app` cleanly while explicit `Quit` (exit `0`) stays
+/// stopped.
+pub const HUD_RESTART_EXIT_CODE: i32 = 75;
+
+/// Default macOS LaunchAgent label for the Copilot HUD.
+pub const DEFAULT_COPILOT_LAUNCHD_LABEL: &str = "com.syz.agent-desktop-copilot";
+
+/// Maximum request/response line length accepted on the local HUD control socket.
+#[cfg(unix)]
+const MAX_CONTROL_LINE_BYTES: usize = 4096;
 
 impl DesktopTransport for DesktopClient {
     fn call<'a>(&'a self, host: Option<&'a str>, method: RpcMethod) -> DesktopCallFuture<'a> {
@@ -33,12 +52,52 @@ pub struct CopilotConfigOverrides {
     pub unsafe_skip_permissions: bool,
 }
 
-/// Build and validate a [`CopilotConfig`], applying optional CLI overrides.
+/// Resolve candidate `copilot.toml` locations for a given optional `--memory-dir`.
+fn copilot_toml_candidates(memory_dir: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(dir) = memory_dir {
+        return vec![dir.join("copilot.toml")];
+    }
+    let default_dir = CopilotConfig::default().memory_dir;
+    let mut candidates = vec![default_dir.join("copilot.toml")];
+    if let Some(parent) = default_dir.parent() {
+        candidates.push(parent.join("copilot.toml"));
+    }
+    candidates
+}
+
+/// Load `copilot.toml` if present in one of the standard config locations.
+fn load_copilot_toml_if_present(
+    memory_dir: Option<&Path>,
+) -> Result<Option<(PathBuf, CopilotConfig)>> {
+    for path in copilot_toml_candidates(memory_dir) {
+        if path.is_file() {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed reading copilot config {}", path.display()))?;
+            let cfg: CopilotConfig = toml::from_str(&raw)
+                .with_context(|| format!("failed parsing copilot config {}", path.display()))?;
+            return Ok(Some((path, cfg)));
+        }
+    }
+    Ok(None)
+}
+
+/// Build and validate a [`CopilotConfig`], loading optional `copilot.toml`
+/// settings and applying explicit CLI overrides on top.
 pub fn build_copilot_config(overrides: CopilotConfigOverrides) -> Result<CopilotConfig> {
-    let mut cfg = match overrides.memory_dir {
-        Some(dir) => CopilotConfig::with_memory_dir(dir),
-        None => CopilotConfig::default(),
+    let mut cfg = match load_copilot_toml_if_present(overrides.memory_dir.as_deref())? {
+        Some((_, loaded)) => loaded,
+        None => match &overrides.memory_dir {
+            Some(dir) => CopilotConfig::with_memory_dir(dir),
+            None => CopilotConfig::default(),
+        },
     };
+    if let Some(dir) = overrides.memory_dir {
+        cfg.profile_path = dir.join("profile.md");
+        cfg.playbooks_dir = dir.join("playbooks");
+        cfg.desk_state_path = dir.join("desk_state.json");
+        cfg.history_db_path = dir.join("history.db");
+        cfg.memory_dir = dir;
+    }
     if let Some(model) = overrides.model {
         cfg.model = model;
     }
@@ -53,6 +112,423 @@ pub fn build_copilot_config(overrides: CopilotConfigOverrides) -> Result<Copilot
     }
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Resolve the local `0600` Unix control socket path for the running Copilot HUD
+/// (`~/.local/state/agent-desktop/copilot-hud.sock` unless overridden via
+/// `DESKTOP_COPILOT_CONTROL_SOCK`).
+#[must_use]
+pub fn default_hud_control_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var(HUD_CONTROL_SOCKET_ENV)
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom.trim());
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".local")
+        .join("state")
+        .join("agent-desktop")
+        .join("copilot-hud.sock")
+}
+
+/// Control command accepted over the local `0600` Copilot HUD control socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudControlAction {
+    /// Soft-reload the warm `agy acp` session, MCP servers, `copilot.toml`, and `profile.md`
+    /// while preserving `DeskState.active_threads` (defers until current turn finishes if busy).
+    Reload,
+    /// Hard self-restart the Copilot HUD process cleanly (defers until current turn finishes if busy).
+    Restart,
+    /// Lightweight liveness probe returning the running HUD's PID.
+    Ping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HudControlRequest {
+    action: HudControlAction,
+}
+
+/// JSON response returned by the local Copilot HUD control socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudControlResponse {
+    pub ok: bool,
+    pub action: HudControlAction,
+    pub deferred: bool,
+    pub pid: u32,
+    pub message: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingControlAction {
+    SoftReload,
+    RestartHud,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PendingControlAction {
+    /// Merge an incoming deferred control action with any already-queued action;
+    /// a hard restart supersedes a soft reload.
+    const fn merge(existing: Option<Self>, incoming: Self) -> Self {
+        match (existing, incoming) {
+            (Some(Self::RestartHud), _) | (_, Self::RestartHud) => Self::RestartHud,
+            _ => Self::SoftReload,
+        }
+    }
+}
+
+/// Strategy used when the Copilot HUD performs a hard self-restart.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HudRestartStrategy {
+    /// Under launchd (`KeepAlive.SuccessfulExit = false`): exit with a non-zero
+    /// code so launchd cleanly respawns the signed `.app` binary.
+    LaunchdExitCode(i32),
+    /// Outside launchd (manual terminal launch): replace the current process
+    /// image via `exec` after AppKit teardown.
+    ExecSelf {
+        program: PathBuf,
+        args: Vec<OsString>,
+        fallback_exit_code: i32,
+    },
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_managed_by_copilot_launchd(
+    xpc_service_name: Option<&str>,
+    custom_label: Option<&str>,
+) -> bool {
+    let Some(svc) = xpc_service_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+    else {
+        return false;
+    };
+    if let Some(label) = custom_label.map(str::trim).filter(|s| !s.is_empty())
+        && svc.eq_ignore_ascii_case(label)
+    {
+        return true;
+    }
+    svc.eq_ignore_ascii_case(DEFAULT_COPILOT_LAUNCHD_LABEL)
+        || svc.to_ascii_lowercase().ends_with(".agent-desktop-copilot")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_hud_restart_strategy(
+    xpc_service_name: Option<&str>,
+    custom_label: Option<&str>,
+    current_exe: Option<PathBuf>,
+    argv: &[OsString],
+) -> HudRestartStrategy {
+    if is_managed_by_copilot_launchd(xpc_service_name, custom_label) {
+        return HudRestartStrategy::LaunchdExitCode(HUD_RESTART_EXIT_CODE);
+    }
+    let program = current_exe
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| argv.first().filter(|a| !a.is_empty()).map(PathBuf::from));
+    match program {
+        Some(program) => HudRestartStrategy::ExecSelf {
+            program,
+            args: argv.iter().skip(1).cloned().collect(),
+            fallback_exit_code: HUD_RESTART_EXIT_CODE,
+        },
+        None => HudRestartStrategy::LaunchdExitCode(HUD_RESTART_EXIT_CODE),
+    }
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+struct HudControlCommand {
+    action: HudControlAction,
+    reply_tx: tokio::sync::oneshot::Sender<HudControlResponse>,
+    /// Resolves once the server connection task has written and flushed the
+    /// JSON response line to the client socket.
+    flushed_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// RAII owner for the local `0600` Copilot HUD control socket.
+///
+/// Tracks `(dev, ino)` so dropping the server only removes the socket file we
+/// created and never unlinks a replacement HUD's newly bound socket.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+struct HudControlServer {
+    path: PathBuf,
+    inode_id: Option<(u64, u64)>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+impl HudControlServer {
+    fn bind(
+        path: PathBuf,
+    ) -> Result<(
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<HudControlCommand>,
+    )> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed creating HUD control socket directory {}",
+                    parent.display()
+                )
+            })?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+
+        if let Ok(existing_meta) = std::fs::symlink_metadata(&path) {
+            if !existing_meta.file_type().is_socket() {
+                anyhow::bail!(
+                    "refusing to overwrite non-socket path {} for Copilot HUD control socket",
+                    path.display()
+                );
+            }
+            // Probe existing Unix socket: if an active HUD is listening, refuse
+            // to clobber it; if stale (`ConnectionRefused`), remove it cleanly.
+            match std::os::unix::net::UnixStream::connect(&path) {
+                Ok(_) => {
+                    anyhow::bail!(
+                        "another Copilot HUD control listener is already active at {}",
+                        path.display()
+                    );
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
+        let listener = tokio::net::UnixListener::bind(&path).with_context(|| {
+            format!(
+                "failed binding Copilot HUD control socket at {}",
+                path.display()
+            )
+        })?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                format!(
+                    "failed setting 0600 permissions on HUD control socket {}",
+                    path.display()
+                )
+            },
+        )?;
+
+        let meta = std::fs::metadata(&path).ok();
+        let inode_id = meta.as_ref().map(|m| (m.dev(), m.ino()));
+        let owner_uid = meta.as_ref().map(|m| m.uid());
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                if let Some(expected_uid) = owner_uid
+                    && !stream
+                        .peer_cred()
+                        .ok()
+                        .is_some_and(|cred| cred.uid() == expected_uid)
+                {
+                    tracing::warn!("rejected HUD control socket connection from non-owner UID");
+                    continue;
+                }
+                let tx = cmd_tx.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    let read_res = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        reader.read_line(&mut line),
+                    )
+                    .await;
+                    let Ok(Ok(n)) = read_res else {
+                        return;
+                    };
+                    if n == 0 || n > MAX_CONTROL_LINE_BYTES {
+                        return;
+                    }
+                    let (resp, flushed_tx) =
+                        match serde_json::from_str::<HudControlRequest>(line.trim()) {
+                            Ok(req) => {
+                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+                                if tx
+                                    .send(HudControlCommand {
+                                        action: req.action,
+                                        reply_tx,
+                                        flushed_rx,
+                                    })
+                                    .is_err()
+                                {
+                                    (
+                                        HudControlResponse {
+                                            ok: false,
+                                            action: req.action,
+                                            deferred: false,
+                                            pid: std::process::id(),
+                                            message: "Copilot HUD is shutting down.".to_string(),
+                                        },
+                                        None,
+                                    )
+                                } else {
+                                    let resp = tokio::time::timeout(
+                                        std::time::Duration::from_secs(10),
+                                        reply_rx,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(std::result::Result::ok)
+                                    .unwrap_or_else(|| HudControlResponse {
+                                        ok: false,
+                                        action: req.action,
+                                        deferred: false,
+                                        pid: std::process::id(),
+                                        message:
+                                            "Timed out waiting for HUD control acknowledgement."
+                                                .to_string(),
+                                    });
+                                    (resp, Some(flushed_tx))
+                                }
+                            }
+                            Err(err) => (
+                                HudControlResponse {
+                                    ok: false,
+                                    action: HudControlAction::Ping,
+                                    deferred: false,
+                                    pid: std::process::id(),
+                                    message: format!("Invalid HUD control request: {err}"),
+                                },
+                                None,
+                            ),
+                        };
+                    if let Ok(mut payload) = serde_json::to_string(&resp) {
+                        payload.push('\n');
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            write_half.write_all(payload.as_bytes()),
+                        )
+                        .await;
+                        let _ = write_half.flush().await;
+                    }
+                    if let Some(done) = flushed_tx {
+                        let _ = done.send(());
+                    }
+                });
+            }
+        });
+
+        Ok((
+            Self {
+                path,
+                inode_id,
+                accept_task,
+            },
+            cmd_rx,
+        ))
+    }
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+impl Drop for HudControlServer {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.accept_task.abort();
+        let should_unlink = match (self.inode_id, std::fs::metadata(&self.path).ok()) {
+            (Some((dev, ino)), Some(meta)) => meta.dev() == dev && meta.ino() == ino,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if should_unlink {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Send a control command (`reload`, `restart`, or `ping`) to a running Copilot
+/// HUD instance over its local `0600` Unix control socket.
+#[cfg(unix)]
+pub async fn send_hud_control(
+    sock_path: &Path,
+    action: HudControlAction,
+) -> Result<HudControlResponse> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::UnixStream::connect(sock_path),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "timed out connecting to Copilot HUD control socket at {}",
+            sock_path.display()
+        )
+    })?
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "Copilot HUD is not running (cannot connect to {}: {err}). Start it with `desktop copilot hud` or reload its LaunchAgent.",
+            sock_path.display()
+        )
+    })?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut payload = serde_json::to_string(&HudControlRequest { action })?;
+    payload.push('\n');
+    write_half
+        .write_all(payload.as_bytes())
+        .await
+        .context("failed sending command to Copilot HUD control socket")?;
+    write_half
+        .flush()
+        .await
+        .context("failed flushing Copilot HUD control socket")?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reader.read_line(&mut line),
+    )
+    .await
+    .context("timed out waiting for Copilot HUD control response")?
+    .context("failed reading Copilot HUD control response")?;
+    if n == 0 || n > MAX_CONTROL_LINE_BYTES {
+        anyhow::bail!("Copilot HUD closed the control socket without a valid response");
+    }
+    serde_json::from_str::<HudControlResponse>(line.trim())
+        .context("failed decoding Copilot HUD control response")
+}
+
+/// CLI handler for `desktop copilot reload [--restart]`.
+#[cfg(unix)]
+pub async fn run_reload(restart: bool, json_out: bool) -> Result<()> {
+    let sock_path = default_hud_control_socket_path();
+    let action = if restart {
+        HudControlAction::Restart
+    } else {
+        HudControlAction::Reload
+    };
+    let resp = send_hud_control(&sock_path, action).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!("{}", resp.message);
+    }
+    if !resp.ok {
+        anyhow::bail!("{}", resp.message);
+    }
+    Ok(())
+}
+
+/// Non-Unix fallback for `desktop copilot reload`.
+#[cfg(not(unix))]
+pub async fn run_reload(_restart: bool, _json_out: bool) -> Result<()> {
+    anyhow::bail!("`desktop copilot reload` requires Unix domain sockets and is macOS/Unix-only")
 }
 
 /// Validate an explicit `--cwd` CLI override at the boundary so typos fail fast
@@ -113,6 +589,98 @@ fn is_normal_visible_window(
         && w.layer == 0
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_previous_app_agent_desktop(prev: &PreviousAppHint, own_pid: Option<u32>) -> bool {
+    own_pid.is_some_and(|op| u32::try_from(prev.pid).ok() == Some(op))
+        || prev
+            .bundle_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|b| b.eq_ignore_ascii_case("com.syz.agent-desktop"))
+        || prev.name.trim().eq_ignore_ascii_case("AgentDesktop")
+}
+
+fn is_substantial_window(w: &WindowInfo) -> bool {
+    w.bounds.width >= 32.0 && w.bounds.height >= 32.0
+}
+
+/// Pick the best user-facing window from a candidate slice while preserving
+/// front-to-back z-order among equally ranked candidates (`min_by_key` keeps
+/// the earliest element on ties).
+///
+/// Ranks real substantial windows (`>= 32x32`), normal visible `layer == 0`
+/// windows, and titled windows ahead of `w.focused` so a 1x1 Electron/Chromium
+/// sentinel or `layer = 25` status item that received CoreGraphics' first-hit
+/// `focused = true` flag never beats the real application window.
+fn pick_best_window<'a>(candidates: &[&'a WindowInfo]) -> Option<&'a WindowInfo> {
+    candidates.iter().copied().min_by_key(|w| {
+        let normal_visible = w.on_screen && !w.minimized && w.layer == 0;
+        let substantial = is_substantial_window(w);
+        let titled = !w.title.trim().is_empty();
+        (
+            w.minimized,
+            !normal_visible,
+            w.layer != 0,
+            !substantial,
+            !titled,
+            !w.on_screen,
+            !w.focused,
+        )
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn match_window_for_previous_app<'a>(
+    candidates: &[&'a WindowInfo],
+    prev: &PreviousAppHint,
+) -> Option<&'a WindowInfo> {
+    if let Some(pid) = u32::try_from(prev.pid).ok().filter(|pid| *pid > 0) {
+        let by_pid: Vec<&WindowInfo> = candidates
+            .iter()
+            .copied()
+            .filter(|w| w.app.pid == Some(pid))
+            .collect();
+        if let Some(best) = pick_best_window(&by_pid) {
+            return Some(best);
+        }
+    }
+
+    if let Some(bid) = prev
+        .bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let by_bid: Vec<&WindowInfo> = candidates
+            .iter()
+            .copied()
+            .filter(|w| {
+                w.app
+                    .bundle_id
+                    .as_deref()
+                    .is_some_and(|wb| wb.eq_ignore_ascii_case(bid))
+            })
+            .collect();
+        if let Some(best) = pick_best_window(&by_bid) {
+            return Some(best);
+        }
+    }
+
+    let name = prev.name.trim();
+    if !name.is_empty() {
+        let by_name: Vec<&WindowInfo> = candidates
+            .iter()
+            .copied()
+            .filter(|w| w.app.name.eq_ignore_ascii_case(name))
+            .collect();
+        if let Some(best) = pick_best_window(&by_name) {
+            return Some(best);
+        }
+    }
+
+    None
+}
+
 fn focused_context_from_window(w: &WindowInfo) -> FocusedContext {
     FocusedContext {
         app: (!w.app.name.trim().is_empty()).then(|| w.app.name.clone()),
@@ -131,6 +699,18 @@ fn focused_context_from_window(w: &WindowInfo) -> FocusedContext {
 /// Select the true user-facing focused window from `ListWindows`, compensating
 /// for the Copilot HUD (`AgentDesktop`) temporarily taking macOS key focus when
 /// the user summons `Option+Space` and submits a prompt.
+///
+/// Matching order when `previous_app` is known (and is not `AgentDesktop`):
+/// 1. Best normal visible (`on_screen && !minimized && layer == 0`) window of
+///    `previous_app` (preferring focused, titled, non-sliver windows over
+///    Chromium/Electron sentinel helpers).
+/// 2. Best non-minimized window of `previous_app` even if `!on_screen` or
+///    `layer != 0` (e.g., fullscreen/Space transition or floating panel).
+/// 3. If `previous_app` has no non-minimized window in `windows`, check whether
+///    another non-`AgentDesktop` non-minimized window is explicitly `focused`
+///    (recovering `w=` and `window=` when `previous_app` is stale).
+/// 4. Otherwise preserve `previous_app`'s `app`/`bundle_id` (e.g., Finder with
+///    no open windows or empty `ListWindows`).
 #[cfg(any(target_os = "macos", test))]
 fn select_focused_window(
     windows: &[WindowInfo],
@@ -138,46 +718,42 @@ fn select_focused_window(
     own_pid: Option<u32>,
     own_window_id: Option<u32>,
 ) -> FocusedContext {
-    if let Some(prev) = previous_app {
-        let candidates: Vec<&WindowInfo> = windows
+    let non_hud: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|w| !is_agent_desktop_window(w, own_pid, own_window_id))
+        .collect();
+
+    if let Some(prev) = previous_app
+        && !is_previous_app_agent_desktop(prev, own_pid)
+    {
+        let normal_visible: Vec<&WindowInfo> = non_hud
             .iter()
+            .copied()
             .filter(|w| is_normal_visible_window(w, own_pid, own_window_id))
             .collect();
-
-        let matched = u32::try_from(prev.pid)
-            .ok()
-            .filter(|pid| *pid > 0)
-            .and_then(|pid| candidates.iter().copied().find(|w| w.app.pid == Some(pid)))
-            .or_else(|| {
-                prev.bundle_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|bid| {
-                        candidates.iter().copied().find(|w| {
-                            w.app
-                                .bundle_id
-                                .as_deref()
-                                .is_some_and(|wb| wb.eq_ignore_ascii_case(bid))
-                        })
-                    })
-            })
-            .or_else(|| {
-                let name = prev.name.trim();
-                (!name.is_empty()).then_some(name).and_then(|n| {
-                    candidates
-                        .iter()
-                        .copied()
-                        .find(|w| w.app.name.eq_ignore_ascii_case(n))
-                })
-            });
-
-        if let Some(w) = matched {
+        if let Some(w) = match_window_for_previous_app(&normal_visible, prev) {
             return focused_context_from_window(w);
         }
 
-        // Preserve at least the pre-HUD app identity when the app has no normal
-        // visible window (e.g. minimized or desktop/Finder with no open windows).
+        // Fall back to any non-minimized window of `previous_app` (for example,
+        // a window temporarily off-screen during a Space/fullscreen switch or a
+        // non-layer-0 auxiliary panel/sheet) before dropping `w=` and `window=`.
+        let non_minimized: Vec<&WindowInfo> =
+            non_hud.iter().copied().filter(|w| !w.minimized).collect();
+        if let Some(w) = match_window_for_previous_app(&non_minimized, prev) {
+            return focused_context_from_window(w);
+        }
+
+        // If `previous_app` has no visible/non-minimized window in `ListWindows`
+        // while macOS explicitly reports another non-HUD window as focused
+        // (stale `previous_app` during pinned HUD or rapid Space/app switching),
+        // prefer the best window of that focused app so `w=` and `window=` are kept.
+        if let Some(w) = pick_best_window_for_focused_app(&non_minimized) {
+            return focused_context_from_window(w);
+        }
+
+        // Preserve at least the pre-HUD app identity when the app genuinely has
+        // no open window (e.g. Finder desktop) or `ListWindows` was empty.
         let fallback_name = (!prev.name.trim().is_empty()).then(|| prev.name.clone());
         let fallback_bid = prev
             .bundle_id
@@ -198,22 +774,54 @@ fn select_focused_window(
     select_focused_window_without_previous_app(windows, own_pid, own_window_id)
 }
 
+fn pick_best_window_for_focused_app<'a>(non_hud: &[&'a WindowInfo]) -> Option<&'a WindowInfo> {
+    let focused_hit = non_hud.iter().copied().find(|w| w.focused)?;
+    let same_app: Vec<&WindowInfo> = non_hud
+        .iter()
+        .copied()
+        .filter(|w| {
+            if let (Some(p1), Some(p2)) = (focused_hit.app.pid, w.app.pid) {
+                p1 == p2
+            } else if let (Some(b1), Some(b2)) = (
+                focused_hit.app.bundle_id.as_deref(),
+                w.app.bundle_id.as_deref(),
+            ) {
+                b1.eq_ignore_ascii_case(b2)
+            } else {
+                !focused_hit.app.name.trim().is_empty()
+                    && w.app.name.eq_ignore_ascii_case(&focused_hit.app.name)
+            }
+        })
+        .collect();
+    pick_best_window(&same_app).or(Some(focused_hit))
+}
+
 fn select_focused_window_without_previous_app(
     windows: &[WindowInfo],
     own_pid: Option<u32>,
     own_window_id: Option<u32>,
 ) -> FocusedContext {
-    if let Some(w) = windows
+    let non_hud: Vec<&WindowInfo> = windows
         .iter()
-        .find(|w| w.focused && !is_agent_desktop_window(w, own_pid, own_window_id))
-    {
+        .filter(|w| !is_agent_desktop_window(w, own_pid, own_window_id))
+        .collect();
+
+    if let Some(w) = pick_best_window_for_focused_app(&non_hud) {
         return focused_context_from_window(w);
     }
 
-    if let Some(w) = windows
+    let normal_visible: Vec<&WindowInfo> = non_hud
         .iter()
-        .find(|w| is_normal_visible_window(w, own_pid, own_window_id))
-    {
+        .copied()
+        .filter(|w| is_normal_visible_window(w, own_pid, own_window_id))
+        .collect();
+    if let Some(w) = pick_best_window(&normal_visible) {
+        return focused_context_from_window(w);
+    }
+
+    let non_minimized: Vec<&WindowInfo> =
+        non_hud.iter().copied().filter(|w| !w.minimized).collect();
+    if let Some(w) = pick_best_window(&non_minimized) {
         return focused_context_from_window(w);
     }
 
@@ -258,31 +866,119 @@ async fn fetch_focused_context_hud(
     own_pid: Option<u32>,
     own_window_id: Option<u32>,
 ) -> FocusedContext {
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client.call(
-            Some(host),
-            RpcMethod::ListWindows(ListWindowsParams {
-                app: None,
-                include_displays: false,
-            }),
-        ),
-    )
-    .await;
-    match res {
+    let query_all = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.call(
+                Some(host),
+                RpcMethod::ListWindows(ListWindowsParams {
+                    app: None,
+                    include_displays: false,
+                }),
+            ),
+        )
+        .await
+    };
+
+    let mut res = query_all().await;
+    if matches!(res, Ok(Err(_))) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        res = query_all().await;
+    }
+
+    let selected = match res {
         Ok(Ok(RpcResult::Windows { windows, .. })) => {
             select_focused_window(&windows, previous_app, own_pid, own_window_id)
         }
         Ok(Ok(_)) => select_focused_window(&[], previous_app, own_pid, own_window_id),
         Ok(Err(err)) => {
-            tracing::debug!(error = %err, host, "focused-window context lookup skipped");
-            select_focused_window(&[], previous_app, own_pid, own_window_id)
+            tracing::warn!(error = %err, host, "focused-window context lookup failed");
+            return select_focused_window(&[], previous_app, own_pid, own_window_id);
         }
         Err(_) => {
-            tracing::debug!(host, "focused-window context lookup timed out");
-            select_focused_window(&[], previous_app, own_pid, own_window_id)
+            tracing::warn!(host, "focused-window context lookup timed out");
+            return select_focused_window(&[], previous_app, own_pid, own_window_id);
+        }
+    };
+
+    // On macOS, unfiltered `ListWindows(app: None)` omits `layer != 0` windows.
+    // If `previous_app` matched no layer-0 window, run a fast targeted query for
+    // that app so auxiliary/floating windows still preserve `w=` and `window=`.
+    if selected.window_id.is_none()
+        && let Some(prev) = previous_app
+        && !is_previous_app_agent_desktop(prev, own_pid)
+    {
+        let app_query = prev
+            .bundle_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let name = prev.name.trim();
+                (!name.is_empty()).then_some(name)
+            });
+        if let Some(query) = app_query
+            && let Ok(Ok(RpcResult::Windows { windows, .. })) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client.call(
+                    Some(host),
+                    RpcMethod::ListWindows(ListWindowsParams {
+                        app: Some(query.to_string()),
+                        include_displays: false,
+                    }),
+                ),
+            )
+            .await
+            && !windows.is_empty()
+        {
+            let refined = select_focused_window(&windows, Some(prev), own_pid, own_window_id);
+            if refined.window_id.is_some() {
+                return refined;
+            }
         }
     }
+
+    selected
+}
+
+/// Format a concise human-readable HUD toast `(title, body)` for a
+/// [`desktop_copilot::WatcherEvent`] when a tracked async T3 thread reaches a
+/// terminal or attention state.
+#[cfg(any(target_os = "macos", test))]
+fn format_watcher_hud_toast(ev: &desktop_copilot::WatcherEvent) -> (String, String) {
+    let topic = [ev.topic.trim(), ev.project.trim(), ev.thread_id.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .map(|s| desktop_proto::sanitize_text(s, 64))
+        .filter(|s| !s.is_empty());
+
+    let prefix = match ev.status.trim().to_ascii_lowercase().as_str() {
+        "done" | "completed" | "complete" | "finished" | "idle" => "T3 thread finished",
+        "failed" | "error" | "errored" => "T3 thread failed",
+        "blocked" | "waiting" | "waiting_for_user" | "needs_input" | "attention" => {
+            "T3 thread needs attention"
+        }
+        "cancelled" | "canceled" | "interrupted" | "stopped" => "T3 thread stopped",
+        _ => "T3 thread updated",
+    };
+
+    let title = match topic {
+        Some(t) => format!("{prefix}: {t}"),
+        None => prefix.to_string(),
+    };
+    let body = if !ev.notification.trim().is_empty() {
+        ev.notification.clone()
+    } else if let Some(last) = ev
+        .last_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        desktop_proto::sanitize_text(last, 160)
+    } else {
+        format!("[{}] {} -> {}", ev.thread_id, ev.project, ev.status)
+    };
+    (title, body)
 }
 
 /// Query `desktopd` (status + fleet hosts) concurrently with bounded timeouts
@@ -1920,14 +2616,15 @@ pub fn parse_hud_hotkey(combo: &str) -> Result<desktop_macos::hud::HudHotkey> {
 /// On Linux and other non-macOS platforms, prints a clear message explaining
 /// that the native HUD is macOS-only and suggests `desktop copilot ask`.
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub fn run_hud(
     socket: PathBuf,
     fleet: PathBuf,
     cfg: CopilotConfig,
+    cli_overrides: CopilotConfigOverrides,
     host: String,
     hotkey_override: Option<String>,
     cwd_override: Option<PathBuf>,
-    has_explicit_model: bool,
 ) -> Result<()> {
     use desktop_macos::hud::{
         HudCommand as MacHudCommand, HudConfig, HudHandle, HudHotkey, run_hud_main_loop,
@@ -1971,9 +2668,9 @@ pub fn run_hud(
                 socket,
                 fleet,
                 cfg,
+                cli_overrides,
                 host,
                 cwd_override,
-                has_explicit_model,
                 worker_hud,
                 cmd_rx,
                 wid_rx,
@@ -1983,15 +2680,46 @@ pub fn run_hud(
     run_hud_main_loop(hud_config, cmd_tx);
 }
 
+/// Reload `copilot.toml` from disk on soft reload using the exact CLI
+/// [`CopilotConfigOverrides`] that started the HUD, so removing or disabling
+/// `copilot.toml` settings (including `unsafe_skip_permissions = false`) takes
+/// effect cleanly while preserving all explicit CLI flags (`--memory-dir`,
+/// `--model`, `--effort`, `--agy-bin`, `--unsafe-skip-permissions`). Falls back
+/// safely to `current_cfg` on syntax or validation errors.
+#[cfg(any(target_os = "macos", test))]
+fn reload_copilot_config_from_disk(
+    current_cfg: &CopilotConfig,
+    cli_overrides: &CopilotConfigOverrides,
+) -> CopilotConfig {
+    match build_copilot_config(cli_overrides.clone()) {
+        Ok(loaded) => {
+            tracing::info!(
+                model = %loaded.model,
+                effort = %loaded.default_effort,
+                unsafe_skip_permissions = loaded.unsafe_skip_permissions,
+                "reloaded copilot configuration"
+            );
+            loaded
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed reloading copilot.toml; keeping previous config"
+            );
+            current_cfg.clone()
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_hud_coordinator(
     socket: PathBuf,
     fleet: PathBuf,
     cfg: CopilotConfig,
+    cli_overrides: CopilotConfigOverrides,
     host: String,
     cwd_override: Option<PathBuf>,
-    has_explicit_model: bool,
     hud: desktop_macos::hud::HudHandle,
     cmd_rx: std::sync::mpsc::Receiver<desktop_macos::hud::HudCommand>,
     mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
@@ -2002,7 +2730,7 @@ async fn run_hud_coordinator(
     use desktop_copilot::{
         CopilotError, LocalT3Runner, ThreadWatcher, WatcherConfig, count_active_tracked_threads,
     };
-    use desktop_macos::hud::{HudCommand as MacHudCommand, HudLiveUpdate};
+    use desktop_macos::hud::{HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction};
 
     let client = Arc::new(DesktopClient::new_with_fleet(
         socket.clone(),
@@ -2114,12 +2842,13 @@ async fn run_hud_coordinator(
         }
     });
 
+    let mut active_cfg = cfg;
     let clock = Arc::new(SystemClock);
-    let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+    let memory = Arc::new(MemoryStore::new(active_cfg.clone(), clock.clone()));
     if let Err(err) = memory.ensure_layout() {
         tracing::warn!(error = %err, "failed materializing copilot memory layout at HUD startup");
     }
-    let persisted_model = if !has_explicit_model {
+    let persisted_model = if cli_overrides.model.is_none() {
         memory
             .load_desk_state()
             .ok()
@@ -2127,7 +2856,7 @@ async fn run_hud_coordinator(
     } else {
         None
     };
-    let t3 = Arc::new(LocalT3Runner::from_config(&cfg));
+    let t3 = Arc::new(LocalT3Runner::from_config(&active_cfg));
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
     let watcher = ThreadWatcher::new(
@@ -2148,15 +2877,18 @@ async fn run_hud_coordinator(
     let interrupt_epoch = Arc::new(AtomicU64::new(0));
     let active_turn_stop_shared: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
-    let session = Arc::new(
-        AgyStreamSession::new(cfg, clock, memory.clone()).with_permission_handler(
-            make_hud_permission_handler(
-                hud.clone(),
-                Arc::clone(&prompt_gate),
-                Arc::clone(&interrupt_epoch),
-            ),
-        ),
-    );
+    let make_session = |cfg_for_session: &CopilotConfig| {
+        Arc::new(
+            AgyStreamSession::new(cfg_for_session.clone(), clock.clone(), memory.clone())
+                .with_permission_handler(make_hud_permission_handler(
+                    hud.clone(),
+                    Arc::clone(&prompt_gate),
+                    Arc::clone(&interrupt_epoch),
+                )),
+        )
+    };
+
+    let mut session = make_session(&active_cfg);
     if let Some(saved_model) = persisted_model
         && let Err(err) = session.set_model(&saved_model)
     {
@@ -2166,8 +2898,26 @@ async fn run_hud_coordinator(
             "ignoring invalid persisted preferred_model in desk_state.json"
         );
     }
+    let active_model_shared = Arc::new(Mutex::new(session.model()));
     let last_ctx_tokens = Arc::new(AtomicU64::new(0));
     let last_cached_tokens = Arc::new(AtomicU64::new(0));
+
+    // Bind local 0600 control socket so `desktop copilot reload [--restart]`
+    // (or a running Copilot turn itself) can trigger soft reload or clean self-restart.
+    let control_sock_path = default_hud_control_socket_path();
+    let (mut control_server, mut control_cmd_rx) = match HudControlServer::bind(
+        control_sock_path.clone(),
+    ) {
+        Ok((srv, rx)) => (Some(srv), Some(rx)),
+        Err(err) => {
+            tracing::warn!(
+                path = %control_sock_path.display(),
+                error = %err,
+                "could not bind Copilot HUD control socket; `desktop copilot reload` unavailable for this instance"
+            );
+            (None, None)
+        }
+    };
 
     // Publish initial idle status with active model and 0 context/cached tokens.
     let initial_tracked = memory
@@ -2203,7 +2953,7 @@ async fn run_hud_coordinator(
     // interrupting commands so a concurrent permission prompt cleared by AppKit on the
     // main thread resolves as `Cancel` rather than `Deny`.
     let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let cmd_session = Arc::clone(&session);
+    let cmd_active_model = Arc::clone(&active_model_shared);
     let cmd_interrupt_epoch = Arc::clone(&interrupt_epoch);
     let cmd_active_stop = Arc::clone(&active_turn_stop_shared);
     let _ = std::thread::Builder::new()
@@ -2214,10 +2964,12 @@ async fn run_hud_coordinator(
                     MacHudCommand::Submit(_)
                     | MacHudCommand::ResetContext
                     | MacHudCommand::StopActiveTurn
+                    | MacHudCommand::RestartHud
                     | MacHudCommand::Quit => true,
-                    MacHudCommand::SelectModel(slug) => {
-                        !slug.trim().eq_ignore_ascii_case(&cmd_session.model())
-                    }
+                    MacHudCommand::SelectModel(slug) => cmd_active_model
+                        .lock()
+                        .map(|cur| !slug.trim().eq_ignore_ascii_case(&cur))
+                        .unwrap_or(true),
                 };
                 if interrupts_turn {
                     cmd_interrupt_epoch.fetch_add(1, Ordering::AcqRel);
@@ -2227,8 +2979,8 @@ async fn run_hud_coordinator(
                         stop_flag.store(true, Ordering::Release);
                     }
                 }
-                let is_quit = matches!(cmd, MacHudCommand::Quit);
-                if async_cmd_tx.send(cmd).is_err() || is_quit {
+                let is_exit = matches!(cmd, MacHudCommand::Quit | MacHudCommand::RestartHud);
+                if async_cmd_tx.send(cmd).is_err() || is_exit {
                     break;
                 }
             }
@@ -2236,6 +2988,8 @@ async fn run_hud_coordinator(
 
     let mut active_turn_stop: Option<Arc<AtomicBool>> = None;
     let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pending_control: Option<PendingControlAction> = None;
+    let mut restart_requested = false;
     let mut watcher_open = true;
 
     let spawn_oob_stop = |ctrl: &Arc<DesktopClient>, target_host: &str| {
@@ -2249,6 +3003,92 @@ async fn run_hud_coordinator(
             .await;
         });
     };
+
+    macro_rules! perform_soft_reload {
+        ($clear_reply:expr, $phase_after:expr) => {{
+            stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
+            let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+            if let Some(stop) = active_turn_stop.take()
+                && was_running
+            {
+                stop.store(true, Ordering::Release);
+                prompt_gate.clear_any(|| hud.clear_permission_prompt());
+                spawn_oob_stop(&control_client, &host);
+            }
+            if let Some(task) = active_turn_task.take() {
+                let _ = task.await;
+            }
+            if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                *guard = None;
+            }
+            prompt_gate.clear_any(|| hud.clear_permission_prompt());
+            hud.set_turn_step_count(0);
+
+            let prev_model = session.model();
+            let prev_cfg_model = active_cfg.model.clone();
+            let _ = session.reset();
+
+            let next_cfg = reload_copilot_config_from_disk(&active_cfg, &cli_overrides);
+            let next_session = make_session(&next_cfg);
+            // Keep the user's currently selected HUD model unless copilot.toml
+            // explicitly changed the configured default model.
+            if next_cfg.model.eq_ignore_ascii_case(&prev_cfg_model)
+                && !prev_model.eq_ignore_ascii_case(&next_session.model())
+                && let Err(err) = next_session.set_model(&prev_model)
+            {
+                tracing::debug!(
+                    model = %prev_model,
+                    error = %err,
+                    "could not restore prior model after soft reload"
+                );
+            }
+            session = next_session;
+            active_cfg = next_cfg;
+            if let Ok(mut guard) = active_model_shared.lock() {
+                *guard = session.model();
+            }
+
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                control_client.call(
+                    Some(host.as_str()),
+                    RpcMethod::Overlay(desktop_proto::OverlayParams {
+                        items: Vec::new(),
+                        clear: true,
+                    }),
+                ),
+            )
+            .await;
+
+            last_ctx_tokens.store(0, Ordering::Relaxed);
+            last_cached_tokens.store(0, Ordering::Relaxed);
+            watcher_notifier.notify_threads_changed();
+            let tracked = memory
+                .load_desk_state()
+                .map(|s| count_active_tracked_threads(&s.active_threads))
+                .unwrap_or(0);
+            let active_model = session.model();
+            hud.push_live_update(HudLiveUpdate {
+                working: false,
+                phase_label: Some($phase_after.into()),
+                model_slug: Some(active_model.clone()),
+                model_label: Some(hud_chip_model_label(&active_model)),
+                context_tokens: Some(0),
+                cached_tokens: Some(0),
+                tracked_threads: Some(tracked),
+                activity_lines: $clear_reply.then(Vec::new),
+                reply_text: $clear_reply.then(String::new),
+                append_reply_delta: None,
+            });
+            // Pre-warm a fresh 0-token ACP session (picking up updated MCPs & profile.md).
+            prewarm_stop = Arc::new(AtomicBool::new(false));
+            prewarm_task = Some(spawn_background_prewarm(
+                &session,
+                cwd_override.clone(),
+                &prewarm_stop,
+            ));
+        }};
+    }
 
     loop {
         tokio::select! {
@@ -2268,6 +3108,22 @@ async fn run_hud_coordinator(
                         }
                         if let Some(prev_task) = active_turn_task.take() {
                             let _ = prev_task.await;
+                        }
+                        if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                            *guard = None;
+                        }
+                        // Drain any deferred control command queued during the cancelled turn
+                        // before starting the next turn so Reload/Restart are never stranded.
+                        if let Some(pending) = pending_control.take() {
+                            match pending {
+                                PendingControlAction::SoftReload => {
+                                    perform_soft_reload!(false, "Idle");
+                                }
+                                PendingControlAction::RestartHud => {
+                                    restart_requested = true;
+                                    break;
+                                }
+                            }
                         }
 
                         prompt_gate.clear_any(|| hud.clear_permission_prompt());
@@ -2588,6 +3444,22 @@ async fn run_hud_coordinator(
                         if let Ok(mut guard) = active_turn_stop_shared.lock() {
                             *guard = None;
                         }
+                        // Drain any deferred control command queued during the cancelled turn
+                        // before starting the next turn so Reload/Restart are never stranded.
+                        if let Some(pending) = pending_control.take() {
+                            match pending {
+                                PendingControlAction::SoftReload => {
+                                    perform_soft_reload!(false, "Idle");
+                                }
+                                PendingControlAction::RestartHud => {
+                                    restart_requested = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                            *guard = None;
+                        }
                         prompt_gate.clear_any(|| hud.clear_permission_prompt());
 
                         let tracked = memory
@@ -2596,8 +3468,23 @@ async fn run_hud_coordinator(
                             .unwrap_or(0);
                         match session.set_model(requested) {
                             Ok(()) => {
+                                if let Ok(mut guard) = active_model_shared.lock() {
+                                    *guard = session.model();
+                                }
                                 if let Err(err) = memory.set_preferred_model(Some(requested)) {
                                     tracing::warn!(error = %err, "failed persisting preferred_model in desk_state");
+                                }
+                                if let Some(pending) = pending_control.take() {
+                                    match pending {
+                                        PendingControlAction::SoftReload => {
+                                            perform_soft_reload!(false, "Reloaded");
+                                            continue;
+                                        }
+                                        PendingControlAction::RestartHud => {
+                                            restart_requested = true;
+                                            break;
+                                        }
+                                    }
                                 }
                                 let (ctx_tokens, cached_tokens) = sync_session_usage_counters(
                                     &session,
@@ -2619,6 +3506,18 @@ async fn run_hud_coordinator(
                                 });
                             }
                             Err(err) => {
+                                if let Some(pending) = pending_control.take() {
+                                    match pending {
+                                        PendingControlAction::SoftReload => {
+                                            perform_soft_reload!(false, "Reloaded");
+                                            continue;
+                                        }
+                                        PendingControlAction::RestartHud => {
+                                            restart_requested = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 let current = session.model();
                                 let (ctx_tokens, cached_tokens) = sync_session_usage_counters(
                                     &session,
@@ -2650,7 +3549,12 @@ async fn run_hud_coordinator(
                         spawn_oob_stop(&control_client, &host);
                     }
                     MacHudCommand::ResetContext => {
-                        stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
+                        pending_control = None;
+                        perform_soft_reload!(true, "Idle");
+                    }
+                    MacHudCommand::RestartHud => {
+                        restart_requested = true;
+                        prewarm_stop.store(true, Ordering::Release);
                         let was_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                         if let Some(stop) = active_turn_stop.take()
                             && was_running
@@ -2658,53 +3562,13 @@ async fn run_hud_coordinator(
                             stop.store(true, Ordering::Release);
                             prompt_gate.clear_any(|| hud.clear_permission_prompt());
                             spawn_oob_stop(&control_client, &host);
-                        }
-                        if let Some(task) = active_turn_task.take() {
-                            let _ = task.await;
+                        } else {
+                            prompt_gate.clear_any(|| hud.clear_permission_prompt());
                         }
                         if let Ok(mut guard) = active_turn_stop_shared.lock() {
                             *guard = None;
                         }
-                        prompt_gate.clear_any(|| hud.clear_permission_prompt());
-                        hud.set_turn_step_count(0);
-                        let _ = session.reset();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            control_client.call(
-                                Some(host.as_str()),
-                                RpcMethod::Overlay(desktop_proto::OverlayParams {
-                                    items: Vec::new(),
-                                    clear: true,
-                                }),
-                            ),
-                        )
-                        .await;
-                        last_ctx_tokens.store(0, Ordering::Relaxed);
-                        last_cached_tokens.store(0, Ordering::Relaxed);
-                        let tracked = memory
-                            .load_desk_state()
-                            .map(|s| count_active_tracked_threads(&s.active_threads))
-                            .unwrap_or(0);
-                        let active_model = session.model();
-                        hud.push_live_update(HudLiveUpdate {
-                            working: false,
-                            phase_label: Some("Idle".into()),
-                            model_slug: Some(active_model.clone()),
-                            model_label: Some(hud_chip_model_label(&active_model)),
-                            context_tokens: Some(0),
-                            cached_tokens: Some(0),
-                            tracked_threads: Some(tracked),
-                            activity_lines: Some(Vec::new()),
-                            reply_text: Some(String::new()),
-                            append_reply_delta: None,
-                        });
-                        // Pre-warm a fresh 0-token ACP session for the next Turn 1.
-                        prewarm_stop = Arc::new(AtomicBool::new(false));
-                        prewarm_task = Some(spawn_background_prewarm(
-                            &session,
-                            cwd_override.clone(),
-                            &prewarm_stop,
-                        ));
+                        break;
                     }
                     MacHudCommand::Quit => {
                         prewarm_stop.store(true, Ordering::Release);
@@ -2725,13 +3589,120 @@ async fn run_hud_coordinator(
                     }
                 }
             }
+            maybe_ctrl = async {
+                match control_cmd_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(ctrl_cmd) = maybe_ctrl else {
+                    control_cmd_rx = None;
+                    continue;
+                };
+                let turn_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                let my_pid = std::process::id();
+                match ctrl_cmd.action {
+                    HudControlAction::Ping => {
+                        let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                            ok: true,
+                            action: HudControlAction::Ping,
+                            deferred: false,
+                            pid: my_pid,
+                            message: format!("Copilot HUD running (pid {my_pid})."),
+                        });
+                    }
+                    HudControlAction::Reload => {
+                        if turn_running {
+                            pending_control = Some(PendingControlAction::merge(
+                                pending_control,
+                                PendingControlAction::SoftReload,
+                            ));
+                            let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                ok: true,
+                                action: HudControlAction::Reload,
+                                deferred: true,
+                                pid: my_pid,
+                                message: "Queued Copilot session reload; will run once the active turn finishes."
+                                    .to_string(),
+                            });
+                        } else {
+                            perform_soft_reload!(false, "Reloaded");
+                            let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                ok: true,
+                                action: HudControlAction::Reload,
+                                deferred: false,
+                                pid: my_pid,
+                                message: "Reloaded Copilot session (recycled agy acp, MCPs, config & profile.md)."
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    HudControlAction::Restart => {
+                        if turn_running {
+                            pending_control = Some(PendingControlAction::merge(
+                                pending_control,
+                                PendingControlAction::RestartHud,
+                            ));
+                            let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                ok: true,
+                                action: HudControlAction::Restart,
+                                deferred: true,
+                                pid: my_pid,
+                                message: "Queued Copilot HUD restart; will restart cleanly once the active turn finishes."
+                                    .to_string(),
+                            });
+                        } else {
+                            let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                ok: true,
+                                action: HudControlAction::Restart,
+                                deferred: false,
+                                pid: my_pid,
+                                message: "Restarting Copilot HUD cleanly…".to_string(),
+                            });
+                            // Wait briefly for the socket task to flush the JSON response
+                            // before tearing down the control server and exiting/execing.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                ctrl_cmd.flushed_rx,
+                            )
+                            .await;
+                            restart_requested = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = async {
+                if let Some(task) = active_turn_task.as_mut() {
+                    let _ = task.await;
+                }
+            }, if active_turn_task.is_some() => {
+                active_turn_task = None;
+                active_turn_stop = None;
+                if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                    *guard = None;
+                }
+                if let Some(pending) = pending_control.take() {
+                    match pending {
+                        PendingControlAction::SoftReload => {
+                            // Keep the just-finished turn reply visible while reloading
+                            // `agy acp`, MCPs, `copilot.toml`, and `profile.md`.
+                            perform_soft_reload!(false, "Reloaded");
+                        }
+                        PendingControlAction::RestartHud => {
+                            restart_requested = true;
+                            break;
+                        }
+                    }
+                }
+            }
             maybe_ev = watcher_events.recv(), if watcher_open => {
                 let Some(ev) = maybe_ev else {
                     watcher_open = false;
                     continue;
                 };
                 // Zero LLM tokens: preserve real session tokens, update tracked thread badge,
-                // and display a non-blocking HUD toast.
+                // and display a concise non-blocking HUD toast.
                 let tracked = memory
                     .load_desk_state()
                     .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -2744,21 +3715,39 @@ async fn run_hud_coordinator(
                     tracked_threads: Some(tracked),
                     ..HudLiveUpdate::default()
                 });
-                hud.show_toast(&ev.title, &ev.notification);
+                let (toast_title, toast_body) = format_watcher_hud_toast(&ev);
+                hud.show_toast(&toast_title, &toast_body);
             }
         }
     }
 
+    // Stop accepting new control commands and remove our control socket inode
+    // BEFORE exiting or respawning so the replacement HUD binds cleanly.
+    drop(control_server.take());
+
     prompt_gate.clear_any(|| hud.clear_permission_prompt());
     desktop_macos::hud::clear_hud_window_id_hook();
     // Dropping `wid_tx` lets `excl_task` send a best-effort clear and drop its UDS socket
-    // cleanly; cap the wait so a stalled local daemon never delays HUD Quit.
+    // cleanly; cap the wait so a stalled local daemon never delays HUD Quit/Restart.
     let mut excl_task = excl_task;
     if tokio::time::timeout(std::time::Duration::from_millis(500), &mut excl_task)
         .await
         .is_err()
     {
         excl_task.abort();
+    }
+    if restart_requested {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            control_client.call(
+                Some(host.as_str()),
+                RpcMethod::Overlay(desktop_proto::OverlayParams {
+                    items: Vec::new(),
+                    clear: true,
+                }),
+            ),
+        )
+        .await;
     }
     watcher_stop.store(true, Ordering::Relaxed);
     watcher_handle.shutdown().await;
@@ -2770,7 +3759,7 @@ async fn run_hud_coordinator(
     {
         task.abort();
         // Await the aborted task briefly so its RAII `ActiveWarmGuard` finishes
-        // terminating any `agy acp` process group before `hud.shutdown()` exits the app.
+        // terminating any `agy acp` process group before HUD exit/restart.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await;
     }
     // Dropping `session` terminates any warm `agy acp` child process cleanly via Drop
@@ -2781,19 +3770,59 @@ async fn run_hud_coordinator(
     }
     client.disconnect_all_remotes().await;
     control_client.disconnect_all_remotes().await;
-    hud.shutdown();
+
+    if restart_requested {
+        let xpc_service = std::env::var("XPC_SERVICE_NAME").ok();
+        let custom_label = std::env::var("AGENT_DESKTOP_COPILOT_LABEL").ok();
+        let current_exe = std::env::current_exe().ok();
+        let argv: Vec<OsString> = std::env::args_os().collect();
+        let strategy = resolve_hud_restart_strategy(
+            xpc_service.as_deref(),
+            custom_label.as_deref(),
+            current_exe,
+            &argv,
+        );
+        let action = match strategy {
+            HudRestartStrategy::LaunchdExitCode(code) => {
+                tracing::info!(
+                    exit_code = code,
+                    "restarting LaunchAgent-managed Copilot HUD via non-zero exit"
+                );
+                HudShutdownAction::ExitCode(code)
+            }
+            HudRestartStrategy::ExecSelf {
+                program,
+                args,
+                fallback_exit_code,
+            } => {
+                tracing::info!(
+                    program = %program.display(),
+                    "restarting standalone Copilot HUD via exec"
+                );
+                HudShutdownAction::Exec {
+                    program,
+                    args,
+                    fallback_exit_code,
+                }
+            }
+        };
+        hud.shutdown_with(action);
+    } else {
+        hud.shutdown();
+    }
 }
 
 /// Non-macOS fallback for `desktop copilot hud`.
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 pub fn run_hud(
     _socket: PathBuf,
     _fleet: PathBuf,
     _cfg: CopilotConfig,
+    _cli_overrides: CopilotConfigOverrides,
     _host: String,
     _hotkey_override: Option<String>,
     _cwd_override: Option<PathBuf>,
-    _has_explicit_model: bool,
 ) -> Result<()> {
     println!(
         "The native Menu-Bar + Global Hotkey Copilot HUD (`desktop copilot hud`) is macOS-only.\n\
@@ -3305,6 +4334,476 @@ done
         assert!(!cmd_shift.option);
 
         assert!(parse_hud_hotkey("hyper+space").is_err());
+    }
+
+    #[test]
+    fn select_focused_window_preserves_window_id_and_title_across_space_layer_helper_and_stale_app_edge_cases()
+     {
+        // 1. Electron/Chromium untitled 1x1 sentinel window listed before real titled window
+        //    (even when CoreGraphics' first-hit heuristic marks the sentinel `focused = true`):
+        //    must pick the substantial titled window (w=6443), not the helper sentinel.
+        let mut sentinel = sample_window(
+            6499,
+            502,
+            "T3 Code (Beta)",
+            Some("com.t3tools.t3code"),
+            "",
+            true,
+        );
+        sentinel.bounds.width = 1.0;
+        sentinel.bounds.height = 1.0;
+        let real_t3 = sample_window(
+            6443,
+            502,
+            "T3 Code (Beta)",
+            Some("com.t3tools.t3code"),
+            "agent-desktop / Copilot HUD",
+            false,
+        );
+        let t3_prev = PreviousAppHint {
+            name: "T3 Code (Beta)".into(),
+            bundle_id: Some("com.t3tools.t3code".into()),
+            pid: 502,
+        };
+        let picked = select_focused_window(
+            &[sentinel.clone(), real_t3.clone()],
+            Some(&t3_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked.app.as_deref(), Some("T3 Code (Beta)"));
+        assert_eq!(picked.window_id, Some(6443));
+        assert_eq!(
+            picked.window_title.as_deref(),
+            Some("agent-desktop / Copilot HUD")
+        );
+
+        // 1b. Without previous_app (e.g. `desktop copilot ask`), a 1x1 focused sentinel ahead of
+        //     the same app's real window still resolves to the real window (w=6443).
+        let picked_cli = select_focused_window_without_previous_app(
+            &[sentinel.clone(), real_t3.clone()],
+            None,
+            None,
+        );
+        assert_eq!(picked_cli.window_id, Some(6443));
+
+        // 1c. Even when window titles are empty (no Screen Recording permission), a full-size
+        //     window beats a 1x1 sentinel on size alone.
+        let mut untitled_full = real_t3.clone();
+        untitled_full.title.clear();
+        let picked_untitled = select_focused_window(
+            &[sentinel, untitled_full],
+            Some(&t3_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked_untitled.window_id, Some(6443));
+
+        // 1d. Status item at layer=25 with `focused=true` must NOT beat the app's layer=0 window.
+        let mut status_item = sample_window(
+            6498,
+            502,
+            "T3 Code (Beta)",
+            Some("com.t3tools.t3code"),
+            "",
+            true,
+        );
+        status_item.layer = 25;
+        status_item.bounds.width = 28.0;
+        status_item.bounds.height = 22.0;
+        let picked_over_status = select_focused_window(
+            &[status_item, real_t3.clone()],
+            Some(&t3_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked_over_status.window_id, Some(6443));
+
+        // 2. Turns 3-5 drop regression: `T3 Code (Beta)` window temporarily `!on_screen`
+        //    (macOS fullscreen/Space switch, still `!minimized`) must preserve w= and window=.
+        let mut offscreen_t3 = real_t3;
+        offscreen_t3.on_screen = false;
+        let hud_win = sample_window(
+            10,
+            999,
+            "AgentDesktop",
+            Some("com.syz.agent-desktop"),
+            "Copilot",
+            true,
+        );
+        let picked_offscreen = select_focused_window(
+            &[hud_win.clone(), offscreen_t3],
+            Some(&t3_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked_offscreen.app.as_deref(), Some("T3 Code (Beta)"));
+        assert_eq!(picked_offscreen.window_id, Some(6443));
+        assert_eq!(
+            picked_offscreen.window_title.as_deref(),
+            Some("agent-desktop / Copilot HUD")
+        );
+
+        // 3. Turn 6 drop regression: `Helium` window on a non-zero layer (e.g. sheet/floating)
+        //    must preserve w= and window= instead of falling back to bare `app=Helium`.
+        let mut floating_helium = sample_window(
+            6608,
+            603,
+            "Helium",
+            Some("net.imput.helium"),
+            "agent-desktop PR #61",
+            false,
+        );
+        floating_helium.layer = 3;
+        let helium_prev = PreviousAppHint {
+            name: "Helium".into(),
+            bundle_id: Some("net.imput.helium".into()),
+            pid: 603,
+        };
+        let picked_floating = select_focused_window(
+            &[hud_win.clone(), floating_helium],
+            Some(&helium_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked_floating.app.as_deref(), Some("Helium"));
+        assert_eq!(picked_floating.window_id, Some(6608));
+        assert_eq!(
+            picked_floating.window_title.as_deref(),
+            Some("agent-desktop PR #61")
+        );
+
+        // 4. Stale `previous_app` while HUD is pinned and another non-HUD window IS `focused=true`:
+        //    recovers the genuinely focused window's w= and window=.
+        let focused_helium = sample_window(
+            6608,
+            603,
+            "Helium",
+            Some("net.imput.helium"),
+            "agent-desktop PR #61",
+            true,
+        );
+        let picked_stale = select_focused_window(
+            &[hud_win.clone(), focused_helium.clone()],
+            Some(&t3_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked_stale.app.as_deref(), Some("Helium"));
+        assert_eq!(picked_stale.window_id, Some(6608));
+        assert_eq!(
+            picked_stale.window_title.as_deref(),
+            Some("agent-desktop PR #61")
+        );
+
+        // 5. `previous_app` accidentally captured as `AgentDesktop` (e.g. desktopd with another PID)
+        //    is ignored and falls back to the frontmost real user window.
+        let daemon_prev = PreviousAppHint {
+            name: "AgentDesktop".into(),
+            bundle_id: Some("com.syz.agent-desktop".into()),
+            pid: 1234,
+        };
+        let picked_non_daemon = select_focused_window(
+            &[hud_win, focused_helium],
+            Some(&daemon_prev),
+            Some(999),
+            Some(10),
+        );
+        assert_eq!(picked_non_daemon.app.as_deref(), Some("Helium"));
+        assert_eq!(picked_non_daemon.window_id, Some(6608));
+    }
+
+    #[test]
+    fn copilot_toml_loads_on_startup_and_reloads_with_safe_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mem_dir = tmp.path().join("copilot");
+        std::fs::create_dir_all(&mem_dir).expect("mkdir");
+        let toml_path = mem_dir.join("copilot.toml");
+        std::fs::write(
+            &toml_path,
+            "model = \"gemini-4-neon\"\ndefault_effort = \"high\"\nhttp_mcp_settle_ms = 1200\nunsafe_skip_permissions = true\n",
+        )
+        .expect("write copilot.toml");
+
+        let base_overrides = CopilotConfigOverrides {
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        };
+        // Startup loads copilot.toml and applies CLI overrides on top.
+        let loaded = build_copilot_config(base_overrides.clone()).expect("load copilot.toml");
+        assert_eq!(loaded.memory_dir, mem_dir);
+        assert_eq!(loaded.model, "gemini-4-neon");
+        assert_eq!(loaded.default_effort, LlmEffort::High);
+        assert_eq!(loaded.http_mcp_settle_ms, 1200);
+        assert!(loaded.unsafe_skip_permissions);
+
+        let cli_overrides = CopilotConfigOverrides {
+            memory_dir: Some(mem_dir.clone()),
+            model: Some("gemini-helium".into()),
+            effort: Some(LlmEffort::Low),
+            agy_bin: Some(PathBuf::from("/custom/bin/agy")),
+            unsafe_skip_permissions: false,
+        };
+        let cli_cfg = build_copilot_config(cli_overrides.clone()).expect("cli overrides");
+        assert_eq!(cli_cfg.model, "gemini-helium");
+        assert_eq!(cli_cfg.default_effort, LlmEffort::Low);
+        assert_eq!(cli_cfg.agy_bin, PathBuf::from("/custom/bin/agy"));
+        assert!(cli_cfg.unsafe_skip_permissions);
+
+        // Soft reload picks up edited copilot.toml values (including turning OFF
+        // unsafe_skip_permissions when it was not set via CLI) while preserving all
+        // explicit CLI overrides (--model, --effort, --agy-bin).
+        std::fs::write(
+            &toml_path,
+            "model = \"gemini-4-hydrogen\"\ndefault_effort = \"medium\"\nhttp_mcp_settle_ms = 500\nunsafe_skip_permissions = false\n",
+        )
+        .expect("update copilot.toml");
+        let reloaded = reload_copilot_config_from_disk(&loaded, &base_overrides);
+        assert_eq!(reloaded.model, "gemini-4-hydrogen");
+        assert_eq!(reloaded.default_effort, LlmEffort::Medium);
+        assert_eq!(reloaded.http_mcp_settle_ms, 500);
+        assert!(!reloaded.unsafe_skip_permissions);
+
+        let reloaded_keep_cli = reload_copilot_config_from_disk(&cli_cfg, &cli_overrides);
+        assert_eq!(reloaded_keep_cli.model, "gemini-helium");
+        assert_eq!(reloaded_keep_cli.default_effort, LlmEffort::Low);
+        assert_eq!(reloaded_keep_cli.agy_bin, PathBuf::from("/custom/bin/agy"));
+        assert!(!reloaded_keep_cli.unsafe_skip_permissions);
+
+        // Malformed TOML falls back safely to previous config instead of crashing reload.
+        std::fs::write(&toml_path, "model = [invalid toml").expect("corrupt toml");
+        let fallback = reload_copilot_config_from_disk(&reloaded, &base_overrides);
+        assert_eq!(fallback, reloaded);
+    }
+
+    #[test]
+    fn restart_strategy_and_pending_control_merge_behave_cleanly() {
+        // LaunchAgent detection (default label and custom label).
+        assert!(is_managed_by_copilot_launchd(
+            Some("com.syz.agent-desktop-copilot"),
+            None
+        ));
+        assert!(is_managed_by_copilot_launchd(
+            Some("com.example.custom-copilot"),
+            Some("com.example.custom-copilot")
+        ));
+        assert!(!is_managed_by_copilot_launchd(None, None));
+        assert!(!is_managed_by_copilot_launchd(Some("0"), None));
+        assert!(!is_managed_by_copilot_launchd(
+            Some("application.com.mitchellh.ghostty.12345"),
+            None
+        ));
+
+        let argv = vec![
+            OsString::from("/Applications/AgentDesktop.app/Contents/MacOS/desktop"),
+            OsString::from("copilot"),
+            OsString::from("hud"),
+            OsString::from("--model"),
+            OsString::from("gemini-4-neon"),
+        ];
+
+        // Launchd-managed -> non-zero exit code so KeepAlive.SuccessfulExit=false respawns.
+        let launchd_strat = resolve_hud_restart_strategy(
+            Some("com.syz.agent-desktop-copilot"),
+            None,
+            Some(PathBuf::from(
+                "/Applications/AgentDesktop.app/Contents/MacOS/desktop",
+            )),
+            &argv,
+        );
+        assert_eq!(
+            launchd_strat,
+            HudRestartStrategy::LaunchdExitCode(HUD_RESTART_EXIT_CODE)
+        );
+        assert_ne!(HUD_RESTART_EXIT_CODE, 0);
+
+        // Manual run -> exec current_exe with original arguments (skipping argv[0]).
+        let manual_strat = resolve_hud_restart_strategy(
+            Some("0"),
+            None,
+            Some(PathBuf::from("/usr/local/bin/desktop")),
+            &argv,
+        );
+        assert_eq!(
+            manual_strat,
+            HudRestartStrategy::ExecSelf {
+                program: PathBuf::from("/usr/local/bin/desktop"),
+                args: argv[1..].to_vec(),
+                fallback_exit_code: HUD_RESTART_EXIT_CODE,
+            }
+        );
+
+        // Pending control merge: hard restart always supersedes soft reload.
+        assert_eq!(
+            PendingControlAction::merge(None, PendingControlAction::SoftReload),
+            PendingControlAction::SoftReload
+        );
+        assert_eq!(
+            PendingControlAction::merge(
+                Some(PendingControlAction::SoftReload),
+                PendingControlAction::RestartHud
+            ),
+            PendingControlAction::RestartHud
+        );
+        assert_eq!(
+            PendingControlAction::merge(
+                Some(PendingControlAction::RestartHud),
+                PendingControlAction::SoftReload
+            ),
+            PendingControlAction::RestartHud
+        );
+    }
+
+    #[test]
+    fn watcher_hud_toast_formats_concise_human_readable_notifications() {
+        let make_event =
+            |status: &str, topic: &str, notification: &str| desktop_copilot::WatcherEvent {
+                thread_id: "t3-99".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: topic.into(),
+                previous_status: "running".into(),
+                status: status.into(),
+                title: format!("T3 {status}: {topic}"),
+                notification: notification.into(),
+                last_message: Some("All checks passed.".into()),
+                observed_at: chrono::Utc::now(),
+            };
+
+        let (title, body) = format_watcher_hud_toast(&make_event(
+            "completed",
+            "HUD reload & restart",
+            "[t3-99] agent-desktop (local) -> completed — All checks passed.",
+        ));
+        assert_eq!(title, "T3 thread finished: HUD reload & restart");
+        assert!(body.contains("All checks passed."));
+
+        let (title_idle, _) =
+            format_watcher_hud_toast(&make_event("idle", "focus fix", "[t3-99] done"));
+        assert_eq!(title_idle, "T3 thread finished: focus fix");
+
+        let (title_fail, _) =
+            format_watcher_hud_toast(&make_event("failed", "release build", "clippy failed"));
+        assert_eq!(title_fail, "T3 thread failed: release build");
+
+        let (title_wait, _) =
+            format_watcher_hud_toast(&make_event("blocked", "schema decision", "needs input"));
+        assert_eq!(title_wait, "T3 thread needs attention: schema decision");
+
+        let (title_stop, _) =
+            format_watcher_hud_toast(&make_event("cancelled", "long run", "cancelled"));
+        assert_eq!(title_stop, "T3 thread stopped: long run");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hud_control_socket_enforces_0600_handles_reload_restart_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("copilot-hud.sock");
+
+        // Missing socket yields a clear actionable error.
+        let err = send_hud_control(&sock_path, HudControlAction::Reload)
+            .await
+            .expect_err("missing socket must fail");
+        assert!(err.to_string().contains("Copilot HUD is not running"));
+
+        // Refuse to overwrite a non-socket regular file at the control socket path.
+        let regular_file = tmp.path().join("do-not-delete.toml");
+        std::fs::write(&regular_file, "important = true\n").expect("write regular file");
+        let non_sock_err = HudControlServer::bind(regular_file.clone())
+            .err()
+            .expect("must refuse to overwrite regular file");
+        assert!(
+            non_sock_err.to_string().contains("non-socket"),
+            "unexpected error: {non_sock_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&regular_file).expect("regular file intact"),
+            "important = true\n"
+        );
+
+        // Bind server and verify strict 0600 permissions.
+        let (server, mut rx) = HudControlServer::bind(sock_path.clone()).expect("bind control");
+        let mode = std::fs::metadata(&sock_path)
+            .expect("sock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Binding a second server while the first is live fails without clobbering it.
+        assert!(HudControlServer::bind(sock_path.clone()).is_err());
+
+        // Spawn handler simulating an active turn (deferring reload & restart).
+        let handler = tokio::spawn(async move {
+            let mut handled = Vec::new();
+            while let Some(cmd) = rx.recv().await {
+                handled.push(cmd.action);
+                let deferred = matches!(
+                    cmd.action,
+                    HudControlAction::Reload | HudControlAction::Restart
+                );
+                let _ = cmd.reply_tx.send(HudControlResponse {
+                    ok: true,
+                    action: cmd.action,
+                    deferred,
+                    pid: std::process::id(),
+                    message: format!("handled {:?}", cmd.action),
+                });
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), cmd.flushed_rx)
+                    .await;
+                if handled.len() == 3 {
+                    break;
+                }
+            }
+            handled
+        });
+
+        let ping = send_hud_control(&sock_path, HudControlAction::Ping)
+            .await
+            .expect("ping");
+        assert!(ping.ok);
+        assert!(!ping.deferred);
+        assert_eq!(ping.pid, std::process::id());
+
+        let reload = send_hud_control(&sock_path, HudControlAction::Reload)
+            .await
+            .expect("reload");
+        assert!(reload.ok);
+        assert!(reload.deferred);
+
+        let restart = send_hud_control(&sock_path, HudControlAction::Restart)
+            .await
+            .expect("restart");
+        assert!(restart.ok);
+        assert!(restart.deferred);
+
+        let handled = handler.await.expect("handler join");
+        assert_eq!(
+            handled,
+            vec![
+                HudControlAction::Ping,
+                HudControlAction::Reload,
+                HudControlAction::Restart
+            ]
+        );
+
+        // Dropping server unlinks its socket file cleanly.
+        drop(server);
+        assert!(!sock_path.exists());
+
+        // Stale leftover socket path is recovered automatically on next bind.
+        let _stale_listener =
+            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale sock");
+        drop(_stale_listener);
+        assert!(sock_path.exists());
+        let (recovered, _rx2) =
+            HudControlServer::bind(sock_path.clone()).expect("recover stale socket");
+        assert!(sock_path.exists());
+        drop(recovered);
+        assert!(!sock_path.exists());
     }
 
     #[test]

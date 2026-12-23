@@ -11,6 +11,9 @@
 //! warm live streams never capture the HUD itself.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
@@ -35,7 +38,7 @@ use objc2_app_kit::{
     NSTextField, NSTextFieldDelegate, NSTextView, NSVariableStatusItemLength, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary,
@@ -59,6 +62,11 @@ pub const MODEL_HYDROGEN_SLUG: &str = "gemini-4-hydrogen";
 pub const MODEL_HELIUM_SLUG: &str = "gemini-helium";
 /// Canonical model slug for deep Gemini 4 Neon turns.
 pub const MODEL_NEON_SLUG: &str = "gemini-4-neon";
+
+/// Menu-bar item title for soft session reset (recycles `agy acp`, reloads MCPs & memory).
+pub const MENU_RESET_SESSION_LABEL: &str = "Reset Session (Reload MCPs & Memory)";
+/// Menu-bar item title for hard self-restart of the Copilot HUD process.
+pub const MENU_RESTART_HUD_LABEL: &str = "Restart Copilot HUD";
 
 const DEFAULT_PANEL_WIDTH: f64 = 640.0;
 const MIN_PANEL_WIDTH: f64 = 420.0;
@@ -256,11 +264,35 @@ pub enum HudCommand {
     ResetContext,
     /// User triggered Stop (HUD button or menu bar item).
     StopActiveTurn,
+    /// User triggered hard self-restart of the Copilot HUD from the menu bar.
+    ///
+    /// Receivers should cleanly drain any active turn/prewarm/overlays, terminate child
+    /// `agy acp` processes, and invoke [`HudHandle::shutdown_with`] with an exit code or
+    /// `exec` replacement action.
+    RestartHud,
     /// User triggered Quit from the menu bar.
     ///
     /// Receivers should shut down gracefully and call [`HudHandle::shutdown`]. If the command
     /// receiver has already been dropped, the HUD tears itself down and terminates automatically.
     Quit,
+}
+
+/// Final process action executed on the AppKit main thread after HUD teardown completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HudShutdownAction {
+    /// Normal clean exit (`NSApplication::terminate`, exit status 0).
+    Terminate,
+    /// Exit with a specific status code (for example, non-zero so a LaunchAgent with
+    /// `KeepAlive.SuccessfulExit = false` respawns cleanly).
+    ExitCode(i32),
+    /// Replace the current process image via `exec` after AppKit teardown completes (used
+    /// for manual non-LaunchAgent self-restarts), falling back to `fallback_exit_code` if
+    /// `exec` fails.
+    Exec {
+        program: PathBuf,
+        args: Vec<OsString>,
+        fallback_exit_code: i32,
+    },
 }
 
 /// Status snapshot pushed from the Copilot runtime via [`HudHandle::set_status`].
@@ -488,14 +520,42 @@ impl HudHandle {
     }
 
     /// Cleanly hide the HUD, unregister monitors and menu-bar status item, and terminate the
-    /// AppKit runloop.
+    /// AppKit runloop with exit status `0`.
     pub fn shutdown(&self) {
-        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_with(HudShutdownAction::Terminate);
+    }
+
+    /// Cleanly hide the HUD, unregister monitors and menu-bar status item, and execute the
+    /// requested [`HudShutdownAction`] on the AppKit main thread.
+    pub fn shutdown_with(&self, action: HudShutdownAction) {
+        if self.shutdown_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
         cancel_all_hud_timers();
-        DispatchQueue::main().exec_async(|| {
+        DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 teardown_hud_on_main(mtm);
-                NSApplication::sharedApplication(mtm).terminate(None);
+                match action {
+                    HudShutdownAction::Terminate => {
+                        NSApplication::sharedApplication(mtm).terminate(None);
+                    }
+                    HudShutdownAction::ExitCode(code) => {
+                        std::process::exit(code);
+                    }
+                    HudShutdownAction::Exec {
+                        program,
+                        args,
+                        fallback_exit_code,
+                    } => {
+                        let err = std::process::Command::new(&program).args(&args).exec();
+                        tracing::error!(
+                            program = %program.display(),
+                            error = %err,
+                            "failed to exec replacement HUD process; exiting with restart code"
+                        );
+                        std::process::exit(fallback_exit_code);
+                    }
+                }
             }
         });
     }
@@ -503,6 +563,17 @@ impl HudHandle {
 
 /// Currently visible HUD panel `CGWindowID` (`0` when hidden).
 static HUD_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Latched once a `Quit` or `RestartHud` command has been delivered to the coordinator
+/// so a second menu click while draining an active turn never force-terminates with exit 0.
+static EXIT_COMMAND_DELIVERED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const fn should_force_terminate_on_undelivered_exit(
+    delivered: bool,
+    exit_already_delivered: bool,
+) -> bool {
+    !delivered && !exit_already_delivered
+}
 
 /// Last non-HUD frontmost application captured before the HUD took focus.
 static LAST_PREVIOUS_APP: OnceLock<Mutex<Option<HudPreviousApp>>> = OnceLock::new();
@@ -521,7 +592,21 @@ fn last_previous_app() -> Option<HudPreviousApp> {
         .and_then(|guard| guard.clone())
 }
 
+pub(crate) fn is_agent_desktop_app_identity(
+    pid: i32,
+    own_pid: i32,
+    name: &str,
+    bundle_id: Option<&str>,
+) -> bool {
+    (own_pid > 0 && pid == own_pid)
+        || bundle_id
+            .map(str::trim)
+            .is_some_and(|b| b.eq_ignore_ascii_case("com.syz.agent-desktop"))
+        || name.trim().eq_ignore_ascii_case("AgentDesktop")
+}
+
 fn capture_previous_app_metadata(running: &NSRunningApplication) -> Option<HudPreviousApp> {
+    let own_pid = i32::try_from(std::process::id()).unwrap_or(-1);
     let pid = running.processIdentifier();
     let name = running
         .localizedName()
@@ -531,6 +616,9 @@ fn capture_previous_app_metadata(running: &NSRunningApplication) -> Option<HudPr
         .bundleIdentifier()
         .map(|s| s.to_string())
         .filter(|s| !s.trim().is_empty());
+    if is_agent_desktop_app_identity(pid, own_pid, &name, bundle_id.as_deref()) {
+        return None;
+    }
     if name.trim().is_empty() && bundle_id.is_none() {
         return None;
     }
@@ -2461,7 +2549,22 @@ define_class!(
     impl HudActionTarget {
         #[allow(non_snake_case)]
         #[unsafe(method(onWorkspaceDidActivateApp:))]
-        fn on_workspace_did_activate_app(&self, _notification: &NSNotification) {
+        fn on_workspace_did_activate_app(&self, notification: &NSNotification) {
+            // Prefer the activated NSRunningApplication carried in the notification payload
+            // (which stays accurate even during rapid Space/app switches), falling back to
+            // `NSWorkspace.frontmostApplication()`.
+            let activated = notification.userInfo().and_then(|info| {
+                // SAFETY: `NSWorkspaceApplicationKey` is a valid constant `NSWorkspace` userInfo key.
+                let key = unsafe { NSWorkspaceApplicationKey };
+                info.objectForKey(key)
+                    .and_then(|obj| obj.downcast::<NSRunningApplication>().ok())
+            });
+            if let Some(app) = activated {
+                if let Some(meta) = capture_previous_app_metadata(&app) {
+                    set_last_previous_app(Some(meta));
+                }
+                return;
+            }
             record_frontmost_non_hud_app_on_main();
         }
 
@@ -2600,25 +2703,67 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onRestartHudClicked:))]
+        fn on_restart_hud_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if EXIT_COMMAND_DELIVERED.load(Ordering::Acquire) {
+                return;
+            }
+            let delivered = self.ivars().command_tx.send(HudCommand::RestartHud).is_ok();
+            let already_delivered = if delivered {
+                EXIT_COMMAND_DELIVERED.swap(true, Ordering::AcqRel)
+            } else {
+                EXIT_COMMAND_DELIVERED.load(Ordering::Acquire)
+            };
+            cancel_all_hud_timers();
+            let force_terminate =
+                should_force_terminate_on_undelivered_exit(delivered, already_delivered);
+            DispatchQueue::main().exec_async(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    if force_terminate {
+                        teardown_hud_on_main(mtm);
+                        NSApplication::sharedApplication(mtm).terminate(None);
+                    } else {
+                        clear_permission_prompt_on_main(mtm);
+                        hide_hud_on_main(mtm, false);
+                    }
+                }
+            });
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onQuitClicked:))]
         fn on_quit_clicked(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
                 return;
             }
+            if EXIT_COMMAND_DELIVERED.load(Ordering::Acquire) {
+                return;
+            }
             let delivered = self.ivars().command_tx.send(HudCommand::Quit).is_ok();
+            let already_delivered = if delivered {
+                EXIT_COMMAND_DELIVERED.swap(true, Ordering::AcqRel)
+            } else {
+                EXIT_COMMAND_DELIVERED.load(Ordering::Acquire)
+            };
             cancel_all_hud_timers();
+            let force_terminate =
+                should_force_terminate_on_undelivered_exit(delivered, already_delivered);
             // Defer state teardown/hide to the next main-queue turn so `&self` (retained by
             // `HudState._target`) and the active `NSMenu` finish unwinding action dispatch first.
-            // When the command receiver is alive, let it shut down cleanly and call
-            // `HudHandle::shutdown()`; only terminate immediately if the receiver is already gone.
+            // When the command receiver is alive (or an exit/restart drain is already underway),
+            // let it shut down cleanly and invoke `HudHandle::shutdown_with`; only terminate
+            // immediately if the receiver was already dead before any exit command was delivered.
             DispatchQueue::main().exec_async(move || {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    if delivered {
-                        clear_permission_prompt_on_main(mtm);
-                        hide_hud_on_main(mtm, false);
-                    } else {
+                    if force_terminate {
                         teardown_hud_on_main(mtm);
                         NSApplication::sharedApplication(mtm).terminate(None);
+                    } else {
+                        clear_permission_prompt_on_main(mtm);
+                        hide_hud_on_main(mtm, false);
                     }
                 }
             });
@@ -2720,6 +2865,7 @@ pub fn install_hud_on_main(
     command_tx: mpsc::Sender<HudCommand>,
 ) {
     teardown_hud_on_main(mtm);
+    EXIT_COMMAND_DELIVERED.store(false, Ordering::Release);
 
     let panel_width = config.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
     let initial_frame = current_hud_frame_on_main(mtm, None, panel_width, COLLAPSED_PANEL_HEIGHT);
@@ -3125,7 +3271,7 @@ pub fn install_hud_on_main(
 
     let reset_item = make_menu_item(
         mtm,
-        "Reset Context",
+        MENU_RESET_SESSION_LABEL,
         Some(sel!(onResetClicked:)),
         Some(target_obj),
     );
@@ -3140,6 +3286,14 @@ pub fn install_hud_on_main(
     menu.addItem(&stop_item);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let restart_item = make_menu_item(
+        mtm,
+        MENU_RESTART_HUD_LABEL,
+        Some(sel!(onRestartHudClicked:)),
+        Some(target_obj),
+    );
+    menu.addItem(&restart_item);
 
     let quit_item = make_menu_item(mtm, "Quit", Some(sel!(onQuitClicked:)), Some(target_obj));
     menu.addItem(&quit_item);
@@ -3270,6 +3424,25 @@ pub fn install_hud_on_main(
     if start_visible {
         show_hud_on_main(mtm);
     }
+}
+
+/// Return the ordered non-separator item titles currently installed in the HUD menu-bar dropdown.
+///
+/// Intended for live AppKit integration checks (`hud_live_smoke`) and diagnostics.
+#[must_use]
+pub fn hud_menu_item_titles(_mtm: MainThreadMarker) -> Vec<String> {
+    HUD_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let Some(st) = guard.as_ref() else {
+            return Vec::new();
+        };
+        st._menu
+            .itemArray()
+            .iter()
+            .filter(|item| !item.isSeparatorItem())
+            .map(|item| item.title().to_string())
+            .collect()
+    })
 }
 
 /// Start the macOS AppKit runloop on the process main thread with the Copilot Menu-Bar item,
@@ -4343,6 +4516,7 @@ fn auto_hide_toast_if_matching_on_main(mtm: MainThreadMarker, generation: u64) {
 
 fn teardown_hud_on_main(_mtm: MainThreadMarker) {
     cancel_all_hud_timers();
+    EXIT_COMMAND_DELIVERED.store(false, Ordering::Release);
     set_last_previous_app(None);
     // Take `HudState` out of the `RefCell` before calling AppKit teardown methods so any
     // synchronous delegate notification (`windowDidResignKey:` / `windowDidMove:`) sees `None`.
@@ -4383,8 +4557,11 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         }
         st._menu.cancelTracking();
         for item in st._menu.itemArray() {
-            // SAFETY: Clearing unretained menu item target before dropping `st._target`.
-            unsafe { item.setTarget(None) };
+            // SAFETY: Clearing unretained menu item target and action before dropping `st._target`.
+            unsafe {
+                item.setTarget(None);
+                item.setAction(None);
+            }
         }
         st.status_item.setMenu(None);
         st.panel.orderOut(None);
@@ -5308,5 +5485,57 @@ mod tests {
             );
         }
         assert_eq!(*drop_calls.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn menu_labels_restart_command_and_agent_desktop_identity_filter() {
+        assert_eq!(
+            MENU_RESET_SESSION_LABEL,
+            "Reset Session (Reload MCPs & Memory)"
+        );
+        assert_eq!(MENU_RESTART_HUD_LABEL, "Restart Copilot HUD");
+        assert_ne!(HudCommand::RestartHud, HudCommand::Quit);
+        assert_ne!(HudCommand::RestartHud, HudCommand::ResetContext);
+
+        // Own PID, daemon bundle ID, and AgentDesktop app name are all excluded from previous_app.
+        assert!(is_agent_desktop_app_identity(100, 100, "desktop", None));
+        assert!(is_agent_desktop_app_identity(
+            200,
+            100,
+            "AgentDesktop",
+            Some("com.syz.agent-desktop")
+        ));
+        assert!(is_agent_desktop_app_identity(
+            200,
+            100,
+            "desktopd",
+            Some("COM.SYZ.AGENT-DESKTOP")
+        ));
+        assert!(is_agent_desktop_app_identity(
+            200,
+            100,
+            "AgentDesktop",
+            None
+        ));
+
+        // Normal user apps pass through cleanly.
+        assert!(!is_agent_desktop_app_identity(
+            502,
+            100,
+            "T3 Code (Beta)",
+            Some("com.t3tools.t3code")
+        ));
+        assert!(!is_agent_desktop_app_identity(
+            603,
+            100,
+            "Helium",
+            Some("net.imput.helium")
+        ));
+
+        // Force-terminate only when no exit/restart command was ever delivered to a live coordinator.
+        assert!(should_force_terminate_on_undelivered_exit(false, false));
+        assert!(!should_force_terminate_on_undelivered_exit(true, false));
+        assert!(!should_force_terminate_on_undelivered_exit(false, true));
+        assert!(!should_force_terminate_on_undelivered_exit(true, true));
     }
 }

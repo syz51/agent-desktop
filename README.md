@@ -203,9 +203,11 @@ desktop copilot start
 desktop copilot stop
 desktop copilot restart
 
-# Inspect DeskState (model, resolved binaries, tracked threads, recent actions) or clear transient pointers
+# Inspect DeskState (model, resolved binaries, tracked threads, recent actions), clear transient pointers, or reload/restart a running HUD
 desktop copilot state
 desktop copilot reset
+desktop copilot reload            # soft-reload running HUD session (recycles agy acp, MCPs, copilot.toml & profile.md; defers if mid-turn)
+desktop copilot reload --restart  # cleanly restart the running Copilot HUD process (Quit still exits 0 and stays stopped)
 
 # Inspect, update, or search 4-tier memory (SQLite FTS5 history is queried only on demand)
 desktop copilot memory show
@@ -215,9 +217,14 @@ desktop copilot memory search "overlay" --app Xcode --limit 5
 ```
 
 To auto-start the macOS Copilot HUD at login as an Aqua LaunchAgent (logs in
-`~/.local/state/agent-desktop/copilot.{out,err}.log`), pass `--copilot` to
+`~/.local/state/agent-desktop/copilot.{out,err}.log`, local `0600` control socket at
+`~/.local/state/agent-desktop/copilot-hud.sock`), pass `--copilot` to
 `./packaging/macos/build-app.sh --copilot`, then start, stop, or restart it anytime with
-`desktop copilot start`, `desktop copilot stop`, or `desktop copilot restart`.
+`desktop copilot start`, `desktop copilot stop`, or `desktop copilot restart`. From the menu bar,
+**Reset Session (Reload MCPs & Memory)** recycles `agy acp` and reloads MCP servers,
+`copilot.toml`, and `profile.md` without quitting the HUD, **Restart Copilot HUD** cleanly drains
+and respawns the signed `.app` bundle (preserving TCC grants), and **Quit** exits cleanly (`0`)
+so `launchd` keeps the HUD stopped.
 
 ## Legal, Compliance & Privacy
 
