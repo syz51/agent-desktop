@@ -77,14 +77,16 @@ pub use types::{
     DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
     DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS,
     DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV, DeskState,
-    DesktopCallFuture, DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary,
-    LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS,
-    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS, MAX_TTS_MAX_FALLBACK_CHARS,
-    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
-    MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
-    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, SttConfig,
-    SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, TrackedThread,
-    TtsConfig, TtsSpokenMode, default_stt_models_dir, display_model_name, resolve_executable,
+    DesktopCallFuture, DesktopTransport, DoubleTapModifier, EpisodicRecord, ExecutionRung,
+    FleetPeerSummary, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_EXTRA_ADD_DIRS,
+    MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS,
+    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_STEPS,
+    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec,
+    MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord,
+    ReminderStatus, RuntimeIdentity, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
+    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsConfig, TtsSpokenMode,
+    default_stt_models_dir, display_model_name, parse_double_tap_modifier_hotkey,
+    resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -118,6 +120,55 @@ mod tests {
         assert_eq!(cfg.default_effort, LlmEffort::Low);
         assert_eq!(cfg.default_host, "local");
         assert_eq!(cfg.hotkey.as_deref(), Some(DEFAULT_HOTKEY));
+        assert_eq!(DEFAULT_HOTKEY, "ctrl+option+space");
+        assert_eq!(cfg.stt.hotkey.as_deref(), Some(DEFAULT_STT_HOTKEY));
+        assert_eq!(DEFAULT_STT_HOTKEY, "double_option");
+        assert_eq!(
+            parse_double_tap_modifier_hotkey("double_option"),
+            Some(DoubleTapModifier::Option)
+        );
+        assert_eq!(
+            parse_double_tap_modifier_hotkey("DOUBLE-ALT"),
+            Some(DoubleTapModifier::Option)
+        );
+        assert_eq!(
+            parse_double_tap_modifier_hotkey("option+option"),
+            Some(DoubleTapModifier::Option)
+        );
+        assert_eq!(
+            parse_double_tap_modifier_hotkey("double-cmd"),
+            Some(DoubleTapModifier::Command)
+        );
+        assert_eq!(
+            parse_double_tap_modifier_hotkey("ctrl+ctrl"),
+            Some(DoubleTapModifier::Control)
+        );
+        assert_eq!(
+            parse_double_tap_modifier_hotkey("double_shift"),
+            Some(DoubleTapModifier::Shift)
+        );
+        assert_eq!(parse_double_tap_modifier_hotkey("double_hyper"), None);
+        for valid_alias in [
+            "double_option",
+            "double-alt",
+            "option+option",
+            "double_command",
+            "double_ctrl",
+            "shift+shift",
+            "option+shift+space",
+        ] {
+            let stt = SttConfig {
+                hotkey: Some(valid_alias.to_string()),
+                ..SttConfig::default()
+            };
+            stt.validate()
+                .unwrap_or_else(|err| panic!("expected {valid_alias:?} valid: {err}"));
+        }
+        let invalid_stt = SttConfig {
+            hotkey: Some("double_hyper".to_string()),
+            ..SttConfig::default()
+        };
+        assert!(invalid_stt.validate().is_err());
         assert_eq!(cfg.cli_timeout_secs, 30);
         assert_eq!(cfg.cli_max_output_bytes, 16_384);
         assert!(cfg.profile_path.ends_with("copilot/profile.md"));

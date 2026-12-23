@@ -32,8 +32,8 @@ pub const MAX_RECENT_FILES: usize = 5;
 pub const MAX_EXTRA_ADD_DIRS: usize = 16;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
-/// Default global activation hotkey for the copilot HUD.
-pub const DEFAULT_HOTKEY: &str = "cmd+shift+space";
+/// Default global hotkey for summoning the copilot HUD (`Control+Option+Space` / `⌃⌥Space`).
+pub const DEFAULT_HOTKEY: &str = "ctrl+option+space";
 /// Default timeout for a single `t3`/`board` CLI invocation.
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
 /// Default maximum combined byte capture for `t3`/`board` command output.
@@ -75,8 +75,8 @@ pub const MIN_TTS_MAX_FALLBACK_CHARS: usize = 40;
 pub const MAX_TTS_MAX_FALLBACK_CHARS: usize = 2_000;
 /// Default OmniVoice Voice Design instruction used when no private cloning clips are configured.
 pub const DEFAULT_TTS_VOICE_DESIGN_INSTRUCT: &str = "female, young adult, clear, warm, natural";
-/// Default global background voice input hotkey (`Option+Shift+Space`).
-pub const DEFAULT_STT_HOTKEY: &str = "option+shift+space";
+/// Default global background voice input hotkey (double-tap `Option` / `Alt`, displayed as `⌥⌥`).
+pub const DEFAULT_STT_HOTKEY: &str = "double_option";
 /// Default idle unload timeout (seconds) for local SenseVoice + Silero VAD ONNX models (10 minutes).
 pub const DEFAULT_STT_IDLE_UNLOAD_SECS: u64 = 600;
 /// Default ONNX Runtime CPU thread count for SenseVoice decoding.
@@ -426,6 +426,38 @@ impl Default for SttConfig {
     }
 }
 
+/// Bare modifier key supported as a double-tap global voice trigger (e.g. `double_option` / `⌥⌥`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoubleTapModifier {
+    Option,
+    Command,
+    Control,
+    Shift,
+}
+
+/// Parse a double-tap bare modifier trigger string (e.g. `"double_option"`, `"double-alt"`,
+/// `"option+option"`, `"double_command"`, `"double_control"`, `"double_shift"`).
+///
+/// Shared by [`SttConfig::validate`] and the macOS HUD trigger parser so config validation
+/// and runtime keybind parsing never diverge.
+#[must_use]
+pub fn parse_double_tap_modifier_hotkey(raw: &str) -> Option<DoubleTapModifier> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "double_option" | "double_opt" | "double_alt" | "option+option" | "opt+opt" | "alt+alt" => {
+            Some(DoubleTapModifier::Option)
+        }
+        "double_command" | "double_cmd" | "command+command" | "cmd+cmd" => {
+            Some(DoubleTapModifier::Command)
+        }
+        "double_control" | "double_ctrl" | "control+control" | "ctrl+ctrl" => {
+            Some(DoubleTapModifier::Control)
+        }
+        "double_shift" | "shift+shift" => Some(DoubleTapModifier::Shift),
+        _ => None,
+    }
+}
+
 impl SttConfig {
     /// Idle unload timeout as a [`Duration`].
     #[must_use]
@@ -466,7 +498,9 @@ impl SttConfig {
     /// Validate STT configuration invariants at startup or config-load boundaries.
     pub fn validate(&self) -> Result<(), CopilotError> {
         validate_non_empty_path("stt.models_dir", &self.models_dir)?;
-        if let Some(hotkey) = normalize_optional_stt_hotkey(self.hotkey.clone()) {
+        if let Some(hotkey) = normalize_optional_stt_hotkey(self.hotkey.clone())
+            && parse_double_tap_modifier_hotkey(&hotkey).is_none()
+        {
             desktop_proto::parse_key_combo(&hotkey, cfg!(target_os = "macos")).map_err(|err| {
                 CopilotError::Config(format!("invalid stt.hotkey {hotkey:?}: {err}"))
             })?;

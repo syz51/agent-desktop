@@ -124,6 +124,10 @@ const BAR_TTS_BTN_WIDTH: f64 = 66.0;
 const BAR_TTS_BTN_HEIGHT: f64 = 24.0;
 /// Tap-vs-hold threshold for hybrid voice activation (`< 350 ms` = tap-to-toggle, `>= 350 ms` = PTT).
 const VOICE_TAP_THRESHOLD: Duration = Duration::from_millis(350);
+/// Maximum hold time for the first modifier tap of a double-tap gesture (e.g. `⌥⌥`).
+const VOICE_DOUBLE_TAP_MAX_FIRST_HOLD: Duration = Duration::from_millis(300);
+/// Maximum gap between first modifier release and second modifier press for a double-tap gesture.
+const VOICE_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(380);
 const MIN_SHORTCUT_HINT_WIDTH: f64 = 46.0;
 const MAX_SHORTCUT_HINT_WIDTH: f64 = 128.0;
 const FOOTER_BTN_HEIGHT: f64 = 22.0;
@@ -190,7 +194,8 @@ const WORKING_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Configurable global hotkey descriptor for toggling the Copilot HUD.
 ///
-/// Defaults to `Option+Space` (`key_code = 49`, `option = true`).
+/// Defaults to `Control+Option+Space` (`key_code = 49`, `control = true`, `option = true`),
+/// avoiding macOS Spotlight (`⌘Space`), EN/ZH IME switch (`⌃Space`), and non-breaking space (`⌥Space`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HudHotkey {
     /// macOS virtual key code (`49` = Space).
@@ -207,8 +212,66 @@ impl Default for HudHotkey {
             key_code: KEY_CODE_SPACE,
             command: false,
             option: true,
-            control: false,
+            control: true,
             shift: false,
+        }
+    }
+}
+
+/// Modifier key usable as a bare double-tap global voice trigger (default: `Option` / `Alt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudModifierKey {
+    #[default]
+    Option,
+    Command,
+    Control,
+    Shift,
+}
+
+impl HudModifierKey {
+    /// Compact macOS glyph for double-tap display (e.g. `"⌥⌥"`).
+    #[must_use]
+    pub const fn double_tap_label(self) -> &'static str {
+        match self {
+            Self::Option => "⌥⌥",
+            Self::Command => "⌘⌘",
+            Self::Control => "⌃⌃",
+            Self::Shift => "⇧⇧",
+        }
+    }
+}
+
+/// Global background trigger for local voice input (`[stt].hotkey`).
+///
+/// Defaults to double-tap Option (`⌥⌥`), which never types a character or causes an
+/// unhandled-key `NSBeep` in foreground apps. Also supports standard modifier+key chords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudVoiceTrigger {
+    /// Press and release a single bare modifier twice quickly (e.g. double-tap `Option` / `⌥⌥`).
+    DoubleTapModifier(HudModifierKey),
+    /// Standard modifier + key combination (e.g. `Option+Shift+Space`).
+    KeyCombo(HudHotkey),
+}
+
+impl Default for HudVoiceTrigger {
+    fn default() -> Self {
+        Self::default_voice()
+    }
+}
+
+impl HudVoiceTrigger {
+    /// Default global background voice input trigger: double-tap `Option` (`⌥⌥`).
+    #[must_use]
+    pub const fn default_voice() -> Self {
+        Self::DoubleTapModifier(HudModifierKey::Option)
+    }
+
+    /// Format a compact human-readable macOS shortcut label (e.g. `"⌥⌥"`, `"⌥⇧Space"`).
+    #[must_use]
+    pub fn display_shortcut(&self) -> String {
+        match self {
+            Self::DoubleTapModifier(mod_key) => mod_key.double_tap_label().to_string(),
+            Self::KeyCombo(combo) => combo.display_shortcut(),
         }
     }
 }
@@ -236,21 +299,36 @@ impl HudModifiers {
     const fn has_primary_modifiers(self) -> bool {
         self.command || self.option || self.control
     }
-}
 
-impl HudHotkey {
-    /// Default global background voice input hotkey (`Option+Shift+Space`).
-    #[must_use]
-    pub const fn default_voice() -> Self {
-        Self {
-            key_code: KEY_CODE_SPACE,
-            command: false,
-            option: true,
-            control: false,
-            shift: true,
+    pub(crate) const fn is_set(self, key: HudModifierKey) -> bool {
+        match key {
+            HudModifierKey::Option => self.option,
+            HudModifierKey::Command => self.command,
+            HudModifierKey::Control => self.control,
+            HudModifierKey::Shift => self.shift,
         }
     }
 
+    pub(crate) const fn only(self, key: HudModifierKey) -> bool {
+        match key {
+            HudModifierKey::Option => self.option && !self.command && !self.control && !self.shift,
+            HudModifierKey::Command => self.command && !self.option && !self.control && !self.shift,
+            HudModifierKey::Control => self.control && !self.command && !self.option && !self.shift,
+            HudModifierKey::Shift => self.shift && !self.command && !self.option && !self.control,
+        }
+    }
+
+    pub(crate) const fn any_other_than(self, key: HudModifierKey) -> bool {
+        match key {
+            HudModifierKey::Option => self.command || self.control || self.shift,
+            HudModifierKey::Command => self.option || self.control || self.shift,
+            HudModifierKey::Control => self.command || self.option || self.shift,
+            HudModifierKey::Shift => self.command || self.option || self.control,
+        }
+    }
+}
+
+impl HudHotkey {
     /// True if all modifiers required by this hotkey are currently held.
     #[must_use]
     pub(crate) const fn required_modifiers_held(&self, mods: HudModifiers) -> bool {
@@ -344,11 +422,11 @@ pub enum HudVoiceMode {
 pub struct HudConfig {
     /// Compact title rendered in the macOS menu bar (e.g. `"◈"` or `"AD"`).
     pub menu_bar_title: String,
-    /// Global hotkey to summon/hide the HUD from any application (default: `Option+Space`).
+    /// Global hotkey to summon/hide the HUD from any application (default: `Control+Option+Space`).
     pub hotkey: HudHotkey,
-    /// Optional global background hotkey for local voice input (default: `Option+Shift+Space`).
+    /// Optional global background trigger for local voice input (default: double-tap `Option` / `⌥⌥`).
     /// Works even while the HUD is hidden/unfocused without stealing foreground focus.
-    pub voice_hotkey: Option<HudHotkey>,
+    pub voice_hotkey: Option<HudVoiceTrigger>,
     /// Gesture mode for `voice_hotkey` (`Hybrid`, `Toggle`, or `PushToTalk`).
     pub voice_mode: HudVoiceMode,
     /// Whether local STT voice input controls are shown in the HUD and menu bar (default: `true`).
@@ -370,7 +448,7 @@ impl Default for HudConfig {
         Self {
             menu_bar_title: "◈".to_string(),
             hotkey: HudHotkey::default(),
-            voice_hotkey: Some(HudHotkey::default_voice()),
+            voice_hotkey: Some(HudVoiceTrigger::default_voice()),
             voice_mode: HudVoiceMode::Hybrid,
             stt_enabled: true,
             panel_width: DEFAULT_PANEL_WIDTH,
@@ -1078,11 +1156,23 @@ pub(crate) const fn resolve_bar_mic_click_action(
 }
 
 /// Pure-Rust state machine implementing hybrid tap-to-toggle (`< 350 ms`) + hold push-to-talk
-/// (`>= 350 ms`) as well as explicit `Toggle` and `PushToTalk` modes for the global voice hotkey.
+/// (`>= 350 ms`), explicit `Toggle` / `PushToTalk` modes, and clean double-tap bare modifier
+/// recognition (e.g. `⌥⌥` with strict interruption guards against `Option+key` and `⌃⌥Space` chords).
 #[derive(Debug, Default)]
 pub(crate) struct VoiceHotkeyMachine {
     pressed_at: Option<Instant>,
     key_down_active: bool,
+    /// True when the active `key_down_active` press originated from a `DoubleTapModifier`
+    /// second-press (so an immediate chorded key/mouse/modifier event cancels it cleanly).
+    double_tap_second_active: bool,
+    /// Logical state of the target modifier key on the last `FlagsChanged` event.
+    modifier_was_down: bool,
+    /// Timestamp when a clean bare first tap of the target modifier went down.
+    first_tap_down_at: Option<Instant>,
+    /// Set when any non-modifier key, mouse click, or other modifier interrupts the first tap.
+    first_tap_interrupted: bool,
+    /// Timestamp when a clean short first tap released, arming the double-tap window.
+    last_clean_tap_up_at: Option<Instant>,
 }
 
 impl VoiceHotkeyMachine {
@@ -1097,6 +1187,7 @@ impl VoiceHotkeyMachine {
                 // Second press while already recording stops and transcribes immediately.
                 self.pressed_at = None;
                 self.key_down_active = false;
+                self.double_tap_second_active = false;
                 Some(HudCommand::StopVoiceInput)
             }
             HudSttPhase::Transcribing => None,
@@ -1125,6 +1216,7 @@ impl VoiceHotkeyMachine {
             return None;
         }
         self.key_down_active = false;
+        self.double_tap_second_active = false;
         let down_at = self.pressed_at.take()?;
         match mode {
             HudVoiceMode::Toggle => None,
@@ -1139,6 +1231,91 @@ impl VoiceHotkeyMachine {
         }
     }
 
+    /// Notify the machine whenever any non-modifier `KeyDown` or mouse button press occurs so
+    /// chorded gestures like `Option+Left`, `Option+Click`, or `Control+Option+Space` never arm
+    /// a double-tap modifier trigger — and cancel a just-started double-tap press immediately if
+    /// the user turned the second modifier press into a chord.
+    pub(crate) fn on_chording_interruption(&mut self) -> Option<HudCommand> {
+        if self.first_tap_down_at.is_some() {
+            self.first_tap_interrupted = true;
+        }
+        self.last_clean_tap_up_at = None;
+        if self.double_tap_second_active {
+            self.double_tap_second_active = false;
+            self.key_down_active = false;
+            self.pressed_at = None;
+            return Some(HudCommand::CancelVoiceInput);
+        }
+        None
+    }
+
+    /// Process a `FlagsChanged` event for a `HudVoiceTrigger::DoubleTapModifier(target)` trigger.
+    pub(crate) fn on_double_tap_flags_changed(
+        &mut self,
+        target: HudModifierKey,
+        mods: HudModifiers,
+        mode: HudVoiceMode,
+        stt_phase: HudSttPhase,
+        now: Instant,
+    ) -> Option<HudCommand> {
+        let is_down = mods.is_set(target);
+        let other_held = mods.any_other_than(target);
+        let was_down = self.modifier_was_down;
+        self.modifier_was_down = is_down;
+
+        if other_held {
+            if self.first_tap_down_at.is_some() {
+                self.first_tap_interrupted = true;
+            }
+            self.last_clean_tap_up_at = None;
+            if self.double_tap_second_active {
+                self.double_tap_second_active = false;
+                self.key_down_active = false;
+                self.pressed_at = None;
+                return Some(HudCommand::CancelVoiceInput);
+            }
+            if self.key_down_active && !is_down {
+                return self.on_release(mode, now);
+            }
+            return None;
+        }
+
+        if is_down && !was_down && mods.only(target) {
+            // Clean rising edge of target modifier alone.
+            if let Some(prev_up) = self.last_clean_tap_up_at.take()
+                && now.saturating_duration_since(prev_up) <= VOICE_DOUBLE_TAP_WINDOW
+            {
+                self.first_tap_down_at = None;
+                self.first_tap_interrupted = false;
+                let cmd = self.on_key_down(mode, stt_phase, now);
+                if matches!(cmd, Some(HudCommand::StartVoiceInput { .. })) {
+                    self.double_tap_second_active = true;
+                }
+                return cmd;
+            }
+            self.first_tap_down_at = Some(now);
+            self.first_tap_interrupted = false;
+            return None;
+        }
+
+        if !is_down && was_down {
+            // Falling edge of target modifier.
+            if self.key_down_active {
+                self.first_tap_down_at = None;
+                self.first_tap_interrupted = false;
+                return self.on_release(mode, now);
+            }
+            if let Some(down_at) = self.first_tap_down_at.take() {
+                let clean = !self.first_tap_interrupted
+                    && now.saturating_duration_since(down_at) <= VOICE_DOUBLE_TAP_MAX_FIRST_HOLD;
+                self.first_tap_interrupted = false;
+                self.last_clean_tap_up_at = clean.then_some(now);
+            }
+        }
+
+        None
+    }
+
     #[must_use]
     pub(crate) const fn is_key_down_active(&self) -> bool {
         self.key_down_active
@@ -1147,6 +1324,10 @@ impl VoiceHotkeyMachine {
     pub(crate) fn reset(&mut self) {
         self.pressed_at = None;
         self.key_down_active = false;
+        self.double_tap_second_active = false;
+        self.first_tap_down_at = None;
+        self.first_tap_interrupted = false;
+        self.last_clean_tap_up_at = None;
     }
 }
 
@@ -5565,7 +5746,12 @@ pub fn install_hud_on_main(
         None
     };
     let voice_mode = config.voice_mode;
-    let monitor_mask = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+    let monitor_mask = NSEventMask::KeyDown
+        | NSEventMask::KeyUp
+        | NSEventMask::FlagsChanged
+        | NSEventMask::LeftMouseDown
+        | NSEventMask::RightMouseDown
+        | NSEventMask::OtherMouseDown;
     let global_block = RcBlock::new(move |event: NonNull<NSEvent>| {
         // SAFETY: `event` is a valid `NSEvent` reference delivered by AppKit's global monitor.
         let ev = unsafe { event.as_ref() };
@@ -5576,10 +5762,16 @@ pub fn install_hud_on_main(
             return;
         }
         match ev_type {
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown => {
+                handle_voice_chording_interruption_on_main();
+            }
             NSEventType::KeyDown => {
+                handle_voice_chording_interruption_on_main();
                 let repeat = ev.isARepeat();
                 let key_code = ev.keyCode();
-                if let Some(vk) = voice_hotkey
+                if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && vk.matches_event(key_code, mods, repeat, synthetic)
                 {
                     handle_voice_hotkey_down_on_main(voice_mode);
@@ -5598,19 +5790,21 @@ pub fn install_hud_on_main(
                 }
             }
             NSEventType::KeyUp => {
-                if let Some(vk) = voice_hotkey
+                if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && ev.keyCode() == vk.key_code
                 {
                     handle_voice_hotkey_release_on_main(voice_mode);
                 }
             }
-            NSEventType::FlagsChanged => {
-                if let Some(vk) = voice_hotkey
-                    && !vk.required_modifiers_held(mods)
-                {
+            NSEventType::FlagsChanged => match voice_hotkey {
+                Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
+                    handle_voice_double_tap_flags_on_main(mod_key, mods, voice_mode);
+                }
+                Some(HudVoiceTrigger::KeyCombo(vk)) if !vk.required_modifiers_held(mods) => {
                     handle_voice_hotkey_release_on_main(voice_mode);
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
     });
@@ -5627,8 +5821,14 @@ pub fn install_hud_on_main(
             return event.as_ptr();
         }
         match ev_type {
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown => {
+                handle_voice_chording_interruption_on_main();
+                return event.as_ptr();
+            }
             NSEventType::KeyUp => {
-                if let Some(vk) = voice_hotkey
+                if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && ev.keyCode() == vk.key_code
                     && handle_voice_hotkey_release_on_main(voice_mode)
                 {
@@ -5637,19 +5837,25 @@ pub fn install_hud_on_main(
                 return event.as_ptr();
             }
             NSEventType::FlagsChanged => {
-                if let Some(vk) = voice_hotkey
-                    && !vk.required_modifiers_held(mods)
-                {
-                    handle_voice_hotkey_release_on_main(voice_mode);
+                match voice_hotkey {
+                    Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
+                        handle_voice_double_tap_flags_on_main(mod_key, mods, voice_mode);
+                    }
+                    Some(HudVoiceTrigger::KeyCombo(vk)) if !vk.required_modifiers_held(mods) => {
+                        handle_voice_hotkey_release_on_main(voice_mode);
+                    }
+                    _ => {}
                 }
                 return event.as_ptr();
             }
-            NSEventType::KeyDown => {}
+            NSEventType::KeyDown => {
+                handle_voice_chording_interruption_on_main();
+            }
             _ => return event.as_ptr(),
         }
         let repeat = ev.isARepeat();
         let key_code = ev.keyCode();
-        if let Some(vk) = voice_hotkey
+        if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
             && vk.matches_event(key_code, mods, repeat, synthetic)
         {
             handle_voice_hotkey_down_on_main(voice_mode);
@@ -7426,6 +7632,42 @@ fn toggle_voice_input_on_main() {
     });
 }
 
+fn handle_voice_chording_interruption_on_main() {
+    HUD_STATE.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut()
+            && let Some(cmd) = st.voice_hotkey_machine.on_chording_interruption()
+        {
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
+fn handle_voice_double_tap_flags_on_main(
+    mod_key: HudModifierKey,
+    mods: HudModifiers,
+    mode: HudVoiceMode,
+) {
+    let now = Instant::now();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.stt_enabled {
+            return;
+        }
+        if let Some(cmd) = st.voice_hotkey_machine.on_double_tap_flags_changed(
+            mod_key,
+            mods,
+            mode,
+            st.vm.stt_phase,
+            now,
+        ) {
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
 fn handle_voice_hotkey_down_on_main(mode: HudVoiceMode) {
     let now = Instant::now();
     HUD_STATE.with(|slot| {
@@ -8358,23 +8600,34 @@ mod tests {
     #[test]
     fn hotkey_matching_enforces_modifiers_and_ignores_repeats_and_synthetic() {
         let default_key = HudHotkey::default();
-        assert_eq!(default_key.display_shortcut(), "⌥Space");
+        assert_eq!(default_key.display_shortcut(), "⌃⌥Space");
 
-        let opt_only = HudModifiers {
+        let ctrl_opt = HudModifiers {
+            control: true,
             option: true,
             ..Default::default()
         };
-        assert!(default_key.matches_event(KEY_CODE_SPACE, opt_only, false, false));
+        assert!(default_key.matches_event(KEY_CODE_SPACE, ctrl_opt, false, false));
 
         // Synthetic agent key events stamped with SYNTHETIC_MARK must never toggle the HUD.
-        assert!(!default_key.matches_event(KEY_CODE_SPACE, opt_only, false, true));
+        assert!(!default_key.matches_event(KEY_CODE_SPACE, ctrl_opt, false, true));
         // Key repeats must not flicker-toggle the HUD.
-        assert!(!default_key.matches_event(KEY_CODE_SPACE, opt_only, true, false));
-        // Missing or extra modifiers must not match.
+        assert!(!default_key.matches_event(KEY_CODE_SPACE, ctrl_opt, true, false));
+        // Missing or extra modifiers must not match (including bare Option+Space).
         assert!(!default_key.matches_event(KEY_CODE_SPACE, HudModifiers::default(), false, false));
         assert!(!default_key.matches_event(
             KEY_CODE_SPACE,
             HudModifiers {
+                option: true,
+                ..Default::default()
+            },
+            false,
+            false
+        ));
+        assert!(!default_key.matches_event(
+            KEY_CODE_SPACE,
+            HudModifiers {
+                control: true,
                 option: true,
                 command: true,
                 ..Default::default()
@@ -8385,6 +8638,7 @@ mod tests {
         assert!(!default_key.matches_event(
             KEY_CODE_SPACE,
             HudModifiers {
+                control: true,
                 option: true,
                 shift: true,
                 ..Default::default()
@@ -8393,7 +8647,7 @@ mod tests {
             false
         ));
         // Wrong key code must not match.
-        assert!(!default_key.matches_event(36, opt_only, false, false));
+        assert!(!default_key.matches_event(36, ctrl_opt, false, false));
 
         // Configurable multi-modifier shortcut works identically.
         let custom = HudHotkey {
@@ -8414,7 +8668,7 @@ mod tests {
             false,
             false
         ));
-        assert!(!custom.matches_event(KEY_CODE_SPACE, opt_only, false, false));
+        assert!(!custom.matches_event(KEY_CODE_SPACE, ctrl_opt, false, false));
 
         // Bare Esc helper ignores modified, repeated, and synthetic Esc.
         assert!(is_bare_escape_key(
@@ -8423,7 +8677,7 @@ mod tests {
             false,
             false
         ));
-        assert!(!is_bare_escape_key(KEY_CODE_ESCAPE, opt_only, false, false));
+        assert!(!is_bare_escape_key(KEY_CODE_ESCAPE, ctrl_opt, false, false));
         assert!(!is_bare_escape_key(
             KEY_CODE_ESCAPE,
             HudModifiers::default(),
@@ -9427,9 +9681,10 @@ mod tests {
     fn hud_stt_voice_hotkey_machine_mic_meter_and_escape_priority() {
         let cfg = HudConfig::default();
         assert!(cfg.stt_enabled);
-        assert_eq!(cfg.voice_hotkey, Some(HudHotkey::default_voice()));
+        assert_eq!(cfg.voice_hotkey, Some(HudVoiceTrigger::default_voice()));
         assert_eq!(cfg.voice_mode, HudVoiceMode::Hybrid);
-        assert_eq!(HudHotkey::default_voice().display_shortcut(), "⌥⇧Space");
+        assert_eq!(HudVoiceTrigger::default_voice().display_shortcut(), "⌥⌥");
+        assert_eq!(HudHotkey::default().display_shortcut(), "⌃⌥Space");
 
         // Mic pill RMS level meter buckets.
         assert_eq!(mic_pill_label(HudSttPhase::Idle, 0.0), "Mic");
@@ -9542,6 +9797,346 @@ mod tests {
         assert_eq!(
             ptt_machine.on_release(HudVoiceMode::PushToTalk, t0 + Duration::from_millis(100)),
             Some(HudCommand::StopVoiceInput)
+        );
+    }
+
+    #[test]
+    fn double_option_voice_trigger_handles_tap_toggle_ptt_and_chord_interruption() {
+        let none = HudModifiers::default();
+        let opt = HudModifiers {
+            option: true,
+            ..Default::default()
+        };
+        let ctrl_opt = HudModifiers {
+            control: true,
+            option: true,
+            ..Default::default()
+        };
+        let target = HudModifierKey::Option;
+        let t0 = Instant::now();
+
+        // 1. Clean quick double-tap Option (`⌥⌥`) starts listening and upgrades to auto-stop.
+        let mut m = VoiceHotkeyMachine::default();
+        assert_eq!(
+            m.on_double_tap_flags_changed(target, opt, HudVoiceMode::Hybrid, HudSttPhase::Idle, t0),
+            None
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(80),
+            ),
+            None
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(180),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(260),
+            ),
+            Some(HudCommand::SetVoiceAutoStop(true))
+        );
+
+        // Second `⌥⌥` while listening stops immediately.
+        let t_stop = t0 + Duration::from_secs(1);
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_stop,
+            ),
+            None
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_stop + Duration::from_millis(60),
+            ),
+            None
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_stop + Duration::from_millis(140),
+            ),
+            Some(HudCommand::StopVoiceInput)
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t_stop + Duration::from_millis(200),
+            ),
+            None
+        );
+
+        // 2. Tap-then-hold (`⌥` + hold `⌥` >= 350ms) acts as push-to-talk and stops on release.
+        let t_ptt = t0 + Duration::from_secs(3);
+        m.on_double_tap_flags_changed(target, opt, HudVoiceMode::Hybrid, HudSttPhase::Idle, t_ptt);
+        m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t_ptt + Duration::from_millis(70),
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t_ptt + Duration::from_millis(150),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_ptt + Duration::from_millis(700),
+            ),
+            Some(HudCommand::StopVoiceInput)
+        );
+
+        // 3. Anti-false-positive: `Option+Left` or `Option+Click` pressed twice rapidly must NEVER trigger `⌥⌥`.
+        let mut chord_m = VoiceHotkeyMachine::default();
+        chord_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        assert_eq!(chord_m.on_chording_interruption(), None);
+        chord_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(
+            chord_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(160),
+            ),
+            None
+        );
+
+        // 4. Anti-false-positive: `Control+Option+Space` (opening HUD) must NEVER trigger `⌥⌥`.
+        let mut hud_chord_m = VoiceHotkeyMachine::default();
+        hud_chord_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        hud_chord_m.on_double_tap_flags_changed(
+            target,
+            ctrl_opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(hud_chord_m.on_chording_interruption(), None);
+        hud_chord_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(90),
+        );
+        assert_eq!(
+            hud_chord_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(160),
+            ),
+            None
+        );
+
+        // 4b. Anti-false-positive: stray bare Option tap followed within 380ms by `Option+Left`,
+        // `Option+Click`, or `Option+Control` immediately cancels the second-press StartVoiceInput
+        // and never upgrades to hands-free auto-stop on release.
+        let mut cancel_key_m = VoiceHotkeyMachine::default();
+        cancel_key_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        cancel_key_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(70),
+        );
+        assert_eq!(
+            cancel_key_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(180),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            cancel_key_m.on_chording_interruption(),
+            Some(HudCommand::CancelVoiceInput)
+        );
+        assert_eq!(
+            cancel_key_m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(240),
+            ),
+            None
+        );
+
+        let mut cancel_mod_m = VoiceHotkeyMachine::default();
+        cancel_mod_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        cancel_mod_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(70),
+        );
+        assert_eq!(
+            cancel_mod_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(180),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            cancel_mod_m.on_double_tap_flags_changed(
+                target,
+                ctrl_opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(200),
+            ),
+            Some(HudCommand::CancelVoiceInput)
+        );
+        assert_eq!(
+            cancel_mod_m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(250),
+            ),
+            None
+        );
+
+        // 5. Anti-false-positive: slow first hold (> 300ms) or wide gap (> 380ms) must NOT trigger.
+        let mut slow_m = VoiceHotkeyMachine::default();
+        slow_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        slow_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(450),
+        );
+        assert_eq!(
+            slow_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(520),
+            ),
+            None
+        );
+
+        let mut wide_m = VoiceHotkeyMachine::default();
+        wide_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0,
+        );
+        wide_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(70),
+        );
+        assert_eq!(
+            wide_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(550),
+            ),
+            None
         );
     }
 }

@@ -3919,7 +3919,7 @@ fn build_watcher_hud_live_update(
     }
 }
 
-/// Parse a user-facing hotkey string (e.g. `"option+space"`, `"alt+space"`,
+/// Parse a user-facing hotkey string (e.g. `"ctrl+option+space"`, `"option+space"`,
 /// `"cmd+shift+space"`) into macOS [`desktop_macos::hud::HudHotkey`].
 #[cfg(target_os = "macos")]
 pub fn parse_hud_hotkey(combo: &str) -> Result<desktop_macos::hud::HudHotkey> {
@@ -3932,6 +3932,27 @@ pub fn parse_hud_hotkey(combo: &str) -> Result<desktop_macos::hud::HudHotkey> {
         control: parsed.modifiers.ctrl,
         shift: parsed.modifiers.shift,
     })
+}
+
+/// Parse a user-facing `[stt].hotkey` value into [`desktop_macos::hud::HudVoiceTrigger`],
+/// supporting double-tap bare modifier gestures (`"double_option"`, `"double_alt"`,
+/// `"option+option"`, `"double_command"`, `"double_control"`, `"double_shift"`) as well as
+/// standard modifier+key combinations.
+#[cfg(target_os = "macos")]
+pub fn parse_hud_voice_trigger(raw: &str) -> Result<desktop_macos::hud::HudVoiceTrigger> {
+    use desktop_copilot::{DoubleTapModifier, parse_double_tap_modifier_hotkey};
+    use desktop_macos::hud::{HudModifierKey, HudVoiceTrigger};
+
+    if let Some(mod_key) = parse_double_tap_modifier_hotkey(raw) {
+        let hud_mod = match mod_key {
+            DoubleTapModifier::Option => HudModifierKey::Option,
+            DoubleTapModifier::Command => HudModifierKey::Command,
+            DoubleTapModifier::Control => HudModifierKey::Control,
+            DoubleTapModifier::Shift => HudModifierKey::Shift,
+        };
+        return Ok(HudVoiceTrigger::DoubleTapModifier(hud_mod));
+    }
+    parse_hud_hotkey(raw).map(HudVoiceTrigger::KeyCombo)
 }
 
 /// Launch the native macOS Menu-Bar + Floating Copilot HUD on the main thread,
@@ -3953,23 +3974,36 @@ pub fn run_hud(
 ) -> Result<()> {
     use desktop_macos::hud::{
         HudCommand as MacHudCommand, HudConfig, HudHandle, HudHotkey, HudVoiceMode,
-        run_hud_main_loop,
+        HudVoiceTrigger, run_hud_main_loop,
     };
 
     let hotkey = match hotkey_override {
         Some(combo) => parse_hud_hotkey(&combo)?,
-        None => HudHotkey::default(),
+        None => match cfg.hotkey.as_deref() {
+            Some(combo) => match parse_hud_hotkey(combo) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        hotkey = combo,
+                        error = %err,
+                        "invalid hotkey in copilot.toml; falling back to default Control+Option+Space"
+                    );
+                    HudHotkey::default()
+                }
+            },
+            None => HudHotkey::default(),
+        },
     };
     let voice_hotkey = match cfg.stt.hotkey.as_deref() {
-        Some(combo) => match parse_hud_hotkey(combo) {
+        Some(combo) => match parse_hud_voice_trigger(combo) {
             Ok(parsed) => Some(parsed),
             Err(err) => {
                 tracing::warn!(
                     hotkey = combo,
                     error = %err,
-                    "invalid [stt].hotkey in copilot.toml; falling back to default Option+Shift+Space"
+                    "invalid [stt].hotkey in copilot.toml; falling back to default Double-Option"
                 );
-                Some(HudHotkey::default_voice())
+                Some(HudVoiceTrigger::default_voice())
             }
         },
         None => None,
@@ -6383,6 +6417,13 @@ done
     #[cfg(target_os = "macos")]
     #[test]
     fn parse_hud_hotkey_accepts_option_and_cmd_shift_combos() {
+        let ctrl_opt = parse_hud_hotkey("ctrl+option+space").expect("ctrl+option+space");
+        assert_eq!(ctrl_opt.key_code, desktop_macos::hud::KEY_CODE_SPACE);
+        assert!(ctrl_opt.control);
+        assert!(ctrl_opt.option);
+        assert!(!ctrl_opt.command);
+        assert!(!ctrl_opt.shift);
+
         let opt = parse_hud_hotkey("option+space").expect("option+space");
         assert_eq!(opt.key_code, desktop_macos::hud::KEY_CODE_SPACE);
         assert!(opt.option);
@@ -6397,6 +6438,25 @@ done
         assert!(!cmd_shift.option);
 
         assert!(parse_hud_hotkey("hyper+space").is_err());
+
+        assert_eq!(
+            parse_hud_voice_trigger("double_option").expect("double_option"),
+            desktop_macos::hud::HudVoiceTrigger::DoubleTapModifier(
+                desktop_macos::hud::HudModifierKey::Option
+            )
+        );
+        assert_eq!(
+            parse_hud_voice_trigger("double-alt").expect("double-alt"),
+            desktop_macos::hud::HudVoiceTrigger::DoubleTapModifier(
+                desktop_macos::hud::HudModifierKey::Option
+            )
+        );
+        assert_eq!(
+            parse_hud_voice_trigger("option+shift+space").expect("key combo"),
+            desktop_macos::hud::HudVoiceTrigger::KeyCombo(
+                parse_hud_hotkey("option+shift+space").unwrap()
+            )
+        );
     }
 
     #[test]
