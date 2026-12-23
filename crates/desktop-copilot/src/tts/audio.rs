@@ -325,6 +325,8 @@ struct PcmRingState {
     shutdown: bool,
     /// True when CoreAudio reported a fatal stream error and the active stream must be rebuilt.
     stream_needs_reset: bool,
+    /// Consecutive stream error resets without audio successfully draining (caps retry loops).
+    consecutive_resets: u32,
     /// Last timestamp when samples were actively played or enqueued.
     last_activity: Instant,
 }
@@ -337,6 +339,7 @@ impl PcmRingState {
             playing: false,
             shutdown: false,
             stream_needs_reset: false,
+            consecutive_resets: 0,
             last_activity: Instant::now(),
         }
     }
@@ -344,6 +347,15 @@ impl PcmRingState {
 
 #[cfg(target_os = "macos")]
 type AudioErrorCallbackSlot = Arc<Mutex<Option<AudioOutputErrorCallback>>>;
+
+/// Maximum automatic CoreAudio stream rebuilds before dropping the current buffer to avoid
+/// tight rebuild loops on persistent post-start stream errors.
+#[cfg(target_os = "macos")]
+const MAX_STREAM_RESET_RETRIES: u32 = 2;
+
+/// Short interruptible backoff before rebuilding a CoreAudio stream after a fatal error.
+#[cfg(target_os = "macos")]
+const STREAM_RESET_BACKOFF: Duration = Duration::from_millis(50);
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,13 +374,25 @@ fn should_reset_stream_on_cpal_error(kind: cpal::ErrorKind) -> bool {
     )
 }
 
+/// Apply a fatal CoreAudio stream error to `state`.
+///
+/// Always flags `stream_needs_reset` so the audio thread tears down the dead/paused
+/// stream. Drops queued samples on `force_drop_queued` (e.g. `DeviceNotAvailable`) or
+/// once consecutive rebuild retries exceed `MAX_STREAM_RESET_RETRIES`. Returns `true`
+/// when playback is now idle (`queue` empty) so callers clear `TtsEchoGuard`.
 #[cfg(target_os = "macos")]
-fn apply_stream_error_state(state: &mut PcmRingState, drop_queued_audio: bool) {
+fn apply_stream_error_state(state: &mut PcmRingState, force_drop_queued: bool) -> bool {
     state.stream_needs_reset = true;
+    state.consecutive_resets = state.consecutive_resets.saturating_add(1);
     state.last_activity = Instant::now();
-    if drop_queued_audio {
+    if force_drop_queued || state.consecutive_resets > MAX_STREAM_RESET_RETRIES {
         state.queue.clear();
+    }
+    if state.queue.is_empty() {
         state.playing = false;
+        true
+    } else {
+        false
     }
 }
 
@@ -481,6 +505,9 @@ impl AudioOutputSink for CpalAudioSink {
         if state.shutdown {
             return Ok(());
         }
+        if !state.playing && state.queue.is_empty() {
+            state.consecutive_resets = 0;
+        }
         state.queue.extend(resampled);
         state.playing = true;
         state.last_activity = Instant::now();
@@ -494,6 +521,7 @@ impl AudioOutputSink for CpalAudioSink {
         if let Ok(mut state) = lock.lock() {
             state.queue.clear();
             state.playing = false;
+            state.consecutive_resets = 0;
             state.last_activity = Instant::now();
             cvar.notify_all();
         }
@@ -620,10 +648,38 @@ fn run_cpal_audio_thread(
                 echo_guard.set_speaking(false);
                 return;
             }
-            AudioThreadAction::CloseStream | AudioThreadAction::ResetStream => {
+            AudioThreadAction::CloseStream => {
                 // Drop CoreAudio stream outside the ring mutex so audio callback teardown
                 // never contends with the ring lock.
                 drop(active_stream.take());
+                if let Ok(mut state) = lock.lock() {
+                    state.consecutive_resets = 0;
+                }
+                continue;
+            }
+            AudioThreadAction::ResetStream => {
+                // Drop CoreAudio stream outside the ring mutex, clear stuck playing state if
+                // the queue is already empty, and apply an interruptible backoff before retry.
+                drop(active_stream.take());
+                let should_backoff = if let Ok(mut state) = lock.lock() {
+                    if state.queue.is_empty() {
+                        if state.playing {
+                            state.playing = false;
+                            cvar.notify_all();
+                        }
+                        false
+                    } else if !state.shutdown {
+                        let _ = cvar.wait_timeout(state, STREAM_RESET_BACKOFF);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !should_backoff {
+                    echo_guard.set_speaking(false);
+                }
                 continue;
             }
             AudioThreadAction::OpenStream => {}
@@ -698,11 +754,14 @@ fn run_cpal_audio_thread(
             );
             let drop_queued = matches!(kind, cpal::ErrorKind::DeviceNotAvailable);
             let (lock, cvar) = &*err_ring;
-            if let Ok(mut state) = lock.lock() {
-                apply_stream_error_state(&mut state, drop_queued);
+            let cleared_playing = if let Ok(mut state) = lock.lock() {
+                let idle = apply_stream_error_state(&mut state, drop_queued);
                 cvar.notify_all();
-            }
-            if drop_queued {
+                idle
+            } else {
+                true
+            };
+            if cleared_playing {
                 err_echo.set_speaking(false);
             }
         };
@@ -816,6 +875,7 @@ fn fill_audio_output<T: Copy>(
     }
 
     if wrote_any {
+        state.consecutive_resets = 0;
         state.last_activity = Instant::now();
         echo_guard.set_speaking(true);
     } else if state.playing && state.queue.is_empty() {
@@ -906,20 +966,44 @@ mod tests {
             cpal::ErrorKind::BackendError
         ));
 
-        // StreamInvalidated marks stream for rebuild while preserving queued samples.
+        // StreamInvalidated marks stream for rebuild while preserving queued samples (within retry cap).
         let mut state = PcmRingState::new();
         state.queue.extend([0.1_f32, 0.2, 0.3]);
         state.playing = true;
-        apply_stream_error_state(&mut state, false);
+        assert!(!apply_stream_error_state(&mut state, false));
         assert!(state.stream_needs_reset);
+        assert_eq!(state.consecutive_resets, 1);
         assert_eq!(state.queue.len(), 3);
         assert!(state.playing);
 
-        // DeviceNotAvailable marks stream for teardown and clears stuck queue/playing state.
-        apply_stream_error_state(&mut state, true);
+        // Second consecutive error still retries within MAX_STREAM_RESET_RETRIES.
+        assert!(!apply_stream_error_state(&mut state, false));
+        assert_eq!(state.consecutive_resets, 2);
+        assert_eq!(state.queue.len(), 3);
+        assert!(state.playing);
+
+        // Exceeding MAX_STREAM_RESET_RETRIES drops queued samples and clears playing to avoid loops.
+        assert!(apply_stream_error_state(&mut state, false));
         assert!(state.stream_needs_reset);
         assert!(state.queue.is_empty());
         assert!(!state.playing);
+
+        // Stream error when queue is already empty (last frame just popped) must clear `playing`
+        // so `echo_guard` and `wait_until_drained` cannot wedge.
+        let mut drained_state = PcmRingState::new();
+        drained_state.playing = true;
+        assert!(apply_stream_error_state(&mut drained_state, false));
+        assert!(drained_state.stream_needs_reset);
+        assert!(!drained_state.playing);
+
+        // DeviceNotAvailable immediately drops queued audio and clears playing state.
+        let mut unplugged_state = PcmRingState::new();
+        unplugged_state.queue.extend([0.1_f32, 0.2]);
+        unplugged_state.playing = true;
+        assert!(apply_stream_error_state(&mut unplugged_state, true));
+        assert!(unplugged_state.stream_needs_reset);
+        assert!(unplugged_state.queue.is_empty());
+        assert!(!unplugged_state.playing);
 
         // Error callback receives formatted CoreAudio failures.
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));

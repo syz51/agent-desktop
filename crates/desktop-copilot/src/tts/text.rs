@@ -171,7 +171,15 @@ pub fn route_clause_voice(
 /// Returns `None` if nothing speakable remains after stripping Markdown, code, URLs, paths, and SHAs.
 #[must_use]
 pub fn prepare_spoken_clause(raw: &str, normalize_digits: bool) -> Option<PreparedClause> {
-    let sanitized = sanitize_for_speech(raw);
+    prepare_spoken_clause_inner(raw, normalize_digits, true)
+}
+
+fn prepare_spoken_clause_inner(
+    raw: &str,
+    normalize_digits: bool,
+    strip_fences: bool,
+) -> Option<PreparedClause> {
+    let sanitized = sanitize_for_speech_inner(raw, strip_fences);
     if !has_speakable_content(&sanitized) {
         return None;
     }
@@ -308,7 +316,9 @@ impl ClauseSplitter {
         self.extract_ready_clauses(true, &mut out);
         if !self.pending_fragment.trim().is_empty() {
             let frag = std::mem::take(&mut self.pending_fragment);
-            if let Some(prepared) = prepare_spoken_clause(&frag, self.config.normalize_digits) {
+            if let Some(prepared) =
+                prepare_spoken_clause_inner(&frag, self.config.normalize_digits, false)
+            {
                 out.push(prepared);
             }
         }
@@ -381,7 +391,10 @@ impl ClauseSplitter {
     }
 
     fn push_piece(&mut self, piece: &str, _is_hard_boundary: bool, out: &mut Vec<PreparedClause>) {
-        let cleaned = sanitize_for_speech(piece);
+        // Fenced code blocks were already filtered at the line level in `push_delta`;
+        // skip `strip_fenced_code_blocks` here so a mid-line `~~~` or triple-backtick
+        // that ends up at the start of a split fragment is never misclassified as a fence.
+        let cleaned = sanitize_for_speech_inner(piece, false);
         if !has_speakable_content(&cleaned) {
             return;
         }
@@ -408,7 +421,8 @@ impl ClauseSplitter {
         // Coalesce tiny fragments (< min_clause_chars) with the following clause.
         if char_len >= min_chars {
             let candidate = std::mem::take(&mut self.pending_fragment);
-            if let Some(prepared) = prepare_spoken_clause(&candidate, self.config.normalize_digits)
+            if let Some(prepared) =
+                prepare_spoken_clause_inner(&candidate, self.config.normalize_digits, false)
             {
                 out.push(prepared);
             }
@@ -517,8 +531,16 @@ fn is_common_abbreviation(buf: &str, dot_idx: usize) -> bool {
 /// full rich Markdown.
 #[must_use]
 pub fn sanitize_for_speech(input: &str) -> String {
-    // 1. Remove fenced code blocks (``` ... ``` and ~~~ ... ~~~) cleanly.
-    let without_fences = strip_fenced_code_blocks(input);
+    sanitize_for_speech_inner(input, true)
+}
+
+fn sanitize_for_speech_inner(input: &str, strip_fences: bool) -> String {
+    // 1. Remove fenced code blocks (``` ... ``` and ~~~ ... ~~~) cleanly when requested.
+    let without_fences = if strip_fences {
+        strip_fenced_code_blocks(input)
+    } else {
+        input.to_string()
+    };
 
     // 2. Process line-by-line to strip headings, blockquotes, horizontal rules, and list markers.
     let mut cleaned_lines = Vec::new();
@@ -1545,10 +1567,13 @@ fn secret_code() {
             normalize_digits: false,
         });
 
-        // Mid-line triple tildes or backticks after prose must NOT enter fenced-code mode
-        // and silently swallow the remainder of the reply.
+        // Mid-line triple tildes or backticks after prose (including right after a clause
+        // boundary on the same line) must NOT enter fenced-code mode and silently swallow
+        // the remainder of the clause or reply.
         let mut clauses = Vec::new();
         clauses.extend(splitter.push_delta("Use ~~~ here\n"));
+        clauses.extend(splitter.push_delta("Done! ~~~ Keep talking after punctuation.\n"));
+        clauses.extend(splitter.push_delta("Step one, ```note still speaks.\n"));
         clauses.extend(splitter.push_delta("Next sentence must still be spoken.\n"));
         clauses.extend(splitter.push_delta("  ```rust\nfn hidden() {}\n  ```\n"));
         clauses.extend(splitter.push_delta("Final sentence speaks after indented fence."));
@@ -1559,6 +1584,14 @@ fn secret_code() {
             .map(|c| c.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
+        assert!(
+            joined.contains("Keep talking after punctuation"),
+            "mid-line ~~~ after punctuation must not be dropped by fragment sanitizer, got: {joined:?}"
+        );
+        assert!(
+            joined.contains("note still speaks"),
+            "mid-line ``` after comma must not be dropped by fragment sanitizer, got: {joined:?}"
+        );
         assert!(
             joined.contains("Next sentence must still be spoken"),
             "mid-line ~~~ must not swallow following prose, got: {joined:?}"
