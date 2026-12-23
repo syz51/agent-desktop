@@ -1207,24 +1207,31 @@ pub(crate) const fn voice_pill_status_label(phase: HudSttPhase, speaking: bool) 
 }
 
 /// Context-aware composer placeholder text shown inside the visible HUD while voice capture is
-/// active (falls back to `default_placeholder` when idle).
+/// active (falls back to `default_placeholder` when idle, and reflects the configured voice
+/// trigger when speaking).
 #[must_use]
 pub(crate) fn voice_composer_placeholder(
     phase: HudSttPhase,
     speaking: bool,
     default_placeholder: &str,
-) -> &str {
+    voice_hotkey: Option<HudVoiceTrigger>,
+) -> String {
     match phase {
-        HudSttPhase::Idle => default_placeholder,
-        HudSttPhase::Loading => "Loading local voice model…",
+        HudSttPhase::Idle => default_placeholder.to_string(),
+        HudSttPhase::Loading => "Loading local voice model…".to_string(),
         HudSttPhase::Listening => {
             if speaking {
-                "Speaking… (click Mic or ⌥⌥ to send)"
+                match voice_hotkey {
+                    Some(vk) => {
+                        format!("Speaking… (click Mic or {} to send)", vk.display_shortcut())
+                    }
+                    None => "Speaking… (click Mic to send)".to_string(),
+                }
             } else {
-                "Listening… speak now (Esc to cancel)"
+                "Listening… speak now (Esc to cancel)".to_string()
             }
         }
-        HudSttPhase::Transcribing => "Transcribing voice…",
+        HudSttPhase::Transcribing => "Transcribing voice…".to_string(),
     }
 }
 
@@ -3421,6 +3428,12 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if is_synthetic_event(event) {
@@ -4272,6 +4285,15 @@ impl PillStyle {
         }
     }
 
+    const fn transparent_capsule() -> Self {
+        Self {
+            fill: (0.0, 0.0, 0.0, 0.0),
+            highlight_fill: (1.0, 1.0, 1.0, 0.08),
+            border: (0.0, 0.0, 0.0, 0.0),
+            radius: VOICE_PILL_CORNER_RADIUS,
+        }
+    }
+
     const fn subtle_chip() -> Self {
         Self {
             fill: (1.0, 1.0, 1.0, 0.12),
@@ -4345,6 +4367,12 @@ define_class!(
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn mouse_down_can_move_window(&self) -> bool {
             false
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
         }
 
         #[allow(non_snake_case)]
@@ -5666,10 +5694,12 @@ struct HudState {
     voice_pill_view: Retained<HudVoicePillView>,
     voice_pill_label: Retained<NSTextField>,
     voice_pill_hint: Retained<NSTextField>,
+    voice_pill_hit_button: Retained<HudPillButton>,
     voice_pill_visible: bool,
     active_voice_pulse_gen: u64,
     voice_pulse_step: u8,
     voice_speaking_hold_ticks: u8,
+    voice_speaking_active: bool,
     brand_icon: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
     input_placeholder: Retained<NSTextField>,
@@ -6017,6 +6047,24 @@ pub fn install_hud_on_main(
     };
     bar_mic_button.setToolTip(Some(&NSString::from_str(&voice_tip)));
     bar_mic_button.setHidden(!config.stt_enabled);
+
+    // Full-bounds transparent button covering the floating Voice Pill above its text labels so
+    // first-mouse clicks anywhere on the non-activating pill stop/send (or Option-click cancel)
+    // without stealing application focus.
+    let voice_pill_hit_button = HudPillButton::new(
+        mtm,
+        "",
+        11.0,
+        &bar_model_color,
+        PillStyle::transparent_capsule(),
+        target_obj,
+        sel!(onBarMicClicked:),
+    );
+    voice_pill_hit_button.setFrame(voice_pill_bounds);
+    voice_pill_hit_button.setToolTip(Some(&NSString::from_str(
+        "Voice capture active · Click to stop & send · Option-click or Esc to cancel",
+    )));
+    voice_pill_view.addSubview(&voice_pill_hit_button);
 
     let shortcut_hint =
         NSTextField::labelWithString(&NSString::from_str(&config.hotkey.display_shortcut()), mtm);
@@ -6556,10 +6604,12 @@ pub fn install_hud_on_main(
         voice_pill_view,
         voice_pill_label,
         voice_pill_hint,
+        voice_pill_hit_button,
         voice_pill_visible: false,
         active_voice_pulse_gen: 0,
         voice_pulse_step: 0,
         voice_speaking_hold_ticks: 0,
+        voice_speaking_active: false,
         brand_icon,
         spinner,
         input_placeholder,
@@ -7347,10 +7397,63 @@ fn update_tts_visuals(st: &HudState) {
     }
 }
 
-fn update_mic_visuals(mtm: MainThreadMarker, st: &HudState) {
+fn is_voice_speaking_now(st: &HudState) -> bool {
     let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
-    let speaking = matches!(st.vm.stt_phase, HudSttPhase::Listening)
-        && (rms >= VOICE_SPEAKING_RMS_THRESHOLD || st.voice_speaking_hold_ticks > 0);
+    matches!(st.vm.stt_phase, HudSttPhase::Listening)
+        && (rms >= VOICE_SPEAKING_RMS_THRESHOLD || st.voice_speaking_hold_ticks > 0)
+}
+
+fn update_voice_placeholder_and_pill_labels(st: &HudState, speaking: bool) {
+    let pill_status = voice_pill_status_label(st.vm.stt_phase, speaking);
+    st.voice_pill_label
+        .setStringValue(&NSString::from_str(pill_status));
+    let hint_text = match st.vm.stt_phase {
+        HudSttPhase::Listening | HudSttPhase::Loading => "Esc",
+        HudSttPhase::Transcribing | HudSttPhase::Idle => "",
+    };
+    st.voice_pill_hint
+        .setStringValue(&NSString::from_str(hint_text));
+
+    let default_placeholder = if st.config.input_placeholder.trim().is_empty() {
+        "Ask Copilot…"
+    } else {
+        st.config.input_placeholder.as_str()
+    };
+    let active_placeholder = voice_composer_placeholder(
+        st.vm.stt_phase,
+        speaking,
+        default_placeholder,
+        st.config.voice_hotkey,
+    );
+    st.input_placeholder
+        .setStringValue(&NSString::from_str(&active_placeholder));
+    let placeholder_color = match st.vm.stt_phase {
+        HudSttPhase::Listening => srgb_color(HUD_VOICE_PLACEHOLDER_RGBA),
+        HudSttPhase::Loading | HudSttPhase::Transcribing => srgb_color(HUD_PINNED_TEXT_RGBA),
+        HudSttPhase::Idle => srgb_color(HUD_PLACEHOLDER_RGBA),
+    };
+    st.input_placeholder.setTextColor(Some(&placeholder_color));
+}
+
+fn update_visible_voice_surface(st: &HudState, speaking: bool) {
+    if st.visible || matches!(st.vm.stt_phase, HudSttPhase::Idle) {
+        st.chrome
+            .set_voice_state(st.vm.stt_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
+    }
+    if st.voice_pill_visible || matches!(st.vm.stt_phase, HudSttPhase::Idle) {
+        st.voice_pill_view.set_voice_state(
+            st.vm.stt_phase,
+            st.vm.stt_rms_pct,
+            st.voice_pulse_step,
+            speaking,
+        );
+    }
+}
+
+fn update_mic_visuals(mtm: MainThreadMarker, st: &mut HudState) {
+    let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
+    let speaking = is_voice_speaking_now(st);
+    st.voice_speaking_active = speaking;
     let title = mic_pill_label(st.vm.stt_phase, rms);
     match st.vm.stt_phase {
         HudSttPhase::Listening => {
@@ -7411,41 +7514,8 @@ fn update_mic_visuals(mtm: MainThreadMarker, st: &HudState) {
         }
     }
 
-    // Update prominent active voice glow on both the main HUD card and floating Voice Pill.
-    st.chrome
-        .set_voice_state(st.vm.stt_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
-    st.voice_pill_view.set_voice_state(
-        st.vm.stt_phase,
-        st.vm.stt_rms_pct,
-        st.voice_pulse_step,
-        speaking,
-    );
-    let pill_status = voice_pill_status_label(st.vm.stt_phase, speaking);
-    st.voice_pill_label
-        .setStringValue(&NSString::from_str(pill_status));
-    let hint_text = match st.vm.stt_phase {
-        HudSttPhase::Listening | HudSttPhase::Loading => "Esc",
-        HudSttPhase::Transcribing | HudSttPhase::Idle => "",
-    };
-    st.voice_pill_hint
-        .setStringValue(&NSString::from_str(hint_text));
-
-    // Update the HUD composer placeholder so live listening is immediately obvious inside the HUD.
-    let default_placeholder = if st.config.input_placeholder.trim().is_empty() {
-        "Ask Copilot…"
-    } else {
-        st.config.input_placeholder.as_str()
-    };
-    let active_placeholder =
-        voice_composer_placeholder(st.vm.stt_phase, speaking, default_placeholder);
-    st.input_placeholder
-        .setStringValue(&NSString::from_str(active_placeholder));
-    let placeholder_color = match st.vm.stt_phase {
-        HudSttPhase::Listening => srgb_color(HUD_VOICE_PLACEHOLDER_RGBA),
-        HudSttPhase::Loading | HudSttPhase::Transcribing => srgb_color(HUD_PINNED_TEXT_RGBA),
-        HudSttPhase::Idle => srgb_color(HUD_PLACEHOLDER_RGBA),
-    };
-    st.input_placeholder.setTextColor(Some(&placeholder_color));
+    update_visible_voice_surface(st, speaking);
+    update_voice_placeholder_and_pill_labels(st, speaking);
 
     if let Some(button) = st.status_item.button(mtm) {
         let bar_title = format_menu_bar_title_with_voice(
@@ -7471,12 +7541,44 @@ fn sync_voice_pill_visibility_on_main(mtm: MainThreadMarker) {
             return VoicePillAction::None;
         };
         let want_visible = should_show_floating_voice_pill(st.vm.stt_phase, st.visible);
+        let speaking = is_voice_speaking_now(st);
         if want_visible && !st.voice_pill_visible {
             st.voice_pill_visible = true;
             let frame = current_voice_pill_frame_on_main(mtm);
+            let bounds = NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(frame.width, frame.height),
+            );
+            st.voice_pill_view.setFrame(bounds);
+            st.voice_pill_hit_button.setFrame(bounds);
+            st.voice_pill_label.setFrame(NSRect::new(
+                NSPoint::new(82.0, 12.0),
+                NSSize::new((frame.width - 134.0).max(80.0), 20.0),
+            ));
+            st.voice_pill_hint.setFrame(NSRect::new(
+                NSPoint::new((frame.width - 48.0).max(160.0), 14.0),
+                NSSize::new(34.0, 16.0),
+            ));
+            st.voice_pill_view.set_voice_state(
+                st.vm.stt_phase,
+                st.vm.stt_rms_pct,
+                st.voice_pulse_step,
+                speaking,
+            );
+            update_voice_placeholder_and_pill_labels(st, speaking);
             VoicePillAction::Show(st.voice_pill_panel.clone(), frame)
         } else if !want_visible && st.voice_pill_visible {
             st.voice_pill_visible = false;
+            if st.visible {
+                if matches!(st.vm.stt_phase, HudSttPhase::Listening) {
+                    let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
+                    let title = mic_pill_label(st.vm.stt_phase, rms);
+                    let white = srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA);
+                    st.bar_mic_button.set_styled_title(title, 11.5, &white);
+                }
+                st.chrome
+                    .set_voice_state(st.vm.stt_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
+            }
             VoicePillAction::Hide(st.voice_pill_panel.clone())
         } else {
             VoicePillAction::None
@@ -7511,6 +7613,7 @@ fn stop_voice_pulse_on_main(st: &mut HudState) {
     if st.active_voice_pulse_gen == 0
         && st.voice_pulse_step == 0
         && st.voice_speaking_hold_ticks == 0
+        && !st.voice_speaking_active
     {
         return;
     }
@@ -7518,9 +7621,10 @@ fn stop_voice_pulse_on_main(st: &mut HudState) {
     st.active_voice_pulse_gen = 0;
     st.voice_pulse_step = 0;
     st.voice_speaking_hold_ticks = 0;
+    st.voice_speaking_active = false;
 }
 
-fn on_voice_pulse_tick_on_main(mtm: MainThreadMarker, generation: u64) {
+fn on_voice_pulse_tick_on_main(_mtm: MainThreadMarker, generation: u64) {
     let next_schedule = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let st = guard.as_mut()?;
@@ -7535,7 +7639,12 @@ fn on_voice_pulse_tick_on_main(mtm: MainThreadMarker, generation: u64) {
         } else {
             st.voice_speaking_hold_ticks = st.voice_speaking_hold_ticks.saturating_sub(1);
         }
-        update_mic_visuals(mtm, st);
+        let speaking = is_voice_speaking_now(st);
+        update_visible_voice_surface(st, speaking);
+        if speaking != st.voice_speaking_active {
+            st.voice_speaking_active = speaking;
+            update_voice_placeholder_and_pill_labels(st, speaking);
+        }
         Some((generation, Instant::now() + VOICE_PULSE_INTERVAL))
     });
     if let Some((tick_gen, deadline)) = next_schedule {
@@ -7753,6 +7862,7 @@ fn show_permission_prompt_on_main(
         }
         panel.invalidateShadow();
         publish_hud_panel_window_id(&panel);
+        sync_voice_pill_visibility_on_main(mtm);
     } else if let Some(cb) = pending_cb {
         // HUD is not installed or already torn down; deny cleanly rather than hanging caller.
         cb(false);
@@ -8322,7 +8432,7 @@ fn is_stt_active_on_main() -> bool {
 }
 
 fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f32) {
-    let changed = HUD_STATE.with(|slot| {
+    let phase_changed = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(st) = guard.as_mut() else {
             return false;
@@ -8331,6 +8441,7 @@ fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f
         if st.vm.stt_phase == phase && st.vm.stt_rms_pct == clamped_pct {
             return false;
         }
+        let prev_phase = st.vm.stt_phase;
         st.vm.stt_phase = phase;
         st.vm.stt_rms_pct = clamped_pct;
         if phase == HudSttPhase::Idle {
@@ -8345,10 +8456,27 @@ fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f
             }
             start_voice_pulse_on_main(st);
         }
-        update_mic_visuals(mtm, st);
-        true
+        if prev_phase != phase {
+            update_mic_visuals(mtm, st);
+            true
+        } else {
+            // Same phase (RMS-only tick): update meter & visible surface without resetting
+            // tooltips or redundantly re-applying menu/status bar strings.
+            let speaking = is_voice_speaking_now(st);
+            if st.visible && matches!(phase, HudSttPhase::Listening) {
+                let title = mic_pill_label(phase, rms_level);
+                let white = srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA);
+                st.bar_mic_button.set_styled_title(title, 11.5, &white);
+            }
+            update_visible_voice_surface(st, speaking);
+            if speaking != st.voice_speaking_active {
+                st.voice_speaking_active = speaking;
+                update_voice_placeholder_and_pill_labels(st, speaking);
+            }
+            false
+        }
     });
-    if changed {
+    if phase_changed {
         sync_voice_pill_visibility_on_main(mtm);
     }
 }
@@ -8977,6 +9105,7 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
             st.bar_model_button.setTarget(None);
             st.bar_tts_button.setTarget(None);
             st.bar_mic_button.setTarget(None);
+            st.voice_pill_hit_button.setTarget(None);
             st.stop_button.setTarget(None);
             st.permission_allow_button.setTarget(None);
             st.permission_deny_button.setTarget(None);
@@ -10993,19 +11122,47 @@ mod tests {
         );
 
         assert_eq!(
-            voice_composer_placeholder(HudSttPhase::Idle, false, "Ask Copilot…"),
+            voice_composer_placeholder(
+                HudSttPhase::Idle,
+                false,
+                "Ask Copilot…",
+                Some(HudVoiceTrigger::default_voice())
+            ),
             "Ask Copilot…"
         );
         assert!(
-            voice_composer_placeholder(HudSttPhase::Listening, false, "Ask Copilot…")
-                .contains("Listening")
+            voice_composer_placeholder(
+                HudSttPhase::Listening,
+                false,
+                "Ask Copilot…",
+                Some(HudVoiceTrigger::default_voice())
+            )
+            .contains("Listening")
+        );
+        assert_eq!(
+            voice_composer_placeholder(
+                HudSttPhase::Listening,
+                true,
+                "Ask Copilot…",
+                Some(HudVoiceTrigger::default_voice())
+            ),
+            "Speaking… (click Mic or ⌥⌥ to send)"
+        );
+        assert_eq!(
+            voice_composer_placeholder(
+                HudSttPhase::Listening,
+                true,
+                "Ask Copilot…",
+                Some(HudVoiceTrigger::DoubleTapModifier(HudModifierKey::Command))
+            ),
+            "Speaking… (click Mic or ⌘⌘ to send)"
+        );
+        assert_eq!(
+            voice_composer_placeholder(HudSttPhase::Listening, true, "Ask Copilot…", None),
+            "Speaking… (click Mic to send)"
         );
         assert!(
-            voice_composer_placeholder(HudSttPhase::Listening, true, "Ask Copilot…")
-                .contains("Speaking")
-        );
-        assert!(
-            voice_composer_placeholder(HudSttPhase::Transcribing, false, "Ask Copilot…")
+            voice_composer_placeholder(HudSttPhase::Transcribing, false, "Ask Copilot…", None)
                 .contains("Transcribing")
         );
 
