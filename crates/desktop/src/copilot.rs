@@ -13,7 +13,8 @@ use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
     LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput,
     RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name,
-    format_tool_activity_line, sanitize_notification, send_os_notification,
+    format_tool_activity_line, inspect_voice_refs, sanitize_notification, send_os_notification,
+    setup_and_verify_tts, synthesize_and_test_tts,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,209 @@ fn load_copilot_toml_if_present(
         }
     }
     Ok(None)
+}
+
+/// Resolve the target `copilot.toml` path to update when persisting a setting
+/// (such as `[tts].enabled` toggled from the HUD bar).
+///
+/// Updates an existing config file if present; otherwise defaults to
+/// `~/.config/agent-desktop/copilot.toml` (or `<memory_dir>/copilot.toml` when
+/// `--memory-dir` is explicitly set).
+fn resolve_copilot_toml_write_path(memory_dir: Option<&Path>) -> PathBuf {
+    let candidates = copilot_toml_candidates(memory_dir);
+    for path in &candidates {
+        if path.is_file() {
+            return path.clone();
+        }
+    }
+    // Prefer `~/.config/agent-desktop/copilot.toml` (last candidate) when using defaults.
+    candidates
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| PathBuf::from("copilot.toml"))
+}
+
+/// Atomically persist `[tts].enabled` in `copilot.toml` (`0600`) without clobbering
+/// unrelated settings.
+pub fn persist_tts_enabled(memory_dir: Option<&Path>, enabled: bool) -> Result<PathBuf> {
+    let path = resolve_copilot_toml_write_path(memory_dir);
+    let mut table: toml::Table = if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?
+    } else {
+        toml::Table::new()
+    };
+
+    let tts_entry = table
+        .entry("tts".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !tts_entry.is_table() {
+        *tts_entry = toml::Value::Table(toml::Table::new());
+    }
+    if let Some(tts_table) = tts_entry.as_table_mut() {
+        tts_table.insert("enabled".to_string(), toml::Value::Boolean(enabled));
+    }
+
+    let serialized = toml::to_string_pretty(&table).context("failed serializing copilot.toml")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating config dir {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp_path = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, serialized)
+        .with_context(|| format!("failed writing {}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, &path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("failed updating {}", path.display())
+    })?;
+    Ok(path)
+}
+
+/// Handler for `desktop copilot voice setup`: provisions and verifies the local
+/// OmniVoice 4-bit MLX runtime and private voice reference directory.
+pub fn run_voice_setup(
+    cfg: &CopilotConfig,
+    skip_model_download: bool,
+    json_out: bool,
+) -> Result<()> {
+    let report = setup_and_verify_tts(&cfg.tts, skip_model_download, None)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!("Copilot Voice (OmniVoice 4-bit MLX TTS) Setup");
+    println!(
+        "  uv:          {} ({})",
+        report.uv_bin.display(),
+        if report.uv_available { "ok" } else { "missing" }
+    );
+    println!("  python:      {}", report.python_version);
+    println!("  model:       {}", report.model);
+    println!("  voice dir:   {}", report.voice_refs.voice_dir.display());
+    println!("  voice mode:  {}", report.voice_refs.mode);
+    if let Some(ref ready) = report.worker_ready {
+        println!(
+            "  worker:      verified ({}, {} Hz, refs={:?}, load={}ms)",
+            ready.mode, ready.sample_rate, ready.refs_loaded, ready.load_ms
+        );
+    } else if report.skipped_model_download {
+        println!("  worker:      skipped (--skip-model-download)");
+    }
+    for warn in &report.voice_refs.warnings {
+        println!("  warning:     {warn}");
+    }
+    if !report.voice_refs.loaded_refs.is_dual_ref() {
+        println!();
+        println!("  Optional Auto Dual-Ref voice cloning:");
+        println!(
+            "    Place ~3s `ref-en.wav` and `ref-zh.wav` clips + `voice-refs.json` (0600) in {}",
+            report.voice_refs.voice_dir.display()
+        );
+        println!(
+            "    Format: {{\"en\":{{\"file\":\"ref-en.wav\",\"text\":\"...\"}},\"zh\":{{\"file\":\"ref-zh.wav\",\"text\":\"...\"}}}}"
+        );
+        println!(
+            "    When omitted, OmniVoice automatically uses Voice Design fallback (`{}`).",
+            cfg.tts.voice_design_instruct
+        );
+    }
+    Ok(())
+}
+
+/// Handler for `desktop copilot voice test --tts-text "..."`: runs the full
+/// sanitizer + clause splitter + digit normalizer + OmniVoice 4-bit MLX pipeline.
+pub fn run_voice_test(
+    cfg: &CopilotConfig,
+    tts_text: &str,
+    steps_override: Option<u32>,
+    no_normalize_digits: bool,
+    no_audio: bool,
+    out_wav: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let mut tts_cfg = cfg.tts.clone();
+    if let Some(steps) = steps_override {
+        tts_cfg.steps = steps;
+    }
+    if no_normalize_digits {
+        tts_cfg.normalize_digits = false;
+    }
+    tts_cfg.validate()?;
+
+    let report = synthesize_and_test_tts(&tts_cfg, tts_text, !no_audio, out_wav, None)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "OmniVoice TTS Test ({}, steps={}, mode={}, refs={:?})",
+        report.model, report.steps, report.worker_mode, report.refs_loaded
+    );
+    println!(
+        "  worker load: {}ms · TTFA: {}ms · total: {}ms · audio: {}ms · RTF: {:.2}x",
+        report.worker_load_ms,
+        report.ttfa_ms,
+        report.total_ms,
+        report.audio_duration_ms,
+        report.overall_rtf
+    );
+    for clause in &report.clauses {
+        println!(
+            "  clause #{}: [{} -> {}] {}ms (RTF {:.2}x) \"{}\"",
+            clause.index + 1,
+            clause.language.as_code(),
+            clause.route,
+            clause.gen_ms,
+            clause.rtf,
+            clause.normalized_text
+        );
+    }
+    if let Some(ref wav) = report.saved_wav {
+        println!("  saved wav:   {}", wav.display());
+    }
+    if report.played_audio {
+        println!("  playback:    played via CoreAudio");
+    } else {
+        println!("  playback:    skipped");
+    }
+    Ok(())
+}
+
+/// Handler for `desktop copilot voice status`: read-only summary of TTS config and voice refs.
+pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
+    let refs = inspect_voice_refs(&cfg.tts.voice_dir);
+    let payload = serde_json::json!({
+        "tts": cfg.tts,
+        "voice_refs": refs,
+    });
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+    println!("Copilot Voice Status");
+    println!("  enabled:          {}", cfg.tts.enabled);
+    println!("  model:            {}", cfg.tts.model);
+    println!("  steps:            {}", cfg.tts.steps);
+    println!("  normalize_digits: {}", cfg.tts.normalize_digits);
+    println!("  idle_unload_secs: {}", cfg.tts.idle_unload_secs);
+    println!("  uv_bin:           {}", cfg.tts.uv_bin.display());
+    println!("  voice_dir:        {}", refs.voice_dir.display());
+    println!("  voice_mode:       {}", refs.mode);
+    for warn in &refs.warnings {
+        println!("  warning:          {warn}");
+    }
+    Ok(())
 }
 
 /// Build and validate a [`CopilotConfig`], loading optional `copilot.toml`
@@ -3544,6 +3748,7 @@ pub fn run_hud(
     let hud_config = HudConfig {
         hotkey,
         ready_hint,
+        tts_enabled: cfg.tts.enabled,
         ..HudConfig::default()
     };
 
@@ -3634,8 +3839,8 @@ async fn run_hud_coordinator(
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use desktop_copilot::{
-        CopilotError, LocalT3Runner, ReminderScheduler, ThreadWatcher, WatcherConfig,
-        count_active_tracked_threads,
+        CopilotError, LocalT3Runner, ReminderScheduler, ThreadWatcher, TtsController,
+        WatcherConfig, count_active_tracked_threads,
     };
     use desktop_macos::hud::{HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction};
 
@@ -3849,6 +4054,19 @@ async fn run_hud_coordinator(
     };
 
     let mut session = make_session(&active_cfg);
+    // Lazy OmniVoice 4-bit MLX TTS controller (0 MB RAM until first spoken turn).
+    let tts = TtsController::new(active_cfg.tts.clone());
+    let tts_echo_task = {
+        let mut rx = tts.echo_guard().subscribe();
+        let hud_ref = hud.clone();
+        let tts_ref = Arc::clone(&tts);
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let speaking = *rx.borrow_and_update();
+                hud_ref.set_tts_state(tts_ref.is_enabled(), speaking);
+            }
+        })
+    };
     if let Some(saved_model) = persisted_model
         && let Err(err) = session.set_model(&saved_model)
     {
@@ -3909,28 +4127,43 @@ async fn run_hud_coordinator(
     ));
 
     // Bridge blocking std::sync::mpsc receiver onto an async Tokio channel (zero polling).
-    // Immediately advance `interrupt_epoch` and trip the active turn's stop flag on
-    // interrupting commands so a concurrent permission prompt cleared by AppKit on the
-    // main thread resolves as `Cancel` rather than `Deny`.
+    // Immediately advance `interrupt_epoch`, barge-in TTS (< 1 ms audio flush), and trip
+    // the active turn's stop flag on interrupting commands so a concurrent permission prompt
+    // cleared by AppKit on the main thread resolves as `Cancel` rather than `Deny`.
     let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let cmd_active_model = Arc::clone(&active_model_shared);
     let cmd_interrupt_epoch = Arc::clone(&interrupt_epoch);
     let cmd_active_stop = Arc::clone(&active_turn_stop_shared);
+    let cmd_tts = Arc::clone(&tts);
     let _ = std::thread::Builder::new()
         .name("desktop-copilot-hud-cmd".into())
         .spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
+                let triggers_barge_in = matches!(
+                    cmd,
+                    MacHudCommand::Submit(_)
+                        | MacHudCommand::ResetContext
+                        | MacHudCommand::StopActiveTurn
+                        | MacHudCommand::RestartHud
+                        | MacHudCommand::Quit
+                        | MacHudCommand::BargeInTts
+                        | MacHudCommand::SetTtsEnabled(false)
+                );
                 let interrupts_turn = match &cmd {
                     MacHudCommand::Submit(_)
                     | MacHudCommand::ResetContext
                     | MacHudCommand::StopActiveTurn
                     | MacHudCommand::RestartHud
                     | MacHudCommand::Quit => true,
+                    MacHudCommand::SetTtsEnabled(_) | MacHudCommand::BargeInTts => false,
                     MacHudCommand::SelectModel(slug) => cmd_active_model
                         .lock()
                         .map(|cur| !slug.trim().eq_ignore_ascii_case(&cur))
                         .unwrap_or(true),
                 };
+                if triggers_barge_in || interrupts_turn {
+                    cmd_tts.barge_in();
+                }
                 if interrupts_turn {
                     cmd_interrupt_epoch.fetch_add(1, Ordering::AcqRel);
                     if let Ok(guard) = cmd_active_stop.lock()
@@ -4242,6 +4475,9 @@ async fn run_hud_coordinator(
             }
             session = next_session;
             active_cfg = next_cfg;
+            tts.barge_in();
+            tts.update_config(active_cfg.tts.clone());
+            hud.set_tts_state(active_cfg.tts.enabled, false);
             if let Ok(mut guard) = active_model_shared.lock() {
                 *guard = session.model();
             }
@@ -4387,6 +4623,7 @@ async fn run_hud_coordinator(
                         let cached_ref = Arc::clone(&last_cached_tokens);
                         let notifier_ref = watcher_notifier.clone();
                         let gate_ref = Arc::clone(&prompt_gate);
+                        let tts_turn = Arc::new(tts.begin_turn());
 
                         active_turn_task = Some(tokio::spawn(async move {
                             let needs_identity = session_ref.needs_turn1_preamble();
@@ -4421,6 +4658,7 @@ async fn run_hud_coordinator(
                             let cb_step_count = Arc::new(AtomicUsize::new(0));
                             let streamed_any = Arc::new(AtomicBool::new(false));
                             let cb_streamed = Arc::clone(&streamed_any);
+                            let cb_tts_turn = Arc::clone(&tts_turn);
 
                             let opts = StreamTurnOptions {
                                 host: Some(host_ref),
@@ -4519,6 +4757,7 @@ async fn run_hud_coordinator(
                                     }
                                     StreamTurnEvent::TextDelta(delta) => {
                                         cb_streamed.store(true, Ordering::Relaxed);
+                                        cb_tts_turn.push_delta(&delta);
                                         cb_hud.push_live_update(HudLiveUpdate {
                                             working: true,
                                             phase_label: Some("Responding…".into()),
@@ -4553,6 +4792,7 @@ async fn run_hud_coordinator(
 
                             match res {
                                 Ok(outcome) => {
+                                    tts_turn.finish(Some(&outcome.reply));
                                     ctx_ref.store(outcome.usage.context_tokens, Ordering::Relaxed);
                                     cached_ref
                                         .store(outcome.usage.cache_read_tokens, Ordering::Relaxed);
@@ -4574,6 +4814,7 @@ async fn run_hud_coordinator(
                                     });
                                 }
                                 Err(CopilotError::Cancelled(_)) => {
+                                    tts_turn.cancel();
                                     let usage = session_ref.usage();
                                     ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
                                     cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
@@ -4601,6 +4842,7 @@ async fn run_hud_coordinator(
                                     });
                                 }
                                 Err(err) => {
+                                    tts_turn.cancel();
                                     let usage = session_ref.usage();
                                     ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
                                     cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
@@ -4736,7 +4978,26 @@ async fn run_hud_coordinator(
                             }
                         }
                     }
+                    MacHudCommand::SetTtsEnabled(enabled) => {
+                        active_cfg.tts.enabled = enabled;
+                        tts.set_enabled(enabled);
+                        hud.set_tts_state(enabled, tts.echo_guard().is_speaking());
+                        if let Err(err) =
+                            persist_tts_enabled(cli_overrides.memory_dir.as_deref(), enabled)
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                enabled,
+                                "failed persisting tts.enabled to copilot.toml"
+                            );
+                        }
+                    }
+                    MacHudCommand::BargeInTts => {
+                        tts.barge_in();
+                        hud.set_tts_state(tts.is_enabled(), false);
+                    }
                     MacHudCommand::StopActiveTurn => {
+                        tts.barge_in();
                         pending_wakeups.clear();
                         if prewarm_task.as_ref().is_some_and(|t| !t.is_finished()) {
                             prewarm_stop.store(true, Ordering::Release);
@@ -5146,6 +5407,8 @@ async fn run_hud_coordinator(
     // Dropping `session` terminates any warm `agy acp` child process cleanly via Drop
     // without wiping persisted `desk_state.json` transient pointers.
     drop(session);
+    tts_echo_task.abort();
+    tts.shutdown().await;
     if let Err(err) = memory.checkpoint_wal() {
         tracing::debug!(error = %err, "best-effort WAL checkpoint on HUD shutdown failed");
     }
@@ -7298,5 +7561,39 @@ done
             !cfg.history_db_path.exists(),
             "read-only memory recent on empty dir must not create history.db"
         );
+    }
+
+    #[test]
+    fn persist_tts_enabled_updates_copilot_toml_without_clobbering_other_fields() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let toml_path = tmp.path().join("copilot.toml");
+        std::fs::write(
+            &toml_path,
+            "model = \"gemini-4-neon\"\n\n[tts]\nsteps = 12\nnormalize_digits = false\nidle_unload_secs = 300\n",
+        )
+        .unwrap();
+
+        let written = persist_tts_enabled(Some(tmp.path()), true).unwrap();
+        assert_eq!(written, toml_path);
+
+        let loaded = build_copilot_config(CopilotConfigOverrides {
+            memory_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(loaded.model, "gemini-4-neon");
+        assert!(loaded.tts.enabled);
+        assert_eq!(loaded.tts.steps, 12);
+        assert!(!loaded.tts.normalize_digits);
+        assert_eq!(loaded.tts.idle_unload_secs, 300);
+
+        persist_tts_enabled(Some(tmp.path()), false).unwrap();
+        let reloaded = build_copilot_config(CopilotConfigOverrides {
+            memory_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!reloaded.tts.enabled);
+        assert_eq!(reloaded.tts.steps, 12);
     }
 }

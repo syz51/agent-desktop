@@ -1,0 +1,1771 @@
+//! Managed OmniVoice 4-bit MLX sidecar worker, private Auto Dual-Ref config
+//! inspection, clause-streaming [`TtsController`] / [`TtsTurnStream`], lazy
+//! startup + idle unload, and instant barge-in cancellation (`#![forbid(unsafe_code)]`).
+
+use std::collections::VecDeque;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::t3_runner::terminate_child_tree;
+use crate::tts::audio::{AudioOutputSink, RecordingAudioSink, TtsEchoGuard, default_audio_sink};
+use crate::tts::text::{
+    ClauseLanguage, ClauseSplitConfig, ClauseSplitter, LoadedVoiceRefs, PreparedClause,
+};
+use crate::types::{CopilotError, TtsConfig};
+
+/// Embedded Python 3.12 MLX OmniVoice 4-bit worker script.
+pub const OMNIVOICE_WORKER_SCRIPT: &str = include_str!("omnivoice_worker.py");
+
+/// File name of the private voice reference manifest inside `tts.voice_dir`.
+pub const VOICE_REFS_FILENAME: &str = "voice-refs.json";
+
+/// Startup timeout for the OmniVoice MLX worker (covers first-run model download/load).
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+/// Per-clause synthesis timeout so a wedged worker never stalls forever.
+const WORKER_SYNTH_TIMEOUT: Duration = Duration::from_secs(90);
+/// Maximum queued clauses per turn to keep memory bounded if LLM outruns TTS.
+const MAX_QUEUED_CLAUSES: usize = 64;
+
+/// Single language entry in `~/.config/agent-desktop/voice/voice-refs.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceRefEntry {
+    /// Relative (inside `voice_dir`) or absolute path to the ~3 s WAV reference clip.
+    pub file: String,
+    /// Exact transcript spoken in the reference clip.
+    pub text: String,
+}
+
+/// Private dual-reference voice cloning manifest (`~/.config/agent-desktop/voice/voice-refs.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VoiceRefConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub en: Option<VoiceRefEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zh: Option<VoiceRefEntry>,
+}
+
+/// Inspection result for `~/.config/agent-desktop/voice/` and `voice-refs.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceRefInspection {
+    pub voice_dir: PathBuf,
+    pub voice_dir_exists: bool,
+    pub refs_manifest_path: PathBuf,
+    pub refs_manifest_exists: bool,
+    pub loaded_refs: LoadedVoiceRefs,
+    pub mode: String,
+    pub en_clip_path: Option<PathBuf>,
+    pub zh_clip_path: Option<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+/// Inspect `voice_dir` and validate optional `voice-refs.json` + reference clips
+/// without creating or modifying any files.
+#[must_use]
+pub fn inspect_voice_refs(voice_dir: &Path) -> VoiceRefInspection {
+    let refs_manifest_path = voice_dir.join(VOICE_REFS_FILENAME);
+    let voice_dir_exists = voice_dir.is_dir();
+    let refs_manifest_exists = refs_manifest_path.is_file();
+    let mut loaded_refs = LoadedVoiceRefs::default();
+    let mut en_clip_path = None;
+    let mut zh_clip_path = None;
+    let mut warnings = Vec::new();
+
+    if refs_manifest_exists {
+        match std::fs::read_to_string(&refs_manifest_path) {
+            Ok(raw) => match serde_json::from_str::<VoiceRefConfig>(&raw) {
+                Ok(cfg) => {
+                    if let Some(en) = cfg.en {
+                        match validate_ref_slot(voice_dir, "en", &en) {
+                            Ok(path) => {
+                                loaded_refs.en = true;
+                                en_clip_path = Some(path);
+                            }
+                            Err(msg) => warnings.push(msg),
+                        }
+                    }
+                    if let Some(zh) = cfg.zh {
+                        match validate_ref_slot(voice_dir, "zh", &zh) {
+                            Ok(path) => {
+                                loaded_refs.zh = true;
+                                zh_clip_path = Some(path);
+                            }
+                            Err(msg) => warnings.push(msg),
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "invalid JSON in {}: {err}",
+                        refs_manifest_path.display()
+                    ));
+                }
+            },
+            Err(err) => {
+                warnings.push(format!(
+                    "failed reading {}: {err}",
+                    refs_manifest_path.display()
+                ));
+            }
+        }
+    }
+
+    let mode = if loaded_refs.is_dual_ref() {
+        "dual_ref".to_string()
+    } else if loaded_refs.has_any() {
+        "partial_ref".to_string()
+    } else {
+        "voice_design".to_string()
+    };
+
+    VoiceRefInspection {
+        voice_dir: voice_dir.to_path_buf(),
+        voice_dir_exists,
+        refs_manifest_path,
+        refs_manifest_exists,
+        loaded_refs,
+        mode,
+        en_clip_path,
+        zh_clip_path,
+        warnings,
+    }
+}
+
+fn validate_ref_slot(
+    voice_dir: &Path,
+    slot: &str,
+    entry: &VoiceRefEntry,
+) -> Result<PathBuf, String> {
+    if entry.file.trim().is_empty() {
+        return Err(format!("voice-refs.json `{slot}.file` is empty"));
+    }
+    if entry.text.trim().is_empty() {
+        return Err(format!("voice-refs.json `{slot}.text` is empty"));
+    }
+    let raw_path = Path::new(entry.file.trim());
+    let resolved = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        voice_dir.join(raw_path)
+    };
+    if !resolved.is_file() {
+        return Err(format!(
+            "voice ref clip `{slot}` not found at {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Strategy describing how to launch the OmniVoice worker process.
+///
+/// Defaults to `uv run --python <py> --with mlx-audio --with soundfile python -u <script>`,
+/// and can be overridden with a custom command in tests so CI runs without MLX.
+#[derive(Debug, Clone)]
+pub struct TtsWorkerLaunchSpec {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+    pub script_path_override: Option<PathBuf>,
+}
+
+impl TtsWorkerLaunchSpec {
+    /// Build the default `uv run --python <py> --with mlx-audio --with soundfile python -u` spec.
+    #[must_use]
+    pub fn from_config(cfg: &TtsConfig) -> Self {
+        Self {
+            program: cfg.uv_bin.clone(),
+            prefix_args: vec![
+                "run".to_string(),
+                "--python".to_string(),
+                cfg.python_version.clone(),
+                "--with".to_string(),
+                "mlx-audio".to_string(),
+                "--with".to_string(),
+                "soundfile".to_string(),
+                "python".to_string(),
+                "-u".to_string(),
+            ],
+            script_path_override: None,
+        }
+    }
+
+    /// Custom command override (used by unit/integration tests with mock stdio workers).
+    #[must_use]
+    pub fn custom(program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            prefix_args: args,
+            script_path_override: Some(PathBuf::new()),
+        }
+    }
+}
+
+/// Ready handshake metadata emitted by the OmniVoice worker upon initialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerReadyInfo {
+    pub model: String,
+    pub sample_rate: u32,
+    pub refs_loaded: Vec<String>,
+    pub mode: String,
+    pub load_ms: u64,
+}
+
+/// Per-clause synthesis report returned by [`TtsController::synthesize_text_report`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TtsClauseReport {
+    pub index: usize,
+    pub raw_spoken: String,
+    pub normalized_text: String,
+    pub language: ClauseLanguage,
+    pub route: String,
+    pub samples: usize,
+    pub sample_rate: u32,
+    pub gen_ms: u64,
+    pub rtf: f64,
+}
+
+/// End-to-end TTS test summary returned by `desktop copilot voice test --tts-text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TtsTestReport {
+    pub model: String,
+    pub steps: u32,
+    pub normalize_digits: bool,
+    pub worker_mode: String,
+    pub refs_loaded: Vec<String>,
+    pub worker_load_ms: u64,
+    pub ttfa_ms: u64,
+    pub total_ms: u64,
+    pub audio_duration_ms: u64,
+    pub overall_rtf: f64,
+    pub total_samples: usize,
+    pub sample_rate: u32,
+    pub clauses: Vec<TtsClauseReport>,
+    pub played_audio: bool,
+    pub saved_wav: Option<PathBuf>,
+}
+
+/// Setup/verification report returned by `desktop copilot voice setup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsSetupReport {
+    pub uv_bin: PathBuf,
+    pub uv_available: bool,
+    pub python_version: String,
+    pub model: String,
+    pub voice_refs: VoiceRefInspection,
+    pub worker_verified: bool,
+    pub worker_ready: Option<WorkerReadyInfo>,
+    pub skipped_model_download: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WorkerOutbound {
+    Ready {
+        #[serde(default)]
+        model: String,
+        #[serde(default = "default_sr")]
+        sample_rate: u32,
+        #[serde(default)]
+        refs_loaded: Vec<String>,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        load_ms: u64,
+    },
+    Audio {
+        id: u64,
+        generation: u64,
+        #[serde(default)]
+        route: String,
+        #[serde(default = "default_sr")]
+        sample_rate: u32,
+        #[serde(default)]
+        encoding: String,
+        #[serde(default)]
+        pcm_b64: String,
+    },
+    Done {
+        id: u64,
+        #[serde(default)]
+        route: String,
+        #[serde(default)]
+        total_samples: usize,
+        #[serde(default)]
+        total_ms: u64,
+    },
+    Pong,
+    Bye,
+    Error {
+        #[serde(default)]
+        id: Option<u64>,
+        #[serde(default)]
+        fatal: bool,
+        #[serde(default)]
+        message: String,
+    },
+}
+
+const fn default_sr() -> u32 {
+    24_000
+}
+
+#[derive(Debug, Serialize)]
+struct SynthesizeRequest<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: u64,
+    generation: u64,
+    text: &'a str,
+    language: &'a str,
+    steps: u32,
+    instruct: &'a str,
+}
+
+#[derive(Debug)]
+struct SynthChunkResult {
+    samples: Vec<f32>,
+    sample_rate: u32,
+}
+
+/// Materialize `OMNIVOICE_WORKER_SCRIPT` into a `0600` file under the user's state dir
+/// (or `$TMPDIR` fallback) so `uv run ... python -u <path>` can execute it cleanly
+/// while reserving `stdin` strictly for line-oriented JSON requests.
+pub fn materialize_worker_script() -> Result<PathBuf, CopilotError> {
+    let base_dir = dirs::home_dir()
+        .map(|h| h.join(".local").join("state").join("agent-desktop"))
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&base_dir).map_err(|e| {
+        CopilotError::Tts(format!(
+            "failed creating worker script dir {}: {e}",
+            base_dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let script_path = base_dir.join("omnivoice_worker.py");
+    let needs_write = std::fs::read_to_string(&script_path)
+        .map(|existing| existing != OMNIVOICE_WORKER_SCRIPT)
+        .unwrap_or(true);
+    if needs_write {
+        let tmp_path = base_dir.join(format!(".omnivoice_worker.py.tmp.{}", std::process::id()));
+        std::fs::write(&tmp_path, OMNIVOICE_WORKER_SCRIPT).map_err(|e| {
+            CopilotError::Tts(format!(
+                "failed writing worker script {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, &script_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CopilotError::Tts(format!(
+                "failed installing worker script {}: {e}",
+                script_path.display()
+            ))
+        })?;
+    }
+    Ok(script_path)
+}
+
+/// Decode base64 little-endian `i16` or `f32` PCM into normalized `f32` samples (`-1.0..=1.0`).
+fn decode_pcm_chunk(encoding: &str, pcm_b64: &str) -> Result<Vec<f32>, CopilotError> {
+    if pcm_b64.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(pcm_b64)
+        .map_err(|e| CopilotError::InvalidInput(format!("invalid base64 PCM from worker: {e}")))?;
+
+    match encoding {
+        "" | "pcm_i16le" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(CopilotError::InvalidInput(
+                    "odd byte length for pcm_i16le audio chunk".into(),
+                ));
+            }
+            let (chunks, _) = raw.as_chunks::<2>();
+            let mut out = Vec::with_capacity(chunks.len());
+            for pair in chunks {
+                let sample = i16::from_le_bytes(*pair);
+                out.push(f32::from(sample) / 32768.0);
+            }
+            Ok(out)
+        }
+        "pcm_f32le" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(CopilotError::InvalidInput(
+                    "unaligned byte length for pcm_f32le audio chunk".into(),
+                ));
+            }
+            let (chunks, _) = raw.as_chunks::<4>();
+            let mut out = Vec::with_capacity(chunks.len());
+            for quad in chunks {
+                let sample = f32::from_le_bytes(*quad);
+                out.push(if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+            Ok(out)
+        }
+        other => Err(CopilotError::InvalidInput(format!(
+            "unsupported TTS worker audio encoding {other:?}"
+        ))),
+    }
+}
+
+/// Live child handle for the persistent OmniVoice MLX sidecar worker.
+struct TtsWorkerProcess {
+    child: Child,
+    stdin: ChildStdin,
+    line_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    ready_info: WorkerReadyInfo,
+    next_req_id: u64,
+}
+
+impl TtsWorkerProcess {
+    fn spawn(
+        cfg: &TtsConfig,
+        launch_spec: Option<&TtsWorkerLaunchSpec>,
+        verify_only: bool,
+    ) -> Result<Self, CopilotError> {
+        let spec = launch_spec
+            .cloned()
+            .unwrap_or_else(|| TtsWorkerLaunchSpec::from_config(cfg));
+
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.prefix_args);
+
+        // Append materialized worker script + CLI args unless a custom test script
+        // was already baked into `prefix_args` (signaled by `Some(empty_path)`).
+        match &spec.script_path_override {
+            Some(p) if p.as_os_str().is_empty() => {
+                // Custom test harness owns its own arguments.
+                if verify_only {
+                    cmd.arg("--verify-only");
+                }
+            }
+            Some(p) => {
+                cmd.arg(p);
+                append_worker_cli_args(&mut cmd, cfg, verify_only);
+            }
+            None => {
+                let script_path = materialize_worker_script()?;
+                cmd.arg(script_path);
+                append_worker_cli_args(&mut cmd, cfg, verify_only);
+            }
+        }
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            CopilotError::Tts(format!(
+                "failed spawning OmniVoice TTS worker `{}`: {err}",
+                spec.program.display()
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CopilotError::Tts("OmniVoice worker missing piped stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CopilotError::Tts("OmniVoice worker missing piped stdout".into()))?;
+        let stderr = child.stderr.take();
+
+        // Drain worker stderr onto tracing logs so the pipe never blocks.
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(24)));
+        if let Some(stderr_pipe) = stderr {
+            let tail_ref = Arc::clone(&stderr_tail);
+            let _ = std::thread::Builder::new()
+                .name("desktop-copilot-tts-stderr".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stderr_pipe);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        tracing::debug!(target: "omnivoice_worker", "{trimmed}");
+                        if let Ok(mut tail) = tail_ref.lock() {
+                            if tail.len() >= 24 {
+                                tail.pop_front();
+                            }
+                            tail.push_back(trimmed.to_string());
+                        }
+                    }
+                });
+        }
+
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let _ = std::thread::Builder::new()
+            .name("desktop-copilot-tts-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if line_tx.send(Ok(line.clone())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = line_tx.send(Err(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            });
+
+        // Wait for the `ready` handshake message.
+        let deadline = Instant::now() + WORKER_STARTUP_TIMEOUT;
+        let ready_info = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                terminate_child_tree(&mut child);
+                return Err(CopilotError::Tts(
+                    "OmniVoice worker timed out waiting for ready handshake".into(),
+                ));
+            }
+            match line_rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                Ok(Ok(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<WorkerOutbound>(trimmed) {
+                        Ok(WorkerOutbound::Ready {
+                            model,
+                            sample_rate,
+                            refs_loaded,
+                            mode,
+                            load_ms,
+                        }) => {
+                            break WorkerReadyInfo {
+                                model: if model.is_empty() {
+                                    cfg.model.clone()
+                                } else {
+                                    model
+                                },
+                                sample_rate,
+                                refs_loaded,
+                                mode: if mode.is_empty() {
+                                    "voice_design".to_string()
+                                } else {
+                                    mode
+                                },
+                                load_ms,
+                            };
+                        }
+                        Ok(WorkerOutbound::Error { message, .. }) => {
+                            terminate_child_tree(&mut child);
+                            return Err(CopilotError::Tts(format!(
+                                "OmniVoice worker startup error: {message}"
+                            )));
+                        }
+                        Ok(_) => continue,
+                        Err(err) => {
+                            tracing::debug!(line = %trimmed, error = %err, "ignoring non-protocol line during worker startup");
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    terminate_child_tree(&mut child);
+                    return Err(CopilotError::Tts(format!(
+                        "OmniVoice worker stdout read error: {err}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let tail_msg = format_stderr_tail(&stderr_tail);
+                        return Err(CopilotError::Tts(format!(
+                            "OmniVoice worker exited early with {status}{tail_msg}"
+                        )));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let status = child.wait().ok();
+                    let tail_msg = format_stderr_tail(&stderr_tail);
+                    return Err(CopilotError::Tts(format!(
+                        "OmniVoice worker closed stdout before ready (status={status:?}){tail_msg}"
+                    )));
+                }
+            }
+        };
+
+        Ok(Self {
+            child,
+            stdin,
+            line_rx,
+            ready_info,
+            next_req_id: 1,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn synthesize_clause(
+        &mut self,
+        clause: &PreparedClause,
+        generation: u64,
+        cfg: &TtsConfig,
+        current_generation: &AtomicU64,
+        on_chunk: &mut dyn FnMut(SynthChunkResult) -> Result<(), CopilotError>,
+    ) -> Result<(String, usize, u64), CopilotError> {
+        let req_id = self.next_req_id;
+        self.next_req_id = self.next_req_id.saturating_add(1);
+
+        let req = SynthesizeRequest {
+            kind: "synthesize",
+            id: req_id,
+            generation,
+            text: &clause.text,
+            language: clause.language.as_code(),
+            steps: cfg.steps,
+            instruct: &cfg.voice_design_instruct,
+        };
+        let encoded = serde_json::to_string(&req)
+            .map_err(|e| CopilotError::Tts(format!("failed serializing TTS request: {e}")))?;
+        writeln!(self.stdin, "{encoded}")
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| CopilotError::Tts(format!("failed writing to OmniVoice worker: {e}")))?;
+
+        let deadline = Instant::now() + WORKER_SYNTH_TIMEOUT;
+        let mut route_seen = String::new();
+        let mut samples_seen = 0usize;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CopilotError::Tts(
+                    "OmniVoice worker timed out synthesizing clause".into(),
+                ));
+            }
+            match self
+                .line_rx
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(Ok(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let msg: WorkerOutbound = match serde_json::from_str(trimmed) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            tracing::debug!(line = %trimmed, error = %err, "ignoring malformed worker line");
+                            continue;
+                        }
+                    };
+                    match msg {
+                        WorkerOutbound::Audio {
+                            id,
+                            generation: msg_gen,
+                            route,
+                            sample_rate,
+                            encoding,
+                            pcm_b64,
+                        } if id == req_id => {
+                            // Generation fence: drop stale audio immediately on barge-in.
+                            if current_generation.load(Ordering::Acquire) != generation
+                                || msg_gen != generation
+                            {
+                                continue;
+                            }
+                            let pcm = decode_pcm_chunk(&encoding, &pcm_b64)?;
+                            if !route.is_empty() {
+                                route_seen = route;
+                            }
+                            samples_seen = samples_seen.saturating_add(pcm.len());
+                            on_chunk(SynthChunkResult {
+                                samples: pcm,
+                                sample_rate,
+                            })?;
+                        }
+                        WorkerOutbound::Done {
+                            id,
+                            route,
+                            total_samples,
+                            total_ms,
+                        } if id == req_id => {
+                            let final_route = if !route.is_empty() {
+                                route
+                            } else if !route_seen.is_empty() {
+                                route_seen
+                            } else {
+                                "voice_design".to_string()
+                            };
+                            return Ok((final_route, total_samples.max(samples_seen), total_ms));
+                        }
+                        WorkerOutbound::Error { id, fatal, message }
+                            if id.is_none() || id == Some(req_id) || fatal =>
+                        {
+                            return Err(CopilotError::Tts(format!(
+                                "OmniVoice worker error: {message}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Err(err)) => {
+                    return Err(CopilotError::Tts(format!(
+                        "OmniVoice worker read error: {err}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if current_generation.load(Ordering::Acquire) != generation {
+                        return Ok((route_seen, samples_seen, 0));
+                    }
+                    if !self.is_alive() {
+                        return Err(CopilotError::Tts(
+                            "OmniVoice worker exited unexpectedly during synthesis".into(),
+                        ));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CopilotError::Tts(
+                        "OmniVoice worker closed stdout during synthesis".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        let _ = writeln!(self.stdin, r#"{{"type":"shutdown"}}"#);
+        let _ = self.stdin.flush();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        terminate_child_tree(&mut self.child);
+    }
+}
+
+impl Drop for TtsWorkerProcess {
+    fn drop(&mut self) {
+        terminate_child_tree(&mut self.child);
+    }
+}
+
+fn append_worker_cli_args(cmd: &mut Command, cfg: &TtsConfig, verify_only: bool) {
+    cmd.args([
+        "--model",
+        &cfg.model,
+        "--voice-dir",
+        &cfg.voice_dir.to_string_lossy(),
+        "--steps",
+        &cfg.steps.to_string(),
+        "--instruct",
+        &cfg.voice_design_instruct,
+    ]);
+    if verify_only {
+        cmd.arg("--verify-only");
+    }
+}
+
+fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let Ok(guard) = tail.lock() else {
+        return String::new();
+    };
+    if guard.is_empty() {
+        return String::new();
+    }
+    let joined: Vec<&str> = guard.iter().map(String::as_str).collect();
+    format!(" — stderr: {}", joined.join(" | "))
+}
+
+enum ControllerMsg {
+    SpeakClause {
+        clause: PreparedClause,
+        generation: u64,
+    },
+    CancelPending,
+    UpdateConfig(TtsConfig),
+    UnloadWorker,
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// Streaming turn handle returned by [`TtsController::begin_turn`].
+///
+/// Tap `AgyStreamSession` `StreamTurnEvent::TextDelta(delta)` events directly into
+/// [`Self::push_delta`] so clause 1 synthesizes and plays while Gemini generates
+/// clause 2. Call [`Self::finish`] on turn completion to flush the final clause.
+pub struct TtsTurnStream {
+    controller: Arc<TtsController>,
+    generation: u64,
+    splitter: Mutex<ClauseSplitter>,
+    fed_any_delta: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl TtsTurnStream {
+    /// Feed an incremental `text_delta` chunk from `AgyStreamSession`.
+    ///
+    /// No-ops immediately if TTS is currently muted or if a barge-in has
+    /// invalidated this turn's generation.
+    pub fn push_delta(&self, delta: &str) {
+        if delta.is_empty()
+            || self.finished.load(Ordering::Acquire)
+            || !self.controller.is_enabled()
+            || self.controller.current_generation() != self.generation
+        {
+            return;
+        }
+        self.fed_any_delta.store(true, Ordering::Release);
+        let clauses = match self.splitter.lock() {
+            Ok(mut s) => s.push_delta(delta),
+            Err(_) => return,
+        };
+        for clause in clauses {
+            self.controller.enqueue_clause(clause, self.generation);
+        }
+    }
+
+    /// Flush any remaining trailing text at turn completion.
+    ///
+    /// If `fallback_full_reply` is provided and no streaming deltas were fed
+    /// (for instance, a non-streamed reply), feeds it through the clause splitter.
+    pub fn finish(&self, fallback_full_reply: Option<&str>) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if !self.controller.is_enabled() || self.controller.current_generation() != self.generation
+        {
+            return;
+        }
+        let mut clauses = Vec::new();
+        if let Ok(mut s) = self.splitter.lock() {
+            if !self.fed_any_delta.load(Ordering::Acquire)
+                && let Some(reply) = fallback_full_reply
+                && !reply.trim().is_empty()
+            {
+                clauses.extend(s.push_delta(reply));
+            }
+            clauses.extend(s.finish());
+        }
+        for clause in clauses {
+            self.controller.enqueue_clause(clause, self.generation);
+        }
+    }
+
+    /// Cancel this turn stream without flushing trailing text.
+    pub fn cancel(&self) {
+        self.finished.store(true, Ordering::Release);
+        if let Ok(mut s) = self.splitter.lock() {
+            s.reset();
+        }
+    }
+}
+
+/// Pure-Rust controller owning lazy OmniVoice worker lifecycle, idle RAM unload,
+/// clause queue, [`TtsEchoGuard`], and instant `< 20 ms` barge-in.
+pub struct TtsController {
+    config: RwLock<TtsConfig>,
+    enabled: AtomicBool,
+    generation: Arc<AtomicU64>,
+    echo_guard: Arc<TtsEchoGuard>,
+    audio_sink: Arc<dyn AudioOutputSink>,
+    worker_loaded: Arc<AtomicBool>,
+    cmd_tx: mpsc::UnboundedSender<ControllerMsg>,
+    coordinator_started: AtomicBool,
+    coordinator_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for TtsController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TtsController")
+            .field("enabled", &self.enabled.load(Ordering::Relaxed))
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .field("worker_loaded", &self.worker_loaded.load(Ordering::Relaxed))
+            .field("speaking", &self.echo_guard.is_speaking())
+            .finish()
+    }
+}
+
+impl TtsController {
+    /// Create a lazy `TtsController` using the platform's default audio output sink
+    /// (`CpalAudioSink` on macOS, `NullAudioSink` on Linux).
+    ///
+    /// Performs **zero** process spawning or MLX loading until the first spoken clause.
+    #[must_use]
+    pub fn new(config: TtsConfig) -> Arc<Self> {
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let audio_sink = default_audio_sink(Arc::clone(&echo_guard));
+        Self::with_sink_and_launcher(config, echo_guard, audio_sink, None)
+    }
+
+    /// Construct a `TtsController` with an injectable [`AudioOutputSink`] and optional
+    /// custom worker launch spec (used for deterministic unit/integration tests and
+    /// `--no-audio` / `--out-wav` CLI runs).
+    #[must_use]
+    pub fn with_sink_and_launcher(
+        config: TtsConfig,
+        echo_guard: Arc<TtsEchoGuard>,
+        audio_sink: Arc<dyn AudioOutputSink>,
+        launch_spec: Option<TtsWorkerLaunchSpec>,
+    ) -> Arc<Self> {
+        let enabled = AtomicBool::new(config.enabled);
+        let generation = Arc::new(AtomicU64::new(1));
+        let worker_loaded = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let controller = Arc::new(Self {
+            config: RwLock::new(config.clone()),
+            enabled,
+            generation: Arc::clone(&generation),
+            echo_guard: Arc::clone(&echo_guard),
+            audio_sink: Arc::clone(&audio_sink),
+            worker_loaded: Arc::clone(&worker_loaded),
+            cmd_tx,
+            coordinator_started: AtomicBool::new(false),
+            coordinator_handle: Mutex::new(None),
+        });
+
+        // Spawn coordinator on the active Tokio runtime if inside one; if constructed
+        // outside Tokio, callers can still use synchronous helpers or run inside Tokio.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let join = handle.spawn(run_tts_coordinator(
+                config,
+                cmd_rx,
+                generation,
+                audio_sink,
+                worker_loaded,
+                launch_spec,
+            ));
+            controller
+                .coordinator_started
+                .store(true, Ordering::Release);
+            if let Ok(mut guard) = controller.coordinator_handle.lock() {
+                *guard = Some(join);
+            }
+        }
+
+        controller
+    }
+
+    /// Return the shared [`TtsEchoGuard`] so STT mic capture can automatically
+    /// pause/gate whenever TTS audio is playing.
+    #[must_use]
+    pub fn echo_guard(&self) -> Arc<TtsEchoGuard> {
+        Arc::clone(&self.echo_guard)
+    }
+
+    /// True if TTS talk-back is currently enabled (unmuted).
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// True if the OmniVoice MLX sidecar worker process is currently loaded in RAM.
+    #[must_use]
+    pub fn is_worker_loaded(&self) -> bool {
+        self.worker_loaded.load(Ordering::Acquire)
+    }
+
+    /// Current monotonic barge-in generation counter.
+    #[must_use]
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Toggle Speak / Mute state. Muting immediately triggers [`Self::barge_in`].
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.enabled = enabled;
+        }
+        if !enabled {
+            self.barge_in();
+        }
+    }
+
+    /// Apply updated [`TtsConfig`] (e.g. after soft-reloading `copilot.toml`).
+    pub fn update_config(&self, config: TtsConfig) {
+        let enabled = config.enabled;
+        self.enabled.store(enabled, Ordering::Release);
+        if let Ok(mut cfg) = self.config.write() {
+            *cfg = config.clone();
+        }
+        if !enabled {
+            self.barge_in();
+        }
+        let _ = self.cmd_tx.send(ControllerMsg::UpdateConfig(config));
+    }
+
+    /// Begin a new streaming TTS turn bound to the current generation.
+    #[must_use]
+    pub fn begin_turn(self: &Arc<Self>) -> TtsTurnStream {
+        let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+        let split_cfg = ClauseSplitConfig {
+            min_clause_chars: cfg.min_clause_chars,
+            normalize_digits: cfg.normalize_digits,
+            ..ClauseSplitConfig::default()
+        };
+        TtsTurnStream {
+            controller: Arc::clone(self),
+            generation: self.current_generation(),
+            splitter: Mutex::new(ClauseSplitter::new(split_cfg)),
+            fed_any_delta: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Instant barge-in (`< 20 ms`, typically `< 1 ms`):
+    /// 1. Advances the generation fence so any in-flight worker audio chunk is discarded.
+    /// 2. Immediately flushes the CoreAudio / playback ring and resets [`TtsEchoGuard`].
+    /// 3. Clears all queued clauses in the background coordinator.
+    pub fn barge_in(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.audio_sink.flush_immediately();
+        let _ = self.cmd_tx.send(ControllerMsg::CancelPending);
+    }
+
+    /// Request immediate unload of the OmniVoice MLX worker (reclaiming RSS to 0 MB).
+    pub fn unload_worker(&self) {
+        let _ = self.cmd_tx.send(ControllerMsg::UnloadWorker);
+    }
+
+    /// Gracefully shut down the OmniVoice MLX worker and audio playback sink.
+    pub async fn shutdown(&self) {
+        self.barge_in();
+        if self.coordinator_started.load(Ordering::Acquire) {
+            let (tx, rx) = oneshot::channel();
+            if self.cmd_tx.send(ControllerMsg::Shutdown(tx)).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            }
+            let handle = self
+                .coordinator_handle
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(h) = handle {
+                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            }
+        }
+        self.audio_sink.shutdown();
+    }
+
+    fn enqueue_clause(&self, clause: PreparedClause, generation: u64) {
+        if !self.is_enabled() || self.current_generation() != generation {
+            return;
+        }
+        let _ = self
+            .cmd_tx
+            .send(ControllerMsg::SpeakClause { clause, generation });
+    }
+}
+
+async fn run_tts_coordinator(
+    mut cfg: TtsConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<ControllerMsg>,
+    generation: Arc<AtomicU64>,
+    audio_sink: Arc<dyn AudioOutputSink>,
+    worker_loaded: Arc<AtomicBool>,
+    launch_spec: Option<TtsWorkerLaunchSpec>,
+) {
+    let mut pending_clauses: VecDeque<(PreparedClause, u64)> = VecDeque::new();
+    let mut worker: Option<TtsWorkerProcess> = None;
+    let mut last_used: Option<Instant> = None;
+
+    loop {
+        // Compute remaining idle unload sleep if a worker is currently loaded and queue is empty.
+        let idle_sleep = if worker.is_some() && pending_clauses.is_empty() {
+            let elapsed = last_used.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+            let limit = cfg.idle_unload_duration();
+            Some(limit.saturating_sub(elapsed))
+        } else {
+            None
+        };
+
+        if pending_clauses.is_empty() {
+            tokio::select! {
+                maybe_msg = cmd_rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        break;
+                    };
+                    if handle_control_msg(
+                        msg,
+                        &mut cfg,
+                        &mut pending_clauses,
+                        &mut worker,
+                        &worker_loaded,
+                    ) {
+                        break;
+                    }
+                }
+                () = async {
+                    match idle_sleep {
+                        Some(dur) => tokio::time::sleep(dur).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !audio_sink.is_playing() && let Some(w) = worker.take() {
+                        tracing::info!(
+                            idle_secs = cfg.idle_unload_secs,
+                            "unloading idle OmniVoice MLX worker to reclaim memory"
+                        );
+                        worker_loaded.store(false, Ordering::Release);
+                        let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
+                    } else if audio_sink.is_playing() {
+                        last_used = Some(Instant::now());
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Drain any pending control messages before synthesizing the next clause.
+        while let Ok(msg) = cmd_rx.try_recv() {
+            if handle_control_msg(
+                msg,
+                &mut cfg,
+                &mut pending_clauses,
+                &mut worker,
+                &worker_loaded,
+            ) {
+                if let Some(w) = worker.take() {
+                    worker_loaded.store(false, Ordering::Release);
+                    let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
+                }
+                return;
+            }
+        }
+
+        let Some((clause, clause_gen)) = pending_clauses.pop_front() else {
+            continue;
+        };
+
+        // Drop stale clauses immediately if barge-in fired while queued.
+        if generation.load(Ordering::Acquire) != clause_gen {
+            continue;
+        }
+
+        // Lazily spawn the OmniVoice worker on first spoken clause.
+        let need_spawn = match worker.as_mut() {
+            Some(w) => !w.is_alive(),
+            None => true,
+        };
+        if need_spawn {
+            if let Some(dead) = worker.take() {
+                worker_loaded.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || dead.shutdown()).await;
+            }
+            let spawn_cfg = cfg.clone();
+            let spawn_spec = launch_spec.clone();
+            let spawn_res = tokio::task::spawn_blocking(move || {
+                TtsWorkerProcess::spawn(&spawn_cfg, spawn_spec.as_ref(), false)
+            })
+            .await;
+            match spawn_res {
+                Ok(Ok(w)) => {
+                    tracing::info!(
+                        model = %w.ready_info.model,
+                        mode = %w.ready_info.mode,
+                        refs = ?w.ready_info.refs_loaded,
+                        load_ms = w.ready_info.load_ms,
+                        "OmniVoice 4-bit MLX worker ready"
+                    );
+                    worker_loaded.store(true, Ordering::Release);
+                    worker = Some(w);
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "failed starting OmniVoice TTS worker");
+                    pending_clauses.clear();
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "OmniVoice worker spawn task panicked");
+                    pending_clauses.clear();
+                    continue;
+                }
+            }
+        }
+
+        // Re-check barge-in right after cold start before running synthesis.
+        if generation.load(Ordering::Acquire) != clause_gen {
+            last_used = Some(Instant::now());
+            continue;
+        }
+
+        let Some(mut active_worker) = worker.take() else {
+            continue;
+        };
+        let synth_cfg = cfg.clone();
+        let synth_gen_ref = Arc::clone(&generation);
+        let sink_ref = Arc::clone(&audio_sink);
+
+        let synth_res = tokio::task::spawn_blocking(move || {
+            let res = active_worker.synthesize_clause(
+                &clause,
+                clause_gen,
+                &synth_cfg,
+                &synth_gen_ref,
+                &mut |chunk| {
+                    if synth_gen_ref.load(Ordering::Acquire) != clause_gen {
+                        return Ok(());
+                    }
+                    sink_ref.enqueue(chunk.samples, chunk.sample_rate)
+                },
+            );
+            (active_worker, res)
+        })
+        .await;
+
+        match synth_res {
+            Ok((returned_worker, Ok((_route, _samples, _ms)))) => {
+                worker = Some(returned_worker);
+                last_used = Some(Instant::now());
+            }
+            Ok((broken_worker, Err(err))) => {
+                tracing::warn!(error = %err, "OmniVoice clause synthesis failed; recycling worker");
+                worker_loaded.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || broken_worker.shutdown()).await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "OmniVoice synthesis task failed");
+                worker_loaded.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    if let Some(w) = worker.take() {
+        worker_loaded.store(false, Ordering::Release);
+        let _ = tokio::task::spawn_blocking(move || w.shutdown()).await;
+    }
+}
+
+fn handle_control_msg(
+    msg: ControllerMsg,
+    cfg: &mut TtsConfig,
+    pending_clauses: &mut VecDeque<(PreparedClause, u64)>,
+    worker: &mut Option<TtsWorkerProcess>,
+    worker_loaded: &Arc<AtomicBool>,
+) -> bool {
+    match msg {
+        ControllerMsg::SpeakClause { clause, generation } => {
+            if pending_clauses.len() >= MAX_QUEUED_CLAUSES {
+                pending_clauses.pop_front();
+            }
+            pending_clauses.push_back((clause, generation));
+            false
+        }
+        ControllerMsg::CancelPending => {
+            pending_clauses.clear();
+            false
+        }
+        ControllerMsg::UpdateConfig(new_cfg) => {
+            let needs_worker_recycle = new_cfg.model != cfg.model
+                || new_cfg.voice_dir != cfg.voice_dir
+                || new_cfg.uv_bin != cfg.uv_bin
+                || new_cfg.python_version != cfg.python_version;
+            *cfg = new_cfg;
+            if needs_worker_recycle && let Some(old) = worker.take() {
+                worker_loaded.store(false, Ordering::Release);
+                std::thread::spawn(move || old.shutdown());
+            }
+            false
+        }
+        ControllerMsg::UnloadWorker => {
+            if let Some(old) = worker.take() {
+                worker_loaded.store(false, Ordering::Release);
+                std::thread::spawn(move || old.shutdown());
+            }
+            false
+        }
+        ControllerMsg::Shutdown(reply) => {
+            pending_clauses.clear();
+            if let Some(old) = worker.take() {
+                worker_loaded.store(false, Ordering::Release);
+                old.shutdown();
+            }
+            let _ = reply.send(());
+            true
+        }
+    }
+}
+
+/// Provision and verify the OmniVoice 4-bit MLX runtime and private voice reference
+/// directory (`~/.config/agent-desktop/voice/`) for `desktop copilot voice setup`.
+pub fn setup_and_verify_tts(
+    cfg: &TtsConfig,
+    skip_model_download: bool,
+    launch_spec: Option<&TtsWorkerLaunchSpec>,
+) -> Result<TtsSetupReport, CopilotError> {
+    cfg.validate()?;
+
+    // Ensure the private voice reference directory exists (0700), never overwriting user clips.
+    if !cfg.voice_dir.exists() {
+        std::fs::create_dir_all(&cfg.voice_dir).map_err(|e| {
+            CopilotError::Tts(format!(
+                "failed creating voice directory {}: {e}",
+                cfg.voice_dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ =
+                std::fs::set_permissions(&cfg.voice_dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let voice_refs = inspect_voice_refs(&cfg.voice_dir);
+    let uv_available = Command::new(&cfg.uv_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if skip_model_download {
+        return Ok(TtsSetupReport {
+            uv_bin: cfg.uv_bin.clone(),
+            uv_available,
+            python_version: cfg.python_version.clone(),
+            model: cfg.model.clone(),
+            voice_refs,
+            worker_verified: false,
+            worker_ready: None,
+            skipped_model_download: true,
+        });
+    }
+
+    if launch_spec.is_none() && !uv_available {
+        return Err(CopilotError::Config(format!(
+            "`uv` executable not found or not runnable at {}. Install uv (https://docs.astral.sh/uv/) or configure `tts.uv_bin` in copilot.toml.",
+            cfg.uv_bin.display()
+        )));
+    }
+
+    let worker = TtsWorkerProcess::spawn(cfg, launch_spec, true)?;
+    let ready = worker.ready_info.clone();
+    worker.shutdown();
+
+    Ok(TtsSetupReport {
+        uv_bin: cfg.uv_bin.clone(),
+        uv_available,
+        python_version: cfg.python_version.clone(),
+        model: cfg.model.clone(),
+        voice_refs,
+        worker_verified: true,
+        worker_ready: Some(ready),
+        skipped_model_download: false,
+    })
+}
+
+/// Synthesize `text` end-to-end through the full sanitizer + clause splitter +
+/// digit normalizer + OmniVoice 4-bit MLX worker pipeline for `desktop copilot voice test --tts-text`.
+pub fn synthesize_and_test_tts(
+    cfg: &TtsConfig,
+    text: &str,
+    play_audio: bool,
+    out_wav: Option<&Path>,
+    launch_spec: Option<&TtsWorkerLaunchSpec>,
+) -> Result<TtsTestReport, CopilotError> {
+    cfg.validate()?;
+
+    let mut splitter = ClauseSplitter::new(ClauseSplitConfig {
+        min_clause_chars: cfg.min_clause_chars,
+        normalize_digits: cfg.normalize_digits,
+        ..ClauseSplitConfig::default()
+    });
+    let mut clauses = splitter.push_delta(text);
+    clauses.extend(splitter.finish());
+    if clauses.is_empty() {
+        return Err(CopilotError::InvalidInput(
+            "no speakable text remained after sanitizing Markdown/code/URLs/paths".into(),
+        ));
+    }
+
+    let mut worker = TtsWorkerProcess::spawn(cfg, launch_spec, false)?;
+    let ready = worker.ready_info.clone();
+
+    let echo_guard = Arc::new(TtsEchoGuard::new());
+    let live_sink: Option<Arc<dyn AudioOutputSink>> = if play_audio {
+        Some(default_audio_sink(Arc::clone(&echo_guard)))
+    } else {
+        None
+    };
+    let recorder = out_wav.map(|_| RecordingAudioSink::new(Arc::new(TtsEchoGuard::new())));
+
+    let generation = AtomicU64::new(1);
+    let cancel = AtomicBool::new(false);
+    let synth_t0 = Instant::now();
+    let mut ttfa_ms: Option<u64> = None;
+    let mut total_samples = 0usize;
+    let mut sample_rate = ready.sample_rate;
+    let mut clause_reports = Vec::with_capacity(clauses.len());
+
+    for (idx, clause) in clauses.iter().enumerate() {
+        let mut clause_samples = 0usize;
+        let mut clause_sr = sample_rate;
+        let (route, reported_samples, gen_ms) =
+            worker.synthesize_clause(clause, 1, cfg, &generation, &mut |chunk| {
+                if ttfa_ms.is_none() && !chunk.samples.is_empty() {
+                    ttfa_ms =
+                        Some(u64::try_from(synth_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
+                }
+                clause_samples = clause_samples.saturating_add(chunk.samples.len());
+                clause_sr = chunk.sample_rate;
+                sample_rate = chunk.sample_rate;
+                if let Some(rec) = &recorder {
+                    rec.enqueue(chunk.samples.clone(), chunk.sample_rate)?;
+                }
+                if let Some(sink) = &live_sink {
+                    sink.enqueue(chunk.samples, chunk.sample_rate)?;
+                }
+                Ok(())
+            })?;
+        let n = reported_samples.max(clause_samples);
+        total_samples = total_samples.saturating_add(n);
+        let clause_rtf = if n > 0 && clause_sr > 0 {
+            let audio_secs = (n as f64) / f64::from(clause_sr);
+            (gen_ms as f64 / 1000.0) / audio_secs
+        } else {
+            0.0
+        };
+        clause_reports.push(TtsClauseReport {
+            index: idx,
+            raw_spoken: clause.raw_spoken.clone(),
+            normalized_text: clause.text.clone(),
+            language: clause.language,
+            route,
+            samples: n,
+            sample_rate: clause_sr,
+            gen_ms,
+            rtf: clause_rtf,
+        });
+    }
+
+    let total_ms = u64::try_from(synth_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    worker.shutdown();
+
+    if let Some(sink) = &live_sink {
+        sink.wait_until_drained(&cancel);
+        sink.shutdown();
+    }
+
+    let saved_wav = if let (Some(wav_path), Some(rec)) = (out_wav, &recorder) {
+        let (all_samples, sr) = rec.all_samples();
+        crate::tts::audio::write_pcm_f32_wav(wav_path, &all_samples, sr)?;
+        Some(wav_path.to_path_buf())
+    } else {
+        None
+    };
+
+    let audio_duration_ms = if sample_rate > 0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (((total_samples as f64) / f64::from(sample_rate)) * 1000.0).round() as u64
+        }
+    } else {
+        0
+    };
+    let overall_rtf = if audio_duration_ms > 0 {
+        (total_ms as f64) / (audio_duration_ms as f64)
+    } else {
+        0.0
+    };
+
+    Ok(TtsTestReport {
+        model: ready.model,
+        steps: cfg.steps,
+        normalize_digits: cfg.normalize_digits,
+        worker_mode: ready.mode,
+        refs_loaded: ready.refs_loaded,
+        worker_load_ms: ready.load_ms,
+        ttfa_ms: ttfa_ms.unwrap_or(total_ms),
+        total_ms,
+        audio_duration_ms,
+        overall_rtf,
+        total_samples,
+        sample_rate,
+        clauses: clause_reports,
+        played_audio: play_audio && cfg!(target_os = "macos"),
+        saved_wav,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn write_mock_worker_script(dir: &Path, delay_ms: u64, log_path: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("mock_omnivoice_worker.sh");
+        let sleep_secs = format!("{:.3}", (delay_ms as f64) / 1000.0);
+        // 8 samples of little-endian i16 (16 zero/non-zero bytes) base64 encoded:
+        // [1000i16, 2000, -1000, -2000, 500, -500, 250, -250]
+        let sample_bytes: Vec<u8> = [1000i16, 2000, -1000, -2000, 500, -500, 250, -250]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&sample_bytes);
+        let body = format!(
+            r#"#!/bin/sh
+echo '{{"type":"ready","model":"mock-omnivoice","sample_rate":24000,"refs_loaded":["en","zh"],"mode":"dual_ref","load_ms":5}}'
+if [ "$1" = "--verify-only" ]; then
+  exit 0
+fi
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"type":"shutdown"'*)
+      echo '{{"type":"bye"}}'
+      exit 0
+      ;;
+    *'"type":"ping"'*)
+      echo '{{"type":"pong"}}'
+      ;;
+    *'"type":"synthesize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9]*\).*/\1/p')
+      lang=$(printf '%s' "$line" | sed -n 's/.*"language":"\([^"]*\)".*/\1/p')
+      if [ "{delay_ms}" -gt 0 ]; then
+        sleep {sleep_secs}
+      fi
+      printf '{{"type":"audio","id":%s,"generation":%s,"route":"ref-%s","sample_rate":24000,"encoding":"pcm_i16le","samples":8,"pcm_b64":"{b64}","rtf":0.25,"gen_ms":10}}\n' "$id" "$gen" "$lang"
+      printf '{{"type":"done","id":%s,"generation":%s,"route":"ref-%s","total_samples":8,"total_ms":10}}\n' "$id" "$gen" "$lang"
+      ;;
+  esac
+done
+"#,
+            log = log_path.display(),
+            delay_ms = delay_ms,
+            sleep_secs = sleep_secs,
+            b64 = b64,
+        );
+        std::fs::write(&script, body).expect("write mock worker");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock worker");
+        script
+    }
+
+    #[test]
+    fn inspect_voice_refs_handles_missing_and_valid_dual_ref() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = inspect_voice_refs(dir.path());
+        assert!(empty.voice_dir_exists);
+        assert!(!empty.refs_manifest_exists);
+        assert_eq!(empty.mode, "voice_design");
+        assert!(!empty.loaded_refs.has_any());
+
+        std::fs::write(dir.path().join("ref-en.wav"), b"RIFF").expect("write en");
+        std::fs::write(dir.path().join("ref-zh.wav"), b"RIFF").expect("write zh");
+        std::fs::write(
+            dir.path().join("voice-refs.json"),
+            r#"{"en":{"file":"ref-en.wav","text":"Hello world."},"zh":{"file":"ref-zh.wav","text":"你好世界。"}}"#,
+        )
+        .expect("write manifest");
+
+        let dual = inspect_voice_refs(dir.path());
+        assert!(dual.refs_manifest_exists);
+        assert!(dual.loaded_refs.is_dual_ref());
+        assert_eq!(dual.mode, "dual_ref");
+        assert!(dual.warnings.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn controller_streams_clauses_routes_dual_ref_and_unloads_on_idle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("worker.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 1,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+
+        let ctrl = TtsController::with_sink_and_launcher(
+            cfg,
+            Arc::clone(&echo_guard),
+            sink.clone(),
+            Some(launch),
+        );
+        // Lazy startup: worker is NOT spawned until the first spoken turn.
+        assert!(!ctrl.is_worker_loaded());
+
+        let turn = ctrl.begin_turn();
+        turn.push_delta("Task 53 is complete. ");
+        turn.push_delta("这是第53个测试已经通过。");
+        turn.finish(None);
+
+        // Wait until both clauses are synthesized and enqueued.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.chunks().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sink.chunks().len(), 2);
+        assert!(ctrl.is_worker_loaded());
+        assert!(echo_guard.is_speaking());
+
+        let log = std::fs::read_to_string(&log_path).expect("read worker log");
+        assert!(log.contains(r#""language":"en""#));
+        assert!(log.contains("fifty three"));
+        assert!(log.contains(r#""language":"zh""#));
+        assert!(log.contains("五十三"));
+
+        // Mark playback drained so idle unload timer can reclaim the worker cleanly.
+        sink.mark_drained();
+        assert!(!echo_guard.is_speaking());
+
+        let unload_deadline = Instant::now() + Duration::from_secs(4);
+        while ctrl.is_worker_loaded() && Instant::now() < unload_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !ctrl.is_worker_loaded(),
+            "idle worker should unload after idle_unload_secs"
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn barge_in_flushes_audio_immediately_and_cancels_pending_clauses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("barge.log");
+        // 120 ms per clause so queued clauses are still pending when barge-in fires.
+        let script = write_mock_worker_script(dir.path(), 120, &log_path);
+
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+
+        let ctrl = TtsController::with_sink_and_launcher(
+            cfg,
+            Arc::clone(&echo_guard),
+            sink.clone(),
+            Some(launch),
+        );
+
+        let turn = ctrl.begin_turn();
+        turn.push_delta("First spoken sentence finishes here. ");
+        turn.push_delta("Second spoken sentence should be cancelled. ");
+        turn.push_delta("Third spoken sentence should never play.");
+        turn.finish(None);
+
+        // Wait for first clause to enqueue audio.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.chunks().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!sink.chunks().is_empty());
+        assert!(echo_guard.is_speaking());
+
+        // Trigger instant barge-in and measure flush latency (< 20 ms).
+        let t0 = Instant::now();
+        ctrl.barge_in();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "barge-in took {:?}, expected < 20ms",
+            elapsed
+        );
+        assert!(
+            sink.chunks().is_empty(),
+            "audio queue must clear immediately"
+        );
+        assert!(
+            !echo_guard.is_speaking(),
+            "echo guard must clear immediately"
+        );
+
+        // Wait past the in-flight worker delay and confirm stale audio was dropped.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(
+            sink.chunks().is_empty(),
+            "stale in-flight chunks from cancelled generation must be discarded"
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synthesize_and_test_tts_and_setup_verify_with_mock_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("cli.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+        let launch = TtsWorkerLaunchSpec::custom("/bin/sh", vec![script.to_string_lossy().into()]);
+
+        let cfg = TtsConfig {
+            enabled: true,
+            voice_dir: dir.path().to_path_buf(),
+            ..TtsConfig::default()
+        };
+
+        let setup = setup_and_verify_tts(&cfg, false, Some(&launch)).expect("setup verify");
+        assert!(setup.worker_verified);
+        assert_eq!(
+            setup.worker_ready.as_ref().map(|r| r.mode.as_str()),
+            Some("dual_ref")
+        );
+
+        let wav_out = dir.path().join("out.wav");
+        let report = synthesize_and_test_tts(
+            &cfg,
+            "Build 53 passed cleanly. 这是第53个测试。",
+            false,
+            Some(&wav_out),
+            Some(&launch),
+        )
+        .expect("synthesize test");
+        assert_eq!(report.clauses.len(), 2);
+        assert_eq!(report.clauses[0].language, ClauseLanguage::En);
+        assert_eq!(report.clauses[0].route, "ref-en");
+        assert_eq!(report.clauses[1].language, ClauseLanguage::Zh);
+        assert_eq!(report.clauses[1].route, "ref-zh");
+        assert!(wav_out.is_file());
+        assert_eq!(report.total_samples, 16);
+    }
+}

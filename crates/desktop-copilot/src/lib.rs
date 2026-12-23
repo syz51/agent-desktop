@@ -12,6 +12,7 @@ pub mod memory;
 pub mod notify;
 pub mod reminders;
 pub mod t3_runner;
+pub mod tts;
 pub mod types;
 pub mod watcher;
 
@@ -43,17 +44,30 @@ pub use t3_runner::{
     build_t3_show_args, build_t3_start_args, parse_t3_thread_list, parse_t3_thread_send,
     parse_t3_thread_show, parse_t3_thread_start, truncate_head_tail,
 };
+pub use tts::{
+    AudioOutputSink, ClauseLanguage, ClauseSplitConfig, ClauseSplitter, ClauseVoiceRoute,
+    LoadedVoiceRefs, NullAudioSink, OMNIVOICE_WORKER_SCRIPT, PreparedClause, RecordedAudioChunk,
+    RecordingAudioSink, TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupReport,
+    TtsTestReport, TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig,
+    VoiceRefEntry, VoiceRefInspection, WorkerReadyInfo, inspect_voice_refs, normalize_spoken_text,
+    prepare_spoken_clause, route_clause_voice, sanitize_for_speech, setup_and_verify_tts,
+    synthesize_and_test_tts,
+};
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
     CopilotError, DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES,
     DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
-    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState,
-    DesktopCallFuture, DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary,
-    LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS,
-    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MIN_AUTO_RESET_CONTEXT_TOKENS, McpEnvVar,
+    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
+    DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS,
+    DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DeskState, DesktopCallFuture, DesktopTransport,
+    EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
+    MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
+    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS, McpEnvVar,
     McpServerSpec, MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput,
     ReminderRecord, ReminderStatus, RuntimeIdentity, T3Runner, T3ThreadSummary,
-    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, display_model_name, resolve_executable,
+    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsConfig, display_model_name,
+    resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -514,5 +528,42 @@ mod tests {
             .run_board(&["status".into()], &stop)
             .expect("stub board run");
         assert_eq!(board.stdout, "status");
+    }
+
+    #[test]
+    fn tts_config_defaults_partial_deserialization_and_validation() {
+        let cfg = TtsConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.model, DEFAULT_TTS_MODEL);
+        assert_eq!(cfg.steps, DEFAULT_TTS_STEPS);
+        assert!(cfg.normalize_digits);
+        assert_eq!(cfg.idle_unload_secs, DEFAULT_TTS_IDLE_UNLOAD_SECS);
+        assert_eq!(cfg.min_clause_chars, DEFAULT_TTS_MIN_CLAUSE_CHARS);
+        assert_eq!(cfg.sample_rate, DEFAULT_TTS_SAMPLE_RATE);
+        cfg.validate().expect("default TtsConfig must be valid");
+
+        let partial: CopilotConfig = serde_json::from_str(r#"{"tts":{"enabled":true,"steps":12}}"#)
+            .expect("partial tts config");
+        assert!(partial.tts.enabled);
+        assert_eq!(partial.tts.steps, 12);
+        assert!(partial.tts.normalize_digits);
+        assert_eq!(partial.tts.idle_unload_secs, DEFAULT_TTS_IDLE_UNLOAD_SECS);
+        partial.validate().expect("partial tts config valid");
+
+        let mut bad = cfg.clone();
+        bad.steps = 0;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.steps = MAX_TTS_STEPS + 1;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg.clone();
+        bad.idle_unload_secs = 0;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        let mut bad = cfg;
+        bad.voice_design_instruct = "   ".into();
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
     }
 }

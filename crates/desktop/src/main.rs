@@ -405,6 +405,41 @@ enum CopilotSubcommand {
         #[command(subcommand)]
         action: CopilotMemorySubcommand,
     },
+    /// Provision, inspect, and test local OmniVoice 4-bit MLX TTS voice talk-back.
+    Voice {
+        #[command(subcommand)]
+        action: CopilotVoiceSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CopilotVoiceSubcommand {
+    /// Provision and verify the local OmniVoice 4-bit MLX runtime and private voice reference directory.
+    Setup {
+        /// Only check `uv` and `~/.config/agent-desktop/voice/` without loading or downloading the MLX model.
+        #[arg(long)]
+        skip_model_download: bool,
+    },
+    /// Synthesize and test local OmniVoice TTS end-to-end (sanitizer, clause split, digit normalization, audio).
+    Test {
+        /// Text to synthesize through the full TTS pipeline.
+        #[arg(long)]
+        tts_text: String,
+        /// Override OmniVoice diffusion inference steps (`1..=32`, default from `copilot.toml` or `8`).
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Disable language-aware digit/version/percentage normalization for this test run.
+        #[arg(long)]
+        no_normalize_digits: bool,
+        /// Skip speaker playback (useful for headless checks or `--out-wav` capture).
+        #[arg(long)]
+        no_audio: bool,
+        /// Optional path to write the synthesized 24 kHz mono 16-bit WAV file.
+        #[arg(long)]
+        out_wav: Option<PathBuf>,
+    },
+    /// Show current local TTS configuration and `~/.config/agent-desktop/voice/` reference status.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1864,6 +1899,41 @@ async fn run_cli_command(
                     }
                 }
             }
+            CopilotSubcommand::Voice { action } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                match action {
+                    CopilotVoiceSubcommand::Setup {
+                        skip_model_download,
+                    } => {
+                        desktop::copilot::run_voice_setup(&cfg, skip_model_download, json_out)?;
+                    }
+                    CopilotVoiceSubcommand::Test {
+                        tts_text,
+                        steps,
+                        no_normalize_digits,
+                        no_audio,
+                        out_wav,
+                    } => {
+                        desktop::copilot::run_voice_test(
+                            &cfg,
+                            &tts_text,
+                            steps,
+                            no_normalize_digits,
+                            no_audio,
+                            out_wav.as_deref(),
+                            json_out,
+                        )?;
+                    }
+                    CopilotVoiceSubcommand::Status => {
+                        desktop::copilot::run_voice_status(&cfg, json_out)?;
+                    }
+                }
+            }
         },
     }
 
@@ -2878,5 +2948,71 @@ mod tests {
                 "--max-width {invalid} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_copilot_voice_subcommands() {
+        let setup = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "setup",
+            "--skip-model-download",
+            "--json",
+        ])
+        .unwrap();
+        assert!(setup.json);
+        assert!(matches!(
+            setup.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Setup {
+                        skip_model_download: true
+                    }
+                },
+                ..
+            }
+        ));
+
+        let test_cmd = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "test",
+            "--tts-text",
+            "Task 53 finished. 任务53已完成。",
+            "--steps",
+            "10",
+            "--no-audio",
+            "--out-wav",
+            "/tmp/sample.wav",
+        ])
+        .unwrap();
+        assert!(matches!(
+            test_cmd.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Test {
+                        ref tts_text,
+                        steps: Some(10),
+                        no_normalize_digits: false,
+                        no_audio: true,
+                        out_wav: Some(_),
+                    }
+                },
+                ..
+            } if tts_text == "Task 53 finished. 任务53已完成。"
+        ));
+
+        let status = Cli::try_parse_from(["desktop", "copilot", "voice", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Status
+                },
+                ..
+            }
+        ));
     }
 }

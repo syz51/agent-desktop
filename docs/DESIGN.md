@@ -384,7 +384,27 @@ Constructing `MemoryStore` performs zero disk I/O and read-only lookups never cr
 - **Terminal/attention-only event filtering & silent intermediate updates:** Non-terminal status transitions (such as `preparing -> running` or `starting -> running`) silently update `desk_state.json` without emitting `WatcherEvent` or writing `history.db::events` rows. Only terminal/attention transitions (`done`, `completed`, `idle`, `failed`, `error`, `blocked`, `waiting`, `cancelled`, `interrupted`) persist a structured `BackgroundEventRecord` into `history.db`'s `events` table and emit `WatcherEvent`. The macOS HUD coordinator quietly refreshes only the tracked-thread count badge in the HUD footer/menu without injecting events into or interrupting the user's chat transcript. Optional Guide Mode callout overlays remain opt-in via `WatcherConfig::show_guide_callout`.
 - **Subtle native OS notifications (opt-in):** `desktop copilot notify --title <T> --body <B> [--subtitle <S>] [--sound]` delivers a sanitized native OS notification banner (with bounded timeout and concurrency) without opening or stealing focus from the HUD. Setting `DESKTOP_COPILOT_NOTIFY_ON_COMPLETE=1` opts in to quiet native OS notifications when `ThreadWatcher` observes a terminal/attention thread transition (disabled by default).
 
-### 10.6 Quick-Start Commands & Optional macOS LaunchAgent
+### 10.6 Local Bilingual TTS Talk-Back (OmniVoice 4-bit MLX + Auto Dual-Ref)
+
+Layered cleanly inside `desktop-copilot::tts` (`#![forbid(unsafe_code)]`, leaving `desktop-proto`, `desktop-core`, `desktopd`, and Linux CI completely free of MLX or audio dependencies), Copilot HUD supports 100% local bilingual (English + Chinese code-switching) spoken talk-back powered by **OmniVoice (`mlx-community/OmniVoice-bf16`) with in-memory 4-bit MLX backbone quantization**:
+
+- **Managed MLX sidecar worker & zero idle RAM:** Spawns lazily on the first spoken turn via `uv run --python 3.12 --with mlx-audio --with soundfile python -u <worker_script>` over line-oriented stdio JSON (isolating fd 1 for JSON frames while redirecting MLX/Python stdout noise to `stderr`). Quantizes `model.backbone` `nn.Linear` layers to 4-bit (`group_size=64, bits=4`) while keeping `embed_tokens`, `norm`, `audio_embeddings`, `audio_heads`, and `audio_tokenizer` in full precision. Shuts down automatically after `tts.idle_unload_secs` (default `600 s`, matching `AgyStreamSession`) and on HUD exit/restart so idle RSS returns to `0 MB`.
+- **Clause-level streaming, sanitizer & digit normalization:** Taps `AgyStreamSession`'s `StreamTurnEvent::TextDelta` stream directly via `TtsTurnStream` / `ClauseSplitter`, flushing clauses on natural punctuation (`。`, `！`, `？`, `.`, `!`, `?`, `；`, `;`, `，`, `,`, `\n`, coalescing fragments `< 12` chars) so clause 1 plays while Gemini generates clause 2. Before synthesis, strips Markdown syntax, fenced code blocks, raw URLs, file paths, and commit SHAs (keeping full rich Markdown in the HUD card), and optionally normalizes numbers, versions (`v0.4.2`), percentages, and units into language-appropriate words (`53` → `五十三` in CJK clauses, `fifty three` in pure-English clauses) so 8-step diffusion never slurs digits.
+- **Auto Dual-Ref voice cloning + Voice Design fallback:** Pre-computes and caches `ref_tokens` once at worker load from optional private reference clips in `~/.config/agent-desktop/voice/` (`0600` `voice-refs.json` + ~3 s `ref-en.wav` & `ref-zh.wav`; never committed to git). Clauses containing any CJK ideograph route to `ref-zh`, while pure-English clauses route to `ref-en`. When private clips are not configured on a host, falls back cleanly to OmniVoice Voice Design (`instruct = "female, young adult, clear, warm, natural"` + `language = "zh"|"en"`).
+- **Speak / Mute toggle, instant barge-in & STT echo guard:** The macOS HUD bar and menu bar expose a one-click **Speak / Mute** toggle persisted atomically to `[tts].enabled` in `~/.config/agent-desktop/copilot.toml`. Pressing `Esc`, clicking `Stop`, muting, or submitting a new prompt triggers instant barge-in (`< 20 ms`, typically `< 1 ms` CoreAudio ring flush + generation fence dropping in-flight chunks + pending clause clear). `TtsEchoGuard` exposes a lock-free atomic `is_speaking()` flag and `tokio::sync::watch::Receiver<bool>` so local STT microphone capture automatically pauses/gates while TTS audio is playing.
+- **Configuration (`~/.config/agent-desktop/copilot.toml`):**
+  ```toml
+  [tts]
+  enabled = false                  # toggled by HUD Speak / Mute button
+  model = "mlx-community/OmniVoice-bf16"
+  steps = 8                        # 1..=32 (8 = ~0.8-1.0s TTFA on M3; up to 12 for higher quality)
+  normalize_digits = true          # expand digits/versions/percentages for EN & ZH
+  idle_unload_secs = 600           # unload MLX worker after 10 min idle (0 MB idle RSS)
+  voice_dir = "~/.config/agent-desktop/voice"
+  voice_design_instruct = "female, young adult, clear, warm, natural"
+  ```
+
+### 10.7 Quick-Start Commands & Optional macOS LaunchAgent
 
 ```sh
 # Single turn via official `agy` (optional: --model, --effort low|medium|high, --no-visual, --cwd, --timeout-ms)
@@ -412,6 +432,11 @@ desktop copilot memory recent --limit 20
 desktop copilot memory recent --since-id 42 --json
 desktop copilot memory search "overlay clamp" --app Xcode --limit 5
 desktop copilot memory events --kind t3_thread_status --limit 20
+
+# Provision & verify local OmniVoice 4-bit MLX TTS runtime and private voice ref directory
+desktop copilot voice setup
+desktop copilot voice status
+desktop copilot voice test --tts-text "Task 53 passed in v0.4.2. 第53个任务已完成。"
 
 # Optional: install & bootstrap ~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist
 # (LimitLoadToSessionType=Aqua, KeepAlive.SuccessfulExit=false, logs in ~/.local/state/agent-desktop/copilot.{out,err}.log)

@@ -117,6 +117,8 @@ const BODY_TEXT_INSET_Y: f64 = 10.0;
 
 const STOP_BTN_WIDTH: f64 = 72.0;
 const STOP_BTN_HEIGHT: f64 = 26.0;
+const BAR_TTS_BTN_WIDTH: f64 = 66.0;
+const BAR_TTS_BTN_HEIGHT: f64 = 24.0;
 const MIN_SHORTCUT_HINT_WIDTH: f64 = 46.0;
 const MAX_SHORTCUT_HINT_WIDTH: f64 = 128.0;
 const FOOTER_BTN_HEIGHT: f64 = 22.0;
@@ -295,6 +297,8 @@ pub struct HudConfig {
     pub ready_hint: String,
     /// Whether the floating HUD panel starts visible on launch (default: `false`).
     pub start_visible: bool,
+    /// Initial Speak / Mute TTS state displayed by the HUD bar toggle (default: `false`).
+    pub tts_enabled: bool,
 }
 
 impl Default for HudConfig {
@@ -306,6 +310,7 @@ impl Default for HudConfig {
             input_placeholder: "Ask Copilot…".to_string(),
             ready_hint: "Air/Pro ready".to_string(),
             start_visible: false,
+            tts_enabled: false,
         }
     }
 }
@@ -320,6 +325,10 @@ pub enum HudCommand {
     SelectModel(String),
     /// User triggered Reset (HUD button or menu bar item).
     ResetContext,
+    /// User toggled local TTS talk-back (`true` = Speak, `false` = Mute).
+    SetTtsEnabled(bool),
+    /// User pressed `Esc` or triggered instant TTS audio barge-in without necessarily stopping a turn.
+    BargeInTts,
     /// User triggered Stop (HUD button or menu bar item).
     StopActiveTurn,
     /// User triggered hard self-restart of the Copilot HUD from the menu bar.
@@ -481,6 +490,19 @@ impl HudHandle {
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 set_turn_step_count_on_main(mtm, step_count);
+            }
+        });
+    }
+
+    /// Update the Speak / Mute / Speaking visual state of the Copilot HUD bar toggle and
+    /// menu-bar item without disrupting the body scroll position. Safe to call from any thread.
+    pub fn set_tts_state(&self, enabled: bool, speaking: bool) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_tts_state_on_main(mtm, enabled, speaking);
             }
         });
     }
@@ -1579,6 +1601,8 @@ pub(crate) struct HudViewModel {
     /// `transcript`, `activity_lines`, or `response_text`.
     pub notice_banner: Option<String>,
     pub pinned: bool,
+    pub tts_enabled: bool,
+    pub tts_speaking: bool,
 }
 
 impl Default for HudViewModel {
@@ -1601,6 +1625,8 @@ impl Default for HudViewModel {
             response_text: String::new(),
             notice_banner: None,
             pinned: false,
+            tts_enabled: false,
+            tts_speaking: false,
         }
     }
 }
@@ -4298,6 +4324,17 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onToggleTts:))]
+        fn on_toggle_tts(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                toggle_tts_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onCenterWindow:))]
         fn on_center_window(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -4497,6 +4534,7 @@ struct HudState {
     input_view: Retained<HudComposerTextView>,
     input_height: f64,
     bar_model_button: Retained<HudPillButton>,
+    bar_tts_button: Retained<HudPillButton>,
     shortcut_hint: Retained<NSTextField>,
     stop_button: Retained<HudPillButton>,
     permission_title_label: Retained<NSTextField>,
@@ -4520,6 +4558,7 @@ struct HudState {
     menu_hydrogen_item: Retained<NSMenuItem>,
     menu_helium_item: Retained<NSMenuItem>,
     menu_neon_item: Retained<NSMenuItem>,
+    menu_tts_item: Retained<NSMenuItem>,
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
@@ -4641,7 +4680,10 @@ pub fn install_hud_on_main(
             );
     }
 
-    let initial_vm = HudViewModel::default();
+    let initial_vm = HudViewModel {
+        tts_enabled: config.tts_enabled,
+        ..HudViewModel::default()
+    };
 
     // Command bar left slot: crisp `◈` icon when idle, real native spinning indicator when busy.
     let brand_icon = NSTextField::labelWithString(&NSString::from_str("◈"), mtm);
@@ -4731,6 +4773,27 @@ pub fn install_hud_on_main(
         sel!(onCycleModel:),
     );
     bar_model_button.setToolTip(Some(&NSString::from_str("Switch Copilot model")));
+
+    let bar_tts_button = HudPillButton::new(
+        mtm,
+        if initial_vm.tts_enabled {
+            "Speak"
+        } else {
+            "Muted"
+        },
+        11.5,
+        &bar_model_color,
+        if initial_vm.tts_enabled {
+            PillStyle::pinned_blue()
+        } else {
+            PillStyle::ghost()
+        },
+        target_obj,
+        sel!(onToggleTts:),
+    );
+    bar_tts_button.setToolTip(Some(&NSString::from_str(
+        "Toggle local OmniVoice spoken replies (Speak / Mute)",
+    )));
 
     let shortcut_hint =
         NSTextField::labelWithString(&NSString::from_str(&config.hotkey.display_shortcut()), mtm);
@@ -4906,6 +4969,7 @@ pub fn install_hud_on_main(
     chrome.addSubview(&input_placeholder);
     chrome.addSubview(&input_scroll);
     chrome.addSubview(&bar_model_button);
+    chrome.addSubview(&bar_tts_button);
     chrome.addSubview(&shortcut_hint);
     chrome.addSubview(&stop_button);
     chrome.addSubview(&permission_title_label);
@@ -4978,6 +5042,19 @@ pub fn install_hud_on_main(
     menu_neon_item.setState(NSControlStateValueOff);
     menu.addItem(&menu_neon_item);
 
+    let menu_tts_item = make_menu_item(
+        mtm,
+        "Speak Replies (Local TTS)",
+        Some(sel!(onToggleTts:)),
+        Some(target_obj),
+    );
+    menu_tts_item.setState(if initial_vm.tts_enabled {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    menu.addItem(&menu_tts_item);
+
     let menu_pin_item = make_menu_item(
         mtm,
         "Pin Floating Window",
@@ -5037,10 +5114,16 @@ pub fn install_hud_on_main(
             return;
         }
         let mods = HudModifiers::from_ns_flags(ev.modifierFlags());
-        if hotkey.matches_event(ev.keyCode(), mods, ev.isARepeat(), is_synthetic_event(ev))
+        let repeat = ev.isARepeat();
+        let synthetic = is_synthetic_event(ev);
+        if hotkey.matches_event(ev.keyCode(), mods, repeat, synthetic)
             && let Some(mtm) = MainThreadMarker::new()
         {
             toggle_hud_on_main(mtm);
+        } else if is_bare_escape_key(ev.keyCode(), mods, repeat, synthetic)
+            && is_tts_speaking_on_main()
+        {
+            emit_barge_in_tts_on_main();
         }
     });
     let global_monitor =
@@ -5065,6 +5148,7 @@ pub fn install_hud_on_main(
             && is_hud_key_window_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
+            emit_barge_in_tts_on_main();
             if has_active_permission_prompt_on_main() {
                 // Resolve active permission prompt as Deny rather than leaving the agent hung.
                 resolve_permission_prompt_on_main(mtm, false);
@@ -5105,6 +5189,7 @@ pub fn install_hud_on_main(
         input_view,
         input_height: MIN_INPUT_HEIGHT,
         bar_model_button,
+        bar_tts_button,
         shortcut_hint,
         stop_button,
         permission_title_label,
@@ -5128,6 +5213,7 @@ pub fn install_hud_on_main(
         menu_hydrogen_item,
         menu_helium_item,
         menu_neon_item,
+        menu_tts_item,
         menu_pin_item,
         _target: target,
         global_monitor,
@@ -5548,7 +5634,14 @@ fn layout_hud_subviews(mtm: MainThreadMarker, st: &mut HudState, width: f64, hei
         st.stop_button.setHidden(false);
         st.bar_model_button.setHidden(true);
         st.shortcut_hint.setHidden(true);
-        stop_x - 10.0
+
+        let tts_x = stop_x - 8.0 - BAR_TTS_BTN_WIDTH;
+        st.bar_tts_button.setFrame(NSRect::new(
+            NSPoint::new(tts_x, (COMMAND_BAR_HEIGHT - BAR_TTS_BTN_HEIGHT) * 0.5),
+            NSSize::new(BAR_TTS_BTN_WIDTH, BAR_TTS_BTN_HEIGHT),
+        ));
+        st.bar_tts_button.setHidden(false);
+        tts_x - 10.0
     } else {
         st.stop_button.setHidden(true);
         let shortcut_label = st.config.hotkey.display_shortcut();
@@ -5567,7 +5660,14 @@ fn layout_hud_subviews(mtm: MainThreadMarker, st: &mut HudState, width: f64, hei
             NSSize::new(chip_w, 24.0),
         ));
         st.bar_model_button.setHidden(false);
-        chip_x - 10.0
+
+        let tts_x = chip_x - 8.0 - BAR_TTS_BTN_WIDTH;
+        st.bar_tts_button.setFrame(NSRect::new(
+            NSPoint::new(tts_x, (COMMAND_BAR_HEIGHT - BAR_TTS_BTN_HEIGHT) * 0.5),
+            NSSize::new(BAR_TTS_BTN_WIDTH, BAR_TTS_BTN_HEIGHT),
+        ));
+        st.bar_tts_button.setHidden(false);
+        tts_x - 10.0
     };
 
     // Multi-line auto-growing composer scroll view derived directly from the placed
@@ -5748,6 +5848,28 @@ fn update_pin_visuals(st: &HudState) {
         st.pin_button.set_pill_style(PillStyle::ghost());
         st.pin_button.set_styled_title("Pin", 11.5, &muted);
         st.menu_pin_item.setState(NSControlStateValueOff);
+    }
+}
+
+fn update_tts_visuals(st: &HudState) {
+    if st.vm.tts_enabled && st.vm.tts_speaking {
+        let emerald = srgb_color(HUD_COPIED_TEXT_RGBA);
+        st.bar_tts_button
+            .set_pill_style(PillStyle::copied_emerald());
+        st.bar_tts_button
+            .set_styled_title("Speaking", 11.0, &emerald);
+        st.menu_tts_item.setState(NSControlStateValueOn);
+    } else if st.vm.tts_enabled {
+        let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
+        st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
+        st.bar_tts_button
+            .set_styled_title("Speak", 11.5, &active_blue);
+        st.menu_tts_item.setState(NSControlStateValueOn);
+    } else {
+        let muted = srgb_color(HUD_CONTROL_TEXT_RGBA);
+        st.bar_tts_button.set_pill_style(PillStyle::ghost());
+        st.bar_tts_button.set_styled_title("Muted", 11.5, &muted);
+        st.menu_tts_item.setState(NSControlStateValueOff);
     }
 }
 
@@ -6042,6 +6164,7 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
     }
 
     update_model_visuals(st);
+    update_tts_visuals(st);
     update_pin_visuals(st);
     update_copy_visuals(st);
     update_permission_visuals(st);
@@ -6451,6 +6574,53 @@ fn toggle_pin_on_main(mtm: MainThreadMarker) {
         };
         st.vm.pinned = !st.vm.pinned;
         refresh_hud_visuals_on_main(mtm, st, false);
+    });
+}
+
+fn toggle_tts_on_main(_mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.vm.tts_enabled = !st.vm.tts_enabled;
+        if !st.vm.tts_enabled {
+            st.vm.tts_speaking = false;
+        }
+        update_tts_visuals(st);
+        let _ = st
+            .command_tx
+            .send(HudCommand::SetTtsEnabled(st.vm.tts_enabled));
+    });
+}
+
+fn set_tts_state_on_main(_mtm: MainThreadMarker, enabled: bool, speaking: bool) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.vm.tts_enabled = enabled;
+        st.vm.tts_speaking = enabled && speaking;
+        update_tts_visuals(st);
+    });
+}
+
+fn is_tts_speaking_on_main() -> bool {
+    HUD_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.vm.tts_speaking))
+}
+
+fn emit_barge_in_tts_on_main() {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.vm.tts_speaking {
+            st.vm.tts_speaking = false;
+            update_tts_visuals(st);
+        }
+        let _ = st.command_tx.send(HudCommand::BargeInTts);
     });
 }
 
@@ -6905,6 +7075,7 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
         // SAFETY: Clearing weak/unretained control targets before dropping `_target`.
         unsafe {
             st.bar_model_button.setTarget(None);
+            st.bar_tts_button.setTarget(None);
             st.stop_button.setTarget(None);
             st.permission_allow_button.setTarget(None);
             st.permission_deny_button.setTarget(None);
@@ -8287,5 +8458,21 @@ mod tests {
         assert_eq!(format_menu_bar_title_with_badge("◈", false, 12), "◈•9+");
         assert_eq!(format_menu_bar_title_with_badge("◈", true, 4), "◈·");
         assert_eq!(format_menu_bar_title_with_badge("  ", false, 2), "◈•2");
+    }
+
+    #[test]
+    fn hud_config_and_view_model_tts_defaults_and_commands() {
+        let cfg = HudConfig::default();
+        assert!(!cfg.tts_enabled);
+
+        let vm = HudViewModel::default();
+        assert!(!vm.tts_enabled);
+        assert!(!vm.tts_speaking);
+
+        assert_ne!(
+            HudCommand::SetTtsEnabled(true),
+            HudCommand::SetTtsEnabled(false)
+        );
+        assert_ne!(HudCommand::BargeInTts, HudCommand::StopActiveTurn);
     }
 }
