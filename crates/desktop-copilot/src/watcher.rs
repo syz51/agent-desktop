@@ -136,7 +136,7 @@ pub fn is_attention_status(status: &str) -> bool {
 /// Returns `true` if a tracked thread is still active and needs polling.
 #[must_use]
 pub fn is_active_pollable_thread(thread: &TrackedThread) -> bool {
-    !is_attention_status(&thread.status)
+    !crate::memory::is_subagent_thread_id(&thread.thread_id) && !is_attention_status(&thread.status)
 }
 
 /// Count how many tracked threads are still actively running (not yet in a
@@ -349,6 +349,9 @@ impl ThreadWatcher {
             }
 
             if is_attention_status(new_status) {
+                if is_attention_status(&thread.status) {
+                    continue;
+                }
                 let _ = self
                     .memory
                     .update_thread_status(&thread.thread_id, new_status)?;
@@ -405,29 +408,12 @@ impl ThreadWatcher {
 
                 events.push(event);
             } else if !new_status.eq_ignore_ascii_case(&thread.status) {
+                // Update DeskState status silently for non-terminal transitions
+                // (e.g. `preparing -> running`, `starting -> running`) without
+                // emitting WatcherEvents or polluting `history.db::events`.
                 let _ = self
                     .memory
                     .update_thread_status(&thread.thread_id, new_status)?;
-                let (title, notification) = format_watcher_notification(&thread, &summary);
-                let transition = WatcherEvent {
-                    thread_id: thread.thread_id.clone(),
-                    host: thread.host.clone(),
-                    project: thread.project.clone(),
-                    topic: thread.topic.clone(),
-                    previous_status: thread.status.clone(),
-                    status: new_status.to_string(),
-                    title,
-                    notification,
-                    last_message: summary.last_message.clone(),
-                    observed_at: self.clock.now(),
-                };
-                if let Err(err) = self.memory.record_event(&transition.to_background_event()) {
-                    tracing::warn!(
-                        thread_id = %thread.thread_id,
-                        error = %err,
-                        "watcher failed persisting intermediate thread status event to history.db"
-                    );
-                }
             }
         }
 
@@ -971,7 +957,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_persists_intermediate_and_terminal_transitions_in_history_events() {
+    async fn watcher_filters_non_terminal_transitions_and_persists_only_terminal_events() {
         let tmp = TempDir::new().unwrap();
         let cfg = CopilotConfig::with_memory_dir(tmp.path());
         let clock = Arc::new(MockClock::new(sample_time()));
@@ -989,6 +975,7 @@ mod tests {
                 updated_at: sample_time(),
             })
             .unwrap();
+        t3.push_status("t3-seq", "starting", None);
         t3.push_status("t3-seq", "running", None);
         t3.push_status("t3-seq", "done", Some("Completed cleanly."));
 
@@ -999,22 +986,42 @@ mod tests {
             WatcherConfig::default(),
         );
 
-        // First poll: preparing -> running (no HUD attention event, but persisted to events table).
-        let ev1 = watcher.poll_once(&stop).await.unwrap();
-        assert!(ev1.is_empty());
+        // preparing -> starting -> running silently update DeskState with zero WatcherEvents
+        // and zero rows inserted into `history.db::events`.
+        for expected in ["starting", "running"] {
+            let ev = watcher.poll_once(&stop).await.unwrap();
+            assert!(ev.is_empty());
+            let ds = memory.load_desk_state().unwrap();
+            assert_eq!(ds.active_threads[0].status, expected);
+            let recorded = memory
+                .list_recent_events(Some("t3_thread_status"), Some("t3-seq"), 10)
+                .expect("list persisted events");
+            assert!(
+                recorded.is_empty(),
+                "non-terminal transition to {expected} must not insert history.db::events rows"
+            );
+        }
 
         clock.advance(chrono::Duration::seconds(10));
-        // Second poll: running -> done (persisted and emitted).
+        // running -> done emits 1 WatcherEvent and persists 1 row to `history.db::events`.
         let ev2 = watcher.poll_once(&stop).await.unwrap();
         assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].previous_status, "running");
+        assert_eq!(ev2[0].status, "done");
 
         let recorded = memory
             .list_recent_events(Some("t3_thread_status"), Some("t3-seq"), 10)
             .expect("list persisted events");
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].previous_status.as_deref(), Some("running"));
         assert_eq!(recorded[0].status.as_deref(), Some("done"));
-        assert_eq!(recorded[1].previous_status.as_deref(), Some("preparing"));
-        assert_eq!(recorded[1].status.as_deref(), Some("running"));
+
+        // Polling again after terminal state must emit nothing and add no duplicate rows.
+        let ev3 = watcher.poll_once(&stop).await.unwrap();
+        assert!(ev3.is_empty());
+        let recorded_after = memory
+            .list_recent_events(Some("t3_thread_status"), Some("t3-seq"), 10)
+            .expect("list persisted events after terminal");
+        assert_eq!(recorded_after.len(), 1);
     }
 }

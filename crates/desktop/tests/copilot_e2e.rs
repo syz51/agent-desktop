@@ -1113,3 +1113,182 @@ done
         "fresh Turn 1 preamble must include cached known_t3_projects"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_session_e2e_state_integrity_spill_pr_isolation_continuity_and_extra_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let mem_dir = tmp.path().join("copilot-integrity-e2e");
+    let extra_repo = tmp.path().join("workspace-repo");
+    let missing_repo = tmp.path().join("missing-repo");
+    fs::create_dir_all(&extra_repo).unwrap();
+
+    let spilled_projects = tmp.path().join("steps").join("7").join("output.txt");
+    fs::create_dir_all(spilled_projects.parent().unwrap()).unwrap();
+    fs::write(
+        &spilled_projects,
+        r#"{"projects":[{"id":"proj-spilled","name":"spilled-project"}]}"#,
+    )
+    .unwrap();
+
+    let script_file = extra_repo.join("speaking-script.md");
+    fs::write(&script_file, "# Speaking Script\nSlide 1 intro.").unwrap();
+
+    let args_log = tmp.path().join("integrity-args.log");
+    let stdin_log = tmp.path().join("integrity-stdin.log");
+    let script_path = tmp.path().join("fake-agy-integrity.sh");
+
+    let body = format!(
+        r###"#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "{args_log}"
+SESSION_ID="acp-int-$$"
+
+extract_id() {{
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+extract_str() {{
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p"
+}}
+
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '%s\n' "$line" >> "{stdin_log}"
+  METHOD="$(extract_str "$line" "method")"
+  ID="$(extract_id "$line")"
+  case "$METHOD" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$ID"
+      ;;
+    session/new)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s"}}}}\n' "$ID" "$SESSION_ID"
+      ;;
+    session/set_config_option)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$ID"
+      ;;
+    session/prompt)
+      case "$line" in
+        *"E2E_TURN1_SPILL_AND_PR"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-spill","name":"call_mcp_tool","status":"in_progress","rawInput":{{"ServerName":"t3-code","ToolName":"t3_project_list","Arguments":{{"limit":20}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-spill","name":"call_mcp_tool","status":"completed","rawOutput":{{"output":"The output was large and was saved to: file://{spilled_projects}"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-search","name":"call_mcp_tool","status":"in_progress","rawInput":{{"ServerName":"t3-code","ToolName":"t3_thread_search","Arguments":{{"query":"past","limit":5}}}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-search","name":"call_mcp_tool","status":"completed","rawOutput":{{"output":"{{\\"results\\":[{{\\"threadId\\":\\"t3-historical-99\\",\\"title\\":\\"Old task\\"}},{{\\"threadId\\":\\"thread:subagent:child-1\\",\\"title\\":\\"Child\\",\\"status\\":\\"running\\"}}]}}" }}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-read","name":"read_file","status":"completed","rawInput":{{"Path":"{script_file}"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-schema","name":"read_file","status":"completed","rawInput":{{"Path":"/Users/alice/.gemini/antigravity-cli/mcp/t3-code/t3_thread_read.json"}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Checked https://github.com/example/agent-desktop/pull/88 and read speaking script."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":300,"outputTokens":10,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":310}}}}}}\n' "$ID"
+          ;;
+        *"E2E_TURN2_NO_PR"*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Moved to next slide."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":100,"outputTokens":6,"cachedReadTokens":200,"thoughtTokens":0,"totalTokens":106}}}}}}\n' "$ID"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Reloaded with continuity."}}}}}}}}\n' "$SESSION_ID"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":200,"outputTokens":6,"cachedReadTokens":0,"thoughtTokens":0,"totalTokens":206}}}}}}\n' "$ID"
+          ;;
+      esac
+      ;;
+  esac
+done
+"###,
+        args_log = args_log.display(),
+        stdin_log = stdin_log.display(),
+        spilled_projects = spilled_projects.display(),
+        script_file = script_file.display(),
+    );
+    fs::write(&script_path, body).expect("write fake integrity script");
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).unwrap();
+
+    let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+    cfg.agy_bin = script_path;
+    cfg.extra_add_dirs = vec![mem_dir.clone(), extra_repo.clone(), missing_repo.clone()];
+    cfg.validate().expect("config with extra_add_dirs valid");
+
+    let clock = Arc::new(MockClock::new(sample_time()));
+    let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+    let session = Arc::new(
+        AgyStreamSession::new(cfg, clock.clone(), memory.clone()).with_http_mcp_settle_ms(0),
+    );
+    let opts = || StreamTurnOptions {
+        cwd: Some(tmp.path().to_path_buf()),
+        timeout_ms: Some(10_000),
+        ..StreamTurnOptions::default()
+    };
+    let stop = AtomicBool::new(false);
+
+    // Turn 1: spilled t3_project_list, t3_thread_search (missing status + subagent), read_file, PR URL.
+    session
+        .send_turn("E2E_TURN1_SPILL_AND_PR", opts(), &stop)
+        .await
+        .expect("turn 1");
+
+    // Verify `--add-dir` passed memory_dir + extra_repo (deduplicated, missing_repo skipped).
+    let args_logged = fs::read_to_string(&args_log).unwrap();
+    assert!(args_logged.contains(&format!("--add-dir {}", mem_dir.display())));
+    assert!(args_logged.contains(&format!("--add-dir {}", extra_repo.display())));
+    assert!(!args_logged.contains(&missing_repo.display().to_string()));
+    assert_eq!(
+        args_logged
+            .matches(&format!("--add-dir {}", mem_dir.display()))
+            .count(),
+        1,
+        "memory_dir must be deduplicated from extra_add_dirs"
+    );
+
+    let ds = memory.load_desk_state().unwrap();
+    assert_eq!(
+        ds.known_t3_projects
+            .get("spilled-project")
+            .map(String::as_str),
+        Some("proj-spilled"),
+        "spilled t3_project_list file must populate known_t3_projects"
+    );
+    assert!(
+        ds.active_threads.is_empty(),
+        "t3_thread_search omitting status and thread:subagent:* must NOT pollute active_threads"
+    );
+    assert_eq!(ds.last_thread_id.as_deref(), Some("t3-historical-99"));
+    assert_eq!(
+        ds.recent_files,
+        vec![script_file.to_string_lossy().into_owned()],
+        "recent_files must include working file and exclude mcp/*.json schema files"
+    );
+
+    // Turn 2: unrelated turn must NOT inherit `ds.last_pr` into episode #2.
+    clock.advance(chrono::Duration::seconds(15));
+    session
+        .send_turn("E2E_TURN2_NO_PR", opts(), &stop)
+        .await
+        .expect("turn 2");
+
+    let episodes = memory.recent_episodes(None, 10).unwrap();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(
+        episodes[0].pr_url.as_deref(),
+        Some("https://github.com/example/agent-desktop/pull/88")
+    );
+    assert_eq!(episodes[1].pr_url, None);
+
+    let since_first = memory.recent_episodes(Some(episodes[0].id), 10).unwrap();
+    assert_eq!(since_first.len(), 1);
+    assert_eq!(since_first[0].id, episodes[1].id);
+
+    // Reset session and verify Turn 1 preamble preserves Working Context + expanded MCP cheat-sheet.
+    session.reset().expect("reset session");
+    session
+        .send_turn("E2E_AFTER_RELOAD", opts(), &stop)
+        .await
+        .expect("turn 3 after reload");
+
+    let stdin_all = fs::read_to_string(&stdin_log).unwrap();
+    assert!(stdin_all.contains(&format!(
+        "Working Context: last_thread=t3-historical-99 | recent_files={}",
+        script_file.display()
+    )));
+    assert!(stdin_all.contains("Known T3 Projects: spilled-project=proj-spilled"));
+    assert!(stdin_all.contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500}"));
+    assert!(stdin_all.contains("list_windows{include_displays:false}"));
+    assert!(stdin_all.contains("desktop copilot memory recent"));
+}
