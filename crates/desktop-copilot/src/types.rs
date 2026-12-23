@@ -73,6 +73,25 @@ pub const DEFAULT_TTS_MAX_FALLBACK_CHARS: usize = 220;
 pub const MIN_TTS_MAX_FALLBACK_CHARS: usize = 40;
 /// Maximum allowed `max_fallback_chars` threshold for fallback spoken truncation.
 pub const MAX_TTS_MAX_FALLBACK_CHARS: usize = 2_000;
+/// Default delay (ms) before speaking a deterministic tool-status fallback cue when the
+/// model starts a tool without emitting pre-tool speech (`0` disables the timer).
+pub const DEFAULT_TTS_ACK_FALLBACK_DELAY_MS: u64 = 1_800;
+/// Minimum non-zero `ack_fallback_delay_ms` threshold (ms).
+pub const MIN_TTS_ACK_FALLBACK_DELAY_MS: u64 = 200;
+/// Maximum allowed `ack_fallback_delay_ms` threshold (ms).
+pub const MAX_TTS_ACK_FALLBACK_DELAY_MS: u64 = 15_000;
+/// Default staleness TTL (ms) after which a queued ephemeral ack is dropped instead of spoken.
+pub const DEFAULT_TTS_ACK_MAX_AGE_MS: u64 = 2_500;
+/// Minimum allowed `ack_max_age_ms` threshold (ms).
+pub const MIN_TTS_ACK_MAX_AGE_MS: u64 = 200;
+/// Maximum allowed `ack_max_age_ms` threshold (ms).
+pub const MAX_TTS_ACK_MAX_AGE_MS: u64 = 30_000;
+/// Default minimum cooldown (seconds) between mid-chain ephemeral progress utterances.
+pub const DEFAULT_TTS_PROGRESS_COOLDOWN_SECS: u64 = 8;
+/// Maximum allowed `progress_cooldown_secs` threshold (seconds).
+pub const MAX_TTS_PROGRESS_COOLDOWN_SECS: u64 = 120;
+/// Default maximum character count for a single ephemeral acknowledgement utterance.
+pub const DEFAULT_TTS_MAX_ACK_CHARS: usize = 90;
 /// Default OmniVoice Voice Design instruction used when no private cloning clips are configured.
 pub const DEFAULT_TTS_VOICE_DESIGN_INSTRUCT: &str = "female, young adult, clear, warm, natural";
 /// Default global background voice input hotkey (double-tap `Option` / `Alt`, displayed as `⌥⌥`).
@@ -139,6 +158,22 @@ pub enum TtsSpokenMode {
     Summary,
     /// Legacy literal read-aloud of the full sanitized display reply.
     Verbatim,
+}
+
+/// Pre-tool spoken acknowledgement strategy (`[tts].ack_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsAckMode {
+    /// Prompt-guided LLM pre-tool `<spoken>` acknowledgement backed by a deterministic
+    /// delayed tool-status fallback cue when the model jumps straight to a tool call.
+    #[default]
+    Auto,
+    /// Prompt-guided LLM pre-tool `<spoken>` acknowledgement only (no deterministic fallback timer).
+    LlmOnly,
+    /// Deterministic delayed tool-status fallback cue only (omit LLM pre-tool ack guidance).
+    FallbackOnly,
+    /// Disable pre-tool spoken acknowledgements, fallback cues, and approval spoken cues.
+    Off,
 }
 
 /// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
@@ -758,6 +793,19 @@ pub struct TtsConfig {
     /// Maximum characters mirrored to speech in `"summary"` mode when the model omits `<spoken>`.
     #[serde(default = "default_tts_max_fallback_chars")]
     pub max_fallback_chars: usize,
+    /// Pre-tool spoken acknowledgement mode (`"auto"`, `"llm_only"`, `"fallback_only"`, `"off"`).
+    #[serde(default)]
+    pub ack_mode: TtsAckMode,
+    /// Delay (ms) before emitting a deterministic tool-status fallback cue if the model
+    /// emits no pre-tool speech (`0` disables the timer; otherwise `200..=15_000`).
+    #[serde(default = "default_tts_ack_fallback_delay_ms")]
+    pub ack_fallback_delay_ms: u64,
+    /// Staleness TTL (ms) after which a queued ephemeral ack is dropped instead of spoken.
+    #[serde(default = "default_tts_ack_max_age_ms")]
+    pub ack_max_age_ms: u64,
+    /// Minimum cooldown (seconds) between mid-chain ephemeral progress utterances.
+    #[serde(default = "default_tts_progress_cooldown_secs")]
+    pub progress_cooldown_secs: u64,
 }
 
 fn default_tts_model() -> String {
@@ -818,6 +866,18 @@ const fn default_tts_max_fallback_chars() -> usize {
     DEFAULT_TTS_MAX_FALLBACK_CHARS
 }
 
+const fn default_tts_ack_fallback_delay_ms() -> u64 {
+    DEFAULT_TTS_ACK_FALLBACK_DELAY_MS
+}
+
+const fn default_tts_ack_max_age_ms() -> u64 {
+    DEFAULT_TTS_ACK_MAX_AGE_MS
+}
+
+const fn default_tts_progress_cooldown_secs() -> u64 {
+    DEFAULT_TTS_PROGRESS_COOLDOWN_SECS
+}
+
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
@@ -834,6 +894,10 @@ impl Default for TtsConfig {
             sample_rate: DEFAULT_TTS_SAMPLE_RATE,
             spoken_mode: TtsSpokenMode::Summary,
             max_fallback_chars: DEFAULT_TTS_MAX_FALLBACK_CHARS,
+            ack_mode: TtsAckMode::Auto,
+            ack_fallback_delay_ms: DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
+            ack_max_age_ms: DEFAULT_TTS_ACK_MAX_AGE_MS,
+            progress_cooldown_secs: DEFAULT_TTS_PROGRESS_COOLDOWN_SECS,
         }
     }
 }
@@ -843,6 +907,18 @@ impl TtsConfig {
     #[must_use]
     pub fn idle_unload_duration(&self) -> Duration {
         Duration::from_secs(self.idle_unload_secs)
+    }
+
+    /// Ephemeral ack staleness TTL as a [`Duration`].
+    #[must_use]
+    pub fn ack_max_age_duration(&self) -> Duration {
+        Duration::from_millis(self.ack_max_age_ms)
+    }
+
+    /// Mid-chain ephemeral progress cooldown as a [`Duration`].
+    #[must_use]
+    pub fn progress_cooldown_duration(&self) -> Duration {
+        Duration::from_secs(self.progress_cooldown_secs)
     }
 
     /// Validate TTS configuration invariants at startup or config-load boundaries.
@@ -901,6 +977,27 @@ impl TtsConfig {
             return Err(CopilotError::Config(format!(
                 "tts.max_fallback_chars must be within {MIN_TTS_MAX_FALLBACK_CHARS}..={MAX_TTS_MAX_FALLBACK_CHARS} (got {})",
                 self.max_fallback_chars
+            )));
+        }
+        if self.ack_fallback_delay_ms != 0
+            && !(MIN_TTS_ACK_FALLBACK_DELAY_MS..=MAX_TTS_ACK_FALLBACK_DELAY_MS)
+                .contains(&self.ack_fallback_delay_ms)
+        {
+            return Err(CopilotError::Config(format!(
+                "tts.ack_fallback_delay_ms must be 0 or within {MIN_TTS_ACK_FALLBACK_DELAY_MS}..={MAX_TTS_ACK_FALLBACK_DELAY_MS} (got {})",
+                self.ack_fallback_delay_ms
+            )));
+        }
+        if !(MIN_TTS_ACK_MAX_AGE_MS..=MAX_TTS_ACK_MAX_AGE_MS).contains(&self.ack_max_age_ms) {
+            return Err(CopilotError::Config(format!(
+                "tts.ack_max_age_ms must be within {MIN_TTS_ACK_MAX_AGE_MS}..={MAX_TTS_ACK_MAX_AGE_MS} (got {})",
+                self.ack_max_age_ms
+            )));
+        }
+        if self.progress_cooldown_secs > MAX_TTS_PROGRESS_COOLDOWN_SECS {
+            return Err(CopilotError::Config(format!(
+                "tts.progress_cooldown_secs must be within 0..={MAX_TTS_PROGRESS_COOLDOWN_SECS} (got {})",
+                self.progress_cooldown_secs
             )));
         }
         Ok(())
