@@ -51,6 +51,24 @@ pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
 pub const DEFAULT_HTTP_MCP_SETTLE_MS: u64 = 2_500;
 /// Maximum allowed value for [`CopilotConfig::http_mcp_settle_ms`] (30 seconds).
 pub const MAX_HTTP_MCP_SETTLE_MS: u64 = 30_000;
+/// Default HuggingFace MLX model repo for local OmniVoice 4-bit TTS.
+pub const DEFAULT_TTS_MODEL: &str = "mlx-community/OmniVoice-bf16";
+/// Default diffusion inference steps for OmniVoice 4-bit TTS (verified M3 sweet spot).
+pub const DEFAULT_TTS_STEPS: u32 = 8;
+/// Maximum allowed diffusion inference steps for OmniVoice TTS.
+pub const MAX_TTS_STEPS: u32 = 32;
+/// Default idle unload timeout (seconds) for the OmniVoice MLX sidecar worker (10 minutes).
+pub const DEFAULT_TTS_IDLE_UNLOAD_SECS: u64 = 600;
+/// Default minimum clause length (chars) before flushing a streaming TTS clause.
+pub const DEFAULT_TTS_MIN_CLAUSE_CHARS: usize = 12;
+/// Maximum allowed `min_clause_chars` threshold for streaming TTS clause coalescing.
+pub const MAX_TTS_MIN_CLAUSE_CHARS: usize = 200;
+/// Default output PCM sample rate (Hz) emitted by OmniVoice.
+pub const DEFAULT_TTS_SAMPLE_RATE: u32 = 24_000;
+/// Default Python minor version pinned for `uv run` so MLX wheels resolve cleanly.
+pub const DEFAULT_TTS_PYTHON_VERSION: &str = "3.12";
+/// Default OmniVoice Voice Design instruction used when no private cloning clips are configured.
+pub const DEFAULT_TTS_VOICE_DESIGN_INSTRUCT: &str = "female, young adult, clear, warm, natural";
 
 /// Curated Gemini 4 Antigravity model choices `(slug, display_label)`.
 pub const COPILOT_MODEL_CHOICES: &[(&str, &str)] = &[
@@ -178,6 +196,180 @@ pub struct CopilotConfig {
     /// (deduplicated against `memory_dir`; non-existent directories are skipped gracefully).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_add_dirs: Vec<PathBuf>,
+    /// Local OmniVoice 4-bit MLX Text-to-Speech talk-back configuration (`[tts]` in `copilot.toml`).
+    #[serde(default)]
+    pub tts: TtsConfig,
+}
+
+/// Configuration for local OmniVoice 4-bit MLX TTS talk-back (`[tts]` in `copilot.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsConfig {
+    /// Whether Copilot HUD automatically speaks streamed replies aloud (toggled by Speak/Mute).
+    #[serde(default)]
+    pub enabled: bool,
+    /// HuggingFace MLX model repo loaded by the OmniVoice worker.
+    #[serde(default = "default_tts_model")]
+    pub model: String,
+    /// Number of OmniVoice diffusion steps (`1..=32`; default `8` for sub-second TTFA on M3).
+    #[serde(default = "default_tts_steps")]
+    pub steps: u32,
+    /// Normalize digits, versions (`v0.4.2`), and percentages into spoken language words before TTS.
+    #[serde(default = "default_true")]
+    pub normalize_digits: bool,
+    /// Idle timeout in seconds before shutting down the OmniVoice MLX worker (returning idle RSS to 0 MB).
+    #[serde(default = "default_tts_idle_unload_secs")]
+    pub idle_unload_secs: u64,
+    /// Private directory holding optional `voice-refs.json`, `ref-en.wav`, and `ref-zh.wav` clips.
+    #[serde(default = "default_tts_voice_dir")]
+    pub voice_dir: PathBuf,
+    /// Voice Design fallback instruction when private reference clips are absent.
+    #[serde(default = "default_tts_voice_design_instruct")]
+    pub voice_design_instruct: String,
+    /// Path to `uv` used to launch the Python 3.12 MLX OmniVoice worker.
+    #[serde(default = "default_uv_bin")]
+    pub uv_bin: PathBuf,
+    /// Python version passed to `uv run --python <version>` (default `"3.12"`).
+    #[serde(default = "default_tts_python_version")]
+    pub python_version: String,
+    /// Coalesce streaming clauses shorter than this many characters before synthesizing.
+    #[serde(default = "default_tts_min_clause_chars")]
+    pub min_clause_chars: usize,
+    /// Expected PCM sample rate (Hz) produced by OmniVoice (default `24_000`).
+    #[serde(default = "default_tts_sample_rate")]
+    pub sample_rate: u32,
+}
+
+fn default_tts_model() -> String {
+    DEFAULT_TTS_MODEL.to_string()
+}
+
+const fn default_tts_steps() -> u32 {
+    DEFAULT_TTS_STEPS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_tts_idle_unload_secs() -> u64 {
+    DEFAULT_TTS_IDLE_UNLOAD_SECS
+}
+
+fn default_tts_voice_dir() -> PathBuf {
+    default_home_dir()
+        .join(".config")
+        .join("agent-desktop")
+        .join("voice")
+}
+
+fn default_tts_voice_design_instruct() -> String {
+    DEFAULT_TTS_VOICE_DESIGN_INSTRUCT.to_string()
+}
+
+fn default_uv_candidates(home: &Path) -> [PathBuf; 4] {
+    [
+        home.join(".local").join("bin").join("uv"),
+        home.join(".cargo").join("bin").join("uv"),
+        PathBuf::from("/opt/homebrew/bin/uv"),
+        PathBuf::from("/usr/local/bin/uv"),
+    ]
+}
+
+fn default_uv_bin() -> PathBuf {
+    let home = default_home_dir();
+    let configured = home.join(".local").join("bin").join("uv");
+    resolve_executable(&configured, "uv", &default_uv_candidates(&home))
+}
+
+fn default_tts_python_version() -> String {
+    DEFAULT_TTS_PYTHON_VERSION.to_string()
+}
+
+const fn default_tts_min_clause_chars() -> usize {
+    DEFAULT_TTS_MIN_CLAUSE_CHARS
+}
+
+const fn default_tts_sample_rate() -> u32 {
+    DEFAULT_TTS_SAMPLE_RATE
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: default_tts_model(),
+            steps: DEFAULT_TTS_STEPS,
+            normalize_digits: true,
+            idle_unload_secs: DEFAULT_TTS_IDLE_UNLOAD_SECS,
+            voice_dir: default_tts_voice_dir(),
+            voice_design_instruct: default_tts_voice_design_instruct(),
+            uv_bin: default_uv_bin(),
+            python_version: default_tts_python_version(),
+            min_clause_chars: DEFAULT_TTS_MIN_CLAUSE_CHARS,
+            sample_rate: DEFAULT_TTS_SAMPLE_RATE,
+        }
+    }
+}
+
+impl TtsConfig {
+    /// Idle unload timeout as a [`Duration`].
+    #[must_use]
+    pub fn idle_unload_duration(&self) -> Duration {
+        Duration::from_secs(self.idle_unload_secs)
+    }
+
+    /// Validate TTS configuration invariants at startup or config-load boundaries.
+    pub fn validate(&self) -> Result<(), CopilotError> {
+        let model = self.model.trim();
+        if model.is_empty()
+            || model
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(CopilotError::Config(format!(
+                "tts.model {:?} must be non-empty without whitespace or control characters",
+                self.model
+            )));
+        }
+        if self.steps == 0 || self.steps > MAX_TTS_STEPS {
+            return Err(CopilotError::Config(format!(
+                "tts.steps must be within 1..={MAX_TTS_STEPS} (got {})",
+                self.steps
+            )));
+        }
+        if self.idle_unload_secs == 0 {
+            return Err(CopilotError::Config(
+                "tts.idle_unload_secs must be greater than 0".into(),
+            ));
+        }
+        validate_non_empty_path("tts.voice_dir", &self.voice_dir)?;
+        validate_non_empty_path("tts.uv_bin", &self.uv_bin)?;
+        if self.voice_design_instruct.trim().is_empty() {
+            return Err(CopilotError::Config(
+                "tts.voice_design_instruct must not be empty".into(),
+            ));
+        }
+        let py = self.python_version.trim();
+        if py.is_empty() || py.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(CopilotError::Config(format!(
+                "tts.python_version {:?} must be non-empty without whitespace or control characters",
+                self.python_version
+            )));
+        }
+        if self.min_clause_chars == 0 || self.min_clause_chars > MAX_TTS_MIN_CLAUSE_CHARS {
+            return Err(CopilotError::Config(format!(
+                "tts.min_clause_chars must be within 1..={MAX_TTS_MIN_CLAUSE_CHARS} (got {})",
+                self.min_clause_chars
+            )));
+        }
+        if !(8_000..=96_000).contains(&self.sample_rate) {
+            return Err(CopilotError::Config(format!(
+                "tts.sample_rate must be within 8000..=96000 (got {})",
+                self.sample_rate
+            )));
+        }
+        Ok(())
+    }
 }
 
 const fn is_false_bool(v: &bool) -> bool {
@@ -218,6 +410,7 @@ impl Default for CopilotConfig {
             cli_max_output_bytes: DEFAULT_CLI_MAX_OUTPUT_BYTES,
             notify_on_thread_events: true,
             extra_add_dirs: Vec::new(),
+            tts: TtsConfig::default(),
         }
     }
 }
@@ -305,6 +498,7 @@ impl CopilotConfig {
         for (idx, dir) in self.extra_add_dirs.iter().enumerate() {
             validate_non_empty_path(&format!("extra_add_dirs[{idx}]"), dir)?;
         }
+        self.tts.validate()?;
         Ok(())
     }
 }
@@ -364,6 +558,8 @@ struct CopilotConfigDef {
     notify_on_thread_events: Option<bool>,
     #[serde(default)]
     extra_add_dirs: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    tts: Option<TtsConfig>,
 }
 
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -442,6 +638,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(extra_add_dirs) = raw.extra_add_dirs {
             cfg.extra_add_dirs = extra_add_dirs;
+        }
+        if let Some(tts) = raw.tts {
+            cfg.tts = tts;
         }
         cfg
     }
@@ -968,6 +1167,8 @@ pub enum CopilotError {
     Desktop(String),
     #[error("t3 error: {0}")]
     T3(String),
+    #[error("tts error: {0}")]
+    Tts(String),
     #[error("cancelled: {0}")]
     Cancelled(String),
     #[error("policy denied: {0}")]

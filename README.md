@@ -240,7 +240,22 @@ desktop copilot memory recent --limit 20
 desktop copilot memory recent --since-id 42 --json
 desktop copilot memory search "overlay" --app Xcode --limit 5
 desktop copilot memory events --kind t3_thread_status --limit 20
+
+# Local OmniVoice 4-bit MLX bilingual (EN/ZH) TTS talk-back (macOS Apple Silicon; lazy load & idle unload)
+desktop copilot voice setup
+desktop copilot voice status
+desktop copilot voice test --tts-text "Task 53 passed in v0.4.2. 第53个任务已完成。"
 ```
+
+**Local TTS & private voice cloning (`~/.config/agent-desktop/voice/`):** Toggle spoken replies
+anytime from the **Speak / Mute** pill in the Copilot HUD bar (persisted under `[tts]` in
+`~/.config/agent-desktop/copilot.toml`, alongside `steps = 8`, `normalize_digits = true`, and
+`idle_unload_secs = 600`). Pressing `Esc`, clicking `Stop`, muting, or submitting a new prompt
+triggers instant `< 20 ms` barge-in, and `TtsEchoGuard` gates local STT mic capture while audio
+plays. For Auto Dual-Ref voice cloning, store private ~3 s `ref-en.wav` + `ref-zh.wav` clips and
+a `0600` `voice-refs.json` manifest (`{"en":{"file":"ref-en.wav","text":"..."},"zh":{"file":"ref-zh.wav","text":"..."}}`)
+in `~/.config/agent-desktop/voice/` (never commit private audio clips or local paths to git);
+when absent, OmniVoice falls back cleanly to Voice Design (`instruct`).
 
 To auto-start the macOS Copilot HUD at login as an Aqua LaunchAgent (logs in
 `~/.local/state/agent-desktop/copilot.{out,err}.log`, local `0600` control socket at

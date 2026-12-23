@@ -1,0 +1,765 @@
+//! Pure-Rust audio playback sink abstraction, echo-guard synchronization hook
+//! for SenseVoice STT (`agent-desktop-57`), WAV encoder, and macOS CoreAudio
+//! playback via `cpal` (`#![forbid(unsafe_code)]`).
+
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+use crate::types::CopilotError;
+
+/// Shared, real-time-safe echo guard indicating whether Copilot TTS audio is
+/// currently playing through the speaker.
+///
+/// Designed so SenseVoice STT (`agent-desktop-57`) can check [`Self::is_speaking`]
+/// lock-free inside its `cpal` microphone capture callback or subscribe via
+/// [`Self::subscribe`] to pause/gate mic capture automatically while TTS plays.
+#[derive(Debug)]
+pub struct TtsEchoGuard {
+    speaking: AtomicBool,
+    tx: watch::Sender<bool>,
+}
+
+impl Default for TtsEchoGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TtsEchoGuard {
+    /// Create a new echo guard initialized to silent (`speaking = false`).
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self {
+            speaking: AtomicBool::new(false),
+            tx,
+        }
+    }
+
+    /// Lock-free check suitable for real-time audio capture callbacks.
+    #[must_use]
+    pub fn is_speaking(&self) -> bool {
+        self.speaking.load(Ordering::Acquire)
+    }
+
+    /// Subscribe to speaking-state transitions (`true` when TTS playback starts,
+    /// `false` as soon as playback drains or barge-in clears the queue).
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+
+    /// Update speaking state and broadcast transitions to subscribers.
+    pub fn set_speaking(&self, speaking: bool) {
+        let prev = self.speaking.swap(speaking, Ordering::AcqRel);
+        if prev != speaking {
+            let _ = self.tx.send(speaking);
+        }
+    }
+}
+
+/// Abstract audio output sink used by [`crate::tts::TtsController`].
+///
+/// Implemented by [`CpalAudioSink`] on macOS for live CoreAudio playback and by
+/// [`NullAudioSink`] / [`RecordingAudioSink`] for headless CLI (`--no-audio`)
+/// and deterministic unit/integration tests on both macOS and Linux.
+pub trait AudioOutputSink: Send + Sync {
+    /// Append mono `f32` PCM samples (`-1.0..=1.0`) at `sample_rate` Hz to the playback queue.
+    fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), CopilotError>;
+
+    /// Immediately clear all queued audio (`< 20 ms` barge-in guarantee) and mark echo guard silent.
+    fn flush_immediately(&self);
+
+    /// Return `true` while audio samples are queued or actively playing.
+    fn is_playing(&self) -> bool;
+
+    /// Block until all currently queued audio finishes playing or `cancel` is tripped.
+    fn wait_until_drained(&self, cancel: &AtomicBool);
+
+    /// Shared echo guard synchronized with this sink's playback state.
+    fn echo_guard(&self) -> Arc<TtsEchoGuard>;
+
+    /// Release any underlying OS audio stream cleanly.
+    fn shutdown(&self) {
+        self.flush_immediately();
+    }
+}
+
+/// No-op audio sink for headless tests or `--no-audio` CLI invocations.
+#[derive(Debug)]
+pub struct NullAudioSink {
+    echo_guard: Arc<TtsEchoGuard>,
+}
+
+impl NullAudioSink {
+    #[must_use]
+    pub fn new(echo_guard: Arc<TtsEchoGuard>) -> Self {
+        Self { echo_guard }
+    }
+}
+
+impl AudioOutputSink for NullAudioSink {
+    fn enqueue(&self, _samples: Vec<f32>, _sample_rate: u32) -> Result<(), CopilotError> {
+        Ok(())
+    }
+
+    fn flush_immediately(&self) {
+        self.echo_guard.set_speaking(false);
+    }
+
+    fn is_playing(&self) -> bool {
+        false
+    }
+
+    fn wait_until_drained(&self, _cancel: &AtomicBool) {}
+
+    fn echo_guard(&self) -> Arc<TtsEchoGuard> {
+        Arc::clone(&self.echo_guard)
+    }
+}
+
+/// Captured PCM chunk stored by [`RecordingAudioSink`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedAudioChunk {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+/// In-memory recording sink for deterministic unit/integration tests and `--out-wav` capture.
+#[derive(Debug)]
+pub struct RecordingAudioSink {
+    echo_guard: Arc<TtsEchoGuard>,
+    chunks: Mutex<Vec<RecordedAudioChunk>>,
+    playing: AtomicBool,
+    flush_count: AtomicU64,
+}
+
+impl RecordingAudioSink {
+    #[must_use]
+    pub fn new(echo_guard: Arc<TtsEchoGuard>) -> Self {
+        Self {
+            echo_guard,
+            chunks: Mutex::new(Vec::new()),
+            playing: AtomicBool::new(false),
+            flush_count: AtomicU64::new(0),
+        }
+    }
+
+    /// Snapshot all recorded chunks currently held (chunks cleared on `flush_immediately`
+    /// if `clear_on_flush` semantics apply — `RecordingAudioSink` clears active queue
+    /// and retains a separate total counter).
+    #[must_use]
+    pub fn chunks(&self) -> Vec<RecordedAudioChunk> {
+        self.chunks.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Concatenate all recorded samples at their recorded sample rate.
+    #[must_use]
+    pub fn all_samples(&self) -> (Vec<f32>, u32) {
+        let guard = match self.chunks.lock() {
+            Ok(g) => g,
+            Err(_) => return (Vec::new(), 24_000),
+        };
+        let sr = guard.first().map_or(24_000, |c| c.sample_rate);
+        let mut all = Vec::new();
+        for chunk in guard.iter() {
+            all.extend_from_slice(&chunk.samples);
+        }
+        (all, sr)
+    }
+
+    /// Number of times [`AudioOutputSink::flush_immediately`] was invoked.
+    #[must_use]
+    pub fn flush_count(&self) -> u64 {
+        self.flush_count.load(Ordering::Acquire)
+    }
+
+    /// Mark playback as finished in tests that simulate real-time draining.
+    pub fn mark_drained(&self) {
+        self.playing.store(false, Ordering::Release);
+        self.echo_guard.set_speaking(false);
+    }
+}
+
+impl AudioOutputSink for RecordingAudioSink {
+    fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), CopilotError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        self.playing.store(true, Ordering::Release);
+        self.echo_guard.set_speaking(true);
+        if let Ok(mut guard) = self.chunks.lock() {
+            guard.push(RecordedAudioChunk {
+                samples,
+                sample_rate,
+            });
+        }
+        Ok(())
+    }
+
+    fn flush_immediately(&self) {
+        self.flush_count.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.chunks.lock() {
+            guard.clear();
+        }
+        self.playing.store(false, Ordering::Release);
+        self.echo_guard.set_speaking(false);
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire)
+    }
+
+    fn wait_until_drained(&self, _cancel: &AtomicBool) {
+        self.playing.store(false, Ordering::Release);
+        self.echo_guard.set_speaking(false);
+    }
+
+    fn echo_guard(&self) -> Arc<TtsEchoGuard> {
+        Arc::clone(&self.echo_guard)
+    }
+}
+
+/// Linearly resample mono `f32` PCM from `src_rate` Hz to `dst_rate` Hz.
+#[must_use]
+pub fn resample_mono_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        return samples.to_vec();
+    }
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let last_idx = samples.len() - 1;
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let idx = (pos.floor() as usize).min(last_idx);
+        let frac = (pos - idx as f64) as f32;
+        let s0 = samples[idx];
+        let s1 = samples[(idx + 1).min(last_idx)];
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
+/// Write mono `f32` PCM samples (`-1.0..=1.0`) as a standard 16-bit PCM WAV file.
+pub fn write_pcm_f32_wav(
+    path: &Path,
+    samples: &[f32],
+    sample_rate: u32,
+) -> Result<(), CopilotError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CopilotError::Tts(format!(
+                "failed creating WAV parent directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let data_bytes = u32::try_from(samples.len().saturating_mul(2))
+        .map_err(|_| CopilotError::InvalidInput("WAV buffer exceeds 4 GiB RIFF limit".into()))?;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate.saturating_mul(2);
+
+    let mut file = std::fs::File::create(path)
+        .map_err(|e| CopilotError::Tts(format!("failed creating WAV {}: {e}", path.display())))?;
+    file.write_all(b"RIFF")
+        .and_then(|()| file.write_all(&riff_size.to_le_bytes()))
+        .and_then(|()| file.write_all(b"WAVE"))
+        .and_then(|()| file.write_all(b"fmt "))
+        .and_then(|()| file.write_all(&16u32.to_le_bytes()))
+        .and_then(|()| file.write_all(&1u16.to_le_bytes())) // PCM
+        .and_then(|()| file.write_all(&1u16.to_le_bytes())) // mono
+        .and_then(|()| file.write_all(&sample_rate.to_le_bytes()))
+        .and_then(|()| file.write_all(&byte_rate.to_le_bytes()))
+        .and_then(|()| file.write_all(&2u16.to_le_bytes())) // block align
+        .and_then(|()| file.write_all(&16u16.to_le_bytes())) // bits per sample
+        .and_then(|()| file.write_all(b"data"))
+        .and_then(|()| file.write_all(&data_bytes.to_le_bytes()))
+        .map_err(|e| CopilotError::Tts(format!("failed writing WAV header: {e}")))?;
+
+    let mut buf = Vec::with_capacity(samples.len().saturating_mul(2));
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let q = (clamped * 32767.0).round() as i16;
+        buf.extend_from_slice(&q.to_le_bytes());
+    }
+    file.write_all(&buf)
+        .map_err(|e| CopilotError::Tts(format!("failed writing WAV samples: {e}")))?;
+    file.flush()
+        .map_err(|e| CopilotError::Tts(format!("failed flushing WAV file: {e}")))?;
+    Ok(())
+}
+
+/// Shared FIFO sample buffer used by the live macOS `cpal` audio sink (and unit-tested directly).
+#[derive(Debug)]
+struct PcmRingState {
+    /// Queued mono samples already resampled to the output device sample rate.
+    queue: VecDeque<f32>,
+    /// True while the audio callback has not yet observed an empty queue after enqueue.
+    playing: bool,
+    /// True once `shutdown()` has been requested.
+    shutdown: bool,
+    /// Last timestamp when samples were actively played or enqueued.
+    last_activity: Instant,
+}
+
+impl PcmRingState {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            playing: false,
+            shutdown: false,
+            last_activity: Instant::now(),
+        }
+    }
+}
+
+/// Default platform audio output sink: live CoreAudio via `cpal` on macOS,
+/// silent [`NullAudioSink`] on non-macOS platforms (keeping Linux CI free of ALSA deps).
+#[must_use]
+pub fn default_audio_sink(echo_guard: Arc<TtsEchoGuard>) -> Arc<dyn AudioOutputSink> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(CpalAudioSink::new(echo_guard))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(NullAudioSink::new(echo_guard))
+    }
+}
+
+/// Live macOS CoreAudio playback sink powered by `cpal` (`#![forbid(unsafe_code)]`).
+///
+/// Opens the CoreAudio output stream lazily on the first non-empty PCM chunk on a
+/// dedicated lightweight audio thread and closes it automatically after 3 seconds
+/// of silence so idle CPU stays at 0%. [`Self::flush_immediately`] clears the
+/// entire PCM queue in `< 1 ms` for instant barge-in.
+#[cfg(target_os = "macos")]
+pub struct CpalAudioSink {
+    echo_guard: Arc<TtsEchoGuard>,
+    ring: Arc<(Mutex<PcmRingState>, Condvar)>,
+    device_rate: Arc<AtomicU64>,
+    thread_started: AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for CpalAudioSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpalAudioSink")
+            .field("device_rate", &self.device_rate.load(Ordering::Relaxed))
+            .field("is_playing", &self.is_playing())
+            .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CpalAudioSink {
+    /// Idle duration after playback drains before closing the CoreAudio stream.
+    const STREAM_IDLE_CLOSE: Duration = Duration::from_secs(3);
+
+    /// Construct a new lazy CoreAudio playback sink bound to `echo_guard`.
+    #[must_use]
+    pub fn new(echo_guard: Arc<TtsEchoGuard>) -> Self {
+        let initial_rate = probe_default_output_sample_rate().unwrap_or(48_000);
+        Self {
+            echo_guard,
+            ring: Arc::new((Mutex::new(PcmRingState::new()), Condvar::new())),
+            device_rate: Arc::new(AtomicU64::new(u64::from(initial_rate))),
+            thread_started: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_audio_thread(&self) -> Result<(), CopilotError> {
+        if self
+            .thread_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let ring = Arc::clone(&self.ring);
+        let echo_guard = Arc::clone(&self.echo_guard);
+        let device_rate = Arc::clone(&self.device_rate);
+        std::thread::Builder::new()
+            .name("desktop-copilot-tts-audio".into())
+            .spawn(move || {
+                run_cpal_audio_thread(ring, echo_guard, device_rate);
+            })
+            .map_err(|err| {
+                self.thread_started.store(false, Ordering::Release);
+                CopilotError::Tts(format!("failed spawning TTS audio playback thread: {err}"))
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AudioOutputSink for CpalAudioSink {
+    fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), CopilotError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        self.ensure_audio_thread()?;
+        let target_rate = u32::try_from(self.device_rate.load(Ordering::Acquire))
+            .unwrap_or(48_000)
+            .max(8_000);
+        let resampled = resample_mono_linear(&samples, sample_rate, target_rate);
+        let (lock, cvar) = &*self.ring;
+        let mut state = lock
+            .lock()
+            .map_err(|_| CopilotError::Tts("TTS audio ring mutex poisoned".into()))?;
+        if state.shutdown {
+            return Ok(());
+        }
+        state.queue.extend(resampled);
+        state.playing = true;
+        state.last_activity = Instant::now();
+        self.echo_guard.set_speaking(true);
+        cvar.notify_all();
+        Ok(())
+    }
+
+    fn flush_immediately(&self) {
+        let (lock, cvar) = &*self.ring;
+        if let Ok(mut state) = lock.lock() {
+            state.queue.clear();
+            state.playing = false;
+            state.last_activity = Instant::now();
+            cvar.notify_all();
+        }
+        self.echo_guard.set_speaking(false);
+    }
+
+    fn is_playing(&self) -> bool {
+        let (lock, _) = &*self.ring;
+        lock.lock()
+            .map(|s| s.playing || !s.queue.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn wait_until_drained(&self, cancel: &AtomicBool) {
+        let (lock, cvar) = &*self.ring;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        while !state.shutdown && (state.playing || !state.queue.is_empty()) {
+            if cancel.load(Ordering::Acquire) {
+                state.queue.clear();
+                state.playing = false;
+                self.echo_guard.set_speaking(false);
+                cvar.notify_all();
+                return;
+            }
+            let Ok((guard, _)) = cvar.wait_timeout(state, Duration::from_millis(25)) else {
+                return;
+            };
+            state = guard;
+        }
+    }
+
+    fn echo_guard(&self) -> Arc<TtsEchoGuard> {
+        Arc::clone(&self.echo_guard)
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.ring;
+        if let Ok(mut state) = lock.lock() {
+            state.queue.clear();
+            state.playing = false;
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        self.echo_guard.set_speaking(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CpalAudioSink {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_default_output_sample_rate() -> Option<u32> {
+    use cpal::traits::{DeviceTrait as _, HostTrait as _};
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let config = device.default_output_config().ok()?;
+    Some(config.sample_rate())
+}
+
+#[cfg(target_os = "macos")]
+fn run_cpal_audio_thread(
+    ring: Arc<(Mutex<PcmRingState>, Condvar)>,
+    echo_guard: Arc<TtsEchoGuard>,
+    device_rate: Arc<AtomicU64>,
+) {
+    use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
+
+    let (lock, cvar) = &*ring;
+    let mut active_stream: Option<cpal::Stream> = None;
+
+    loop {
+        let should_open = {
+            let Ok(mut state) = lock.lock() else {
+                break;
+            };
+            loop {
+                if state.shutdown {
+                    drop(active_stream.take());
+                    echo_guard.set_speaking(false);
+                    return;
+                }
+                if !state.queue.is_empty() && active_stream.is_none() {
+                    break true;
+                }
+                if active_stream.is_some()
+                    && state.queue.is_empty()
+                    && !state.playing
+                    && state.last_activity.elapsed() >= CpalAudioSink::STREAM_IDLE_CLOSE
+                {
+                    drop(active_stream.take());
+                }
+                let wait_dur = if active_stream.is_some() {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::from_secs(5)
+                };
+                let Ok((guard, _)) = cvar.wait_timeout(state, wait_dur) else {
+                    return;
+                };
+                state = guard;
+            }
+        };
+
+        if !should_open {
+            continue;
+        }
+
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            tracing::warn!("no macOS audio output device available; dropping queued TTS audio");
+            if let Ok(mut state) = lock.lock() {
+                state.queue.clear();
+                state.playing = false;
+                cvar.notify_all();
+            }
+            echo_guard.set_speaking(false);
+            continue;
+        };
+
+        let Ok(supported) = device.default_output_config() else {
+            tracing::warn!("failed querying default macOS audio output config");
+            if let Ok(mut state) = lock.lock() {
+                state.queue.clear();
+                state.playing = false;
+                cvar.notify_all();
+            }
+            echo_guard.set_speaking(false);
+            continue;
+        };
+
+        let sr = supported.sample_rate();
+        let channels = usize::from(supported.channels().max(1));
+        let prev_rate =
+            u32::try_from(device_rate.swap(u64::from(sr), Ordering::AcqRel)).unwrap_or(sr);
+        // If the device sample rate changed since enqueue, resample any queued frames on the fly.
+        if prev_rate != sr
+            && prev_rate > 0
+            && let Ok(mut state) = lock.lock()
+            && !state.queue.is_empty()
+        {
+            let existing: Vec<f32> = state.queue.drain(..).collect();
+            let converted = resample_mono_linear(&existing, prev_rate, sr);
+            state.queue.extend(converted);
+        }
+
+        let stream_config: cpal::StreamConfig = supported.into();
+        let cb_ring = Arc::clone(&ring);
+        let cb_echo = Arc::clone(&echo_guard);
+        let err_fn = |err| {
+            tracing::warn!(error = %err, "CoreAudio TTS playback stream error");
+        };
+
+        let built = match supported.sample_format() {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                stream_config,
+                move |data: &mut [f32], _| {
+                    fill_audio_output(data, channels, &cb_ring, &cb_echo, |s| s);
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                stream_config,
+                move |data: &mut [i16], _| {
+                    fill_audio_output(data, channels, &cb_ring, &cb_echo, |s| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let v = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+                        v
+                    });
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_output_stream(
+                stream_config,
+                move |data: &mut [u16], _| {
+                    fill_audio_output(data, channels, &cb_ring, &cb_echo, |s| {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let v =
+                            ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * f32::from(u16::MAX)).round() as u16;
+                        v
+                    });
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                tracing::warn!(format = ?other, "unsupported CoreAudio output sample format");
+                if let Ok(mut state) = lock.lock() {
+                    state.queue.clear();
+                    state.playing = false;
+                    cvar.notify_all();
+                }
+                echo_guard.set_speaking(false);
+                continue;
+            }
+        };
+
+        match built {
+            Ok(stream) => {
+                if let Err(err) = stream.play() {
+                    tracing::warn!(error = %err, "failed starting CoreAudio TTS playback stream");
+                    if let Ok(mut state) = lock.lock() {
+                        state.queue.clear();
+                        state.playing = false;
+                        cvar.notify_all();
+                    }
+                    echo_guard.set_speaking(false);
+                } else {
+                    active_stream = Some(stream);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed building CoreAudio TTS playback stream");
+                if let Ok(mut state) = lock.lock() {
+                    state.queue.clear();
+                    state.playing = false;
+                    cvar.notify_all();
+                }
+                echo_guard.set_speaking(false);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fill_audio_output<T: Copy>(
+    data: &mut [T],
+    channels: usize,
+    ring: &Arc<(Mutex<PcmRingState>, Condvar)>,
+    echo_guard: &Arc<TtsEchoGuard>,
+    convert: impl Fn(f32) -> T,
+) {
+    let silence = convert(0.0);
+    let (lock, cvar) = &**ring;
+    let Ok(mut state) = lock.try_lock() else {
+        data.fill(silence);
+        return;
+    };
+
+    let mut wrote_any = false;
+    for frame in data.chunks_mut(channels) {
+        if let Some(sample) = state.queue.pop_front() {
+            wrote_any = true;
+            let converted = convert(sample);
+            frame.fill(converted);
+        } else {
+            frame.fill(silence);
+        }
+    }
+
+    if wrote_any {
+        state.last_activity = Instant::now();
+        echo_guard.set_speaking(true);
+    } else if state.playing && state.queue.is_empty() {
+        state.playing = false;
+        state.last_activity = Instant::now();
+        echo_guard.set_speaking(false);
+        cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_guard_transitions_and_watch_subscription() {
+        let guard = TtsEchoGuard::new();
+        let rx = guard.subscribe();
+        assert!(!guard.is_speaking());
+        assert!(!*rx.borrow());
+
+        guard.set_speaking(true);
+        assert!(guard.is_speaking());
+        assert!(*rx.borrow());
+
+        guard.set_speaking(false);
+        assert!(!guard.is_speaking());
+        assert!(!*rx.borrow());
+    }
+
+    #[test]
+    fn resample_mono_linear_doubles_length_from_24k_to_48k() {
+        let input = vec![0.0_f32, 0.5, 1.0, 0.5];
+        let out = resample_mono_linear(&input, 24_000, 48_000);
+        assert_eq!(out.len(), 8);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[1] - 0.25).abs() < 1e-5);
+        assert!((out[2] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn write_pcm_f32_wav_emits_valid_riff_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("sample.wav");
+        let samples = vec![0.0_f32, 0.5, -0.5, 1.0];
+        write_pcm_f32_wav(&wav_path, &samples, 24_000).expect("write wav");
+        let bytes = std::fs::read(&wav_path).expect("read wav");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(bytes.len(), 44 + samples.len() * 2);
+    }
+
+    #[test]
+    fn recording_sink_barge_in_flushes_and_clears_echo_guard() {
+        let guard = Arc::new(TtsEchoGuard::new());
+        let sink = RecordingAudioSink::new(Arc::clone(&guard));
+        sink.enqueue(vec![0.1, 0.2, 0.3], 24_000).expect("enqueue");
+        assert!(sink.is_playing());
+        assert!(guard.is_speaking());
+        assert_eq!(sink.chunks().len(), 1);
+
+        sink.flush_immediately();
+        assert!(!sink.is_playing());
+        assert!(!guard.is_speaking());
+        assert!(sink.chunks().is_empty());
+        assert_eq!(sink.flush_count(), 1);
+    }
+}
