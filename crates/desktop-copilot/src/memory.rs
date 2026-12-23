@@ -17,6 +17,7 @@
 //!    completed-task summaries + pointers queried strictly on demand via
 //!    [`MemoryStore::search_episodes`] and never dumped into [`MemoryBundle`].
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -32,7 +33,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{
     ActionLogEntry, CopilotConfig, CopilotError, DeskState, EpisodicRecord, ExecutionRung,
-    LoadedPlaybook, MemoryBundle, MemorySearchHit, TrackedThread, validate_gemini_model,
+    LoadedPlaybook, MAX_KNOWN_T3_PROJECTS, MemoryBundle, MemorySearchHit, TrackedThread,
+    validate_gemini_model,
 };
 
 /// Recommended maximum size of `profile.md` before returning a size warning.
@@ -378,15 +380,19 @@ impl MemoryStore {
 
     /// Persist `DeskState` atomically (`0600` on Unix).
     ///
-    /// Enforces `config.max_action_log` on `recent_actions` if needed.
+    /// Enforces `config.max_action_log` on `recent_actions` and
+    /// [`MAX_KNOWN_T3_PROJECTS`] on `known_t3_projects` if needed.
     pub fn save_desk_state(&self, state: &DeskState) -> Result<(), CopilotError> {
         let _guard = self
             .desk_state_lock
             .lock()
             .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
-        if state.recent_actions.len() > self.config.max_action_log {
+        if state.recent_actions.len() > self.config.max_action_log
+            || state.known_t3_projects.len() > MAX_KNOWN_T3_PROJECTS
+        {
             let mut capped = state.clone();
             cap_action_log(&mut capped.recent_actions, self.config.max_action_log);
+            cap_known_t3_projects(&mut capped.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
             self.save_desk_state_unlocked(&capped)
         } else {
             self.save_desk_state_unlocked(state)
@@ -563,8 +569,59 @@ impl MemoryStore {
         Ok(state)
     }
 
+    /// Merge observed T3 project name -> project ID entries into `desk_state.json`,
+    /// capped at [`MAX_KNOWN_T3_PROJECTS`].
+    ///
+    /// Blank entries are ignored; if no entries change, disk is not rewritten.
+    pub fn upsert_known_t3_projects<I, K, V>(&self, projects: I) -> Result<DeskState, CopilotError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut incoming: Vec<(String, String)> = Vec::new();
+        for (raw_name, raw_id) in projects {
+            let name = collapse_to_one_line(raw_name.as_ref());
+            let id = collapse_to_one_line(raw_id.as_ref());
+            if name.is_empty() || id.is_empty() || name.len() > 128 || id.len() > 128 {
+                continue;
+            }
+            incoming.push((name, id));
+        }
+
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        if incoming.is_empty() {
+            return Ok(state);
+        }
+
+        let before = state.known_t3_projects.clone();
+        let mut preferred_keys: HashSet<String> = HashSet::with_capacity(incoming.len());
+        for (name, id) in incoming {
+            preferred_keys.insert(name.clone());
+            state.known_t3_projects.insert(name, id);
+        }
+        cap_known_t3_projects(
+            &mut state.known_t3_projects,
+            Some(&preferred_keys),
+            MAX_KNOWN_T3_PROJECTS,
+        );
+
+        if state.known_t3_projects == before {
+            return Ok(state);
+        }
+
+        state.updated_at = Some(self.clock.now());
+        self.save_desk_state_unlocked(&state)?;
+        Ok(state)
+    }
+
     /// Clear transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`)
-    /// while preserving `active_threads`, `recent_actions`, and `preferred_model`.
+    /// while preserving `active_threads`, `recent_actions`, `preferred_model`,
+    /// and `known_t3_projects`.
     pub fn clear_transient_pointers(&self) -> Result<DeskState, CopilotError> {
         let _guard = self
             .desk_state_lock
@@ -1310,6 +1367,39 @@ fn cap_action_log(actions: &mut Vec<ActionLogEntry>, max_len: usize) {
     } else if actions.len() > max_len {
         let excess = actions.len() - max_len;
         actions.drain(0..excess);
+    }
+}
+
+fn cap_known_t3_projects(
+    projects: &mut BTreeMap<String, String>,
+    preferred: Option<&HashSet<String>>,
+    max_len: usize,
+) {
+    if max_len == 0 {
+        projects.clear();
+        return;
+    }
+    if projects.len() <= max_len {
+        return;
+    }
+    if let Some(keep) = preferred {
+        let mut excess = projects.len() - max_len;
+        let evict_keys: Vec<String> = projects
+            .keys()
+            .filter(|k| !keep.contains(*k))
+            .take(excess)
+            .cloned()
+            .collect();
+        for key in evict_keys {
+            projects.remove(&key);
+            excess = excess.saturating_sub(1);
+            if excess == 0 {
+                break;
+            }
+        }
+    }
+    while projects.len() > max_len {
+        let _ = projects.pop_last();
     }
 }
 
@@ -2595,5 +2685,93 @@ mod tests {
         mem_store
             .checkpoint_wal()
             .expect("in-memory checkpoint noop");
+    }
+
+    #[test]
+    fn known_t3_projects_upsert_caps_at_limit_skips_noop_and_survives_pointer_reset() {
+        let (_dir, clock, store) = make_store();
+
+        // Empty map is omitted from serialized JSON.
+        let empty = DeskState::default();
+        let empty_json = serde_json::to_string(&empty).expect("serialize default desk_state");
+        assert!(!empty_json.contains("known_t3_projects"));
+
+        // Blank entries are ignored and do not create desk_state.json.
+        let s0 = store
+            .upsert_known_t3_projects([("   ", "proj-1"), ("agent-desktop", "")])
+            .expect("ignore blank entries");
+        assert!(s0.known_t3_projects.is_empty());
+        assert!(!store.config().desk_state_path.exists());
+
+        // Insert valid projects and verify persistence.
+        let s1 = store
+            .upsert_known_t3_projects([
+                ("agent-desktop", "proj-desk"),
+                ("agent-board", "proj-board"),
+            ])
+            .expect("upsert projects");
+        assert_eq!(s1.known_t3_projects.len(), 2);
+        assert_eq!(
+            s1.known_t3_projects
+                .get("agent-desktop")
+                .map(String::as_str),
+            Some("proj-desk")
+        );
+        let first_updated = s1.updated_at;
+
+        // Identical upsert is a no-op and does not bump updated_at.
+        clock.advance(chrono::Duration::seconds(30));
+        let s2 = store
+            .upsert_known_t3_projects([("agent-desktop", "proj-desk")])
+            .expect("noop upsert");
+        assert_eq!(s2.updated_at, first_updated);
+
+        // Inserting more than MAX_KNOWN_T3_PROJECTS enforces the cap while retaining fresh entries.
+        let batch: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("proj-{i:02}"), format!("id-{i:02}")))
+            .collect();
+        let s3 = store
+            .upsert_known_t3_projects(batch)
+            .expect("upsert capped batch");
+        assert_eq!(s3.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
+
+        // Adding a fresh project when already at cap preserves the fresh entry.
+        let s4 = store
+            .upsert_known_t3_projects([("zzz-fresh", "id-fresh")])
+            .expect("upsert fresh at cap");
+        assert_eq!(s4.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
+        assert_eq!(
+            s4.known_t3_projects.get("zzz-fresh").map(String::as_str),
+            Some("id-fresh")
+        );
+
+        // Surviving clear_transient_pointers.
+        store
+            .set_last_pointers(Some("local"), Some("Terminal"), None, None)
+            .expect("set pointers");
+        let after_reset = store
+            .clear_transient_pointers()
+            .expect("clear transient pointers");
+        assert_eq!(after_reset.last_host, None);
+        assert_eq!(
+            after_reset
+                .known_t3_projects
+                .get("zzz-fresh")
+                .map(String::as_str),
+            Some("id-fresh")
+        );
+
+        // save_desk_state also enforces MAX_KNOWN_T3_PROJECTS.
+        let mut oversized = DeskState::default();
+        for i in 0..(MAX_KNOWN_T3_PROJECTS + 5) {
+            oversized
+                .known_t3_projects
+                .insert(format!("over-{i:02}"), format!("oid-{i:02}"));
+        }
+        store
+            .save_desk_state(&oversized)
+            .expect("save oversized desk state");
+        let reloaded = store.load_desk_state().expect("reload desk state");
+        assert_eq!(reloaded.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
     }
 }

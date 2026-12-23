@@ -2,6 +2,7 @@
 //! boundaries for Tier 2 `desktop-copilot` subsystems (`agy_session`, `memory`,
 //! `t3_runner`, and `watcher`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -19,6 +20,8 @@ use thiserror::Error;
 pub const DEFAULT_IDLE_RESET_SECS: u64 = 600;
 /// Default maximum number of recent action log entries retained in desk state.
 pub const DEFAULT_MAX_ACTION_LOG: usize = 10;
+/// Maximum number of cached T3 project name -> project ID entries retained in desk state.
+pub const MAX_KNOWN_T3_PROJECTS: usize = 32;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
 /// Default global activation hotkey for the copilot HUD.
@@ -570,6 +573,9 @@ pub struct DeskState {
     /// User-selected Gemini model slug persisted from the HUD across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_model: Option<String>,
+    /// Cached mapping of T3 project name -> project ID (capped at [`MAX_KNOWN_T3_PROJECTS`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub known_t3_projects: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }

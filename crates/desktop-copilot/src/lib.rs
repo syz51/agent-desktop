@@ -35,8 +35,8 @@ pub use types::{
     DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS,
     DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState, DesktopCallFuture,
     DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
-    MAX_HTTP_MCP_SETTLE_MS, MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit,
-    RuntimeIdentity, T3Runner, T3ThreadSummary, TrackedThread, display_model_name,
+    MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle,
+    MemorySearchHit, RuntimeIdentity, T3Runner, T3ThreadSummary, TrackedThread, display_model_name,
     resolve_executable,
 };
 pub use watcher::{
@@ -294,6 +294,10 @@ mod tests {
                 last_pr: Some("https://github.com/example/repo/pull/1".into()),
                 last_file: Some("Cargo.toml".into()),
                 preferred_model: Some("gemini-4-neon".into()),
+                known_t3_projects: std::collections::BTreeMap::from([(
+                    "agent-desktop".into(),
+                    "proj-1".into(),
+                )]),
                 updated_at: Some(now),
             },
         };

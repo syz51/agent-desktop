@@ -1048,7 +1048,7 @@ fn parse_thread_object(
     let thread_id = first_non_empty_str(map, &["threadId", "thread_id", "id"])
         .or(fallback_id)
         .map(ToOwned::to_owned)?;
-    let status = first_non_empty_str(map, &["status", "state"])
+    let status = first_non_empty_str(map, &["status", "workState", "work_state", "state"])
         .or(fallback_status)
         .unwrap_or("unknown")
         .to_string();
@@ -1254,6 +1254,39 @@ mod tests {
         assert_eq!(shown.status, "waiting");
         assert_eq!(shown.title, "Feature gap analysis");
         assert_eq!(shown.last_message.as_deref(), Some("All checks passed."));
+
+        // Parse JSON show with camelCase `workState`, snake_case `work_state`, and `mcp:<uuid>` IDs.
+        let show_work_state_camel = r#"{
+            "thread": {
+                "threadId": "mcp:7cf0a061-1111-2222-3333-444444444444",
+                "workState": "preparing",
+                "title": "Camel workState"
+            }
+        }"#;
+        let shown_camel = parse_t3_thread_show(
+            show_work_state_camel,
+            "mcp:7cf0a061-1111-2222-3333-444444444444",
+        )
+        .expect("parse camelCase workState");
+        assert_eq!(
+            shown_camel.thread_id,
+            "mcp:7cf0a061-1111-2222-3333-444444444444"
+        );
+        assert_eq!(shown_camel.status, "preparing");
+
+        let show_work_state_snake = r#"{
+            "thread": {
+                "threadId": "mcp:7cf0a061-1111-2222-3333-444444444444",
+                "work_state": "completed",
+                "title": "Snake work_state"
+            }
+        }"#;
+        let shown_snake = parse_t3_thread_show(
+            show_work_state_snake,
+            "mcp:7cf0a061-1111-2222-3333-444444444444",
+        )
+        .expect("parse snake_case work_state");
+        assert_eq!(shown_snake.status, "completed");
 
         // Parse plain-text show fallback
         let show_text = "threadId: t-011\nstatus: completed\ntitle: Demo\nFinished cleanly.\n";

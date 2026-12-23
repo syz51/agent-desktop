@@ -25,6 +25,7 @@ env:
 
 jobs:
   binaries:
+    name: binaries (${{ matrix.artifact }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -33,55 +34,87 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - artifact: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+          - artifact: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
+            targets: aarch64-unknown-linux-gnu
+          # Build both Apple silicon and Intel (cross-compiled; smoke-tested under Rosetta)
+          # on one macos-15 runner so a release requests at most one macOS runner at a time.
+          - artifact: apple-darwin
             os: macos-15
-          # Cross-compiled on Apple silicon; the smoke test runs under Rosetta.
-          - target: x86_64-apple-darwin
-            os: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
+        shell: bash
         run: |
-          rustup toolchain install stable --profile minimal --target "$TARGET"
+          set -euo pipefail
+          read -ra target_list <<< "$TARGETS"
+          if [[ "${#target_list[@]}" -eq 0 ]]; then
+            echo "::error::TARGETS must contain at least one Rust target"
+            exit 1
+          fi
+          rustup toolchain install stable --profile minimal
           rustup default stable
+          rustup target add --toolchain stable "${target_list[@]}"
       # No build cache: a release is built from scratch, so nothing cached by another ref
       # can reach it.
       - name: Build desktop and desktopd
-        run: cargo build --release --locked --bin desktop --bin desktopd --target "$TARGET"
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -ra target_list <<< "$TARGETS"
+          if [[ "${#target_list[@]}" -eq 0 ]]; then
+            echo "::error::TARGETS must contain at least one Rust target"
+            exit 1
+          fi
+          for target in "${target_list[@]}"; do
+            cargo build --release --locked --bin desktop --bin desktopd --target "$target"
+          done
       - name: Smoke test and package
         shell: bash
         run: |
           set -euo pipefail
-          cli="target/$TARGET/release/desktop"
-          daemon="target/$TARGET/release/desktopd"
-          version="$("$cli" --version | awk '{print $2}')"
-          daemon_version="$("$daemon" --version | awk '{print $2}')"
-          if [[ "$version" != "$daemon_version" ]]; then
-            echo "::error::desktop ($version) and desktopd ($daemon_version) versions differ"
+          read -ra target_list <<< "$TARGETS"
+          if [[ "${#target_list[@]}" -eq 0 ]]; then
+            echo "::error::TARGETS must contain at least one Rust target"
             exit 1
           fi
-          if [[ "$PUBLISH" == true && "v$version" != "$GITHUB_REF_NAME" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
-            exit 1
-          fi
-          name="agent-desktop-$version-$TARGET"
-          mkdir -p "staging/$name" out
-          cp "$cli" "$daemon" LICENSE README.md "staging/$name/"
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            cp packaging/linux/desktopd.service packaging/linux/desktopd-xvfb.service "staging/$name/"
-          fi
-          COPYFILE_DISABLE=1 tar -czf "out/$name.tar.gz" -C staging "$name"
+          mkdir -p out
+          for target in "${target_list[@]}"; do
+            cli="target/$target/release/desktop"
+            daemon="target/$target/release/desktopd"
+            version="$("$cli" --version | awk '{print $2}')"
+            daemon_version="$("$daemon" --version | awk '{print $2}')"
+            if [[ -z "$version" ]]; then
+              echo "::error::failed to read version from $cli"
+              exit 1
+            fi
+            if [[ "$version" != "$daemon_version" ]]; then
+              echo "::error::desktop ($version) and desktopd ($daemon_version) versions differ for $target"
+              exit 1
+            fi
+            if [[ "$PUBLISH" == true && "v$version" != "$GITHUB_REF_NAME" ]]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version for $target"
+              exit 1
+            fi
+            name="agent-desktop-$version-$target"
+            mkdir -p "staging/$name"
+            cp "$cli" "$daemon" LICENSE README.md "staging/$name/"
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              cp packaging/linux/desktopd.service packaging/linux/desktopd-xvfb.service "staging/$name/"
+            fi
+            COPYFILE_DISABLE=1 tar -czf "out/$name.tar.gz" -C staging "$name"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: agent-desktop-${{ matrix.target }}
+          name: agent-desktop-${{ matrix.artifact }}
           path: out/*.tar.gz
           if-no-files-found: error
 
@@ -102,7 +135,29 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum -- *.tar.gz | tee SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          expected_targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            aarch64-apple-darwin
+            x86_64-apple-darwin
+          )
+          for target in "${expected_targets[@]}"; do
+            matches=( agent-desktop-*-"${target}".tar.gz )
+            if [[ "${#matches[@]}" -ne 1 ]]; then
+              echo "::error::expected 1 release archive for $target, found ${#matches[@]}"
+              exit 1
+            fi
+          done
+          archives=( *.tar.gz )
+          if [[ "${#archives[@]}" -ne "${#expected_targets[@]}" ]]; then
+            echo "::error::expected ${#expected_targets[@]} release archives, found ${#archives[@]}"
+            exit 1
+          fi
+          sha256sum -- *.tar.gz | tee SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz

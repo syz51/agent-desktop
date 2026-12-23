@@ -146,7 +146,7 @@ pub fn format_watcher_notification(
 
     let mut body = format!(
         "[{}] {} ({}) -> {}",
-        sanitize_text(&thread.thread_id, 32),
+        sanitize_text(&thread.thread_id, 48),
         sanitize_text(&thread.project, 32),
         sanitize_text(&thread.host, 24),
         status_clean
@@ -350,7 +350,7 @@ impl ThreadWatcher {
                         .or(Some(thread.host.as_str()));
                     let params = OverlayParams {
                         items: vec![OverlayItem {
-                            id: Some(format!("t3-watch-{}", sanitize_text(&thread.thread_id, 40))),
+                            id: Some(format!("t3-watch-{}", sanitize_text(&thread.thread_id, 48))),
                             target: OverlayTarget::Point { x: 48.0, y: 48.0 },
                             label: Some(sanitize_text(&event.notification, 120)),
                             color: Some(overlay_color_for_status(new_status).to_string()),
@@ -814,8 +814,96 @@ mod tests {
         ] {
             assert!(is_attention_status(status), "expected attention: {status}");
         }
-        for status in ["running", "working", "queued", "starting", "in_progress"] {
+        for status in [
+            "preparing",
+            "starting",
+            "queued",
+            "running",
+            "working",
+            "in_progress",
+        ] {
             assert!(!is_attention_status(status), "expected active: {status}");
         }
+    }
+
+    #[tokio::test]
+    async fn watcher_tracks_mcp_uuid_through_preparing_starting_queued_running_to_completed() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let desktop = Arc::new(RecordingOverlayTransport::new());
+        let stop = AtomicBool::new(false);
+
+        let mcp_id = "mcp:7cf0a061-1111-2222-3333-444444444444";
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: mcp_id.into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "Fix active_threads registration".into(),
+                status: "preparing".into(),
+                updated_at: sample_time(),
+            })
+            .unwrap();
+
+        t3.push_status(mcp_id, "starting", None);
+        t3.push_status(mcp_id, "queued", None);
+        t3.push_status(mcp_id, "running", None);
+        t3.push_status(mcp_id, "completed", Some("PR #77 opened and green."));
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            t3.clone(),
+            clock,
+            WatcherConfig {
+                poll_interval: Duration::from_secs(5),
+                show_guide_callout: true,
+                overlay_host: Some("local".into()),
+                overlay_ttl_ms: 4_000,
+            },
+        )
+        .with_desktop_transport(desktop.clone());
+
+        // preparing -> starting -> queued -> running must update DeskState without premature toast.
+        for expected in ["starting", "queued", "running"] {
+            let evs = watcher.poll_once(&stop).await.unwrap();
+            assert!(
+                evs.is_empty(),
+                "unexpected early event at status {expected}"
+            );
+            let st = memory.load_desk_state().unwrap();
+            assert_eq!(st.active_threads[0].status, expected);
+        }
+
+        // running -> completed emits completion event and valid non-truncated overlay ID.
+        let evs = watcher.poll_once(&stop).await.unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].thread_id, mcp_id);
+        assert_eq!(evs[0].previous_status, "running");
+        assert_eq!(evs[0].status, "completed");
+        assert!(
+            evs[0].notification.contains(mcp_id),
+            "notification must preserve full mcp:<uuid>: {}",
+            evs[0].notification
+        );
+
+        {
+            let overlays = desktop.overlays.lock().unwrap();
+            assert_eq!(overlays.len(), 1);
+            overlays[0]
+                .validate()
+                .expect("overlay params for mcp:<uuid> must pass desktop-proto validation");
+            assert_eq!(
+                overlays[0].items[0].id.as_deref(),
+                Some("t3-watch-mcp:7cf0a061-1111-2222-3333-444444444444")
+            );
+        }
+
+        // Terminal thread stops polling on subsequent passes.
+        let calls = t3.show_calls();
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), calls);
     }
 }
