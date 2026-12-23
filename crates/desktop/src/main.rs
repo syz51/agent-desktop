@@ -345,6 +345,13 @@ enum CopilotSubcommand {
     State,
     /// Clear ephemeral copilot context and transient DeskState pointers.
     Reset,
+    /// Soft-reload the running Copilot HUD session (recycles `agy acp`, MCPs, `copilot.toml`,
+    /// and `profile.md` while preserving tracked threads), or hard-restart with `--restart`.
+    Reload {
+        /// Hard-restart the Copilot HUD process instead of a soft session reload.
+        #[arg(long)]
+        restart: bool,
+    },
     /// Inspect, update, or search Tiered Copilot Memory (`profile.md`, playbooks, SQLite FTS5 history).
     Memory {
         #[command(subcommand)]
@@ -1512,6 +1519,9 @@ async fn run_cli_command(
                 )?;
                 desktop::copilot::run_reset(&cfg, json_out)?;
             }
+            CopilotSubcommand::Reload { restart } => {
+                desktop::copilot::run_reload(restart, json_out).await?;
+            }
             CopilotSubcommand::Memory { action } => {
                 let cfg = desktop::copilot::build_copilot_config(
                     desktop::copilot::CopilotConfigOverrides {
@@ -2245,6 +2255,26 @@ mod tests {
             reset.command,
             Command::Copilot {
                 action: CopilotSubcommand::Reset,
+                ..
+            }
+        ));
+
+        let reload = Cli::try_parse_from(["desktop", "copilot", "reload"]).unwrap();
+        assert!(matches!(
+            reload.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Reload { restart: false },
+                ..
+            }
+        ));
+
+        let reload_restart =
+            Cli::try_parse_from(["desktop", "copilot", "reload", "--restart", "--json"]).unwrap();
+        assert!(reload_restart.json);
+        assert!(matches!(
+            reload_restart.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Reload { restart: true },
                 ..
             }
         ));

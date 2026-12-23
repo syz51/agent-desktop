@@ -28,8 +28,9 @@ mod macos_smoke {
     use std::time::Duration;
 
     use desktop_macos::hud::{
-        HudConfig, HudHandle, HudLiveUpdate, HudPermissionRequest, MODEL_HYDROGEN_SLUG,
-        hud_panel_window_id, install_hud_on_main,
+        HudConfig, HudHandle, HudLiveUpdate, HudPermissionRequest, MENU_RESET_SESSION_LABEL,
+        MENU_RESTART_HUD_LABEL, MODEL_HYDROGEN_SLUG, hud_menu_item_titles, hud_panel_window_id,
+        install_hud_on_main,
     };
     use dispatch2::DispatchQueue;
     use objc2::msg_send;
@@ -135,8 +136,25 @@ mod macos_smoke {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         install_hud_on_main(mtm, HudConfig::default(), cmd_tx);
 
-        // Verify initial rounded CALayer right after install_hud_on_main.
+        // Verify initial rounded CALayer and updated menu-bar items right after install_hud_on_main.
         verify_layer_and_display(mtm, (60.0, 60.0));
+        let menu_titles = hud_menu_item_titles(mtm);
+        assert!(
+            menu_titles.iter().any(|t| t == MENU_RESET_SESSION_LABEL),
+            "expected renamed reset menu item {MENU_RESET_SESSION_LABEL:?}, got {menu_titles:?}"
+        );
+        assert!(
+            !menu_titles.iter().any(|t| t == "Reset Context"),
+            "legacy 'Reset Context' menu item must be renamed, got {menu_titles:?}"
+        );
+        assert!(
+            menu_titles.iter().any(|t| t == MENU_RESTART_HUD_LABEL),
+            "expected restart menu item {MENU_RESTART_HUD_LABEL:?}, got {menu_titles:?}"
+        );
+        assert!(
+            menu_titles.iter().any(|t| t == "Quit"),
+            "expected Quit menu item alongside Restart, got {menu_titles:?}"
+        );
 
         let handle = HudHandle::new();
         let driver_handle = handle.clone();
