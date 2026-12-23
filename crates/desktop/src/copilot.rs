@@ -9,17 +9,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
-#[cfg(target_os = "macos")]
-use desktop_copilot::TtsAckMode;
 use desktop_copilot::{
-    AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationConfig,
-    DictationInsertMethod, FleetPeerSummary, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore,
-    NotificationRequest, ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions,
-    SystemClock, display_model_name, format_dictated_text, format_tool_activity_line,
-    inspect_stt_models, inspect_voice_refs, is_local_stt_compiled, sanitize_notification,
-    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
-    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
+    AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationInsertMethod,
+    FleetPeerSummary, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
+    ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
+    display_model_name, format_dictated_text, format_tool_activity_line, inspect_stt_models,
+    inspect_voice_refs, is_local_stt_compiled, sanitize_notification, send_os_notification,
+    setup_and_verify_stt_models, setup_and_verify_tts, synthesize_and_test_tts,
+    transcribe_live_mic, transcribe_wav_file,
 };
+#[cfg(target_os = "macos")]
+use desktop_copilot::{DictationConfig, TtsAckMode};
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
 
@@ -370,13 +370,6 @@ pub fn run_voice_test(
             stt_cfg.models_dir = dir.to_path_buf();
         }
         stt_cfg.validate()?;
-        #[cfg(not(target_os = "macos"))]
-        if !dry_run {
-            anyhow::bail!(
-                "direct cursor insertion via `desktop dictate` is currently macOS-only (re-run with `--dry-run` to print recognized text)"
-            );
-        }
-
         let secs = duration_secs.unwrap_or(5).clamp(1, 60);
         if !json_out {
             eprintln!("Listening on default microphone for {secs}s (speak EN/ZH)...");
