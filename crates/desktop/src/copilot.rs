@@ -293,18 +293,45 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
         return Ok(());
     }
     println!("Copilot Voice Status");
-    println!("  enabled:          {}", cfg.tts.enabled);
-    println!("  model:            {}", cfg.tts.model);
-    println!("  steps:            {}", cfg.tts.steps);
-    println!("  normalize_digits: {}", cfg.tts.normalize_digits);
-    println!("  idle_unload_secs: {}", cfg.tts.idle_unload_secs);
-    println!("  uv_bin:           {}", cfg.tts.uv_bin.display());
-    println!("  voice_dir:        {}", refs.voice_dir.display());
-    println!("  voice_mode:       {}", refs.mode);
+    println!("  enabled:            {}", cfg.tts.enabled);
+    println!("  spoken_mode:        {:?}", cfg.tts.spoken_mode);
+    println!("  max_fallback_chars: {}", cfg.tts.max_fallback_chars);
+    println!("  model:              {}", cfg.tts.model);
+    println!("  steps:              {}", cfg.tts.steps);
+    println!("  normalize_digits:   {}", cfg.tts.normalize_digits);
+    println!("  idle_unload_secs:   {}", cfg.tts.idle_unload_secs);
+    println!("  uv_bin:             {}", cfg.tts.uv_bin.display());
+    println!("  voice_dir:          {}", refs.voice_dir.display());
+    println!("  voice_mode:         {}", refs.mode);
     for warn in &refs.warnings {
-        println!("  warning:          {warn}");
+        println!("  warning:            {warn}");
     }
     Ok(())
+}
+
+/// CLI handler for `desktop copilot voice stop`: immediately silence active TTS playback
+/// on the running Copilot HUD without muting `tts.enabled` or interrupting the session.
+#[cfg(unix)]
+pub async fn run_voice_stop(json_out: bool) -> Result<()> {
+    let sock_path = default_hud_control_socket_path();
+    let resp = send_hud_control(&sock_path, HudControlAction::StopSpeaking).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!("{}", resp.message);
+    }
+    if !resp.ok {
+        anyhow::bail!("{}", resp.message);
+    }
+    Ok(())
+}
+
+/// Non-Unix fallback for `desktop copilot voice stop`.
+#[cfg(not(unix))]
+pub async fn run_voice_stop(_json_out: bool) -> Result<()> {
+    anyhow::bail!(
+        "`desktop copilot voice stop` requires Unix domain sockets and is macOS/Unix-only"
+    )
 }
 
 /// Build and validate a [`CopilotConfig`], loading optional `copilot.toml`
@@ -375,6 +402,9 @@ pub enum HudControlAction {
     RemindersChanged,
     /// Wake the HUD daemon's `ThreadWatcher` and refresh tracked-thread counts.
     ThreadsChanged,
+    /// Immediately silence active TTS playback (`barge_in`) without muting `tts.enabled`
+    /// or interrupting the Copilot session.
+    StopSpeaking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1493,6 +1523,8 @@ pub async fn run_ask(
                 );
             }
             StreamTurnEvent::TextDelta(_)
+            | StreamTurnEvent::SpokenDelta(_)
+            | StreamTurnEvent::SpokenDone
             | StreamTurnEvent::Usage(_)
             | StreamTurnEvent::TurnDone { .. }
             | StreamTurnEvent::Error(_) => {}
@@ -4073,8 +4105,12 @@ async fn run_hud_coordinator(
                             break;
                         }
                         let speaking = *echo_rx.borrow_and_update();
-                        let loading = status_rx.borrow().loading;
-                        hud_ref.set_tts_runtime_state(tts_ref.is_enabled(), loading, speaking);
+                        let status = status_rx.borrow().clone();
+                        hud_ref.set_tts_runtime_state(
+                            tts_ref.is_enabled(),
+                            status.loading,
+                            speaking || status.synthesizing,
+                        );
                     }
                     res = status_rx.changed() => {
                         if res.is_err() {
@@ -4083,7 +4119,11 @@ async fn run_hud_coordinator(
                         let status = status_rx.borrow_and_update().clone();
                         let speaking = *echo_rx.borrow();
                         let enabled = tts_ref.is_enabled();
-                        hud_ref.set_tts_runtime_state(enabled, status.loading, speaking);
+                        hud_ref.set_tts_runtime_state(
+                            enabled,
+                            status.loading,
+                            speaking || status.synthesizing,
+                        );
                         if status.error_seq > last_error_seq {
                             last_error_seq = status.error_seq;
                             if enabled && let Some(err) = status.last_error {
@@ -4287,6 +4327,9 @@ async fn run_hud_coordinator(
                     runtime_identity,
                     cwd: cwd_ref,
                     timeout_ms: None,
+                    voice_mode: false,
+                    spoken_mode: None,
+                    max_fallback_chars: None,
                     on_event: Some(Arc::new(move |ev| match ev {
                         StreamTurnEvent::Phase(phase) => {
                             let lines = cb_tracker
@@ -4369,6 +4412,8 @@ async fn run_hud_coordinator(
                             });
                         }
                         StreamTurnEvent::Init { .. }
+                        | StreamTurnEvent::SpokenDelta(_)
+                        | StreamTurnEvent::SpokenDone
                         | StreamTurnEvent::TurnDone { .. }
                         | StreamTurnEvent::Error(_) => {}
                     })),
@@ -4658,6 +4703,9 @@ async fn run_hud_coordinator(
                         let notifier_ref = watcher_notifier.clone();
                         let gate_ref = Arc::clone(&prompt_gate);
                         let tts_turn = Arc::new(tts.begin_turn());
+                        let turn_voice_mode = tts.is_enabled();
+                        let turn_spoken_mode = active_cfg.tts.spoken_mode;
+                        let turn_max_fallback_chars = active_cfg.tts.max_fallback_chars;
 
                         active_turn_task = Some(tokio::spawn(async move {
                             let needs_identity = session_ref.needs_turn1_preamble();
@@ -4703,6 +4751,9 @@ async fn run_hud_coordinator(
                                 runtime_identity,
                                 cwd: cwd_ref,
                                 timeout_ms: None,
+                                voice_mode: turn_voice_mode,
+                                spoken_mode: Some(turn_spoken_mode),
+                                max_fallback_chars: Some(turn_max_fallback_chars),
                                 on_event: Some(Arc::new(move |ev| match ev {
                                     StreamTurnEvent::Phase(phase) => {
                                         let lines = cb_tracker
@@ -4791,13 +4842,18 @@ async fn run_hud_coordinator(
                                     }
                                     StreamTurnEvent::TextDelta(delta) => {
                                         cb_streamed.store(true, Ordering::Relaxed);
-                                        cb_tts_turn.push_delta(&delta);
                                         cb_hud.push_live_update(HudLiveUpdate {
                                             working: true,
                                             phase_label: Some("Responding…".into()),
                                             append_reply_delta: Some(delta),
                                             ..HudLiveUpdate::default()
                                         });
+                                    }
+                                    StreamTurnEvent::SpokenDelta(delta) => {
+                                        cb_tts_turn.push_delta(&delta);
+                                    }
+                                    StreamTurnEvent::SpokenDone => {
+                                        cb_tts_turn.flush();
                                     }
                                     StreamTurnEvent::Usage(u) => {
                                         cb_ctx.store(u.context_tokens, Ordering::Relaxed);
@@ -4826,7 +4882,7 @@ async fn run_hud_coordinator(
 
                             match res {
                                 Ok(outcome) => {
-                                    tts_turn.finish(Some(&outcome.reply));
+                                    tts_turn.finish(outcome.spoken_reply.as_deref());
                                     ctx_ref.store(outcome.usage.context_tokens, Ordering::Relaxed);
                                     cached_ref
                                         .store(outcome.usage.cache_read_tokens, Ordering::Relaxed);
@@ -5021,7 +5077,7 @@ async fn run_hud_coordinator(
                         hud.set_tts_runtime_state(
                             enabled,
                             tts.is_loading(),
-                            tts.echo_guard().is_speaking(),
+                            tts.is_active(),
                         );
                         if let Err(err) =
                             persist_tts_enabled(cli_overrides.memory_dir.as_deref(), enabled)
@@ -5183,6 +5239,17 @@ async fn run_hud_coordinator(
                             message: format!(
                                 "Woke HUD thread watcher ({tracked} active thread(s))."
                             ),
+                        });
+                    }
+                    HudControlAction::StopSpeaking => {
+                        tts.barge_in();
+                        hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
+                        let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                            ok: true,
+                            action: HudControlAction::StopSpeaking,
+                            deferred: false,
+                            pid: my_pid,
+                            message: "Stopped active Copilot TTS playback.".to_string(),
                         });
                     }
                     HudControlAction::Reload => {
@@ -7610,7 +7677,7 @@ done
         let toml_path = tmp.path().join("copilot.toml");
         std::fs::write(
             &toml_path,
-            "model = \"gemini-4-neon\"\n\n[tts]\nsteps = 12\nnormalize_digits = false\nidle_unload_secs = 300\n",
+            "model = \"gemini-4-neon\"\n\n[tts]\nsteps = 12\nnormalize_digits = false\nidle_unload_secs = 300\nspoken_mode = \"verbatim\"\nmax_fallback_chars = 180\n",
         )
         .unwrap();
 
@@ -7627,6 +7694,11 @@ done
         assert_eq!(loaded.tts.steps, 12);
         assert!(!loaded.tts.normalize_digits);
         assert_eq!(loaded.tts.idle_unload_secs, 300);
+        assert_eq!(
+            loaded.tts.spoken_mode,
+            desktop_copilot::TtsSpokenMode::Verbatim
+        );
+        assert_eq!(loaded.tts.max_fallback_chars, 180);
 
         persist_tts_enabled(Some(tmp.path()), false).unwrap();
         let reloaded = build_copilot_config(CopilotConfigOverrides {
@@ -7636,5 +7708,33 @@ done
         .unwrap();
         assert!(!reloaded.tts.enabled);
         assert_eq!(reloaded.tts.steps, 12);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hud_control_socket_roundtrips_stop_speaking_action() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sock_path = tmp.path().join("copilot-hud.sock");
+        let (_server, mut rx) = HudControlServer::bind(sock_path.clone()).unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let cmd = rx.recv().await.expect("receive StopSpeaking");
+            assert_eq!(cmd.request.action, HudControlAction::StopSpeaking);
+            let _ = cmd.reply_tx.send(HudControlResponse {
+                ok: true,
+                action: HudControlAction::StopSpeaking,
+                deferred: false,
+                pid: std::process::id(),
+                message: "Stopped active Copilot TTS playback.".to_string(),
+            });
+        });
+
+        let resp = send_hud_control(&sock_path, HudControlAction::StopSpeaking)
+            .await
+            .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.action, HudControlAction::StopSpeaking);
+        assert!(!resp.deferred);
+        srv_task.await.unwrap();
     }
 }

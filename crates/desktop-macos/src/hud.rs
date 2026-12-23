@@ -66,6 +66,8 @@ const KEY_CODE_RETURN: u16 = 36;
 const KEY_CODE_ESCAPE: u16 = 53;
 /// macOS virtual key code for Keypad Enter (`kVK_ANSI_KeypadEnter`).
 const KEY_CODE_KP_ENTER: u16 = 76;
+/// macOS virtual key code for ANSI Period (`kVK_ANSI_Period`, used for `Cmd+.`).
+const KEY_CODE_PERIOD: u16 = 47;
 
 /// Canonical model slug for fast Gemini 4 Hydrogen turns.
 pub const MODEL_HYDROGEN_SLUG: &str = "gemini-4-hydrogen";
@@ -879,6 +881,108 @@ pub(crate) fn is_bare_return_key(
         && (key_code == KEY_CODE_RETURN || key_code == KEY_CODE_KP_ENTER)
         && !mods.has_primary_modifiers()
         && !mods.shift
+}
+
+#[must_use]
+pub(crate) fn is_cmd_period_key(
+    key_code: u16,
+    mods: HudModifiers,
+    is_repeat: bool,
+    synthetic: bool,
+) -> bool {
+    !synthetic
+        && !is_repeat
+        && key_code == KEY_CODE_PERIOD
+        && mods.command
+        && !mods.option
+        && !mods.control
+        && !mods.shift
+}
+
+/// Action taken when the user presses bare `Esc` while the HUD panel is the key window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalEscapeAction {
+    /// Deny an active inline permission prompt (and silence active TTS if speaking).
+    DenyPermission { barge_in_tts: bool },
+    /// Stop active TTS playback without closing the HUD so the user can keep reading.
+    StopTtsOnly,
+    /// Dismiss/hide the HUD panel (even when pinned).
+    HideHud,
+}
+
+#[must_use]
+pub(crate) const fn resolve_local_escape_action(
+    has_permission: bool,
+    tts_speaking: bool,
+) -> LocalEscapeAction {
+    if has_permission {
+        LocalEscapeAction::DenyPermission {
+            barge_in_tts: tts_speaking,
+        }
+    } else if tts_speaking {
+        LocalEscapeAction::StopTtsOnly
+    } else {
+        LocalEscapeAction::HideHud
+    }
+}
+
+/// Resolve clicking the command-bar TTS pill (`bar_tts_button`):
+/// - While actively speaking/synthesizing: left-click stops the current utterance
+///   (`BargeInTts`, keeping `tts_enabled = true`); Option-click mutes persistently.
+/// - While idle/loading/muted: toggles `tts_enabled`.
+#[must_use]
+pub(crate) const fn resolve_bar_tts_click_action(
+    tts_enabled: bool,
+    tts_speaking: bool,
+    option_held: bool,
+) -> HudCommand {
+    if tts_enabled && tts_speaking {
+        if option_held {
+            HudCommand::SetTtsEnabled(false)
+        } else {
+            HudCommand::BargeInTts
+        }
+    } else {
+        HudCommand::SetTtsEnabled(!tts_enabled)
+    }
+}
+
+/// Visual label for the command-bar TTS pill.
+///
+/// While actively speaking/synthesizing: shows `"■ Stop"` when idle (`stop_button` is hidden),
+/// and `"■ Voice"` while a turn is also running (`stop_button` is shown right beside it) so
+/// users never see two identical crimson `"■ Stop"` pills side by side.
+#[must_use]
+pub(crate) const fn tts_pill_label(
+    tts_enabled: bool,
+    tts_loading: bool,
+    tts_speaking: bool,
+    working: bool,
+) -> &'static str {
+    if tts_enabled && tts_speaking {
+        if working { "■ Voice" } else { "■ Stop" }
+    } else if tts_enabled && tts_loading {
+        "Loading…"
+    } else if tts_enabled {
+        "Speak"
+    } else {
+        "Muted"
+    }
+}
+
+/// Resolve `Cmd+.` inside the HUD: silence active TTS first, otherwise stop an active turn.
+#[must_use]
+pub(crate) const fn resolve_cmd_period_action(
+    tts_speaking: bool,
+    working: bool,
+) -> Option<HudCommand> {
+    if tts_speaking {
+        Some(HudCommand::BargeInTts)
+    } else if working {
+        Some(HudCommand::StopActiveTurn)
+    } else {
+        None
+    }
 }
 
 /// Whether clicking outside / losing key focus should auto-hide the HUD panel.
@@ -4343,6 +4447,26 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onBarTtsClicked:))]
+        fn on_bar_tts_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                click_bar_tts_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onStopTtsClicked:))]
+        fn on_stop_tts_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            emit_barge_in_tts_on_main();
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onCenterWindow:))]
         fn on_center_window(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -4513,6 +4637,12 @@ fn is_current_event_synthetic() -> bool {
         .is_some_and(|ev| is_synthetic_event(&ev))
 }
 
+fn is_current_event_option_held() -> bool {
+    MainThreadMarker::new()
+        .and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent())
+        .is_some_and(|ev| HudModifiers::from_ns_flags(ev.modifierFlags()).option)
+}
+
 // ---------------------------------------------------------------------------
 // Main-thread HUD state
 // ---------------------------------------------------------------------------
@@ -4567,6 +4697,7 @@ struct HudState {
     menu_helium_item: Retained<NSMenuItem>,
     menu_neon_item: Retained<NSMenuItem>,
     menu_tts_item: Retained<NSMenuItem>,
+    menu_stop_tts_item: Retained<NSMenuItem>,
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
@@ -4797,7 +4928,7 @@ pub fn install_hud_on_main(
             PillStyle::ghost()
         },
         target_obj,
-        sel!(onToggleTts:),
+        sel!(onBarTtsClicked:),
     );
     bar_tts_button.setToolTip(Some(&NSString::from_str(
         "Toggle local OmniVoice spoken replies (Speak / Mute)",
@@ -5063,6 +5194,15 @@ pub fn install_hud_on_main(
     });
     menu.addItem(&menu_tts_item);
 
+    let menu_stop_tts_item = make_menu_item(
+        mtm,
+        "Stop Speaking",
+        Some(sel!(onStopTtsClicked:)),
+        Some(target_obj),
+    );
+    menu_stop_tts_item.setEnabled(false);
+    menu.addItem(&menu_stop_tts_item);
+
     let menu_pin_item = make_menu_item(
         mtm,
         "Pin Floating Window",
@@ -5156,15 +5296,41 @@ pub fn install_hud_on_main(
             && is_hud_key_window_on_main()
             && let Some(mtm) = MainThreadMarker::new()
         {
-            if is_tts_speaking_on_main() {
-                emit_barge_in_tts_on_main();
+            match resolve_local_escape_action(
+                has_active_permission_prompt_on_main(),
+                is_tts_speaking_on_main(),
+            ) {
+                LocalEscapeAction::DenyPermission { barge_in_tts } => {
+                    if barge_in_tts {
+                        emit_barge_in_tts_on_main();
+                    }
+                    // Resolve active permission prompt as Deny rather than leaving the agent hung.
+                    resolve_permission_prompt_on_main(mtm, false);
+                }
+                LocalEscapeAction::StopTtsOnly => {
+                    // First Esc silences active TTS without closing the HUD so the user can keep reading.
+                    emit_barge_in_tts_on_main();
+                }
+                LocalEscapeAction::HideHud => {
+                    // Explicit Esc always dismisses the HUD even when pinned.
+                    hide_hud_on_main(mtm, true);
+                }
             }
-            if has_active_permission_prompt_on_main() {
-                // Resolve active permission prompt as Deny rather than leaving the agent hung.
-                resolve_permission_prompt_on_main(mtm, false);
-            } else {
-                // Explicit Esc always dismisses the HUD even when pinned.
-                hide_hud_on_main(mtm, true);
+            return ptr::null_mut();
+        }
+        if is_cmd_period_key(ev.keyCode(), mods, repeat, synthetic)
+            && is_hud_key_window_on_main()
+            && let Some(action) =
+                resolve_cmd_period_action(is_tts_speaking_on_main(), is_working_on_main())
+        {
+            match action {
+                HudCommand::BargeInTts => emit_barge_in_tts_on_main(),
+                HudCommand::StopActiveTurn => {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        emit_stop_active_turn_on_main(mtm);
+                    }
+                }
+                _ => {}
             }
             return ptr::null_mut();
         }
@@ -5224,6 +5390,7 @@ pub fn install_hud_on_main(
         menu_helium_item,
         menu_neon_item,
         menu_tts_item,
+        menu_stop_tts_item,
         menu_pin_item,
         _target: target,
         global_monitor,
@@ -5862,30 +6029,59 @@ fn update_pin_visuals(st: &HudState) {
 }
 
 fn update_tts_visuals(st: &HudState) {
+    let title = tts_pill_label(
+        st.vm.tts_enabled,
+        st.vm.tts_loading,
+        st.vm.tts_speaking,
+        st.vm.working,
+    );
     if st.vm.tts_enabled && st.vm.tts_speaking {
-        let emerald = srgb_color(HUD_COPIED_TEXT_RGBA);
-        st.bar_tts_button
-            .set_pill_style(PillStyle::copied_emerald());
-        st.bar_tts_button
-            .set_styled_title("Speaking", 11.0, &emerald);
+        if st.vm.working {
+            // Distinct emerald accent beside crimson turn-`■ Stop` button while both are visible.
+            let emerald = srgb_color(HUD_COPIED_TEXT_RGBA);
+            st.bar_tts_button
+                .set_pill_style(PillStyle::copied_emerald());
+            st.bar_tts_button.set_styled_title(title, 11.5, &emerald);
+        } else {
+            let crimson_text = srgb_color(HUD_STOP_DENY_TEXT_RGBA);
+            st.bar_tts_button.set_pill_style(PillStyle::stop_crimson());
+            st.bar_tts_button
+                .set_styled_title(title, 11.5, &crimson_text);
+        }
+        st.bar_tts_button.setToolTip(Some(&NSString::from_str(
+            "Stop speaking (Esc / ⌘.) · Option-click to mute",
+        )));
         st.menu_tts_item.setState(NSControlStateValueOn);
+        st.menu_stop_tts_item.setEnabled(true);
     } else if st.vm.tts_enabled && st.vm.tts_loading {
         let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
         st.bar_tts_button
-            .set_styled_title("Loading…", 11.0, &active_blue);
+            .set_styled_title(title, 11.0, &active_blue);
+        st.bar_tts_button.setToolTip(Some(&NSString::from_str(
+            "Loading local OmniVoice TTS · Click to mute",
+        )));
         st.menu_tts_item.setState(NSControlStateValueOn);
+        st.menu_stop_tts_item.setEnabled(false);
     } else if st.vm.tts_enabled {
         let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
         st.bar_tts_button
-            .set_styled_title("Speak", 11.5, &active_blue);
+            .set_styled_title(title, 11.5, &active_blue);
+        st.bar_tts_button.setToolTip(Some(&NSString::from_str(
+            "Toggle local OmniVoice spoken replies (Speak / Mute)",
+        )));
         st.menu_tts_item.setState(NSControlStateValueOn);
+        st.menu_stop_tts_item.setEnabled(false);
     } else {
         let muted = srgb_color(HUD_CONTROL_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::ghost());
-        st.bar_tts_button.set_styled_title("Muted", 11.5, &muted);
+        st.bar_tts_button.set_styled_title(title, 11.5, &muted);
+        st.bar_tts_button.setToolTip(Some(&NSString::from_str(
+            "Toggle local OmniVoice spoken replies (Speak / Mute)",
+        )));
         st.menu_tts_item.setState(NSControlStateValueOff);
+        st.menu_stop_tts_item.setEnabled(false);
     }
 }
 
@@ -6611,6 +6807,32 @@ fn toggle_tts_on_main(_mtm: MainThreadMarker) {
     });
 }
 
+fn click_bar_tts_on_main(_mtm: MainThreadMarker) {
+    let option_held = is_current_event_option_held();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let cmd = resolve_bar_tts_click_action(st.vm.tts_enabled, st.vm.tts_speaking, option_held);
+        match cmd {
+            HudCommand::BargeInTts => {
+                st.vm.tts_speaking = false;
+            }
+            HudCommand::SetTtsEnabled(enabled) => {
+                st.vm.tts_enabled = enabled;
+                if !enabled {
+                    st.vm.tts_loading = false;
+                    st.vm.tts_speaking = false;
+                }
+            }
+            _ => {}
+        }
+        update_tts_visuals(st);
+        let _ = st.command_tx.send(cmd);
+    });
+}
+
 fn set_tts_state_on_main(_mtm: MainThreadMarker, enabled: bool, loading: bool, speaking: bool) {
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -6628,6 +6850,10 @@ fn is_tts_speaking_on_main() -> bool {
     HUD_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.vm.tts_speaking))
 }
 
+fn is_working_on_main() -> bool {
+    HUD_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|st| st.vm.working))
+}
+
 fn emit_barge_in_tts_on_main() {
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -6640,6 +6866,15 @@ fn emit_barge_in_tts_on_main() {
         }
         let _ = st.command_tx.send(HudCommand::BargeInTts);
     });
+}
+
+fn emit_stop_active_turn_on_main(mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        if let Some(st) = slot.borrow().as_ref() {
+            let _ = st.command_tx.send(HudCommand::StopActiveTurn);
+        }
+    });
+    apply_local_stop_feedback_on_main(mtm);
 }
 
 fn copy_reply_on_main(_mtm: MainThreadMarker) {
@@ -8493,5 +8728,63 @@ mod tests {
             HudCommand::SetTtsEnabled(false)
         );
         assert_ne!(HudCommand::BargeInTts, HudCommand::StopActiveTurn);
+
+        // Active TTS bar pill left-click stops speaking without muting; Option-click mutes;
+        // idle clicks toggle Speak / Muted.
+        assert_eq!(
+            resolve_bar_tts_click_action(true, true, false),
+            HudCommand::BargeInTts
+        );
+        assert_eq!(
+            resolve_bar_tts_click_action(true, true, true),
+            HudCommand::SetTtsEnabled(false)
+        );
+        assert_eq!(
+            resolve_bar_tts_click_action(true, false, false),
+            HudCommand::SetTtsEnabled(false)
+        );
+        assert_eq!(
+            resolve_bar_tts_click_action(false, false, false),
+            HudCommand::SetTtsEnabled(true)
+        );
+
+        // Two-stage local Esc: stop TTS first without hiding HUD, then hide on second Esc.
+        assert_eq!(
+            resolve_local_escape_action(false, true),
+            LocalEscapeAction::StopTtsOnly
+        );
+        assert_eq!(
+            resolve_local_escape_action(false, false),
+            LocalEscapeAction::HideHud
+        );
+        assert_eq!(
+            resolve_local_escape_action(true, true),
+            LocalEscapeAction::DenyPermission { barge_in_tts: true }
+        );
+
+        // Cmd+. stops TTS if speaking, else stops active turn if working.
+        let cmd_only = HudModifiers {
+            command: true,
+            ..HudModifiers::default()
+        };
+        assert!(is_cmd_period_key(KEY_CODE_PERIOD, cmd_only, false, false));
+        assert!(!is_cmd_period_key(KEY_CODE_PERIOD, cmd_only, true, false));
+        assert!(!is_cmd_period_key(KEY_CODE_PERIOD, cmd_only, false, true));
+        assert_eq!(
+            resolve_cmd_period_action(true, true),
+            Some(HudCommand::BargeInTts)
+        );
+        assert_eq!(
+            resolve_cmd_period_action(false, true),
+            Some(HudCommand::StopActiveTurn)
+        );
+        assert_eq!(resolve_cmd_period_action(false, false), None);
+
+        // Active TTS pill shows "■ Stop" when idle and "■ Voice" beside turn Stop when working.
+        assert_eq!(tts_pill_label(true, false, true, false), "■ Stop");
+        assert_eq!(tts_pill_label(true, false, true, true), "■ Voice");
+        assert_eq!(tts_pill_label(true, true, false, false), "Loading…");
+        assert_eq!(tts_pill_label(true, false, false, false), "Speak");
+        assert_eq!(tts_pill_label(false, false, false, false), "Muted");
     }
 }

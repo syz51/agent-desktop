@@ -2,6 +2,7 @@
 //!
 //! Provides:
 //! - [`ClauseSplitter`] & [`sanitize_for_speech`] & [`normalize_spoken_text`] (`text.rs`)
+//! - [`DualTrackDemuxer`] separating concise `<spoken>...</spoken>` talk-back from Markdown display (`track.rs`)
 //! - [`TtsEchoGuard`], [`AudioOutputSink`], [`RecordingAudioSink`], [`NullAudioSink`],
 //!   and macOS CoreAudio [`CpalAudioSink`] (`audio.rs`)
 //! - Lazy persistent OmniVoice 4-bit MLX sidecar worker, Auto Dual-Ref caching +
@@ -10,6 +11,7 @@
 
 pub mod audio;
 pub mod text;
+pub mod track;
 pub mod worker;
 
 #[cfg(target_os = "macos")]
@@ -21,8 +23,14 @@ pub use audio::{
 pub use text::{
     ClauseLanguage, ClauseSplitConfig, ClauseSplitter, ClauseVoiceRoute, LoadedVoiceRefs,
     PreparedClause, contains_cjk, detect_clause_language, is_cjk_ideograph, is_commit_sha_token,
-    is_file_path_token, is_url_token, normalize_spoken_text, number_to_chinese, number_to_english,
-    prepare_spoken_clause, route_clause_voice, sanitize_for_speech,
+    is_file_path_token, is_technical_id_token, is_url_token, normalize_spoken_text,
+    number_to_chinese, number_to_english, prepare_spoken_clause, route_clause_voice,
+    sanitize_for_speech,
+};
+pub use track::{
+    DualTrackConfig, DualTrackDemuxer, DualTrackFinish, DualTrackMode, DualTrackStep,
+    FALLBACK_TRUNCATION_CUE_EN, FALLBACK_TRUNCATION_CUE_ZH, fallback_truncation_cue,
+    split_dual_track_reply,
 };
 pub use worker::{
     OMNIVOICE_WORKER_SCRIPT, TtsClauseReport, TtsController, TtsSetupReport, TtsStatus,
