@@ -95,8 +95,9 @@ pub struct SttTestReport {
 }
 
 enum SttControlMsg {
-    /// Start listening; `auto_stop_on_pause = true` stops automatically after the first
-    /// finalized VAD pause (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
+    /// Start listening; `auto_stop_on_pause = true` stops automatically after Silero VAD closes
+    /// a spoken segment and the configured `pause_grace_ms` continuation window elapses without
+    /// resumed speech (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
     Start { auto_stop_on_pause: bool },
     /// Upgrade an active capture session between tap-to-toggle and push-to-talk mode.
     SetAutoStopOnPause(bool),
@@ -234,9 +235,10 @@ impl SttController {
 
     /// Begin voice capture.
     ///
-    /// When `auto_stop_on_pause` is `true`, recording stops automatically as soon as Silero VAD
-    /// finalizes a spoken phrase after a brief pause; when `false` (push-to-talk), recording
-    /// continues until [`Self::stop_listening`] is called.
+    /// When `auto_stop_on_pause` is `true`, recording stops automatically once Silero VAD closes
+    /// a spoken segment and `stt.pause_grace_ms` elapses without resumed speech (joining any
+    /// continuation segments spoken during the grace window); when `false` (push-to-talk),
+    /// recording continues until [`Self::stop_listening`] is called.
     pub fn start_listening(&self, auto_stop_on_pause: bool) {
         let _ = self
             .cmd_tx
@@ -472,22 +474,11 @@ async fn run_stt_coordinator(
             match msg {
                 SttControlMsg::Start { .. } => {}
                 SttControlMsg::SetAutoStopOnPause(val) => {
-                    if let Some(cap) = active.as_mut() {
-                        cap.auto_stop_on_pause = val;
-                        if !val {
-                            cap.pause_deadline = None;
-                        } else if !cap.segments.is_empty()
-                            && !pipeline
-                                .as_ref()
-                                .is_some_and(VoicePipeline::is_vad_speech_detected)
-                        {
-                            if cfg.pause_grace_ms == 0 {
-                                should_finalize = true;
-                                break;
-                            }
-                            cap.pause_deadline
-                                .get_or_insert_with(|| Instant::now() + cfg.pause_grace_duration());
-                        }
+                    if let Some(cap) = active.as_mut()
+                        && apply_set_auto_stop_on_pause(cap, val, pipeline.as_ref(), &cfg)
+                    {
+                        should_finalize = true;
+                        break;
                     }
                 }
                 SttControlMsg::Stop => {
@@ -499,16 +490,12 @@ async fn run_stt_coordinator(
                     break;
                 }
                 SttControlMsg::UpdateConfig(new_cfg) => {
-                    if stt_config_requires_reload(&cfg, &new_cfg) {
-                        pending_reload = true;
-                    }
-                    cfg = new_cfg;
-                    if let Some(cap) = active.as_mut()
-                        && let Some(deadline) = cap.pause_deadline
-                    {
-                        cap.pause_deadline =
-                            Some(deadline.min(Instant::now() + cfg.pause_grace_duration()));
-                    }
+                    apply_active_config_update(
+                        &mut cfg,
+                        new_cfg,
+                        &mut pending_reload,
+                        active.as_mut(),
+                    );
                 }
                 SttControlMsg::UnloadModels => {
                     should_cancel = true;
@@ -711,25 +698,9 @@ async fn run_stt_coordinator(
                 match msg {
                     SttControlMsg::Start { .. } => {}
                     SttControlMsg::SetAutoStopOnPause(val) => {
-                        let mut finalize_now = false;
-                        if let Some(cap) = active.as_mut() {
-                            cap.auto_stop_on_pause = val;
-                            if !val {
-                                cap.pause_deadline = None;
-                            } else if !cap.segments.is_empty()
-                                && !pipeline
-                                    .as_ref()
-                                    .is_some_and(VoicePipeline::is_vad_speech_detected)
-                            {
-                                if cfg.pause_grace_ms == 0 {
-                                    finalize_now = true;
-                                } else {
-                                    cap.pause_deadline.get_or_insert_with(|| {
-                                        Instant::now() + cfg.pause_grace_duration()
-                                    });
-                                }
-                            }
-                        }
+                        let finalize_now = active.as_mut().is_some_and(|cap| {
+                            apply_set_auto_stop_on_pause(cap, val, pipeline.as_ref(), &cfg)
+                        });
                         if finalize_now && let Some(cap) = active.take() {
                             finalize_active_capture(
                                 cap,
@@ -790,16 +761,12 @@ async fn run_stt_coordinator(
                         });
                     }
                     SttControlMsg::UpdateConfig(new_cfg) => {
-                        if stt_config_requires_reload(&cfg, &new_cfg) {
-                            pending_reload = true;
-                        }
-                        cfg = new_cfg;
-                        if let Some(cap) = active.as_mut()
-                            && let Some(deadline) = cap.pause_deadline
-                        {
-                            cap.pause_deadline =
-                                Some(deadline.min(Instant::now() + cfg.pause_grace_duration()));
-                        }
+                        apply_active_config_update(
+                            &mut cfg,
+                            new_cfg,
+                            &mut pending_reload,
+                            active.as_mut(),
+                        );
                     }
                     SttControlMsg::Shutdown(reply) => {
                         if let Some(cap) = active.take() {
@@ -920,6 +887,44 @@ async fn finalize_active_capture(
                 auto_submit,
             });
         }
+    }
+}
+
+fn apply_set_auto_stop_on_pause(
+    cap: &mut ActiveCapture,
+    auto_stop_on_pause: bool,
+    pipeline: Option<&VoicePipeline>,
+    cfg: &SttConfig,
+) -> bool {
+    cap.auto_stop_on_pause = auto_stop_on_pause;
+    if !auto_stop_on_pause {
+        cap.pause_deadline = None;
+        return false;
+    }
+    if !cap.segments.is_empty() && !pipeline.is_some_and(VoicePipeline::is_vad_speech_detected) {
+        if cfg.pause_grace_ms == 0 {
+            return true;
+        }
+        cap.pause_deadline
+            .get_or_insert_with(|| Instant::now() + cfg.pause_grace_duration());
+    }
+    false
+}
+
+fn apply_active_config_update(
+    cfg: &mut SttConfig,
+    new_cfg: SttConfig,
+    pending_reload: &mut bool,
+    active: Option<&mut ActiveCapture>,
+) {
+    if stt_config_requires_reload(cfg, &new_cfg) {
+        *pending_reload = true;
+    }
+    *cfg = new_cfg;
+    if let Some(cap) = active
+        && let Some(deadline) = cap.pause_deadline
+    {
+        cap.pause_deadline = Some(deadline.min(Instant::now() + cfg.pause_grace_duration()));
     }
 }
 
@@ -1578,7 +1583,7 @@ mod tests {
         let echo_guard = Arc::new(TtsEchoGuard::new());
         let (source, pcm_tx) = LiveChannelPcmSource::new();
         let factory = Arc::new(SequencedMockFactory {
-            replies: vec!["Open terminal".into()],
+            replies: vec!["Open terminal".into(), "phantom click hallucination".into()],
             min_speech_windows: 2,
         });
         let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);

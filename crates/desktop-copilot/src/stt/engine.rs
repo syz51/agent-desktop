@@ -209,7 +209,7 @@ impl VoicePipeline {
             }
 
             let popped_any = self.drain_vad_segments(&mut out)?;
-            if popped_any {
+            if popped_any || !detected {
                 self.in_speech = false;
                 self.active_speech.clear();
                 self.active_speech_start_sample = None;
