@@ -325,7 +325,7 @@ enum CopilotSubcommand {
     },
     /// Launch the native macOS Menu-Bar + Global Hotkey Floating Copilot HUD.
     Hud {
-        /// Global toggle hotkey combo (default on macOS: Control+Option+Space, e.g. `ctrl+option+space`, `cmd+shift+space`).
+        /// Global toggle hotkey combo (default on macOS: Option+Space, e.g. `alt+space`, `option+space`, `cmd+shift+space`).
         #[arg(long)]
         hotkey: Option<String>,
         /// Initial Gemini model slug (e.g. `gemini-4-hydrogen`, `gemini-helium`, `gemini-4-carbon`, `gemini-4-neon`).

@@ -167,7 +167,7 @@ if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
     mv -f "$TMP_COPILOT_PLIST" "$COPILOT_PLIST_PATH"
     reload_launch_agent "$UID_NUM" "$COPILOT_LABEL" "$COPILOT_PLIST_PATH"
     echo "Copilot HUD LaunchAgent installed and started ($COPILOT_PLIST_PATH)."
-    echo "Press Control+Option+Space (⌃⌥Space) or click ◈ in the Menu Bar to toggle the Copilot HUD; double-tap Option (⌥⌥) for local voice input."
+    echo "Press Option+Space (⌥Space) or click ◈ in the Menu Bar to toggle the Copilot HUD; double-tap Option (⌥⌥) for local voice input."
 fi
 
 echo "Run '$BIN_DIR/desktop doctor' to verify TCC permissions and daemon status."

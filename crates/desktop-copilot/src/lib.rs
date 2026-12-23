@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(cfg.default_effort, LlmEffort::Low);
         assert_eq!(cfg.default_host, "local");
         assert_eq!(cfg.hotkey.as_deref(), Some(DEFAULT_HOTKEY));
-        assert_eq!(DEFAULT_HOTKEY, "ctrl+option+space");
+        assert_eq!(DEFAULT_HOTKEY, "option+space");
         assert_eq!(cfg.stt.hotkey.as_deref(), Some(DEFAULT_STT_HOTKEY));
         assert_eq!(DEFAULT_STT_HOTKEY, "double_option");
         assert_eq!(cfg.stt.min_silence_ms, DEFAULT_STT_MIN_SILENCE_MS);
