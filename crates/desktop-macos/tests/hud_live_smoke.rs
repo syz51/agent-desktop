@@ -42,7 +42,7 @@ mod macos_smoke {
         NSApplication, NSApplicationActivationPolicy, NSScrollView, NSTextField, NSTextView,
         NSVisualEffectView,
     };
-    use objc2_foundation::{MainThreadMarker, NSRange, NSString};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRange, NSString};
 
     fn maybe_capture_hud(name: &str) {
         let Ok(dir) = std::env::var("AGENT_DESKTOP_HUD_CAPTURE_DIR") else {
@@ -67,6 +67,30 @@ mod macos_smoke {
             "hud_live_smoke: screencapture -> {status:?} ({})",
             out.display()
         );
+    }
+
+    fn body_scroll_and_view(
+        mtm: MainThreadMarker,
+    ) -> (Retained<NSScrollView>, Retained<NSTextView>) {
+        let app = NSApplication::sharedApplication(mtm);
+        let panel = app
+            .windows()
+            .iter()
+            .find(|w| w.class().name() == c"AgentDesktopHudPanel")
+            .expect("AgentDesktopHudPanel must exist");
+        let content = panel.contentView().expect("contentView");
+        for chrome in content.subviews() {
+            for view in chrome.subviews() {
+                if let Ok(scroll) = view.downcast::<NSScrollView>()
+                    && let Some(doc) = scroll.documentView()
+                    && let Ok(tv) = doc.downcast::<NSTextView>()
+                    && !tv.isEditable()
+                {
+                    return (scroll, tv);
+                }
+            }
+        }
+        panic!("read-only body NSTextView not found inside AgentDesktopHudPanel");
     }
 
     fn set_composer_text(mtm: MainThreadMarker, text: &str) {
@@ -402,6 +426,94 @@ pub fn render_hud_markdown(input: &str) -> usize {
                 driver_handle.show();
                 sync_on_main(|mtm| {
                     set_composer_text(mtm, "");
+                });
+
+                // 4b. Verify latest reply is rendered at the top (ahead of activity trace) and
+                // that new replies snap the scroll view to y=0 while metadata-only refreshes
+                // preserve manual scroll position.
+                let long_reply = (1..=35)
+                    .map(|i| format!("Latest reply line {i}: verifying top-pinned HUD scrolling."))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    phase_label: Some("Idle".to_string()),
+                    activity_lines: Some(vec!["✓ desktop_snapshot: PowerPoint slide".to_string()]),
+                    reply_text: Some(long_reply),
+                    ..HudLiveUpdate::default()
+                });
+                sync_on_main(|mtm| {
+                    let (scroll, tv) = body_scroll_and_view(mtm);
+                    let rendered = tv.string().to_string();
+                    let reply_pos = rendered
+                        .find("Latest reply line 1:")
+                        .expect("latest reply must appear in rendered body");
+                    let trace_pos = rendered
+                        .find("desktop_snapshot: PowerPoint slide")
+                        .expect("activity trace must appear in rendered body");
+                    assert!(
+                        reply_pos < trace_pos,
+                        "latest reply must render above completed tool trace (reply={reply_pos}, trace={trace_pos})"
+                    );
+                    let top_y = scroll.contentView().bounds().origin.y;
+                    assert!(
+                        top_y <= 1.0,
+                        "latest reply must keep body scroll pinned at top (got y={top_y})"
+                    );
+
+                    // Scroll down manually, then verify a quiet metadata-only update preserves it.
+                    tv.scrollPoint(NSPoint::new(0.0, 140.0));
+                    let scrolled_y = scroll.contentView().bounds().origin.y;
+                    assert!(
+                        scrolled_y > 20.0,
+                        "manual scroll down should move body origin.y > 20 (got {scrolled_y})"
+                    );
+                });
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    tracked_threads: Some(2),
+                    context_tokens: Some(20_100),
+                    ..HudLiveUpdate::default()
+                });
+                sync_on_main(|mtm| {
+                    let (scroll, _) = body_scroll_and_view(mtm);
+                    let preserved_y = scroll.contentView().bounds().origin.y;
+                    assert!(
+                        preserved_y > 20.0,
+                        "metadata-only update must preserve manual scroll (got y={preserved_y})"
+                    );
+                });
+                // Delivering a newer overflowing reply must snap back to y=0 actively (not merely
+                // via document shrinking) while keeping document height > viewport height.
+                let newer_long_reply = (1..=35)
+                    .map(|i| format!("Brand-new top-pinned reply line {i}: still overflows viewport."))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                driver_handle.push_live_update(HudLiveUpdate {
+                    working: false,
+                    reply_text: Some(newer_long_reply),
+                    ..HudLiveUpdate::default()
+                });
+                sync_on_main(|mtm| {
+                    let (scroll, tv) = body_scroll_and_view(mtm);
+                    assert!(
+                        tv.string()
+                            .to_string()
+                            .starts_with("Brand-new top-pinned reply line 1:"),
+                        "newest reply must start at top of body, got: {:?}",
+                        tv.string().to_string()
+                    );
+                    let clip_h = scroll.contentView().bounds().size.height;
+                    let doc_h = tv.frame().size.height;
+                    assert!(
+                        doc_h > clip_h + 40.0,
+                        "replacement reply must overflow viewport so snap-to-top is genuinely exercised (doc_h={doc_h}, clip_h={clip_h})"
+                    );
+                    let top_y = scroll.contentView().bounds().origin.y;
+                    assert!(
+                        top_y <= 1.0,
+                        "new overflowing reply must snap scroll back to top (got y={top_y})"
+                    );
                 });
 
                 // 5. Hide and restore focus.
