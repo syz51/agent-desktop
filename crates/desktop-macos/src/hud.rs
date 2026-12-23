@@ -233,16 +233,21 @@ enum HotkeyTapAction {
     PassThrough,
     SwallowOnly,
     SwallowAndToggle,
+    SwallowAndVoiceDown,
+    SwallowAndDictationDown,
 }
 
-/// Pure decision logic for the active `CGEventTap` callback:
+/// Pure decision logic for the active `CGEventTap` callback across HUD toggle, optional
+/// `KeyCombo` Copilot voice trigger, and optional `KeyCombo` standalone dictation trigger:
 /// - Synthetic events stamped with [`SYNTHETIC_MARK`] ALWAYS pass through untouched.
-/// - Matching physical key-down events are swallowed and toggle the HUD (or swallowed without
-///   re-toggling on key repeat).
+/// - Matching physical key-down events are swallowed and dispatch the matching action (or
+///   swallowed without re-triggering on key repeat so holding PTT never leaks characters).
 /// - All non-matching keys pass through untouched.
 #[must_use]
-fn decide_hotkey_tap_action(
-    hotkey: HudHotkey,
+fn decide_hotkey_tap_action_multi(
+    hud_hotkey: HudHotkey,
+    voice_combo: Option<HudHotkey>,
+    dictation_combo: Option<HudHotkey>,
     key_code: u16,
     cg_flags: u64,
     is_repeat: bool,
@@ -252,15 +257,44 @@ fn decide_hotkey_tap_action(
         return HotkeyTapAction::PassThrough;
     }
     let mods = HudModifiers::from_cg_flags(cg_flags);
-    if hotkey.matches_event(key_code, mods, false, false) {
-        if is_repeat {
+    if hud_hotkey.matches_event(key_code, mods, false, false) {
+        return if is_repeat {
             HotkeyTapAction::SwallowOnly
         } else {
             HotkeyTapAction::SwallowAndToggle
-        }
-    } else {
-        HotkeyTapAction::PassThrough
+        };
     }
+    if let Some(dk) = dictation_combo
+        && dk.matches_event(key_code, mods, false, false)
+    {
+        return if is_repeat {
+            HotkeyTapAction::SwallowOnly
+        } else {
+            HotkeyTapAction::SwallowAndDictationDown
+        };
+    }
+    if let Some(vk) = voice_combo
+        && vk.matches_event(key_code, mods, false, false)
+    {
+        return if is_repeat {
+            HotkeyTapAction::SwallowOnly
+        } else {
+            HotkeyTapAction::SwallowAndVoiceDown
+        };
+    }
+    HotkeyTapAction::PassThrough
+}
+
+#[cfg(test)]
+#[must_use]
+fn decide_hotkey_tap_action(
+    hotkey: HudHotkey,
+    key_code: u16,
+    cg_flags: u64,
+    is_repeat: bool,
+    user_data: i64,
+) -> HotkeyTapAction {
+    decide_hotkey_tap_action_multi(hotkey, None, None, key_code, cg_flags, is_repeat, user_data)
 }
 
 /// Configurable global hotkey descriptor for toggling the Copilot HUD.
@@ -344,13 +378,20 @@ impl Default for HudVoiceTrigger {
 }
 
 impl HudVoiceTrigger {
-    /// Default global background voice input trigger: double-tap `Option` (`⌥⌥`).
+    /// Default global background voice input trigger for Copilot HUD: double-tap `Option` (`⌥⌥`).
     #[must_use]
     pub const fn default_voice() -> Self {
         Self::DoubleTapModifier(HudModifierKey::Option)
     }
 
-    /// Format a compact human-readable macOS shortcut label (e.g. `"⌥⌥"`, `"⌥⇧Space"`).
+    /// Default global trigger for standalone system-wide dictation: double-tap `Control` (`⌃⌃`),
+    /// non-conflicting with Copilot HUD (`⌥Space`) and Copilot Voice (`⌥⌥`).
+    #[must_use]
+    pub const fn default_dictation() -> Self {
+        Self::DoubleTapModifier(HudModifierKey::Control)
+    }
+
+    /// Format a compact human-readable macOS shortcut label (e.g. `"⌥⌥"`, `"⌃⌃"`, `"⌥⇧Space"`).
     #[must_use]
     pub fn display_shortcut(&self) -> String {
         match self {
@@ -481,6 +522,54 @@ impl HudHotkey {
             KEY_CODE_ESCAPE => out.push_str("Esc"),
             36 => out.push_str("Return"),
             48 => out.push_str("Tab"),
+            0 => out.push('A'),
+            1 => out.push('S'),
+            2 => out.push('D'),
+            3 => out.push('F'),
+            4 => out.push('H'),
+            5 => out.push('G'),
+            6 => out.push('Z'),
+            7 => out.push('X'),
+            8 => out.push('C'),
+            9 => out.push('V'),
+            11 => out.push('B'),
+            12 => out.push('Q'),
+            13 => out.push('W'),
+            14 => out.push('E'),
+            15 => out.push('R'),
+            16 => out.push('Y'),
+            17 => out.push('T'),
+            18 => out.push('1'),
+            19 => out.push('2'),
+            20 => out.push('3'),
+            21 => out.push('4'),
+            22 => out.push('6'),
+            23 => out.push('5'),
+            25 => out.push('9'),
+            26 => out.push('7'),
+            28 => out.push('8'),
+            29 => out.push('0'),
+            31 => out.push('O'),
+            32 => out.push('U'),
+            34 => out.push('I'),
+            35 => out.push('P'),
+            37 => out.push('L'),
+            38 => out.push('J'),
+            40 => out.push('K'),
+            45 => out.push('N'),
+            46 => out.push('M'),
+            96 => out.push_str("F5"),
+            97 => out.push_str("F6"),
+            98 => out.push_str("F7"),
+            99 => out.push_str("F3"),
+            100 => out.push_str("F8"),
+            101 => out.push_str("F9"),
+            103 => out.push_str("F11"),
+            109 => out.push_str("F10"),
+            111 => out.push_str("F12"),
+            118 => out.push_str("F4"),
+            120 => out.push_str("F2"),
+            122 => out.push_str("F1"),
             other => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "Key({other})");
@@ -508,7 +597,7 @@ impl HudHotkey {
     }
 }
 
-/// Live speech-to-text phase rendered in the HUD command bar and menu bar icon.
+/// Live speech-to-text phase rendered in the HUD command bar, floating pill, and menu bar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HudSttPhase {
     #[default]
@@ -524,6 +613,16 @@ impl HudSttPhase {
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Loading | Self::Listening)
     }
+}
+
+/// Destination owning the active speech-to-text session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudSttTarget {
+    /// Copilot HUD voice prompt (routes transcript to Copilot conversation).
+    #[default]
+    Copilot,
+    /// Standalone system-wide dictation (inserts transcript directly at cursor in focused app).
+    Dictation,
 }
 
 /// Activation gesture mode for the global background voice hotkey.
@@ -553,6 +652,13 @@ pub struct HudConfig {
     pub voice_mode: HudVoiceMode,
     /// Whether local STT voice input controls are shown in the HUD and menu bar (default: `true`).
     pub stt_enabled: bool,
+    /// Optional dedicated global trigger for standalone system-wide dictation (default: double-tap
+    /// `Control` / `⌃⌃`), non-conflicting with `hotkey` (`⌥Space`) and `voice_hotkey` (`⌥⌥`).
+    pub dictation_hotkey: Option<HudVoiceTrigger>,
+    /// Gesture mode for `dictation_hotkey` (`Hybrid`, `Toggle`, or `PushToTalk`).
+    pub dictation_mode: HudVoiceMode,
+    /// Whether standalone system-wide dictation is enabled (default: `true`).
+    pub dictation_enabled: bool,
     /// Preferred floating panel width in logical points (default: `680.0`).
     pub panel_width: f64,
     /// Placeholder text shown inside the command input field.
@@ -573,6 +679,9 @@ impl Default for HudConfig {
             voice_hotkey: Some(HudVoiceTrigger::default_voice()),
             voice_mode: HudVoiceMode::Hybrid,
             stt_enabled: true,
+            dictation_hotkey: Some(HudVoiceTrigger::default_dictation()),
+            dictation_mode: HudVoiceMode::Hybrid,
+            dictation_enabled: true,
             panel_width: DEFAULT_PANEL_WIDTH,
             input_placeholder: "Ask Copilot…".to_string(),
             ready_hint: "Air/Pro ready".to_string(),
@@ -596,8 +705,10 @@ pub enum HudCommand {
     SetTtsEnabled(bool),
     /// User pressed `Esc` or triggered instant TTS audio barge-in without necessarily stopping a turn.
     BargeInTts,
-    /// User activated local voice input via the Mic pill, menu bar, or global background hotkey.
+    /// User activated Copilot HUD voice input via the Mic pill, menu bar, or Copilot voice hotkey.
     StartVoiceInput { auto_stop_on_pause: bool },
+    /// User activated standalone system-wide dictation via the dedicated dictation hotkey or menu bar.
+    StartDictation { auto_stop_on_pause: bool },
     /// Hybrid hotkey quick-tap released (`< 350 ms`): upgrade active recording to auto-stop on pause.
     SetVoiceAutoStop(bool),
     /// User released push-to-talk or tapped again to finalize and transcribe active voice capture.
@@ -791,15 +902,26 @@ impl HudHandle {
         });
     }
 
-    /// Update the live local STT mic pill, RMS meter, and menu-bar indicator without stealing
-    /// focus or disrupting body scroll position. Safe to call from any thread.
+    /// Update the live local STT mic pill, RMS meter, and menu-bar indicator for Copilot voice
+    /// without stealing focus or disrupting body scroll position. Safe to call from any thread.
     pub fn set_stt_state(&self, phase: HudSttPhase, rms_level: f32) {
+        self.set_stt_state_with_target(phase, rms_level, HudSttTarget::Copilot);
+    }
+
+    /// Update the live local STT indicator state with an explicit [`HudSttTarget`] (`Copilot` vs
+    /// standalone `Dictation`). Safe to call from any thread.
+    pub fn set_stt_state_with_target(
+        &self,
+        phase: HudSttPhase,
+        rms_level: f32,
+        target: HudSttTarget,
+    ) {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                set_stt_state_on_main(mtm, phase, rms_level);
+                set_stt_state_on_main(mtm, phase, rms_level, target);
             }
         });
     }
@@ -1064,6 +1186,7 @@ fn capture_previous_app_metadata(running: &NSRunningApplication) -> Option<HudPr
 
 type ExclusionRefreshHook = Arc<dyn Fn() + Send + Sync>;
 type HudWindowIdHook = Arc<dyn Fn(Option<u32>) + Send + Sync>;
+type HudWindowIdsHook = Arc<dyn Fn(Vec<u32>) + Send + Sync>;
 
 /// Optional callback invoked when `HUD_PANEL_WINDOW_ID` changes so a co-hosted `MacOsBackend` can
 /// refresh live `SCStream` exclusion filters off the main thread.
@@ -1073,6 +1196,11 @@ static EXCLUSION_REFRESH_HOOK: OnceLock<Mutex<Option<ExclusionRefreshHook>>> = O
 /// when shown, `None` when hidden), allowing standalone HUD processes (such as
 /// `desktop copilot hud`) to register/unregister their window ID with a separate `desktopd`.
 static HUD_WINDOW_ID_HOOK: OnceLock<Mutex<Option<HudWindowIdHook>>> = OnceLock::new();
+
+/// Optional multi-window callback invoked whenever the set of visible HUD-owned `CGWindowID`s
+/// changes (main HUD panel and/or floating Voice/Dictation pill, which can both be visible at
+/// once during standalone dictation while the Copilot HUD is open).
+static HUD_WINDOW_IDS_HOOK: OnceLock<Mutex<Option<HudWindowIdsHook>>> = OnceLock::new();
 
 pub(crate) fn set_exclusion_refresh_hook(hook: impl Fn() + Send + Sync + 'static) {
     let lock = EXCLUSION_REFRESH_HOOK.get_or_init(|| Mutex::new(None));
@@ -1099,6 +1227,25 @@ pub fn clear_hud_window_id_hook() {
     }
 }
 
+/// Register a non-blocking callback invoked whenever the full list of visible HUD-owned
+/// `CGWindowID`s changes (including both the Copilot HUD panel and the floating Voice/Dictation
+/// pill when shown simultaneously). Invoked on the AppKit main thread, so it must never block.
+pub fn set_hud_window_ids_hook(hook: impl Fn(Vec<u32>) + Send + Sync + 'static) {
+    let lock = HUD_WINDOW_IDS_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(Arc::new(hook));
+    }
+}
+
+/// Clear any previously registered multi-window HUD IDs callback.
+pub fn clear_hud_window_ids_hook() {
+    if let Some(lock) = HUD_WINDOW_IDS_HOOK.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = None;
+    }
+}
+
 fn notify_exclusion_refresh_hook() {
     let hook = EXCLUSION_REFRESH_HOOK
         .get()
@@ -1109,13 +1256,21 @@ fn notify_exclusion_refresh_hook() {
     }
 }
 
-fn notify_hud_window_id_hook(window_id: Option<u32>) {
-    let hook = HUD_WINDOW_ID_HOOK
+fn notify_hud_window_id_hooks() {
+    let active_ids = active_excluded_hud_window_ids();
+    let single_hook = HUD_WINDOW_ID_HOOK
         .get()
         .and_then(|lock| lock.lock().ok())
         .and_then(|guard| guard.as_ref().map(Arc::clone));
-    if let Some(hook) = hook {
-        hook(window_id);
+    if let Some(hook) = single_hook {
+        hook(active_ids.first().copied());
+    }
+    let multi_hook = HUD_WINDOW_IDS_HOOK
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().map(Arc::clone));
+    if let Some(hook) = multi_hook {
+        hook(active_ids);
     }
 }
 
@@ -1129,17 +1284,28 @@ pub fn hud_panel_window_id() -> Option<u32> {
     (id != 0).then_some(id)
 }
 
-/// Return the macOS `CGWindowID` of the floating non-activating Copilot Voice Pill `NSPanel`,
-/// if currently visible (mutually exclusive with the main HUD panel).
+/// Return the macOS `CGWindowID` of the floating non-activating Voice/Dictation Pill `NSPanel`,
+/// if currently visible.
 #[must_use]
 pub fn hud_voice_pill_window_id() -> Option<u32> {
     let id = HUD_VOICE_PILL_WINDOW_ID.load(Ordering::Acquire);
     (id != 0).then_some(id)
 }
 
+/// Return all currently visible HUD-owned `CGWindowID`s (Copilot HUD panel and/or floating
+/// Voice/Dictation pill), deduplicated for ScreenCaptureKit `SetExcludedWindows` sync.
 #[must_use]
-fn active_excluded_hud_window_id() -> Option<u32> {
-    hud_panel_window_id().or_else(hud_voice_pill_window_id)
+pub fn active_excluded_hud_window_ids() -> Vec<u32> {
+    let mut ids = Vec::with_capacity(2);
+    if let Some(wid) = hud_panel_window_id() {
+        ids.push(wid);
+    }
+    if let Some(wid) = hud_voice_pill_window_id()
+        && !ids.contains(&wid)
+    {
+        ids.push(wid);
+    }
+    ids
 }
 
 fn publish_hud_panel_window_id(panel: &NSPanel) {
@@ -1153,7 +1319,7 @@ fn publish_hud_window_id_raw(wid: u32) {
     if wid != 0 && HUD_PANEL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
-        notify_hud_window_id_hook(active_excluded_hud_window_id());
+        notify_hud_window_id_hooks();
     }
 }
 
@@ -1161,7 +1327,7 @@ fn clear_hud_panel_window_id() {
     if HUD_PANEL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
-        notify_hud_window_id_hook(active_excluded_hud_window_id());
+        notify_hud_window_id_hooks();
     }
 }
 
@@ -1176,7 +1342,7 @@ fn publish_voice_pill_window_id_raw(wid: u32) {
     if wid != 0 && HUD_VOICE_PILL_WINDOW_ID.swap(wid, Ordering::AcqRel) != wid {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
-        notify_hud_window_id_hook(active_excluded_hud_window_id());
+        notify_hud_window_id_hooks();
     }
 }
 
@@ -1184,7 +1350,7 @@ fn clear_voice_pill_window_id() {
     if HUD_VOICE_PILL_WINDOW_ID.swap(0, Ordering::AcqRel) != 0 {
         crate::capture::invalidate_shareable_content_cache();
         notify_exclusion_refresh_hook();
-        notify_hud_window_id_hook(active_excluded_hud_window_id());
+        notify_hud_window_id_hooks();
     }
 }
 
@@ -1293,20 +1459,40 @@ pub(crate) fn mic_pill_label(phase: HudSttPhase, rms_level: f32) -> &'static str
     }
 }
 
-/// Primary status label shown on the floating Voice Pill while STT is active.
+/// Primary status label shown on the floating Voice Pill while STT is active for Copilot voice.
+#[cfg(test)]
 #[must_use]
 pub(crate) const fn voice_pill_status_label(phase: HudSttPhase, speaking: bool) -> &'static str {
-    match phase {
-        HudSttPhase::Idle => "",
-        HudSttPhase::Loading => "Loading mic…",
-        HudSttPhase::Listening => {
+    voice_pill_status_label_for_target(phase, speaking, HudSttTarget::Copilot)
+}
+
+/// Primary status label shown on the floating Voice Pill, distinguishing Copilot voice vs
+/// standalone system-wide dictation at a glance.
+#[must_use]
+pub(crate) const fn voice_pill_status_label_for_target(
+    phase: HudSttPhase,
+    speaking: bool,
+    target: HudSttTarget,
+) -> &'static str {
+    match (target, phase) {
+        (_, HudSttPhase::Idle) => "",
+        (HudSttTarget::Copilot, HudSttPhase::Loading) => "Loading mic…",
+        (HudSttTarget::Dictation, HudSttPhase::Loading) => "Loading…",
+        (HudSttTarget::Copilot, HudSttPhase::Listening) => {
             if speaking {
                 "Speaking"
             } else {
                 "Listening"
             }
         }
-        HudSttPhase::Transcribing => "Transcribing…",
+        (HudSttTarget::Dictation, HudSttPhase::Listening) => {
+            if speaking {
+                "Dictating…"
+            } else {
+                "Dictating"
+            }
+        }
+        (_, HudSttPhase::Transcribing) => "Transcribing…",
     }
 }
 
@@ -1342,16 +1528,65 @@ pub(crate) fn voice_composer_placeholder(
     }
 }
 
-/// Whether the floating top-center Voice Pill should be visible on screen.
+/// Whether the floating top-center Voice Pill should be visible on screen for Copilot voice.
 ///
 /// Mutually exclusive with the main HUD panel: when the HUD itself is open, the HUD glows
 /// prominently instead of duplicating a second floating indicator.
+#[cfg(test)]
 #[must_use]
 pub(crate) const fn should_show_floating_voice_pill(
     stt_phase: HudSttPhase,
     hud_visible: bool,
 ) -> bool {
-    !matches!(stt_phase, HudSttPhase::Idle) && !hud_visible
+    should_show_floating_voice_pill_for_target(stt_phase, hud_visible, HudSttTarget::Copilot)
+}
+
+/// Whether the floating top-center Voice Pill should be visible for a given [`HudSttTarget`].
+///
+/// - For `Copilot`: shown only when the main HUD is hidden (when HUD is visible, the HUD itself
+///   shows the active crimson border and Mic pill).
+/// - For `Dictation`: ALWAYS shown whenever dictation is active (even if the Copilot HUD happens
+///   to be open/pinned on screen) so dictation feedback stays clearly decoupled from Copilot HUD.
+#[must_use]
+pub(crate) const fn should_show_floating_voice_pill_for_target(
+    stt_phase: HudSttPhase,
+    hud_visible: bool,
+    target: HudSttTarget,
+) -> bool {
+    if matches!(stt_phase, HudSttPhase::Idle) {
+        return false;
+    }
+    match target {
+        HudSttTarget::Copilot => !hud_visible,
+        HudSttTarget::Dictation => true,
+    }
+}
+
+/// Mutual-exclusion guard ensuring Copilot voice triggers and standalone dictation triggers never
+/// interfere with each other while the other mode owns the microphone.
+#[must_use]
+pub(crate) const fn can_trigger_voice_for_target(
+    current_phase: HudSttPhase,
+    current_target: HudSttTarget,
+    trigger_target: HudSttTarget,
+) -> bool {
+    matches!(current_phase, HudSttPhase::Idle)
+        || matches!(
+            (current_target, trigger_target),
+            (HudSttTarget::Copilot, HudSttTarget::Copilot)
+                | (HudSttTarget::Dictation, HudSttTarget::Dictation)
+        )
+}
+
+/// Map a generic [`VoiceHotkeyMachine`] command to the appropriate [`HudSttTarget`].
+#[must_use]
+pub(crate) fn map_voice_cmd_for_target(cmd: HudCommand, target: HudSttTarget) -> HudCommand {
+    match (target, cmd) {
+        (HudSttTarget::Dictation, HudCommand::StartVoiceInput { auto_stop_on_pause }) => {
+            HudCommand::StartDictation { auto_stop_on_pause }
+        }
+        (_, other) => other,
+    }
 }
 
 /// Compute normalized heights (`0.16..=1.0`) for the 5-bar live audio waveform rendered inside
@@ -1410,6 +1645,58 @@ pub(crate) const fn resolve_bar_mic_click_action(
                 Some(HudCommand::StopVoiceInput)
             }
         }
+        HudSttPhase::Transcribing => None,
+    }
+}
+
+/// Resolve clicking the command-bar Copilot Mic pill while respecting mutual exclusion if
+/// standalone dictation currently owns the microphone.
+#[must_use]
+pub(crate) const fn resolve_bar_mic_click_action_with_target(
+    phase: HudSttPhase,
+    target: HudSttTarget,
+    option_held: bool,
+) -> Option<HudCommand> {
+    if !can_trigger_voice_for_target(phase, target, HudSttTarget::Copilot) {
+        return None;
+    }
+    resolve_bar_mic_click_action(phase, option_held)
+}
+
+/// Resolve clicking the floating top-center Voice Pill (stops & finishes active capture for
+/// whichever target owns the pill; Option-click cancels & discards).
+#[must_use]
+pub(crate) const fn resolve_voice_pill_click_action(
+    phase: HudSttPhase,
+    option_held: bool,
+) -> Option<HudCommand> {
+    match phase {
+        HudSttPhase::Loading | HudSttPhase::Listening => {
+            if option_held {
+                Some(HudCommand::CancelVoiceInput)
+            } else {
+                Some(HudCommand::StopVoiceInput)
+            }
+        }
+        HudSttPhase::Idle | HudSttPhase::Transcribing => None,
+    }
+}
+
+/// Resolve clicking the Menu Bar "Dictate" item (starts standalone dictation when idle, stops it
+/// when active, and ignores clicks while Copilot voice owns the mic or while transcribing).
+#[must_use]
+pub(crate) const fn resolve_dictation_toggle_action(
+    phase: HudSttPhase,
+    target: HudSttTarget,
+) -> Option<HudCommand> {
+    if !can_trigger_voice_for_target(phase, target, HudSttTarget::Dictation) {
+        return None;
+    }
+    match phase {
+        HudSttPhase::Idle => Some(HudCommand::StartDictation {
+            auto_stop_on_pause: true,
+        }),
+        HudSttPhase::Loading | HudSttPhase::Listening => Some(HudCommand::StopVoiceInput),
         HudSttPhase::Transcribing => None,
     }
 }
@@ -1624,6 +1911,14 @@ impl VoiceHotkeyMachine {
     #[must_use]
     pub(crate) const fn is_key_down_active(&self) -> bool {
         self.key_down_active
+    }
+
+    /// Synchronize tracked modifier edge state when this machine is gated out (e.g. while the
+    /// other STT mode owns the microphone) so releasing a held modifier never leaves
+    /// `modifier_was_down` stale and wedges the next double-tap gesture.
+    pub(crate) fn sync_modifier_ignored(&mut self, target: HudModifierKey, mods: HudModifiers) {
+        self.modifier_was_down = mods.is_set(target);
+        self.reset();
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2396,19 +2691,24 @@ pub(crate) fn short_model_label(slug: &str, explicit_label: Option<&str>) -> Str
     }
 }
 
-/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈🎙` while listening for voice,
-/// `◈·` while working, `◈•N` when unread notifications are waiting while idle).
+/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈🎙` while listening for Copilot
+/// voice, `◈✎` while dictating, `◈…` while loading/transcribing, `◈·` while working, `◈•N` when
+/// unread notifications are waiting while idle).
 #[must_use]
-pub(crate) fn format_menu_bar_title_with_voice(
+pub(crate) fn format_menu_bar_title_with_target(
     base_title: &str,
     working: bool,
     unread_notifications: usize,
     stt_phase: HudSttPhase,
+    stt_target: HudSttTarget,
 ) -> String {
     let base = base_title.trim();
     let glyph = if base.is_empty() { "◈" } else { base };
     match stt_phase {
-        HudSttPhase::Listening => format!("{glyph}🎙"),
+        HudSttPhase::Listening => match stt_target {
+            HudSttTarget::Copilot => format!("{glyph}🎙"),
+            HudSttTarget::Dictation => format!("{glyph}✎"),
+        },
         HudSttPhase::Loading | HudSttPhase::Transcribing => format!("{glyph}…"),
         HudSttPhase::Idle => {
             if working {
@@ -2424,6 +2724,24 @@ pub(crate) fn format_menu_bar_title_with_voice(
             }
         }
     }
+}
+
+/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈🎙` while listening for voice,
+/// `◈·` while working, `◈•N` when unread notifications are waiting while idle).
+#[must_use]
+pub(crate) fn format_menu_bar_title_with_voice(
+    base_title: &str,
+    working: bool,
+    unread_notifications: usize,
+    stt_phase: HudSttPhase,
+) -> String {
+    format_menu_bar_title_with_target(
+        base_title,
+        working,
+        unread_notifications,
+        stt_phase,
+        HudSttTarget::Copilot,
+    )
 }
 
 /// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working,
@@ -2504,6 +2822,7 @@ pub(crate) struct HudViewModel {
     pub tts_loading: bool,
     pub tts_speaking: bool,
     pub stt_phase: HudSttPhase,
+    pub stt_target: HudSttTarget,
     /// Quantized normalized mic RMS amplitude (`0..=100` -> `0.0..=1.0`).
     pub stt_rms_pct: u8,
 }
@@ -2533,6 +2852,7 @@ impl Default for HudViewModel {
             tts_loading: false,
             tts_speaking: false,
             stt_phase: HudSttPhase::Idle,
+            stt_target: HudSttTarget::Copilot,
             stt_rms_pct: 0,
         }
     }
@@ -3617,6 +3937,7 @@ impl HudVoicePanel {
 
 struct VoicePillIvars {
     stt_phase: Cell<HudSttPhase>,
+    stt_target: Cell<HudSttTarget>,
     rms_pct: Cell<u8>,
     pulse_step: Cell<u8>,
     speaking: Cell<bool>,
@@ -3649,7 +3970,7 @@ define_class!(
                 return;
             }
             if let Some(mtm) = MainThreadMarker::new() {
-                click_bar_mic_on_main(mtm);
+                click_voice_pill_on_main(mtm);
             }
         }
 
@@ -3658,6 +3979,8 @@ define_class!(
         fn draw_rect(&self, _dirty_rect: NSRect) {
             let bounds = self.bounds();
             let phase = self.ivars().stt_phase.get();
+            let target = self.ivars().stt_target.get();
+            let is_dictation = matches!(target, HudSttTarget::Dictation);
             let rms = f32::from(self.ivars().rms_pct.get()) / 100.0;
             let pulse_step = self.ivars().pulse_step.get();
             let speaking = self.ivars().speaking.get();
@@ -3673,6 +3996,8 @@ define_class!(
             let is_listening = matches!(phase, HudSttPhase::Listening);
 
             // Subtle inner glow wash reacting dynamically to speech energy while listening.
+            // Copilot voice uses crimson; standalone system dictation uses emerald/teal so the
+            // user can distinguish the two modes instantaneously.
             let wash_rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 1.5, bounds.origin.y + 1.5),
                 NSSize::new(
@@ -3687,7 +4012,13 @@ define_class!(
             );
             if is_listening {
                 let wash_alpha = 0.14 + f64::from(rms) * 0.16 + pulse_wave * 0.06;
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.16, 0.24, wash_alpha).setFill();
+                if is_dictation {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.80, 0.56, wash_alpha)
+                        .setFill();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.16, 0.24, wash_alpha)
+                        .setFill();
+                }
                 wash_path.fill();
             } else if !matches!(phase, HudSttPhase::Idle) {
                 let wash_alpha = 0.12 + pulse_wave * 0.08;
@@ -3714,8 +4045,13 @@ define_class!(
                 } else {
                     0.78 + pulse_wave * 0.18
                 };
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.32, 0.38, border_alpha)
-                    .setStroke();
+                if is_dictation {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.88, 0.62, border_alpha)
+                        .setStroke();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.32, 0.38, border_alpha)
+                        .setStroke();
+                }
             } else {
                 let (r, g, b, a) = HUD_VOICE_BORDER_BLUE_RGBA;
                 NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).setStroke();
@@ -3738,7 +4074,13 @@ define_class!(
             let halo = NSBezierPath::bezierPathWithOvalInRect(halo_rect);
             if is_listening {
                 let halo_alpha = 0.24 + f64::from(rms) * 0.28 + pulse_wave * 0.10;
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.26, 0.34, halo_alpha).setFill();
+                if is_dictation {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.18, 0.86, 0.60, halo_alpha)
+                        .setFill();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.26, 0.34, halo_alpha)
+                        .setFill();
+                }
             } else {
                 let halo_alpha = 0.22 + pulse_wave * 0.14;
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.36, 0.74, 1.0, halo_alpha).setFill();
@@ -3752,7 +4094,11 @@ define_class!(
             );
             let core = NSBezierPath::bezierPathWithOvalInRect(core_rect);
             if is_listening {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.30, 0.36, 1.0).setFill();
+                if is_dictation {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.90, 0.64, 1.0).setFill();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.30, 0.36, 1.0).setFill();
+                }
             } else {
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.82, 1.0, 1.0).setFill();
             }
@@ -3773,7 +4119,15 @@ define_class!(
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 1.75, 1.75);
                 if is_listening {
                     if speaking {
-                        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.92, 0.93, 0.98)
+                        if is_dictation {
+                            NSColor::colorWithSRGBRed_green_blue_alpha(0.86, 1.0, 0.94, 0.98)
+                                .setFill();
+                        } else {
+                            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.92, 0.93, 0.98)
+                                .setFill();
+                        }
+                    } else if is_dictation {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.36, 0.92, 0.70, 0.95)
                             .setFill();
                     } else {
                         NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.52, 0.56, 0.95)
@@ -3792,6 +4146,7 @@ impl HudVoicePillView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(VoicePillIvars {
             stt_phase: Cell::new(HudSttPhase::Idle),
+            stt_target: Cell::new(HudSttTarget::Copilot),
             rms_pct: Cell::new(0),
             pulse_step: Cell::new(0),
             speaking: Cell::new(false),
@@ -3801,8 +4156,16 @@ impl HudVoicePillView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn set_voice_state(&self, phase: HudSttPhase, rms_pct: u8, pulse_step: u8, speaking: bool) {
+    fn set_voice_state(
+        &self,
+        phase: HudSttPhase,
+        target: HudSttTarget,
+        rms_pct: u8,
+        pulse_step: u8,
+        speaking: bool,
+    ) {
         let changed = self.ivars().stt_phase.replace(phase) != phase
+            || self.ivars().stt_target.replace(target) != target
             || self.ivars().rms_pct.replace(rms_pct) != rms_pct
             || self.ivars().pulse_step.replace(pulse_step) != pulse_step
             || self.ivars().speaking.replace(speaking) != speaking;
@@ -5709,12 +6072,32 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onVoicePillClicked:))]
+        fn on_voice_pill_clicked(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                click_voice_pill_on_main(mtm);
+            }
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onToggleVoiceInput:))]
         fn on_toggle_voice_input(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
                 return;
             }
             toggle_voice_input_on_main();
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onToggleDictation:))]
+        fn on_toggle_dictation(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            toggle_dictation_on_main();
         }
 
         #[allow(non_snake_case)]
@@ -5961,6 +6344,7 @@ struct HudState {
     menu_tts_item: Retained<NSMenuItem>,
     menu_stop_tts_item: Retained<NSMenuItem>,
     menu_voice_item: Retained<NSMenuItem>,
+    menu_dictation_item: Retained<NSMenuItem>,
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
@@ -5972,6 +6356,7 @@ struct HudState {
     previous_app: Option<Retained<NSRunningApplication>>,
     vm: HudViewModel,
     voice_hotkey_machine: VoiceHotkeyMachine,
+    dictation_hotkey_machine: VoiceHotkeyMachine,
     last_body_signature: Option<u64>,
     last_layout_signature: Option<HudLayoutSignature>,
     /// Remembered top-left panel corner in AppKit coordinates after the user drags the panel.
@@ -6287,7 +6672,7 @@ pub fn install_hud_on_main(
         &bar_model_color,
         PillStyle::transparent_capsule(),
         target_obj,
-        sel!(onBarMicClicked:),
+        sel!(onVoicePillClicked:),
     );
     voice_pill_hit_button.setFrame(voice_pill_bounds);
     voice_pill_hit_button.setToolTip(Some(&NSString::from_str(
@@ -6578,6 +6963,19 @@ pub fn install_hud_on_main(
     menu_voice_item.setEnabled(config.stt_enabled);
     menu.addItem(&menu_voice_item);
 
+    let dictation_menu_title = match config.dictation_hotkey {
+        Some(dk) => format!("Dictate ({})", dk.display_shortcut()),
+        None => "Dictate".to_string(),
+    };
+    let menu_dictation_item = make_menu_item(
+        mtm,
+        &dictation_menu_title,
+        Some(sel!(onToggleDictation:)),
+        Some(target_obj),
+    );
+    menu_dictation_item.setEnabled(config.dictation_enabled);
+    menu.addItem(&menu_dictation_item);
+
     let menu_pin_item = make_menu_item(
         mtm,
         "Pin Floating Window",
@@ -6630,24 +7028,46 @@ pub fn install_hud_on_main(
 
     // Install a global hotkey swallow mechanism (`CGEventTap` primary so `SYNTHETIC_MARK`
     // passes through untouched; Carbon `RegisterEventHotKey` fallback when Accessibility TCC is
-    // unavailable) so physical `Option+Space` presses never leak `\u{00A0}` or `NSBeep` into
-    // foreground apps. Falls back gracefully to observe-only `NSEvent` monitors if both fail.
+    // unavailable) so physical `Option+Space` (and any KeyCombo voice/dictation trigger) presses
+    // never leak characters or `NSBeep` into foreground apps. Falls back gracefully to observe-only
+    // `NSEvent` monitors if both fail.
     let hotkey = config.hotkey;
-    let hotkey_swallow = GlobalHotkeySwallow::install(hotkey);
-    let hotkey_swallow_mode = hotkey_swallow
-        .as_ref()
-        .map_or(HudHotkeySwallowMode::ObserveOnly, GlobalHotkeySwallow::mode);
-    let swallow_active = hotkey_swallow.is_some();
-
-    // Register global + local monitors for background voice triggers, Esc barge-in/cancel,
-    // and fallback HUD toggle when global hotkey swallowing is unavailable.
-    // Global voice events operate strictly in the background without stealing foreground focus.
     let voice_hotkey = if config.stt_enabled {
         config.voice_hotkey
     } else {
         None
     };
     let voice_mode = config.voice_mode;
+    let dictation_hotkey = if config.dictation_enabled {
+        config.dictation_hotkey
+    } else {
+        None
+    };
+    let dictation_mode = config.dictation_mode;
+    let voice_combo_for_tap = match voice_hotkey {
+        Some(HudVoiceTrigger::KeyCombo(vk)) => Some(vk),
+        _ => None,
+    };
+    let dictation_combo_for_tap = match dictation_hotkey {
+        Some(HudVoiceTrigger::KeyCombo(dk)) => Some(dk),
+        _ => None,
+    };
+    let hotkey_swallow = GlobalHotkeySwallow::install(
+        hotkey,
+        voice_combo_for_tap,
+        voice_mode,
+        dictation_combo_for_tap,
+        dictation_mode,
+    );
+    let hotkey_swallow_mode = hotkey_swallow
+        .as_ref()
+        .map_or(HudHotkeySwallowMode::ObserveOnly, GlobalHotkeySwallow::mode);
+    let swallow_active = hotkey_swallow.is_some();
+    let event_tap_active = matches!(hotkey_swallow_mode, HudHotkeySwallowMode::EventTap);
+
+    // Register global + local monitors for background voice/dictation triggers, Esc barge-in/cancel,
+    // and fallback HUD toggle when global hotkey swallowing is unavailable.
+    // Global voice and dictation events operate strictly in the background without stealing focus.
     let monitor_mask = NSEventMask::KeyDown
         | NSEventMask::KeyUp
         | NSEventMask::FlagsChanged
@@ -6673,7 +7093,15 @@ pub fn install_hud_on_main(
                 handle_voice_chording_interruption_on_main();
                 let repeat = ev.isARepeat();
                 let key_code = ev.keyCode();
-                if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
+                if !event_tap_active
+                    && let Some(HudVoiceTrigger::KeyCombo(dk)) = dictation_hotkey
+                    && dk.matches_event(key_code, mods, repeat, synthetic)
+                {
+                    handle_dictation_hotkey_down_on_main(dictation_mode);
+                    return;
+                }
+                if !event_tap_active
+                    && let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && vk.matches_event(key_code, mods, repeat, synthetic)
                 {
                     handle_voice_hotkey_down_on_main(voice_mode);
@@ -6693,21 +7121,37 @@ pub fn install_hud_on_main(
                 }
             }
             NSEventType::KeyUp => {
+                if let Some(HudVoiceTrigger::KeyCombo(dk)) = dictation_hotkey
+                    && ev.keyCode() == dk.key_code
+                {
+                    handle_dictation_hotkey_release_on_main(dictation_mode);
+                }
                 if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && ev.keyCode() == vk.key_code
                 {
                     handle_voice_hotkey_release_on_main(voice_mode);
                 }
             }
-            NSEventType::FlagsChanged => match voice_hotkey {
-                Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
-                    handle_voice_double_tap_flags_on_main(mod_key, mods, voice_mode);
+            NSEventType::FlagsChanged => {
+                match dictation_hotkey {
+                    Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
+                        handle_dictation_double_tap_flags_on_main(mod_key, mods, dictation_mode);
+                    }
+                    Some(HudVoiceTrigger::KeyCombo(dk)) if !dk.required_modifiers_held(mods) => {
+                        handle_dictation_hotkey_release_on_main(dictation_mode);
+                    }
+                    _ => {}
                 }
-                Some(HudVoiceTrigger::KeyCombo(vk)) if !vk.required_modifiers_held(mods) => {
-                    handle_voice_hotkey_release_on_main(voice_mode);
+                match voice_hotkey {
+                    Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
+                        handle_voice_double_tap_flags_on_main(mod_key, mods, voice_mode);
+                    }
+                    Some(HudVoiceTrigger::KeyCombo(vk)) if !vk.required_modifiers_held(mods) => {
+                        handle_voice_hotkey_release_on_main(voice_mode);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
     });
@@ -6731,6 +7175,12 @@ pub fn install_hud_on_main(
                 return event.as_ptr();
             }
             NSEventType::KeyUp => {
+                if let Some(HudVoiceTrigger::KeyCombo(dk)) = dictation_hotkey
+                    && ev.keyCode() == dk.key_code
+                    && handle_dictation_hotkey_release_on_main(dictation_mode)
+                {
+                    return ptr::null_mut();
+                }
                 if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
                     && ev.keyCode() == vk.key_code
                     && handle_voice_hotkey_release_on_main(voice_mode)
@@ -6740,6 +7190,15 @@ pub fn install_hud_on_main(
                 return event.as_ptr();
             }
             NSEventType::FlagsChanged => {
+                match dictation_hotkey {
+                    Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
+                        handle_dictation_double_tap_flags_on_main(mod_key, mods, dictation_mode);
+                    }
+                    Some(HudVoiceTrigger::KeyCombo(dk)) if !dk.required_modifiers_held(mods) => {
+                        handle_dictation_hotkey_release_on_main(dictation_mode);
+                    }
+                    _ => {}
+                }
                 match voice_hotkey {
                     Some(HudVoiceTrigger::DoubleTapModifier(mod_key)) => {
                         handle_voice_double_tap_flags_on_main(mod_key, mods, voice_mode);
@@ -6758,10 +7217,20 @@ pub fn install_hud_on_main(
         }
         let repeat = ev.isARepeat();
         let key_code = ev.keyCode();
-        if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
-            && vk.matches_event(key_code, mods, repeat, synthetic)
+        if let Some(HudVoiceTrigger::KeyCombo(dk)) = dictation_hotkey
+            && dk.matches_event(key_code, mods, false, synthetic)
         {
-            handle_voice_hotkey_down_on_main(voice_mode);
+            if !repeat && !event_tap_active {
+                handle_dictation_hotkey_down_on_main(dictation_mode);
+            }
+            return ptr::null_mut();
+        }
+        if let Some(HudVoiceTrigger::KeyCombo(vk)) = voice_hotkey
+            && vk.matches_event(key_code, mods, false, synthetic)
+        {
+            if !repeat && !event_tap_active {
+                handle_voice_hotkey_down_on_main(voice_mode);
+            }
             return ptr::null_mut();
         }
         if hotkey.matches_event(key_code, mods, repeat, synthetic) {
@@ -6886,6 +7355,7 @@ pub fn install_hud_on_main(
         menu_tts_item,
         menu_stop_tts_item,
         menu_voice_item,
+        menu_dictation_item,
         menu_pin_item,
         _target: target,
         hotkey_swallow,
@@ -6894,6 +7364,7 @@ pub fn install_hud_on_main(
         previous_app: None,
         vm: initial_vm,
         voice_hotkey_machine: VoiceHotkeyMachine::default(),
+        dictation_hotkey_machine: VoiceHotkeyMachine::default(),
         last_body_signature: None,
         last_layout_signature: None,
         saved_top_left: None,
@@ -7660,7 +8131,8 @@ fn is_voice_speaking_now(st: &HudState) -> bool {
 }
 
 fn update_voice_placeholder_and_pill_labels(st: &HudState, speaking: bool) {
-    let pill_status = voice_pill_status_label(st.vm.stt_phase, speaking);
+    let pill_status =
+        voice_pill_status_label_for_target(st.vm.stt_phase, speaking, st.vm.stt_target);
     st.voice_pill_label
         .setStringValue(&NSString::from_str(pill_status));
     let hint_text = match st.vm.stt_phase {
@@ -7670,20 +8142,38 @@ fn update_voice_placeholder_and_pill_labels(st: &HudState, speaking: bool) {
     st.voice_pill_hint
         .setStringValue(&NSString::from_str(hint_text));
 
+    let pill_tip = match st.vm.stt_target {
+        HudSttTarget::Dictation => {
+            "System dictation active · Click to stop & insert · Option-click or Esc to cancel"
+        }
+        HudSttTarget::Copilot => {
+            "Voice capture active · Click to stop & send · Option-click or Esc to cancel"
+        }
+    };
+    let ns_pill_tip = NSString::from_str(pill_tip);
+    st.voice_pill_view.setToolTip(Some(&ns_pill_tip));
+    st.voice_pill_hit_button.setToolTip(Some(&ns_pill_tip));
+
     let default_placeholder = if st.config.input_placeholder.trim().is_empty() {
         "Ask Copilot…"
     } else {
         st.config.input_placeholder.as_str()
     };
+    // Dictation is decoupled from the Copilot HUD conversation flow, so keep the Copilot HUD
+    // composer placeholder untouched while dictating.
+    let copilot_phase = match st.vm.stt_target {
+        HudSttTarget::Copilot => st.vm.stt_phase,
+        HudSttTarget::Dictation => HudSttPhase::Idle,
+    };
     let active_placeholder = voice_composer_placeholder(
-        st.vm.stt_phase,
+        copilot_phase,
         speaking,
         default_placeholder,
         st.config.voice_hotkey,
     );
     st.input_placeholder
         .setStringValue(&NSString::from_str(&active_placeholder));
-    let placeholder_color = match st.vm.stt_phase {
+    let placeholder_color = match copilot_phase {
         HudSttPhase::Listening => srgb_color(HUD_VOICE_PLACEHOLDER_RGBA),
         HudSttPhase::Loading | HudSttPhase::Transcribing => srgb_color(HUD_PINNED_TEXT_RGBA),
         HudSttPhase::Idle => srgb_color(HUD_PLACEHOLDER_RGBA),
@@ -7692,13 +8182,18 @@ fn update_voice_placeholder_and_pill_labels(st: &HudState, speaking: bool) {
 }
 
 fn update_visible_voice_surface(st: &HudState, speaking: bool) {
-    if st.visible || matches!(st.vm.stt_phase, HudSttPhase::Idle) {
+    let copilot_phase = match st.vm.stt_target {
+        HudSttTarget::Copilot => st.vm.stt_phase,
+        HudSttTarget::Dictation => HudSttPhase::Idle,
+    };
+    if st.visible || matches!(copilot_phase, HudSttPhase::Idle) {
         st.chrome
-            .set_voice_state(st.vm.stt_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
+            .set_voice_state(copilot_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
     }
     if st.voice_pill_visible || matches!(st.vm.stt_phase, HudSttPhase::Idle) {
         st.voice_pill_view.set_voice_state(
             st.vm.stt_phase,
+            st.vm.stt_target,
             st.vm.stt_rms_pct,
             st.voice_pulse_step,
             speaking,
@@ -7710,8 +8205,16 @@ fn update_mic_visuals(mtm: MainThreadMarker, st: &mut HudState) {
     let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
     let speaking = is_voice_speaking_now(st);
     st.voice_speaking_active = speaking;
-    let title = mic_pill_label(st.vm.stt_phase, rms);
-    match st.vm.stt_phase {
+    let copilot_phase = match st.vm.stt_target {
+        HudSttTarget::Copilot => st.vm.stt_phase,
+        HudSttTarget::Dictation => HudSttPhase::Idle,
+    };
+    let dictation_phase = match st.vm.stt_target {
+        HudSttTarget::Dictation => st.vm.stt_phase,
+        HudSttTarget::Copilot => HudSttPhase::Idle,
+    };
+    let title = mic_pill_label(copilot_phase, rms);
+    match copilot_phase {
         HudSttPhase::Listening => {
             let white = srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA);
             st.bar_mic_button
@@ -7778,15 +8281,38 @@ fn update_mic_visuals(mtm: MainThreadMarker, st: &mut HudState) {
         }
     }
 
+    match dictation_phase {
+        HudSttPhase::Loading | HudSttPhase::Listening => {
+            st.menu_dictation_item
+                .setTitle(&NSString::from_str("Stop Dictation"));
+            st.menu_dictation_item.setState(NSControlStateValueOn);
+        }
+        HudSttPhase::Transcribing => {
+            st.menu_dictation_item
+                .setTitle(&NSString::from_str("Transcribing Dictation…"));
+            st.menu_dictation_item.setState(NSControlStateValueOn);
+        }
+        HudSttPhase::Idle => {
+            let dict_label = match st.config.dictation_hotkey {
+                Some(dk) => format!("Dictate ({})", dk.display_shortcut()),
+                None => "Dictate".to_string(),
+            };
+            st.menu_dictation_item
+                .setTitle(&NSString::from_str(&dict_label));
+            st.menu_dictation_item.setState(NSControlStateValueOff);
+        }
+    }
+
     update_visible_voice_surface(st, speaking);
     update_voice_placeholder_and_pill_labels(st, speaking);
 
     if let Some(button) = st.status_item.button(mtm) {
-        let bar_title = format_menu_bar_title_with_voice(
+        let bar_title = format_menu_bar_title_with_target(
             &st.config.menu_bar_title,
             st.vm.working,
             st.vm.unread_notifications,
             st.vm.stt_phase,
+            st.vm.stt_target,
         );
         button.setTitle(&NSString::from_str(&bar_title));
     }
@@ -7804,7 +8330,11 @@ fn sync_voice_pill_visibility_on_main(mtm: MainThreadMarker) {
         let Some(st) = guard.as_mut() else {
             return VoicePillAction::None;
         };
-        let want_visible = should_show_floating_voice_pill(st.vm.stt_phase, st.visible);
+        let want_visible = should_show_floating_voice_pill_for_target(
+            st.vm.stt_phase,
+            st.visible,
+            st.vm.stt_target,
+        );
         let speaking = is_voice_speaking_now(st);
         if want_visible && !st.voice_pill_visible {
             st.voice_pill_visible = true;
@@ -7825,6 +8355,7 @@ fn sync_voice_pill_visibility_on_main(mtm: MainThreadMarker) {
             ));
             st.voice_pill_view.set_voice_state(
                 st.vm.stt_phase,
+                st.vm.stt_target,
                 st.vm.stt_rms_pct,
                 st.voice_pulse_step,
                 speaking,
@@ -7834,14 +8365,18 @@ fn sync_voice_pill_visibility_on_main(mtm: MainThreadMarker) {
         } else if !want_visible && st.voice_pill_visible {
             st.voice_pill_visible = false;
             if st.visible {
-                if matches!(st.vm.stt_phase, HudSttPhase::Listening) {
+                let copilot_phase = match st.vm.stt_target {
+                    HudSttTarget::Copilot => st.vm.stt_phase,
+                    HudSttTarget::Dictation => HudSttPhase::Idle,
+                };
+                if matches!(copilot_phase, HudSttPhase::Listening) {
                     let rms = f32::from(st.vm.stt_rms_pct) / 100.0;
-                    let title = mic_pill_label(st.vm.stt_phase, rms);
+                    let title = mic_pill_label(copilot_phase, rms);
                     let white = srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA);
                     st.bar_mic_button.set_styled_title(title, 11.5, &white);
                 }
                 st.chrome
-                    .set_voice_state(st.vm.stt_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
+                    .set_voice_state(copilot_phase, st.vm.stt_rms_pct, st.voice_pulse_step);
             }
             VoicePillAction::Hide(st.voice_pill_panel.clone())
         } else {
@@ -8185,13 +8720,14 @@ fn effective_panel_height_on_main(st: &HudState, effective_w: f64) -> f64 {
 }
 
 fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_top: bool) {
-    // Update menu bar busy glyph (`◈`, `◈🎙`, `◈·`, `◈•N`) and dropdown live status line.
+    // Update menu bar busy glyph (`◈`, `◈🎙`, `◈✎`, `◈·`, `◈•N`) and dropdown live status line.
     if let Some(button) = st.status_item.button(mtm) {
-        let bar_title = format_menu_bar_title_with_voice(
+        let bar_title = format_menu_bar_title_with_target(
             &st.config.menu_bar_title,
             st.vm.working,
             st.vm.unread_notifications,
             st.vm.stt_phase,
+            st.vm.stt_target,
         );
         button.setTitle(&NSString::from_str(&bar_title));
     }
@@ -8696,21 +9232,37 @@ fn is_stt_active_on_main() -> bool {
     })
 }
 
-fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f32) {
-    let phase_changed = HUD_STATE.with(|slot| {
+fn set_stt_state_on_main(
+    mtm: MainThreadMarker,
+    phase: HudSttPhase,
+    rms_level: f32,
+    target: HudSttTarget,
+) {
+    let state_changed = HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(st) = guard.as_mut() else {
             return false;
         };
         let clamped_pct = (rms_level.clamp(0.0, 1.0) * 100.0).round() as u8;
-        if st.vm.stt_phase == phase && st.vm.stt_rms_pct == clamped_pct {
+        let effective_target = if matches!(phase, HudSttPhase::Idle) {
+            HudSttTarget::Copilot
+        } else {
+            target
+        };
+        if st.vm.stt_phase == phase
+            && st.vm.stt_target == effective_target
+            && st.vm.stt_rms_pct == clamped_pct
+        {
             return false;
         }
         let prev_phase = st.vm.stt_phase;
+        let prev_target = st.vm.stt_target;
         st.vm.stt_phase = phase;
+        st.vm.stt_target = effective_target;
         st.vm.stt_rms_pct = clamped_pct;
         if phase == HudSttPhase::Idle {
             st.voice_hotkey_machine.reset();
+            st.dictation_hotkey_machine.reset();
             stop_voice_pulse_on_main(st);
         } else {
             if matches!(phase, HudSttPhase::Listening) && rms_level >= VOICE_SPEAKING_RMS_THRESHOLD
@@ -8721,14 +9273,17 @@ fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f
             }
             start_voice_pulse_on_main(st);
         }
-        if prev_phase != phase {
+        if prev_phase != phase || prev_target != effective_target {
             update_mic_visuals(mtm, st);
             true
         } else {
-            // Same phase (RMS-only tick): update meter & visible surface without resetting
-            // tooltips or redundantly re-applying menu/status bar strings.
+            // Same phase & target (RMS-only tick): update meter & visible surface without
+            // resetting tooltips or redundantly re-applying menu/status bar strings.
             let speaking = is_voice_speaking_now(st);
-            if st.visible && matches!(phase, HudSttPhase::Listening) {
+            if st.visible
+                && matches!(phase, HudSttPhase::Listening)
+                && matches!(effective_target, HudSttTarget::Copilot)
+            {
                 let title = mic_pill_label(phase, rms_level);
                 let white = srgb_color(HUD_VOICE_LISTENING_TEXT_RGBA);
                 st.bar_mic_button.set_styled_title(title, 11.5, &white);
@@ -8741,7 +9296,7 @@ fn set_stt_state_on_main(mtm: MainThreadMarker, phase: HudSttPhase, rms_level: f
             false
         }
     });
-    if phase_changed {
+    if state_changed {
         sync_voice_pill_visibility_on_main(mtm);
     }
 }
@@ -8780,9 +9335,28 @@ fn click_bar_mic_on_main(_mtm: MainThreadMarker) {
         if !st.config.stt_enabled {
             return;
         }
-        if let Some(cmd) = resolve_bar_mic_click_action(st.vm.stt_phase, option_held) {
+        if let Some(cmd) =
+            resolve_bar_mic_click_action_with_target(st.vm.stt_phase, st.vm.stt_target, option_held)
+        {
             if matches!(cmd, HudCommand::CancelVoiceInput) {
                 st.voice_hotkey_machine.reset();
+            }
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
+fn click_voice_pill_on_main(_mtm: MainThreadMarker) {
+    let option_held = is_current_event_option_held();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if let Some(cmd) = resolve_voice_pill_click_action(st.vm.stt_phase, option_held) {
+            if matches!(cmd, HudCommand::CancelVoiceInput) {
+                st.voice_hotkey_machine.reset();
+                st.dictation_hotkey_machine.reset();
             }
             let _ = st.command_tx.send(cmd);
         }
@@ -8798,7 +9372,24 @@ fn toggle_voice_input_on_main() {
         if !st.config.stt_enabled {
             return;
         }
-        if let Some(cmd) = resolve_bar_mic_click_action(st.vm.stt_phase, false) {
+        if let Some(cmd) =
+            resolve_bar_mic_click_action_with_target(st.vm.stt_phase, st.vm.stt_target, false)
+        {
+            let _ = st.command_tx.send(cmd);
+        }
+    });
+}
+
+fn toggle_dictation_on_main() {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.dictation_enabled {
+            return;
+        }
+        if let Some(cmd) = resolve_dictation_toggle_action(st.vm.stt_phase, st.vm.stt_target) {
             let _ = st.command_tx.send(cmd);
         }
     });
@@ -8808,6 +9399,10 @@ fn toggle_voice_input_on_main() {
 /// Owned exclusively by [`EventTapHotKeyGuard`] on the macOS main thread.
 struct EventTapHotKeyContext {
     hotkey: HudHotkey,
+    voice_combo: Option<HudHotkey>,
+    voice_mode: HudVoiceMode,
+    dictation_combo: Option<HudHotkey>,
+    dictation_mode: HudVoiceMode,
     tap: Cell<crate::ffi::CFMachPortRef>,
 }
 
@@ -8824,7 +9419,13 @@ struct EventTapHotKeyGuard {
 }
 
 impl EventTapHotKeyGuard {
-    fn install(hotkey: HudHotkey) -> Option<Self> {
+    fn install(
+        hotkey: HudHotkey,
+        voice_combo: Option<HudHotkey>,
+        voice_mode: HudVoiceMode,
+        dictation_combo: Option<HudHotkey>,
+        dictation_mode: HudVoiceMode,
+    ) -> Option<Self> {
         use crate::ffi::{
             CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFRelease, CFRunLoopAddSource,
             CFRunLoopGetCurrent, CGEventTapCreate, CGEventTapEnable, K_CG_EVENT_KEY_DOWN,
@@ -8834,6 +9435,10 @@ impl EventTapHotKeyGuard {
 
         let ctx = Box::into_raw(Box::new(EventTapHotKeyContext {
             hotkey,
+            voice_combo,
+            voice_mode,
+            dictation_combo,
+            dictation_mode,
             tap: Cell::new(ptr::null_mut()),
         }));
         let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
@@ -8959,16 +9564,34 @@ unsafe extern "C" fn event_tap_hotkey_callback(
             return event;
         };
 
-        match decide_hotkey_tap_action(ctx.hotkey, key_code, flags, raw_repeat != 0, user_data) {
+        match decide_hotkey_tap_action_multi(
+            ctx.hotkey,
+            ctx.voice_combo,
+            ctx.dictation_combo,
+            key_code,
+            flags,
+            raw_repeat != 0,
+            user_data,
+        ) {
             HotkeyTapAction::PassThrough => event,
             HotkeyTapAction::SwallowOnly => ptr::null_mut(),
             HotkeyTapAction::SwallowAndToggle => {
                 // Because the tap swallows Space before AppKit monitors observe it, notify the
-                // double-tap voice trigger machine so `Option+Space` never arms `⌥⌥`.
+                // double-tap voice/dictation trigger machines so `Option+Space` never arms them.
                 handle_voice_chording_interruption_on_main();
                 if let Some(mtm) = MainThreadMarker::new() {
                     toggle_hud_on_main(mtm);
                 }
+                ptr::null_mut()
+            }
+            HotkeyTapAction::SwallowAndVoiceDown => {
+                handle_voice_chording_interruption_on_main();
+                handle_voice_hotkey_down_on_main(ctx.voice_mode);
+                ptr::null_mut()
+            }
+            HotkeyTapAction::SwallowAndDictationDown => {
+                handle_voice_chording_interruption_on_main();
+                handle_dictation_hotkey_down_on_main(ctx.dictation_mode);
                 ptr::null_mut()
             }
         }
@@ -8985,8 +9608,20 @@ enum GlobalHotkeySwallow {
 }
 
 impl GlobalHotkeySwallow {
-    fn install(hotkey: HudHotkey) -> Option<Self> {
-        if let Some(guard) = EventTapHotKeyGuard::install(hotkey) {
+    fn install(
+        hotkey: HudHotkey,
+        voice_combo: Option<HudHotkey>,
+        voice_mode: HudVoiceMode,
+        dictation_combo: Option<HudHotkey>,
+        dictation_mode: HudVoiceMode,
+    ) -> Option<Self> {
+        if let Some(guard) = EventTapHotKeyGuard::install(
+            hotkey,
+            voice_combo,
+            voice_mode,
+            dictation_combo,
+            dictation_mode,
+        ) {
             return Some(Self::EventTap { _guard: guard });
         }
         match CarbonHotKeyGuard::register(hotkey) {
@@ -9186,10 +9821,12 @@ unsafe extern "C" fn carbon_hotkey_handler(
 
 fn handle_voice_chording_interruption_on_main() {
     HUD_STATE.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut()
-            && let Some(cmd) = st.voice_hotkey_machine.on_chording_interruption()
-        {
-            let _ = st.command_tx.send(cmd);
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            let voice_cancel = st.voice_hotkey_machine.on_chording_interruption();
+            let dictation_cancel = st.dictation_hotkey_machine.on_chording_interruption();
+            if let Some(cmd) = voice_cancel.or(dictation_cancel) {
+                let _ = st.command_tx.send(cmd);
+            }
         }
     });
 }
@@ -9205,7 +9842,14 @@ fn handle_voice_double_tap_flags_on_main(
         let Some(st) = guard.as_mut() else {
             return;
         };
-        if !st.config.stt_enabled {
+        if !st.config.stt_enabled
+            || !can_trigger_voice_for_target(
+                st.vm.stt_phase,
+                st.vm.stt_target,
+                HudSttTarget::Copilot,
+            )
+        {
+            st.voice_hotkey_machine.sync_modifier_ignored(mod_key, mods);
             return;
         }
         if let Some(cmd) = st.voice_hotkey_machine.on_double_tap_flags_changed(
@@ -9215,7 +9859,45 @@ fn handle_voice_double_tap_flags_on_main(
             st.vm.stt_phase,
             now,
         ) {
-            let _ = st.command_tx.send(cmd);
+            let _ = st
+                .command_tx
+                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Copilot));
+        }
+    });
+}
+
+fn handle_dictation_double_tap_flags_on_main(
+    mod_key: HudModifierKey,
+    mods: HudModifiers,
+    mode: HudVoiceMode,
+) {
+    let now = Instant::now();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.dictation_enabled
+            || !can_trigger_voice_for_target(
+                st.vm.stt_phase,
+                st.vm.stt_target,
+                HudSttTarget::Dictation,
+            )
+        {
+            st.dictation_hotkey_machine
+                .sync_modifier_ignored(mod_key, mods);
+            return;
+        }
+        if let Some(cmd) = st.dictation_hotkey_machine.on_double_tap_flags_changed(
+            mod_key,
+            mods,
+            mode,
+            st.vm.stt_phase,
+            now,
+        ) {
+            let _ = st
+                .command_tx
+                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Dictation));
         }
     });
 }
@@ -9227,14 +9909,22 @@ fn handle_voice_hotkey_down_on_main(mode: HudVoiceMode) {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        if !st.config.stt_enabled {
+        if !st.config.stt_enabled
+            || !can_trigger_voice_for_target(
+                st.vm.stt_phase,
+                st.vm.stt_target,
+                HudSttTarget::Copilot,
+            )
+        {
             return;
         }
         if let Some(cmd) = st
             .voice_hotkey_machine
             .on_key_down(mode, st.vm.stt_phase, now)
         {
-            let _ = st.command_tx.send(cmd);
+            let _ = st
+                .command_tx
+                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Copilot));
         }
     });
 }
@@ -9256,6 +9946,50 @@ fn handle_voice_hotkey_release_on_main(mode: HudVoiceMode) -> bool {
     })
 }
 
+fn handle_dictation_hotkey_down_on_main(mode: HudVoiceMode) {
+    let now = Instant::now();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.config.dictation_enabled
+            || !can_trigger_voice_for_target(
+                st.vm.stt_phase,
+                st.vm.stt_target,
+                HudSttTarget::Dictation,
+            )
+        {
+            return;
+        }
+        if let Some(cmd) = st
+            .dictation_hotkey_machine
+            .on_key_down(mode, st.vm.stt_phase, now)
+        {
+            let _ = st
+                .command_tx
+                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Dictation));
+        }
+    });
+}
+
+fn handle_dictation_hotkey_release_on_main(mode: HudVoiceMode) -> bool {
+    let now = Instant::now();
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return false;
+        };
+        if !st.dictation_hotkey_machine.is_key_down_active() {
+            return false;
+        }
+        if let Some(cmd) = st.dictation_hotkey_machine.on_release(mode, now) {
+            let _ = st.command_tx.send(cmd);
+        }
+        true
+    })
+}
+
 fn emit_cancel_voice_input_on_main() {
     HUD_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -9263,6 +9997,7 @@ fn emit_cancel_voice_input_on_main() {
             return;
         };
         st.voice_hotkey_machine.reset();
+        st.dictation_hotkey_machine.reset();
         let _ = st.command_tx.send(HudCommand::CancelVoiceInput);
     });
 }
@@ -9623,11 +10358,12 @@ fn increment_unread_badge_on_main(mtm: MainThreadMarker) {
         }
         st.vm.unread_notifications = st.vm.unread_notifications.saturating_add(1);
         if let Some(button) = st.status_item.button(mtm) {
-            let bar_title = format_menu_bar_title_with_voice(
+            let bar_title = format_menu_bar_title_with_target(
                 &st.config.menu_bar_title,
                 st.vm.working,
                 st.vm.unread_notifications,
                 st.vm.stt_phase,
+                st.vm.stt_target,
             );
             button.setTitle(&NSString::from_str(&bar_title));
         }
@@ -9645,11 +10381,12 @@ fn clear_unread_badge_on_main(mtm: MainThreadMarker) {
         }
         st.vm.unread_notifications = 0;
         if let Some(button) = st.status_item.button(mtm) {
-            let bar_title = format_menu_bar_title_with_voice(
+            let bar_title = format_menu_bar_title_with_target(
                 &st.config.menu_bar_title,
                 st.vm.working,
                 st.vm.unread_notifications,
                 st.vm.stt_phase,
+                st.vm.stt_target,
             );
             button.setTitle(&NSString::from_str(&bar_title));
         }
@@ -10426,6 +11163,26 @@ mod tests {
         );
 
         clear_hud_window_id_hook();
+
+        // Multi-window exclusion hook publishes BOTH the Copilot HUD panel and the floating
+        // dictation pill simultaneously when both are visible at the same time.
+        let multi_events = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+        let multi_clone = Arc::clone(&multi_events);
+        set_hud_window_ids_hook(move |wids| {
+            multi_clone.lock().unwrap().push(wids);
+        });
+        publish_hud_window_id_raw(11_111);
+        publish_voice_pill_window_id_raw(22_222);
+        assert_eq!(active_excluded_hud_window_ids(), vec![11_111, 22_222]);
+        clear_voice_pill_window_id();
+        assert_eq!(active_excluded_hud_window_ids(), vec![11_111]);
+        clear_hud_panel_window_id();
+        assert!(active_excluded_hud_window_ids().is_empty());
+        assert_eq!(
+            *multi_events.lock().unwrap(),
+            vec![vec![11_111], vec![11_111, 22_222], vec![11_111], vec![]]
+        );
+        clear_hud_window_ids_hook();
     }
 
     #[test]
@@ -12096,6 +12853,26 @@ mod tests {
             ),
             None
         );
+
+        // 8. Standalone global STT dictation isolation: while Dictation owns the mic, Copilot's
+        // Option trigger is gated out (`can_trigger_voice_for_target == false`) and routes through
+        // `sync_modifier_ignored`, so Option taps never stop standalone dictation and never wedge
+        // Copilot's next double-Option capture once dictation ends.
+        assert!(!can_trigger_voice_for_target(
+            HudSttPhase::Listening,
+            HudSttTarget::Dictation,
+            HudSttTarget::Copilot,
+        ));
+        assert!(can_trigger_voice_for_target(
+            HudSttPhase::Listening,
+            HudSttTarget::Copilot,
+            HudSttTarget::Copilot,
+        ));
+        assert!(!can_trigger_voice_for_target(
+            HudSttPhase::Listening,
+            HudSttTarget::Copilot,
+            HudSttTarget::Dictation,
+        ));
     }
 
     #[test]
@@ -12339,6 +13116,312 @@ mod tests {
         assert_eq!(
             secondary_frame.y,
             (1415.0 - VOICE_PILL_TOP_INSET - VOICE_PILL_HEIGHT).round()
+        );
+    }
+
+    #[test]
+    fn hud_standalone_dictation_hotkey_visuals_mutual_exclusion_and_event_tap() {
+        let cfg = HudConfig::default();
+        assert!(cfg.dictation_enabled);
+        assert_eq!(
+            cfg.dictation_hotkey,
+            Some(HudVoiceTrigger::default_dictation())
+        );
+        assert_eq!(
+            HudVoiceTrigger::default_dictation().display_shortcut(),
+            "⌃⌃"
+        );
+        assert_ne!(cfg.dictation_hotkey, cfg.voice_hotkey);
+        assert_eq!(cfg.dictation_mode, HudVoiceMode::Hybrid);
+
+        // Display shortcut formats letters and function keys cleanly for custom KeyCombo bindings.
+        let ctrl_shift_d = HudHotkey {
+            key_code: 2, // D
+            command: false,
+            option: false,
+            control: true,
+            shift: true,
+        };
+        assert_eq!(ctrl_shift_d.display_shortcut(), "⌃⇧D");
+        let opt_f5 = HudHotkey {
+            key_code: 96, // F5
+            command: false,
+            option: true,
+            control: false,
+            shift: false,
+        };
+        assert_eq!(opt_f5.display_shortcut(), "⌥F5");
+
+        // Floating pill is ALWAYS visible for Dictation (even when Copilot HUD is open), whereas
+        // Copilot voice only shows the floating pill when the HUD is hidden.
+        assert!(!should_show_floating_voice_pill_for_target(
+            HudSttPhase::Idle,
+            false,
+            HudSttTarget::Dictation
+        ));
+        assert!(should_show_floating_voice_pill_for_target(
+            HudSttPhase::Listening,
+            true,
+            HudSttTarget::Dictation
+        ));
+        assert!(should_show_floating_voice_pill_for_target(
+            HudSttPhase::Transcribing,
+            true,
+            HudSttTarget::Dictation
+        ));
+        assert!(!should_show_floating_voice_pill_for_target(
+            HudSttPhase::Listening,
+            true,
+            HudSttTarget::Copilot
+        ));
+
+        // Distinct labels & menu bar indicator for Dictation vs Copilot Voice.
+        assert_eq!(
+            voice_pill_status_label_for_target(
+                HudSttPhase::Loading,
+                false,
+                HudSttTarget::Dictation
+            ),
+            "Loading…"
+        );
+        assert_eq!(
+            voice_pill_status_label_for_target(
+                HudSttPhase::Listening,
+                false,
+                HudSttTarget::Dictation
+            ),
+            "Dictating"
+        );
+        assert_eq!(
+            voice_pill_status_label_for_target(
+                HudSttPhase::Listening,
+                true,
+                HudSttTarget::Dictation
+            ),
+            "Dictating…"
+        );
+        assert_eq!(
+            voice_pill_status_label_for_target(
+                HudSttPhase::Transcribing,
+                false,
+                HudSttTarget::Dictation
+            ),
+            "Transcribing…"
+        );
+        assert_eq!(
+            format_menu_bar_title_with_target(
+                "◈",
+                false,
+                0,
+                HudSttPhase::Listening,
+                HudSttTarget::Dictation
+            ),
+            "◈✎"
+        );
+        assert_eq!(
+            format_menu_bar_title_with_target(
+                "◈",
+                false,
+                0,
+                HudSttPhase::Listening,
+                HudSttTarget::Copilot
+            ),
+            "◈🎙"
+        );
+
+        // Mutual exclusion between Copilot voice and Dictation.
+        assert!(can_trigger_voice_for_target(
+            HudSttPhase::Idle,
+            HudSttTarget::Copilot,
+            HudSttTarget::Dictation
+        ));
+        assert!(!can_trigger_voice_for_target(
+            HudSttPhase::Listening,
+            HudSttTarget::Dictation,
+            HudSttTarget::Copilot
+        ));
+        assert!(!can_trigger_voice_for_target(
+            HudSttPhase::Listening,
+            HudSttTarget::Copilot,
+            HudSttTarget::Dictation
+        ));
+        assert_eq!(
+            resolve_bar_mic_click_action_with_target(
+                HudSttPhase::Listening,
+                HudSttTarget::Dictation,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_dictation_toggle_action(HudSttPhase::Listening, HudSttTarget::Copilot),
+            None
+        );
+        assert_eq!(
+            resolve_dictation_toggle_action(HudSttPhase::Idle, HudSttTarget::Copilot),
+            Some(HudCommand::StartDictation {
+                auto_stop_on_pause: true
+            })
+        );
+        assert_eq!(
+            resolve_dictation_toggle_action(HudSttPhase::Listening, HudSttTarget::Dictation),
+            Some(HudCommand::StopVoiceInput)
+        );
+        assert_eq!(
+            resolve_voice_pill_click_action(HudSttPhase::Listening, false),
+            Some(HudCommand::StopVoiceInput)
+        );
+        assert_eq!(
+            resolve_voice_pill_click_action(HudSttPhase::Listening, true),
+            Some(HudCommand::CancelVoiceInput)
+        );
+
+        // Double-Control (⌃⌃) maps StartVoiceInput -> StartDictation cleanly and ignores Ctrl+C chords.
+        let t0 = Instant::now();
+        let mut dict_machine = VoiceHotkeyMachine::default();
+        let ctrl_only = HudModifiers {
+            control: true,
+            ..HudModifiers::default()
+        };
+        let none = HudModifiers::default();
+        assert_eq!(
+            dict_machine.on_double_tap_flags_changed(
+                HudModifierKey::Control,
+                ctrl_only,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0
+            ),
+            None
+        );
+        assert_eq!(
+            dict_machine.on_double_tap_flags_changed(
+                HudModifierKey::Control,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(80)
+            ),
+            None
+        );
+        let started = dict_machine
+            .on_double_tap_flags_changed(
+                HudModifierKey::Control,
+                ctrl_only,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(190),
+            )
+            .map(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation));
+        assert_eq!(
+            started,
+            Some(HudCommand::StartDictation {
+                auto_stop_on_pause: false
+            })
+        );
+        // Holding >= 350ms acts as push-to-talk and stops on release.
+        let stopped = dict_machine.on_double_tap_flags_changed(
+            HudModifierKey::Control,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Listening,
+            t0 + Duration::from_millis(700),
+        );
+        assert_eq!(stopped, Some(HudCommand::StopVoiceInput));
+
+        // CGEventTap multi-hotkey decision swallows KeyCombo dictation hotkey & repeats while
+        // preserving SYNTHETIC_MARK pass-through.
+        let hud_hk = HudHotkey::default();
+        let ctrl_shift_flags =
+            crate::ffi::K_CG_EVENT_FLAG_MASK_CONTROL | crate::ffi::K_CG_EVENT_FLAG_MASK_SHIFT;
+        assert_eq!(
+            decide_hotkey_tap_action_multi(
+                hud_hk,
+                None,
+                Some(ctrl_shift_d),
+                2,
+                ctrl_shift_flags,
+                false,
+                0
+            ),
+            HotkeyTapAction::SwallowAndDictationDown
+        );
+        assert_eq!(
+            decide_hotkey_tap_action_multi(
+                hud_hk,
+                None,
+                Some(ctrl_shift_d),
+                2,
+                ctrl_shift_flags,
+                true,
+                0
+            ),
+            HotkeyTapAction::SwallowOnly
+        );
+        assert_eq!(
+            decide_hotkey_tap_action_multi(
+                hud_hk,
+                None,
+                Some(ctrl_shift_d),
+                2,
+                ctrl_shift_flags,
+                false,
+                crate::ffi::SYNTHETIC_MARK
+            ),
+            HotkeyTapAction::PassThrough
+        );
+
+        // Regression: releasing a modifier while the other STT mode owns the mic must sync
+        // `modifier_was_down` so the next double-tap gesture is not wedged.
+        let mut opt_machine = VoiceHotkeyMachine::default();
+        let opt_only = HudModifiers {
+            option: true,
+            ..HudModifiers::default()
+        };
+        assert_eq!(
+            opt_machine.on_double_tap_flags_changed(
+                HudModifierKey::Option,
+                opt_only,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0,
+            ),
+            None
+        );
+        // Simulate dictation starting via Option+Shift+D and Option releasing while dictating.
+        opt_machine.sync_modifier_ignored(HudModifierKey::Option, none);
+        // Once idle again, the very next clean double-tap Option must arm and start immediately.
+        assert_eq!(
+            opt_machine.on_double_tap_flags_changed(
+                HudModifierKey::Option,
+                opt_only,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(500),
+            ),
+            None
+        );
+        assert_eq!(
+            opt_machine.on_double_tap_flags_changed(
+                HudModifierKey::Option,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(560),
+            ),
+            None
+        );
+        assert_eq!(
+            opt_machine.on_double_tap_flags_changed(
+                HudModifierKey::Option,
+                opt_only,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(660),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
         );
     }
 }
