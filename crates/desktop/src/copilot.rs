@@ -11,17 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context as _, Result};
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationInsertMethod,
-    FleetPeerSummary, HostPresence, HubDeliveryEvent, HubRole, HubStore, HubSyncClient,
-    HubSyncWorker, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
-    ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
-    display_model_name, format_dictated_text, format_tool_activity_line, inspect_stt_models,
-    inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config,
-    resolve_local_config_write_path, resolve_shared_config_path, sanitize_notification,
-    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts, supervise_hub_http,
-    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
+    FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient, HubSyncWorker, LlmEffort,
+    McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput, RuntimeIdentity,
+    StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name, format_dictated_text,
+    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
+    load_layered_copilot_config, resolve_local_config_write_path, resolve_shared_config_path,
+    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
+    supervise_hub_http, synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
 };
 #[cfg(target_os = "macos")]
-use desktop_copilot::{DictationConfig, TtsAckMode};
+use desktop_copilot::{DictationConfig, HubDeliveryEvent, TtsAckMode};
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
 
