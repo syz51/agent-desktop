@@ -371,12 +371,12 @@ Constructing `MemoryStore` performs zero disk I/O and read-only lookups never cr
 1. **`profile.md`** — Concise standing user preferences & operating rules (warns past `4 KiB`, appends atomically with deduplication and unified diff output).
 2. **Lazy `playbooks/<slug>.md`** — Loaded strictly on demand when the focused bundle ID, focused app name, front-matter `triggers:`, or prompt keywords match. **0 bytes loaded** when unmatched; combined payload capped at `8 KiB`.
 3. **`desk_state.json`** — Atomic JSON snapshot holding `active_threads` (tracked T3 threads, automatically registered when Copilot turns extract T3 thread pointers so `ThreadWatcher` picks them up), rolling last-`10` `recent_actions` (persisting completed, `[cancelled]`, and `[failed]` turns alike), `preferred_model`, and transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`).
-4. **Optional SQLite FTS5 `history.db`** — WAL-mode `0600` episodic archive of compact task summaries + extracted pointers (`thread_id`, `pr_url`, `board_id`) across completed, cancelled, and failed turns, indexed via FTS5 + `bm25` ranking. Queried **strictly on demand** via `desktop copilot memory search` and never dumped into `MemoryBundle`; runs passive SQLite WAL checkpointing (`MemoryStore::checkpoint_wal`) on reset and shutdown.
+4. **Optional SQLite FTS5 `history.db`** — WAL-mode `0600` episodic archive of compact task summaries + extracted pointers (`thread_id`, `pr_url`, `board_id`) across completed, cancelled, and failed turns (indexed via FTS5 + `bm25` ranking) plus a structured `events` table persisting background events (such as `ThreadWatcher` T3 thread status transitions) so they stay internal to Copilot's state without disrupting the HUD chat transcript. Queried **strictly on demand** via `desktop copilot memory search` and `desktop copilot memory events`, never dumped into `MemoryBundle`; runs passive SQLite WAL checkpointing (`MemoryStore::checkpoint_wal`) on reset and shutdown.
 
 ### 10.5 Zero-Token Background `ThreadWatcher`
 
 - **Zero LLM tokens & zero idle CPU:** `ThreadWatcher` polls actively running T3 threads recorded in `desk_state.json` using `T3Runner::show_thread` (default every `5 s`). When no tracked threads are actively running, the Tokio task parks on a `WatcherNotifier` (`tokio::sync::Notify`) with zero timers and zero polling until notified of a tracked thread update.
-- **Non-blocking attention notifications:** When a thread transitions into a terminal or attention state (`done`, `completed`, `idle`, `failed`, `error`, `blocked`, `waiting`, `cancelled`, `interrupted`, etc.), the watcher updates `desk_state.json`, emits a `WatcherEvent`, displays a non-blocking HUD toast (`HudHandle::show_toast`) without stealing focus (while preserving live HUD token counts), and can optionally render a dismissible Guide Mode callout overlay.
+- **Quiet internal state & persistent event log:** When a tracked thread changes status (intermediate or terminal/attention states such as `done`, `completed`, `idle`, `failed`, `error`, `blocked`, `waiting`, `cancelled`, `interrupted`), the watcher updates `desk_state.json`, persists a structured `BackgroundEventRecord` into `history.db`'s `events` table, and emits `WatcherEvent` for terminal/attention transitions. The macOS HUD coordinator quietly refreshes only the tracked-thread count badge in the HUD footer/menu without injecting events into or interrupting the user's chat transcript. Optional Guide Mode callout overlays remain opt-in via `WatcherConfig::show_guide_callout`.
 
 ### 10.6 Quick-Start Commands & Optional macOS LaunchAgent
 
@@ -400,6 +400,7 @@ desktop copilot memory show
 desktop copilot memory add-rule "Prefer Guide Mode overlays over clicking inside browsers"
 desktop copilot memory playbooks
 desktop copilot memory search "overlay clamp" --app Xcode --limit 5
+desktop copilot memory events --kind t3_thread_status --limit 20
 
 # Optional: install & bootstrap ~/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist
 # (LimitLoadToSessionType=Aqua, KeepAlive.SuccessfulExit=false, logs in ~/.local/state/agent-desktop/copilot.{out,err}.log)

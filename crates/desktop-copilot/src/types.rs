@@ -667,6 +667,37 @@ pub struct MemorySearchHit {
     pub rank: f64,
 }
 
+/// Structured background event persisted in `history.db` (`events` table)
+/// so background status updates (e.g. T3 thread transitions, milestones) stay
+/// internal to Copilot's state and remain queryable later without disrupting
+/// the user's HUD chat transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundEventRecord {
+    #[serde(default)]
+    pub id: i64,
+    pub timestamp: DateTime<Utc>,
+    /// Event category (e.g. `"t3_thread_status"`, `"milestone"`).
+    pub kind: String,
+    /// Producer name (e.g. `"thread_watcher"`).
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Execution category & effort types
 // ---------------------------------------------------------------------------

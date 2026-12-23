@@ -32,9 +32,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    ActionLogEntry, CopilotConfig, CopilotError, DeskState, EpisodicRecord, ExecutionRung,
-    LoadedPlaybook, MAX_KNOWN_T3_PROJECTS, MemoryBundle, MemorySearchHit, TrackedThread,
-    validate_gemini_model,
+    ActionLogEntry, BackgroundEventRecord, CopilotConfig, CopilotError, DeskState, EpisodicRecord,
+    ExecutionRung, LoadedPlaybook, MAX_KNOWN_T3_PROJECTS, MemoryBundle, MemorySearchHit,
+    TrackedThread, validate_gemini_model,
 };
 
 /// Recommended maximum size of `profile.md` before returning a size warning.
@@ -804,6 +804,199 @@ impl MemoryStore {
         Ok(hits)
     }
 
+    /// Persist a structured background event into `history.db` (`events` table)
+    /// so incoming status updates remain inspectable later without appearing in
+    /// the user's HUD chat transcript.
+    pub fn record_event(&self, event: &BackgroundEventRecord) -> Result<i64, CopilotError> {
+        let kind = event.kind.trim();
+        if kind.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "background event kind must not be empty".into(),
+            ));
+        }
+        let source = event.source.trim();
+        if source.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "background event source must not be empty".into(),
+            ));
+        }
+        let title = event.title.trim();
+        let summary = event.summary.trim();
+        if summary.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "background event summary must not be empty".into(),
+            ));
+        }
+
+        let thread_id = event.thread_id.as_deref().and_then(non_empty_trimmed);
+        let host = event.host.as_deref().and_then(non_empty_trimmed);
+        let project = event.project.as_deref().and_then(non_empty_trimmed);
+        let topic = event.topic.as_deref().and_then(non_empty_trimmed);
+        let previous_status = event.previous_status.as_deref().and_then(non_empty_trimmed);
+        let status = event.status.as_deref().and_then(non_empty_trimmed);
+        let payload_json = event.payload_json.as_deref().and_then(non_empty_trimmed);
+        let timestamp = format_utc_sortable(event.timestamp);
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+
+        conn.execute(
+            "INSERT INTO events (
+                 timestamp, kind, source, thread_id, host, project, topic,
+                 previous_status, status, title, summary, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                timestamp,
+                kind,
+                source,
+                thread_id,
+                host,
+                project,
+                topic,
+                previous_status,
+                status,
+                title,
+                summary,
+                payload_json
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(id)
+    }
+
+    /// List recently persisted background events from `history.db` (`events`
+    /// table) in reverse chronological order with optional `kind` and
+    /// `thread_id` filters. Never creates an empty DB file on disk.
+    pub fn list_recent_events(
+        &self,
+        kind: Option<&str>,
+        thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BackgroundEventRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let kind_filter = kind.and_then(non_empty_trimmed);
+        let thread_filter = thread_id.and_then(non_empty_trimmed);
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                 id,
+                 timestamp,
+                 kind,
+                 source,
+                 thread_id,
+                 host,
+                 project,
+                 topic,
+                 previous_status,
+                 status,
+                 title,
+                 summary,
+                 payload_json
+             FROM events
+             WHERE (?1 IS NULL OR LOWER(kind) = LOWER(?1))
+               AND (?2 IS NULL OR thread_id = ?2)
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?3",
+        )?;
+
+        let rows = stmt.query_map(params![kind_filter, thread_filter, limit_i64], |row| {
+            let id: i64 = row.get(0)?;
+            let ts_raw: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let source: String = row.get(3)?;
+            let thread_id: Option<String> = row.get(4)?;
+            let host: Option<String> = row.get(5)?;
+            let project: Option<String> = row.get(6)?;
+            let topic: Option<String> = row.get(7)?;
+            let previous_status: Option<String> = row.get(8)?;
+            let status: Option<String> = row.get(9)?;
+            let title: String = row.get(10)?;
+            let summary: String = row.get(11)?;
+            let payload_json: Option<String> = row.get(12)?;
+            Ok((
+                id,
+                ts_raw,
+                kind,
+                source,
+                thread_id,
+                host,
+                project,
+                topic,
+                previous_status,
+                status,
+                title,
+                summary,
+                payload_json,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                ts_raw,
+                kind,
+                source,
+                thread_id,
+                host,
+                project,
+                topic,
+                previous_status,
+                status,
+                title,
+                summary,
+                payload_json,
+            ) = row?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!(
+                        "invalid event timestamp {ts_raw:?} for row {id}: {err}"
+                    ))
+                })?;
+            out.push(BackgroundEventRecord {
+                id,
+                timestamp,
+                kind,
+                source,
+                thread_id,
+                host,
+                project,
+                topic,
+                previous_status,
+                status,
+                title,
+                summary,
+                payload_json,
+            });
+        }
+
+        Ok(out)
+    }
+
     /// Run a passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
     /// on `history.db`.
     ///
@@ -1538,7 +1731,27 @@ fn open_and_init_history_db(path: &Path) -> Result<Connection, CopilotError> {
             VALUES ('delete', old.id, old.summary, old.app, old.host, old.thread_id, old.pr_url, old.board_id);
             INSERT INTO episodes_fts(rowid, summary, app, host, thread_id, pr_url, board_id)
             VALUES (new.id, new.summary, new.app, new.host, new.thread_id, new.pr_url, new.board_id);
-        END;",
+        END;
+
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            source TEXT NOT NULL,
+            thread_id TEXT,
+            host TEXT,
+            project TEXT,
+            topic TEXT,
+            previous_status TEXT,
+            status TEXT,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            payload_json TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+        CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+        CREATE INDEX IF NOT EXISTS idx_events_thread_id ON events(thread_id);",
     )?;
 
     if !is_memory {
@@ -2773,5 +2986,105 @@ mod tests {
             .expect("save oversized desk state");
         let reloaded = store.load_desk_state().expect("reload desk state");
         assert_eq!(reloaded.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
+    }
+
+    #[test]
+    fn background_events_persist_and_filter_without_touching_disk_on_empty_reads() {
+        let (_dir, clock, store) = make_store();
+        assert!(!store.config().history_db_path.exists());
+
+        // Read-only listing when history.db does not exist must not create the file.
+        assert!(
+            store
+                .list_recent_events(None, None, 10)
+                .expect("empty list")
+                .is_empty()
+        );
+        assert!(!store.config().history_db_path.exists());
+
+        // Validation rejects empty kind/source/summary.
+        let invalid = BackgroundEventRecord {
+            id: 0,
+            timestamp: clock.now(),
+            kind: "   ".into(),
+            source: "thread_watcher".into(),
+            thread_id: None,
+            host: None,
+            project: None,
+            topic: None,
+            previous_status: None,
+            status: None,
+            title: "t".into(),
+            summary: "s".into(),
+            payload_json: None,
+        };
+        assert!(store.record_event(&invalid).is_err());
+
+        let t1 = clock.now();
+        let id1 = store
+            .record_event(&BackgroundEventRecord {
+                id: 0,
+                timestamp: t1,
+                kind: "t3_thread_status".into(),
+                source: "thread_watcher".into(),
+                thread_id: Some("t3-alpha".into()),
+                host: Some("local".into()),
+                project: Some("agent-desktop".into()),
+                topic: Some("HUD layout".into()),
+                previous_status: Some("running".into()),
+                status: Some("completed".into()),
+                title: "T3 completed: HUD layout".into(),
+                summary: "[t3-alpha] agent-desktop (local) -> completed".into(),
+                payload_json: Some("{\"status\":\"completed\"}".into()),
+            })
+            .expect("record event 1");
+
+        clock.advance(chrono::Duration::seconds(15));
+        let t2 = clock.now();
+        let id2 = store
+            .record_event(&BackgroundEventRecord {
+                id: 0,
+                timestamp: t2,
+                kind: "milestone".into(),
+                source: "copilot".into(),
+                thread_id: Some("t3-beta".into()),
+                host: Some("pro".into()),
+                project: Some("agent-desktop".into()),
+                topic: Some("CI build".into()),
+                previous_status: None,
+                status: Some("green".into()),
+                title: "CI passed".into(),
+                summary: "Linux CI workflow succeeded".into(),
+                payload_json: None,
+            })
+            .expect("record event 2");
+        assert!(id2 > id1);
+
+        // Reverse chronological order by default.
+        let all = store
+            .list_recent_events(None, None, 10)
+            .expect("list all events");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, id2);
+        assert_eq!(all[0].kind, "milestone");
+        assert_eq!(all[1].id, id1);
+        assert_eq!(all[1].thread_id.as_deref(), Some("t3-alpha"));
+        assert_eq!(
+            all[1].payload_json.as_deref(),
+            Some("{\"status\":\"completed\"}")
+        );
+
+        // Filter by kind (case-insensitive) and thread_id.
+        let by_kind = store
+            .list_recent_events(Some("T3_THREAD_STATUS"), None, 10)
+            .expect("filter by kind");
+        assert_eq!(by_kind.len(), 1);
+        assert_eq!(by_kind[0].id, id1);
+
+        let by_thread = store
+            .list_recent_events(None, Some("t3-beta"), 10)
+            .expect("filter by thread");
+        assert_eq!(by_thread.len(), 1);
+        assert_eq!(by_thread[0].id, id2);
     }
 }

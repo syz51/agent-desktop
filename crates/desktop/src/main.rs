@@ -387,6 +387,18 @@ enum CopilotMemorySubcommand {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Inspect persisted background events (`history.db` `events` table).
+    Events {
+        /// Optional case-insensitive event kind filter (e.g. `t3_thread_status`).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional tracked thread ID filter.
+        #[arg(long)]
+        thread_id: Option<String>,
+        /// Maximum number of recent events to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1567,6 +1579,19 @@ async fn run_cli_command(
                             json_out,
                         )?;
                     }
+                    CopilotMemorySubcommand::Events {
+                        kind,
+                        thread_id,
+                        limit,
+                    } => {
+                        desktop::copilot::run_memory_events(
+                            &cfg,
+                            kind.as_deref(),
+                            thread_id.as_deref(),
+                            limit,
+                            json_out,
+                        )?;
+                    }
                 }
             }
         },
@@ -2401,5 +2426,32 @@ mod tests {
         let mem_search_all =
             Cli::try_parse_from(["desktop", "copilot", "memory", "search", "ci"]).unwrap();
         assert_eq!(mem_search_all.host, None);
+
+        let mem_events = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "memory",
+            "events",
+            "--kind",
+            "t3_thread_status",
+            "--thread-id",
+            "t3-123",
+            "--limit",
+            "15",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mem_events.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Memory {
+                    action: CopilotMemorySubcommand::Events {
+                        kind: Some(ref kind),
+                        thread_id: Some(ref thread_id),
+                        limit: 15,
+                    }
+                },
+                ..
+            } if kind == "t3_thread_status" && thread_id == "t3-123"
+        ));
     }
 }

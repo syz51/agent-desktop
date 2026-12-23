@@ -30,14 +30,14 @@ pub use t3_runner::{
     parse_t3_thread_show, parse_t3_thread_start, truncate_head_tail,
 };
 pub use types::{
-    ActionLogEntry, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig, CopilotError,
-    DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS,
-    DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS,
-    DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState, DesktopCallFuture,
-    DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
-    MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle,
-    MemorySearchHit, RuntimeIdentity, T3Runner, T3ThreadSummary, TrackedThread, display_model_name,
-    resolve_executable,
+    ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
+    CopilotError, DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES,
+    DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
+    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState,
+    DesktopCallFuture, DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary,
+    LlmEffort, LoadedPlaybook, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS,
+    MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit, RuntimeIdentity, T3Runner,
+    T3ThreadSummary, TrackedThread, display_model_name, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
