@@ -292,6 +292,20 @@ mod macos_backend {
             windows::open_url(url, background)
         }
 
+        fn default_file_app(&self, path: &str) -> Result<Option<AppInfo>, RpcError> {
+            Ok(windows::default_file_app(path))
+        }
+
+        fn open_file(
+            &self,
+            path: &str,
+            app: Option<&str>,
+            reveal: bool,
+            background: bool,
+        ) -> Result<(), RpcError> {
+            windows::open_file(path, app, reveal, background)
+        }
+
         fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
             windows::focus_window(window_id)
         }
@@ -506,6 +520,10 @@ mod macos_backend {
             redact_passwords: bool,
         ) -> Result<ReadTextResult, RpcError> {
             ax::read_text(&self.refs, ref_id, window_id, mode, redact_passwords)
+        }
+
+        fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
+            ax::set_clipboard(text)
         }
     }
 }

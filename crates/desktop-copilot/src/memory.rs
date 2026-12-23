@@ -34,8 +34,10 @@ use serde::{Deserialize, Serialize};
 use crate::types::{
     ActionLogEntry, BackgroundEventRecord, CopilotConfig, CopilotError, DeskState, EpisodicRecord,
     ExecutionRung, LoadedPlaybook, MAX_KNOWN_T3_PROJECTS, MemoryBundle, MemorySearchHit,
-    TrackedThread, validate_gemini_model,
+    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, TrackedThread,
+    validate_gemini_model,
 };
+use crate::watcher::is_attention_status;
 
 /// Recommended maximum size of `profile.md` before returning a size warning.
 pub const PROFILE_SIZE_WARNING_BYTES: usize = 4 * 1024;
@@ -423,6 +425,18 @@ impl MemoryStore {
             .iter_mut()
             .find(|t| t.thread_id == thread.thread_id)
         {
+            if !thread.pinned {
+                thread.pinned = existing.pinned;
+            }
+            if !thread.archived {
+                thread.archived = existing.archived;
+            }
+            if !thread.notify_on_settle {
+                thread.notify_on_settle = existing.notify_on_settle;
+            }
+            if thread.wake_prompt.is_none() {
+                thread.wake_prompt = existing.wake_prompt.clone();
+            }
             *existing = thread;
         } else {
             state.active_threads.push(thread);
@@ -477,6 +491,262 @@ impl MemoryStore {
         state.updated_at = Some(now);
         self.save_desk_state_unlocked(&state)?;
         Ok(Some(updated))
+    }
+
+    /// Pin or unpin a tracked T3 thread so pruning preserves pinned entries.
+    pub fn set_thread_pinned(
+        &self,
+        thread_id: &str,
+        pinned: bool,
+    ) -> Result<Option<TrackedThread>, CopilotError> {
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "thread_id must not be empty".into(),
+            ));
+        }
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let now = self.clock.now();
+        let updated = match state
+            .active_threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread_id)
+        {
+            Some(entry) => {
+                entry.pinned = pinned;
+                if pinned {
+                    entry.archived = false;
+                }
+                entry.updated_at = now;
+                entry.clone()
+            }
+            None => return Ok(None),
+        };
+        state.updated_at = Some(now);
+        self.save_desk_state_unlocked(&state)?;
+        Ok(Some(updated))
+    }
+
+    /// Archive or unarchive a tracked T3 thread. Archived threads are omitted from
+    /// Turn 1 context and ignored by `ThreadWatcher`.
+    pub fn set_thread_archived(
+        &self,
+        thread_id: &str,
+        archived: bool,
+    ) -> Result<Option<TrackedThread>, CopilotError> {
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "thread_id must not be empty".into(),
+            ));
+        }
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let now = self.clock.now();
+        let updated = match state
+            .active_threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread_id)
+        {
+            Some(entry) => {
+                entry.archived = archived;
+                if archived {
+                    entry.pinned = false;
+                    entry.wake_prompt = None;
+                }
+                entry.updated_at = now;
+                entry.clone()
+            }
+            None => return Ok(None),
+        };
+        state.updated_at = Some(now);
+        self.save_desk_state_unlocked(&state)?;
+        Ok(Some(updated))
+    }
+
+    /// Register or update a tracked T3 thread with explicit settle-notification
+    /// and/or Copilot wakeup settings, unarchiving it so `ThreadWatcher` monitors it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_thread(
+        &self,
+        thread_id: &str,
+        host: Option<&str>,
+        project: Option<&str>,
+        topic: Option<&str>,
+        status: Option<&str>,
+        notify_on_settle: bool,
+        wake_prompt: Option<&str>,
+    ) -> Result<TrackedThread, CopilotError> {
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "thread_id must not be empty".into(),
+            ));
+        }
+        let clean_wake = wake_prompt.and_then(non_empty_trimmed);
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let now = self.clock.now();
+
+        let result = if let Some(entry) = state
+            .active_threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread_id)
+        {
+            if let Some(h) = host.and_then(non_empty_trimmed) {
+                entry.host = h;
+            }
+            if let Some(p) = project.and_then(non_empty_trimmed) {
+                entry.project = p;
+            }
+            if let Some(t) = topic.and_then(non_empty_trimmed) {
+                entry.topic = t;
+            }
+            if let Some(s) = status.and_then(non_empty_trimmed) {
+                entry.status = s;
+            } else if is_attention_status(&entry.status) {
+                entry.status = "running".to_string();
+            }
+            entry.archived = false;
+            entry.notify_on_settle = notify_on_settle;
+            entry.wake_prompt = clean_wake;
+            entry.updated_at = now;
+            entry.clone()
+        } else {
+            let entry = TrackedThread {
+                thread_id: thread_id.to_string(),
+                host: host
+                    .and_then(non_empty_trimmed)
+                    .unwrap_or_else(|| self.config.default_host.clone()),
+                project: project
+                    .and_then(non_empty_trimmed)
+                    .unwrap_or_else(|| "unknown".to_string()),
+                topic: topic
+                    .and_then(non_empty_trimmed)
+                    .unwrap_or_else(|| thread_id.to_string()),
+                status: status
+                    .and_then(non_empty_trimmed)
+                    .unwrap_or_else(|| "running".to_string()),
+                updated_at: now,
+                pinned: false,
+                archived: false,
+                notify_on_settle,
+                wake_prompt: clean_wake,
+            };
+            state.active_threads.push(entry.clone());
+            entry
+        };
+
+        state.updated_at = Some(now);
+        self.save_desk_state_unlocked(&state)?;
+        Ok(result)
+    }
+
+    /// Clear a consumed `wake_prompt` on an existing tracked thread without changing
+    /// its status or pin state.
+    pub fn clear_thread_wake_prompt(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<TrackedThread>, CopilotError> {
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Ok(None);
+        }
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let Some(entry) = state
+            .active_threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread_id)
+        else {
+            return Ok(None);
+        };
+        if entry.wake_prompt.is_none() {
+            return Ok(Some(entry.clone()));
+        }
+        entry.wake_prompt = None;
+        let updated = entry.clone();
+        state.updated_at = Some(self.clock.now());
+        self.save_desk_state_unlocked(&state)?;
+        Ok(Some(updated))
+    }
+
+    /// Prune stale/settled tracked threads in `desk_state.json`.
+    ///
+    /// - Preserves all `pinned == true` threads and all still-running threads.
+    /// - Archives non-pinned terminal/attention threads (optionally restricted to
+    ///   entries older than `max_age_secs`).
+    /// - When `remove_archived == true`, deletes archived non-pinned entries from
+    ///   `desk_state.json` to keep the file compact.
+    pub fn prune_tracked_threads(
+        &self,
+        max_age_secs: Option<u64>,
+        remove_archived: bool,
+    ) -> Result<PruneThreadsReport, CopilotError> {
+        let _guard = self
+            .desk_state_lock
+            .lock()
+            .map_err(|_| CopilotError::Memory("desk_state lock poisoned".into()))?;
+        let mut state = self.load_desk_state_unlocked()?;
+        let now = self.clock.now();
+        let cutoff = max_age_secs
+            .and_then(|s| i64::try_from(s).ok())
+            .map(|secs| now - chrono::Duration::seconds(secs));
+
+        let mut archived_ids = Vec::new();
+        for entry in &mut state.active_threads {
+            if entry.pinned || entry.archived {
+                continue;
+            }
+            if !is_attention_status(&entry.status) {
+                continue;
+            }
+            let old_enough = cutoff.is_none_or(|c| entry.updated_at <= c);
+            if old_enough {
+                entry.archived = true;
+                entry.wake_prompt = None;
+                archived_ids.push(entry.thread_id.clone());
+            }
+        }
+
+        let mut removed_ids = Vec::new();
+        if remove_archived {
+            state.active_threads.retain(|entry| {
+                if entry.archived && !entry.pinned {
+                    removed_ids.push(entry.thread_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        if !archived_ids.is_empty() || !removed_ids.is_empty() {
+            state.updated_at = Some(now);
+            self.save_desk_state_unlocked(&state)?;
+        }
+
+        let remaining_archived = state.active_threads.iter().filter(|t| t.archived).count();
+        let remaining_active = state.active_threads.len() - remaining_archived;
+        Ok(PruneThreadsReport {
+            archived_ids,
+            removed_ids,
+            remaining_active,
+            remaining_archived,
+        })
     }
 
     /// Append a one-line action entry stamped with the store's clock and cap
@@ -995,6 +1265,223 @@ impl MemoryStore {
         }
 
         Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 4c: Daemon-backed Reminders (`history.db::reminders`)
+    // -----------------------------------------------------------------------
+
+    /// Persist a new daemon-backed reminder in `history.db::reminders`.
+    pub fn add_reminder(&self, input: ReminderInput) -> Result<ReminderRecord, CopilotError> {
+        let title = collapse_to_one_line(input.title.trim());
+        let message = input.message.trim().to_string();
+        if title.is_empty() && message.is_empty() {
+            return Err(CopilotError::InvalidInput(
+                "reminder requires a non-empty title or message".into(),
+            ));
+        }
+        let title = if title.is_empty() {
+            "Reminder".to_string()
+        } else {
+            title
+        };
+        let message = if message.is_empty() {
+            title.clone()
+        } else {
+            message
+        };
+        let wake_prompt = input.wake_prompt.as_deref().and_then(non_empty_trimmed);
+        let created_at = self.clock.now();
+        let created_str = format_utc_sortable(created_at);
+        let fire_str = format_utc_sortable(input.fire_at);
+
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        let conn = self.ensure_db_open(&mut guard)?;
+
+        conn.execute(
+            "INSERT INTO reminders (created_at, fire_at, title, message, wake_prompt, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+            params![created_str, fire_str, title, message, wake_prompt],
+        )?;
+        let id = conn.last_insert_rowid();
+        tighten_sqlite_permissions(&self.config.history_db_path);
+
+        Ok(ReminderRecord {
+            id,
+            created_at,
+            fire_at: input.fire_at,
+            title,
+            message,
+            wake_prompt,
+            status: ReminderStatus::Pending,
+            fired_at: None,
+        })
+    }
+
+    /// List reminders ordered by `fire_at ASC`. When `include_completed` is `false`,
+    /// returns only `pending` reminders. Never creates an empty DB file on disk.
+    pub fn list_reminders(
+        &self,
+        include_completed: bool,
+        limit: usize,
+    ) -> Result<Vec<ReminderRecord>, CopilotError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = if include_completed {
+            "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+             FROM reminders
+             ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END ASC, fire_at ASC, id ASC
+             LIMIT ?1"
+        } else {
+            "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+             FROM reminders
+             WHERE status = 'pending'
+             ORDER BY fire_at ASC, id ASC
+             LIMIT ?1"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params![limit_i64], parse_reminder_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(decode_reminder_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Cancel a pending reminder by ID. Returns `Ok(None)` if no pending reminder matches.
+    pub fn cancel_reminder(&self, id: i64) -> Result<Option<ReminderRecord>, CopilotError> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(None);
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let changed = conn.execute(
+            "UPDATE reminders SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+             FROM reminders WHERE id = ?1",
+        )?;
+        let raw = stmt.query_row(params![id], parse_reminder_row)?;
+        tighten_sqlite_permissions(&self.config.history_db_path);
+        Ok(Some(decode_reminder_row(raw)?))
+    }
+
+    /// Return the earliest `fire_at` among pending reminders without creating an empty DB.
+    pub fn next_pending_reminder_at(&self) -> Result<Option<DateTime<Utc>>, CopilotError> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(None);
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT fire_at FROM reminders WHERE status = 'pending' ORDER BY fire_at ASC, id ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let ts_raw: String = row.get(0)?;
+            let ts = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!("invalid reminder fire_at {ts_raw:?}: {err}"))
+                })?;
+            Ok(Some(ts))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Atomically claim all pending reminders whose `fire_at <= now`, marking them
+    /// `fired` inside an immediate SQLite transaction so no reminder ever double-fires.
+    pub fn claim_due_reminders(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ReminderRecord>, CopilotError> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| CopilotError::Memory("history db lock poisoned".into()))?;
+        if guard.is_none()
+            && self.config.history_db_path != Path::new(":memory:")
+            && !self.config.history_db_path.exists()
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.ensure_db_open(&mut guard)?;
+        let now_str = format_utc_sortable(now);
+
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let claim_res = (|| -> Result<Vec<ReminderRecord>, CopilotError> {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, created_at, fire_at, title, message, wake_prompt, status, fired_at
+                 FROM reminders
+                 WHERE status = 'pending' AND fire_at <= ?1
+                 ORDER BY fire_at ASC, id ASC",
+            )?;
+            let raw_rows: Vec<RawReminderRow> = stmt
+                .query_map(params![&now_str], parse_reminder_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut claimed = Vec::with_capacity(raw_rows.len());
+            for raw in raw_rows {
+                let mut rec = decode_reminder_row(raw)?;
+                conn.execute(
+                    "UPDATE reminders SET status = 'fired', fired_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                    params![&now_str, rec.id],
+                )?;
+                rec.status = ReminderStatus::Fired;
+                rec.fired_at = Some(now);
+                claimed.push(rec);
+            }
+            Ok(claimed)
+        })();
+
+        match claim_res {
+            Ok(claimed) => {
+                conn.execute_batch("COMMIT")?;
+                if !claimed.is_empty() {
+                    tighten_sqlite_permissions(&self.config.history_db_path);
+                }
+                Ok(claimed)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     /// Run a passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
@@ -1618,6 +2105,67 @@ fn non_empty_trimmed(input: &str) -> Option<String> {
 // SQLite FTS5 helpers
 // ---------------------------------------------------------------------------
 
+type RawReminderRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+fn parse_reminder_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawReminderRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn decode_reminder_row(raw: RawReminderRow) -> Result<ReminderRecord, CopilotError> {
+    let (id, created_raw, fire_raw, title, message, wake_prompt, status_raw, fired_raw) = raw;
+    let created_at = DateTime::parse_from_rfc3339(&created_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| {
+            CopilotError::Memory(format!(
+                "invalid reminder created_at {created_raw:?}: {err}"
+            ))
+        })?;
+    let fire_at = DateTime::parse_from_rfc3339(&fire_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| {
+            CopilotError::Memory(format!("invalid reminder fire_at {fire_raw:?}: {err}"))
+        })?;
+    let fired_at = match fired_raw {
+        Some(raw_ts) => Some(
+            DateTime::parse_from_rfc3339(&raw_ts)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|err| {
+                    CopilotError::Memory(format!("invalid reminder fired_at {raw_ts:?}: {err}"))
+                })?,
+        ),
+        None => None,
+    };
+    let status = ReminderStatus::parse(&status_raw)?;
+    Ok(ReminderRecord {
+        id,
+        created_at,
+        fire_at,
+        title,
+        message,
+        wake_prompt,
+        status,
+        fired_at,
+    })
+}
+
 fn format_utc_sortable(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
@@ -1751,7 +2299,20 @@ fn open_and_init_history_db(path: &Path) -> Result<Connection, CopilotError> {
 
         CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
         CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
-        CREATE INDEX IF NOT EXISTS idx_events_thread_id ON events(thread_id);",
+        CREATE INDEX IF NOT EXISTS idx_events_thread_id ON events(thread_id);
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            fire_at TEXT NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            wake_prompt TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            fired_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reminders_status_fire_at ON reminders(status, fire_at);",
     )?;
 
     if !is_memory {
@@ -2314,6 +2875,10 @@ mod tests {
             topic: "memory engine".into(),
             status: "running".into(),
             updated_at: clock.now(),
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
         };
         let state = store
             .upsert_tracked_thread(t1.clone())
@@ -2705,6 +3270,10 @@ mod tests {
             topic: "v1".into(),
             status: "running".into(),
             updated_at: clock.now(),
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
         };
         let s1 = store.upsert_tracked_thread(t1).expect("upsert trimmed");
         assert_eq!(s1.active_threads.len(), 1);
@@ -2717,6 +3286,10 @@ mod tests {
             topic: "v2".into(),
             status: "idle".into(),
             updated_at: clock.now(),
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
         };
         let s2 = store.upsert_tracked_thread(t1_v2).expect("overwrite v2");
         assert_eq!(s2.active_threads.len(), 1);
@@ -3086,5 +3659,143 @@ mod tests {
             .expect("filter by thread");
         assert_eq!(by_thread.len(), 1);
         assert_eq!(by_thread[0].id, id2);
+    }
+
+    #[test]
+    fn reminders_crud_and_atomic_claim_work_without_touching_disk_on_empty_reads() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let base = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 23, 6, 0, 0)
+            .single()
+            .unwrap();
+        let clock = Arc::new(MockClock::new(base));
+        let store = MemoryStore::new(cfg, clock.clone());
+
+        assert!(store.list_reminders(true, 10).unwrap().is_empty());
+        assert_eq!(store.next_pending_reminder_at().unwrap(), None);
+        assert!(!store.config().history_db_path.exists());
+
+        let r1 = store
+            .add_reminder(ReminderInput {
+                title: "First".into(),
+                message: "Ping in 1m".into(),
+                fire_at: base + Duration::seconds(60),
+                wake_prompt: None,
+            })
+            .unwrap();
+        let r2 = store
+            .add_reminder(ReminderInput {
+                title: "Second".into(),
+                message: "Wake in 5m".into(),
+                fire_at: base + Duration::seconds(300),
+                wake_prompt: Some("Run follow-up".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            store.next_pending_reminder_at().unwrap(),
+            Some(base + Duration::seconds(60))
+        );
+
+        let cancelled = store.cancel_reminder(r2.id).unwrap().expect("cancel r2");
+        assert_eq!(cancelled.status, ReminderStatus::Cancelled);
+        assert_eq!(store.cancel_reminder(r2.id).unwrap(), None);
+
+        // Claim at +30s -> nothing due.
+        assert!(
+            store
+                .claim_due_reminders(base + Duration::seconds(30))
+                .unwrap()
+                .is_empty()
+        );
+        // Claim at +60s -> r1 fires once.
+        let due = store
+            .claim_due_reminders(base + Duration::seconds(60))
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, r1.id);
+        assert_eq!(due[0].status, ReminderStatus::Fired);
+        // Claim again -> empty.
+        assert!(
+            store
+                .claim_due_reminders(base + Duration::seconds(60))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.next_pending_reminder_at().unwrap(), None);
+        assert_eq!(store.list_reminders(false, 10).unwrap().len(), 0);
+        assert_eq!(store.list_reminders(true, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn thread_pin_archive_watch_and_prune_keep_desk_state_clean() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 23, 6, 0, 0)
+                .single()
+                .unwrap(),
+        ));
+        let store = MemoryStore::new(cfg, clock.clone());
+
+        store
+            .watch_thread(
+                "t3-running",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("active work"),
+                Some("running"),
+                true,
+                Some("Summarize"),
+            )
+            .unwrap();
+        store
+            .watch_thread(
+                "t3-old-done",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("stale work"),
+                Some("completed"),
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .watch_thread(
+                "t3-pinned-done",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("reference"),
+                Some("completed"),
+                false,
+                None,
+            )
+            .unwrap();
+        store.set_thread_pinned("t3-pinned-done", true).unwrap();
+
+        clock.advance(Duration::hours(2));
+        let report = store.prune_tracked_threads(Some(3600), false).unwrap();
+        assert_eq!(report.archived_ids, vec!["t3-old-done".to_string()]);
+        assert!(report.removed_ids.is_empty());
+        assert_eq!(report.remaining_active, 2);
+        assert_eq!(report.remaining_archived, 1);
+
+        let report2 = store.prune_tracked_threads(None, true).unwrap();
+        assert!(report2.archived_ids.is_empty());
+        assert_eq!(report2.removed_ids, vec!["t3-old-done".to_string()]);
+        assert_eq!(report2.remaining_active, 2);
+        assert_eq!(report2.remaining_archived, 0);
+
+        let ds = store.load_desk_state().unwrap();
+        assert_eq!(ds.active_threads.len(), 2);
+        assert!(
+            ds.active_threads
+                .iter()
+                .any(|t| t.thread_id == "t3-pinned-done" && t.pinned)
+        );
+        assert!(
+            ds.active_threads
+                .iter()
+                .any(|t| t.thread_id == "t3-running" && t.wake_prompt.is_some())
+        );
     }
 }

@@ -107,6 +107,9 @@ pub struct MockState {
     pub open_app_calls: Vec<(String, FocusMode)>,
     pub open_url_calls: Vec<(String, bool)>,
     pub default_url_app: Option<AppInfo>,
+    pub open_file_calls: Vec<(String, Option<String>, bool, bool)>,
+    pub default_file_app: Option<AppInfo>,
+    pub clipboard_writes: Vec<String>,
     pub snapshot_calls: Vec<SnapshotParams>,
     pub capture_calls: Vec<(ScreenshotTarget, bool)>,
     pub capture_raw_calls: usize,
@@ -707,6 +710,37 @@ impl PlatformBackend for MockBackend {
         st.open_url_calls.push((url.to_string(), background));
         st.actions_log
             .push(format!("open_url:{url}:bg={background}"));
+        Ok(())
+    }
+
+    fn default_file_app(&self, _path: &str) -> Result<Option<AppInfo>, RpcError> {
+        Ok(self.state.lock().unwrap().default_file_app.clone())
+    }
+
+    fn open_file(
+        &self,
+        path: &str,
+        app: Option<&str>,
+        reveal: bool,
+        background: bool,
+    ) -> Result<(), RpcError> {
+        let mut st = self.state.lock().unwrap();
+        st.open_file_calls.push((
+            path.to_string(),
+            app.map(ToString::to_string),
+            reveal,
+            background,
+        ));
+        st.actions_log
+            .push(format!("open_file:{path}:reveal={reveal}:bg={background}"));
+        Ok(())
+    }
+
+    fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
+        let mut st = self.state.lock().unwrap();
+        st.clipboard_writes.push(text.to_string());
+        st.actions_log
+            .push(format!("set_clipboard:{}chars", text.chars().count()));
         Ok(())
     }
 
@@ -5660,5 +5694,155 @@ mod tests {
         assert_eq!(confirm_cancel.steps[0].confirmed, Some(false));
         assert_eq!(confirm_cancel.error.unwrap().code, ErrorCode::PolicyDenied);
         assert_eq!(backend.state.lock().unwrap().open_url_calls.len(), 2);
+    }
+
+    #[test]
+    fn act_set_clipboard_and_open_file_respect_validation_focus_mode_and_policy() {
+        let (engine, backend, _clock, _tmp) = make_engine();
+
+        // 1. set_clipboard executes in background without moving the cursor and dry_run skips write.
+        let dry_cb = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::SetClipboard {
+                        text: "hello clipboard".into(),
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(dry_cb.dry_run);
+        assert_eq!(dry_cb.steps[0].op, "set_clipboard");
+        assert!(backend.state.lock().unwrap().clipboard_writes.is_empty());
+
+        let write_cb = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::SetClipboard {
+                        text: "copied text".into(),
+                        confirm: false,
+                    }],
+                    focus_mode: FocusMode::Background,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(write_cb.completed, 1);
+        assert!(write_cb.steps[0].used_background);
+        assert_eq!(
+            backend.state.lock().unwrap().clipboard_writes,
+            vec!["copied text".to_string()]
+        );
+
+        // 2. open_file validates absolute paths and respects background + reveal + app options.
+        let bad_rel = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        path: "relative/path.txt".into(),
+                        app: None,
+                        reveal: false,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad_rel.code, ErrorCode::InvalidInput);
+
+        let open_bg = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        path: "/tmp/report.pdf".into(),
+                        app: Some("Preview".into()),
+                        reveal: false,
+                        confirm: false,
+                    }],
+                    focus_mode: FocusMode::Background,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(open_bg.completed, 1);
+        assert_eq!(open_bg.steps[0].op, "open_file");
+        assert!(open_bg.steps[0].used_background);
+        assert_eq!(
+            backend.state.lock().unwrap().open_file_calls,
+            vec![(
+                "/tmp/report.pdf".into(),
+                Some("Preview".into()),
+                false,
+                true
+            )]
+        );
+
+        // 3. deny_apps blocks open_file when default_file_app matches denied app.
+        backend.state.lock().unwrap().default_file_app = Some(AppInfo {
+            name: "Preview".into(),
+            bundle_id: Some("com.apple.Preview".into()),
+            pid: None,
+            path: None,
+            running: false,
+        });
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Preview".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let denied = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        path: "/tmp/report.pdf".into(),
+                        app: None,
+                        reveal: false,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(denied.completed, 0);
+        assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
     }
 }

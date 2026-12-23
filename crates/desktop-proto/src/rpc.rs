@@ -24,6 +24,7 @@ pub const MAX_OVERLAY_TTL_MS: u64 = 300_000;
 pub const DEFAULT_OVERLAY_TTL_MS: u64 = 15_000;
 pub const DEFAULT_DRY_RUN_OVERLAY_TTL_MS: u64 = 5_000;
 pub const MAX_OPEN_URL_CHARS: usize = 2_048;
+pub const MAX_OPEN_FILE_PATH_CHARS: usize = 4_096;
 pub const MAX_EXCLUDED_WINDOWS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +408,29 @@ fn validate_step(
                 next: err.next,
             })?;
         }
+        ActionStep::OpenFile { path, app, .. } => {
+            validate_open_file_path(path).map_err(|err| RpcError {
+                code: err.code,
+                message: format!("step {idx}: {}", err.message),
+                next: err.next,
+            })?;
+            if let Some(app_name) = app
+                && app_name.trim().is_empty()
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: open_file app must not be empty when provided"),
+                ));
+            }
+        }
+        ActionStep::SetClipboard { text, .. } => {
+            if text.chars().count() > MAX_TEXT_CHARS {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: clipboard text exceeds {MAX_TEXT_CHARS} characters"),
+                ));
+            }
+        }
         ActionStep::Menu { app, path, .. } => {
             if app.trim().is_empty() || path.is_empty() {
                 return Err(RpcError::new(
@@ -598,6 +622,43 @@ pub fn validate_open_url(url: &str) -> Result<&str, RpcError> {
         ));
     }
 
+    Ok(trimmed)
+}
+
+/// Validate a local file or directory path for `ActionStep::OpenFile`, returning the trimmed slice.
+///
+/// Requires an absolute path (`/...`) or tilde-prefixed home path (`~/...`), length <= 4096 chars,
+/// and no NUL or control characters.
+pub fn validate_open_file_path(path: &str) -> Result<&str, RpcError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_file requires a non-empty file or directory path",
+            "Pass an absolute path (e.g. \"/Users/alice/Documents/notes.pdf\") or \"~/...\".",
+        ));
+    }
+    if trimmed.chars().count() > MAX_OPEN_FILE_PATH_CHARS {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("open_file path exceeds {MAX_OPEN_FILE_PATH_CHARS} characters"),
+            "Shorten the file path to at most 4096 characters.",
+        ));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_file path must not contain NUL or control characters",
+            "Remove control characters from the file path before calling open_file.",
+        ));
+    }
+    if !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")) {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "open_file requires an absolute path (starting with '/' or '~/')",
+            "Pass an absolute path such as \"/tmp/report.pdf\" or \"~/Desktop/file.txt\".",
+        ));
+    }
     Ok(trimmed)
 }
 

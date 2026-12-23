@@ -524,6 +524,32 @@ impl HudHandle {
         });
     }
 
+    /// Increment the subtle menu-bar unread notification badge (`◈•1`, `◈•2`, ...) when the
+    /// HUD is hidden without stealing focus or disrupting chat state. Automatically cleared when
+    /// the user opens the HUD.
+    pub fn increment_unread_badge(&self) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                increment_unread_badge_on_main(mtm);
+            }
+        });
+    }
+
+    /// Clear any active menu-bar unread notification badge.
+    pub fn clear_unread_badge(&self) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                clear_unread_badge_on_main(mtm);
+            }
+        });
+    }
+
     /// Display a brief non-blocking user-facing notice on the HUD (for example, a failed model
     /// switch). Background `ThreadWatcher` events stay persisted in `history.db` and do not call
     /// this method. If the HUD was hidden, it floats briefly without stealing focus from the
@@ -1454,16 +1480,33 @@ pub(crate) fn short_model_label(slug: &str, explicit_label: Option<&str>) -> Str
     }
 }
 
-/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working).
+/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working,
+/// `◈•N` when unread notifications are waiting while idle).
 #[must_use]
-pub(crate) fn format_menu_bar_title(base_title: &str, working: bool) -> String {
+pub(crate) fn format_menu_bar_title_with_badge(
+    base_title: &str,
+    working: bool,
+    unread_notifications: usize,
+) -> String {
     let base = base_title.trim();
     let glyph = if base.is_empty() { "◈" } else { base };
     if working {
         format!("{glyph}·")
+    } else if unread_notifications > 0 {
+        if unread_notifications > 9 {
+            format!("{glyph}•9+")
+        } else {
+            format!("{glyph}•{unread_notifications}")
+        }
     } else {
         glyph.to_string()
     }
+}
+
+/// Format the dynamic macOS menu-bar title (`◈` when idle, `◈·` while working).
+#[must_use]
+pub(crate) fn format_menu_bar_title(base_title: &str, working: bool) -> String {
+    format_menu_bar_title_with_badge(base_title, working, 0)
 }
 
 /// Format a token count compactly as a bare number (`0`, `420`, `17.7k`, `1.50M`).
@@ -1513,6 +1556,7 @@ pub(crate) struct HudViewModel {
     pub context_tokens: u64,
     pub cached_tokens: u64,
     pub tracked_threads: usize,
+    pub unread_notifications: usize,
     pub transcript: Vec<HudTurn>,
     pub current_prompt: Option<String>,
     pub activity_lines: Vec<String>,
@@ -1536,6 +1580,7 @@ impl Default for HudViewModel {
             context_tokens: 0,
             cached_tokens: 0,
             tracked_threads: 0,
+            unread_notifications: 0,
             transcript: Vec::new(),
             current_prompt: None,
             activity_lines: Vec::new(),
@@ -5959,9 +6004,13 @@ fn effective_panel_height_on_main(st: &HudState, effective_w: f64) -> f64 {
 }
 
 fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_top: bool) {
-    // Update menu bar busy glyph (`◈` vs `◈·`) and dropdown live status line.
+    // Update menu bar busy glyph (`◈` vs `◈·` vs `◈•N`) and dropdown live status line.
     if let Some(button) = st.status_item.button(mtm) {
-        let bar_title = format_menu_bar_title(&st.config.menu_bar_title, st.vm.working);
+        let bar_title = format_menu_bar_title_with_badge(
+            &st.config.menu_bar_title,
+            st.vm.working,
+            st.vm.unread_notifications,
+        );
         button.setTitle(&NSString::from_str(&bar_title));
     }
 
@@ -6168,6 +6217,7 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         let was_visible = st.visible;
         st.visible = true;
         st.toast_only_visible = false;
+        st.vm.unread_notifications = 0;
         refresh_hud_visuals_on_main(mtm, st, !was_visible);
         Some((st.panel.clone(), st.input_view.clone()))
     });
@@ -6690,6 +6740,49 @@ fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
         );
         sync_working_timer_on_main(st, was_working, false);
         refresh_hud_visuals_on_main(mtm, st, scroll_to_top);
+    });
+}
+
+fn increment_unread_badge_on_main(mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let interactively_open = st.visible && !st.toast_only_visible;
+        if interactively_open {
+            return;
+        }
+        st.vm.unread_notifications = st.vm.unread_notifications.saturating_add(1);
+        if let Some(button) = st.status_item.button(mtm) {
+            let bar_title = format_menu_bar_title_with_badge(
+                &st.config.menu_bar_title,
+                st.vm.working,
+                st.vm.unread_notifications,
+            );
+            button.setTitle(&NSString::from_str(&bar_title));
+        }
+    });
+}
+
+fn clear_unread_badge_on_main(mtm: MainThreadMarker) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.vm.unread_notifications == 0 {
+            return;
+        }
+        st.vm.unread_notifications = 0;
+        if let Some(button) = st.status_item.button(mtm) {
+            let bar_title = format_menu_bar_title_with_badge(
+                &st.config.menu_bar_title,
+                st.vm.working,
+                st.vm.unread_notifications,
+            );
+            button.setTitle(&NSString::from_str(&bar_title));
+        }
     });
 }
 
@@ -8156,5 +8249,15 @@ mod tests {
         assert!(!should_scroll_body_to_top_on_live_update(
             false, true, false, false, true, false
         ));
+    }
+
+    #[test]
+    fn menu_bar_title_with_badge_shows_unread_count_when_idle_and_busy_dot_when_working() {
+        assert_eq!(format_menu_bar_title_with_badge("◈", false, 0), "◈");
+        assert_eq!(format_menu_bar_title_with_badge("◈", false, 1), "◈•1");
+        assert_eq!(format_menu_bar_title_with_badge("◈", false, 9), "◈•9");
+        assert_eq!(format_menu_bar_title_with_badge("◈", false, 12), "◈•9+");
+        assert_eq!(format_menu_bar_title_with_badge("◈", true, 4), "◈·");
+        assert_eq!(format_menu_bar_title_with_badge("  ", false, 2), "◈•2");
     }
 }

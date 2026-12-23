@@ -9,6 +9,8 @@
 
 pub mod agy_session;
 pub mod memory;
+pub mod notify;
+pub mod reminders;
 pub mod t3_runner;
 pub mod types;
 pub mod watcher;
@@ -24,6 +26,15 @@ pub use agy_session::{
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
 pub use memory::{MemoryStore, ProfileUpdate};
+pub use notify::{
+    DEFAULT_MACOS_NOTIFY_SOUND, MAX_NOTIFY_BODY_CHARS, MAX_NOTIFY_SUBTITLE_CHARS,
+    MAX_NOTIFY_TITLE_CHARS, NotificationRequest, OsNotificationResult, SanitizedNotification,
+    build_linux_notify_send_args, build_macos_osascript_args, sanitize_notification,
+    send_os_notification,
+};
+pub use reminders::{
+    ReminderFiredEvent, ReminderNotifier, ReminderScheduler, ReminderSchedulerHandle,
+};
 pub use t3_runner::{
     LocalT3Runner, build_t3_interrupt_args, build_t3_list_args, build_t3_send_args,
     build_t3_show_args, build_t3_start_args, parse_t3_thread_list, parse_t3_thread_send,
@@ -36,7 +47,8 @@ pub use types::{
     DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DeskState,
     DesktopCallFuture, DesktopTransport, EpisodicRecord, ExecutionRung, FleetPeerSummary,
     LlmEffort, LoadedPlaybook, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MemoryBundle, MemorySearchHit, RuntimeIdentity, T3Runner,
+    MIN_AUTO_RESET_CONTEXT_TOKENS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
+    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, T3Runner,
     T3ThreadSummary, TrackedThread, display_model_name, resolve_executable,
 };
 pub use watcher::{
@@ -273,6 +285,10 @@ mod tests {
             topic: "copilot v2".into(),
             status: "running".into(),
             updated_at: now,
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
         };
         let bundle = MemoryBundle {
             profile: "Use concise answers.".into(),

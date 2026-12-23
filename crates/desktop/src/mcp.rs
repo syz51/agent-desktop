@@ -22,7 +22,7 @@ use crate::client::DesktopClient;
 
 const INSTRUCTIONS: &str = "Fast desktop control (`host`, default \"local\"). \
 On dense web/Electron apps (Chrome, YouTube, T3 Code), prefer `find(query)` before large `snapshot` dumps; prefer `@eN` refs over `screenshot`. \
-Chain `act`: `open_app`/`open_url`(http(s))+`wait` (`after:\"snapshot\"`), `click`+`read_text`+`menu` (`release_after:true` or `session_end`). \
+Chain `act`: `open_app`/`open_url`(http(s))/`open_file`/`focus_window`/`set_clipboard`+`wait` (`after:\"snapshot\"`), `click`+`read_text`+`menu` (`release_after:true` or `session_end`). \
 `focus_mode`: \"auto\"|\"background\"|\"foreground\". \
 `overlay`: `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?(15s),sticky?}]` or `clear:true`.";
 
@@ -586,11 +586,10 @@ pub fn tools() -> Vec<Tool> {
         "type": "object",
         "required": ["op"],
         "description": concat!(
-            "T=ref|(x,y,display?)(last-shot|display px);",
-            "click{T}|hover{T}|drag{from,to}|scroll{T,direction}|",
-            "set_text{text,ref?}|key{combo}|open_app{app}|open_url{url}|focus_window{window_id}|",
-            "menu{app,path}|read_text{mode?}|wait{until}|sleep{ms<=5000}|",
-            "overlay{items?,clear?}|session_end(last);confirm?"
+            "T=ref|x,y(last-shot|display px);",
+            "click|hover|scroll{T};drag{from,to};set_text|set_clipboard{text};",
+            "key{combo};open_app|open_url|open_file;focus_window;menu;read_text;",
+            "wait{until};sleep{ms<=5000};overlay;session_end;confirm?"
         ),
         "properties": {
             "op": {
@@ -604,9 +603,11 @@ pub fn tools() -> Vec<Tool> {
                     "key",
                     "open_app",
                     "open_url",
+                    "open_file",
                     "focus_window",
                     "menu",
                     "read_text",
+                    "set_clipboard",
                     "wait",
                     "sleep",
                     "overlay",
@@ -624,23 +625,24 @@ pub fn tools() -> Vec<Tool> {
                 "type": "string",
                 "enum": ["auto", "semantic", "pointer", "value", "selection", "clipboard"]
             },
-            "from": { "type": "object", "description": "{ref}|{x,y,display?}" },
-            "to": { "type": "object", "description": "{ref}|{x,y,display?}" },
+            "from": { "type": "object", "description": "ref|x,y,display" },
+            "to": { "type": "object", "description": "ref|x,y,display" },
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
             "amount": { "type": "integer" },
             "text": { "type": "string" },
             "replace": { "type": "boolean" },
             "submit": { "type": "boolean" },
             "method": { "type": "string", "enum": ["auto", "ax", "paste", "type"] },
-            "combo": { "type": "string", "description": "Return|Escape|mod+s" },
+            "combo": { "type": "string", "description": "Return|mod+s" },
             "repeat": { "type": "integer" },
             "app": { "type": "string" },
             "url": { "type": "string" },
             "window_id": { "type": "integer" },
-            "path": { "type": "array", "items": { "type": "string" } },
+            "path": { "description": "menu[]|file" },
+            "reveal": { "type": "boolean" },
             "until": {
                 "type": "object",
-                "description": "exists|gone|focused_app|window_title_contains|visual_change (see wait.condition)"
+                "description": "exists|gone|focused_app|window_title_contains|visual_change (wait.condition)"
             },
             "timeout_ms": { "type": "integer" },
             "ms": { "type": "integer" },
@@ -752,7 +754,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 UI steps (dry_run previews; confirm prompts).",
+            "Run 1..25 steps (dry_run; confirm).",
             json!({
                 "type": "object",
                 "required": ["steps"],

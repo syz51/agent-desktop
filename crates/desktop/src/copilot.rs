@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context as _, Result};
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, FleetPeerSummary,
-    LlmEffort, MemoryStore, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
-    display_model_name, format_tool_activity_line,
+    LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput,
+    RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name,
+    format_tool_activity_line, sanitize_notification, send_os_notification,
 };
 use desktop_proto::{ListWindowsParams, RpcMethod, RpcResult, WindowInfo};
 use serde::{Deserialize, Serialize};
@@ -143,11 +144,66 @@ pub enum HudControlAction {
     Restart,
     /// Lightweight liveness probe returning the running HUD's PID.
     Ping,
+    /// Trigger a non-blocking native OS notification + HUD unread badge/optional toast.
+    Notify,
+    /// Wake the HUD daemon's `ReminderScheduler` after reminders were added or cancelled.
+    RemindersChanged,
+    /// Wake the HUD daemon's `ThreadWatcher` and refresh tracked-thread counts.
+    ThreadsChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct HudControlRequest {
-    action: HudControlAction,
+pub struct HudControlRequest {
+    pub action: HudControlAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationRequest>,
+}
+
+impl HudControlRequest {
+    #[must_use]
+    pub const fn simple(action: HudControlAction) -> Self {
+        Self {
+            action,
+            notification: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn notify(notification: NotificationRequest) -> Self {
+        Self {
+            action: HudControlAction::Notify,
+            notification: Some(notification),
+        }
+    }
+}
+
+/// Build the session-scoped ACP `mcpServers` specification for the built-in
+/// `desktop copilot mcp` stdio server so Copilot's `agy acp` session gets
+/// auto-allowed `notify`, `reminder`, `history_search`, and `threads` tools
+/// without touching global `mcp_config.json` or bloating `desktop mcp`.
+#[must_use]
+pub fn build_copilot_mcp_server_spec(
+    cfg: &CopilotConfig,
+    control_sock: &Path,
+) -> Option<McpServerSpec> {
+    let exe = std::env::current_exe().ok()?;
+    let command = exe.to_str()?.to_string();
+    let mem_dir = cfg.memory_dir.to_str()?.to_string();
+    let sock_str = control_sock.to_str()?.to_string();
+    Some(McpServerSpec {
+        name: "copilot".to_string(),
+        command,
+        args: vec![
+            "copilot".to_string(),
+            "mcp".to_string(),
+            "--memory-dir".to_string(),
+            mem_dir,
+        ],
+        env: vec![McpEnvVar {
+            name: HUD_CONTROL_SOCKET_ENV.to_string(),
+            value: sock_str,
+        }],
+    })
 }
 
 /// JSON response returned by the local Copilot HUD control socket.
@@ -240,7 +296,7 @@ fn resolve_hud_restart_strategy(
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
 struct HudControlCommand {
-    action: HudControlAction,
+    request: HudControlRequest,
     reply_tx: tokio::sync::oneshot::Sender<HudControlResponse>,
     /// Resolves once the server connection task has written and flushed the
     /// JSON response line to the client socket.
@@ -354,11 +410,12 @@ impl HudControlServer {
                     let (resp, flushed_tx) =
                         match serde_json::from_str::<HudControlRequest>(line.trim()) {
                             Ok(req) => {
+                                let req_action = req.action;
                                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                                 let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
                                 if tx
                                     .send(HudControlCommand {
-                                        action: req.action,
+                                        request: req,
                                         reply_tx,
                                         flushed_rx,
                                     })
@@ -367,7 +424,7 @@ impl HudControlServer {
                                     (
                                         HudControlResponse {
                                             ok: false,
-                                            action: req.action,
+                                            action: req_action,
                                             deferred: false,
                                             pid: std::process::id(),
                                             message: "Copilot HUD is shutting down.".to_string(),
@@ -384,7 +441,7 @@ impl HudControlServer {
                                     .and_then(std::result::Result::ok)
                                     .unwrap_or_else(|| HudControlResponse {
                                         ok: false,
-                                        action: req.action,
+                                        action: req_action,
                                         deferred: false,
                                         pid: std::process::id(),
                                         message:
@@ -449,12 +506,12 @@ impl Drop for HudControlServer {
     }
 }
 
-/// Send a control command (`reload`, `restart`, or `ping`) to a running Copilot
-/// HUD instance over its local `0600` Unix control socket.
+/// Send a structured control request to a running Copilot HUD instance over its
+/// local `0600` Unix control socket.
 #[cfg(unix)]
-pub async fn send_hud_control(
+pub async fn send_hud_control_request(
     sock_path: &Path,
-    action: HudControlAction,
+    request: HudControlRequest,
 ) -> Result<HudControlResponse> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -477,7 +534,7 @@ pub async fn send_hud_control(
     })?;
 
     let (read_half, mut write_half) = stream.into_split();
-    let mut payload = serde_json::to_string(&HudControlRequest { action })?;
+    let mut payload = serde_json::to_string(&request)?;
     payload.push('\n');
     write_half
         .write_all(payload.as_bytes())
@@ -502,6 +559,16 @@ pub async fn send_hud_control(
     }
     serde_json::from_str::<HudControlResponse>(line.trim())
         .context("failed decoding Copilot HUD control response")
+}
+
+/// Send a simple control action (`reload`, `restart`, or `ping`) to a running
+/// Copilot HUD instance over its local `0600` Unix control socket.
+#[cfg(unix)]
+pub async fn send_hud_control(
+    sock_path: &Path,
+    action: HudControlAction,
+) -> Result<HudControlResponse> {
+    send_hud_control_request(sock_path, HudControlRequest::simple(action)).await
 }
 
 /// CLI handler for `desktop copilot reload [--restart]`.
@@ -1207,7 +1274,11 @@ pub async fn run_ask(
         }));
     }
 
-    let session = AgyStreamSession::new(cfg, clock, memory);
+    let control_sock = default_hud_control_socket_path();
+    let mcp_servers: Vec<McpServerSpec> = build_copilot_mcp_server_spec(&cfg, &control_sock)
+        .into_iter()
+        .collect();
+    let session = AgyStreamSession::new(cfg, clock, memory).with_mcp_servers(mcp_servers);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_sig = Arc::clone(&stop);
     let ctrlc_handle = tokio::spawn(async move {
@@ -2543,6 +2614,343 @@ pub fn run_copilot_lifecycle(
     Ok(())
 }
 
+/// Send a non-blocking notification via the running Copilot HUD daemon (OS
+/// notification + unread badge/optional toast), falling back to direct OS
+/// notification when the HUD daemon is not running.
+pub async fn run_notify(req: NotificationRequest, json_out: bool) -> Result<()> {
+    let clean = sanitize_notification(&req)?;
+    #[cfg(unix)]
+    {
+        let sock = default_hud_control_socket_path();
+        if let Ok(resp) =
+            send_hud_control_request(&sock, HudControlRequest::notify(req.clone())).await
+            && resp.ok
+        {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "delivered": true,
+                        "via": "hud_daemon",
+                        "title": clean.title,
+                        "body": clean.body,
+                        "message": resp.message,
+                    }))?
+                );
+            } else {
+                println!("{}", resp.message);
+            }
+            return Ok(());
+        }
+    }
+    let os_res = tokio::task::spawn_blocking(move || send_os_notification(&req))
+        .await
+        .context("notification task failed")??;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&os_res)?);
+    } else if os_res.delivered {
+        println!("Notification sent via {}: {}", os_res.backend, clean.title);
+    } else {
+        println!(
+            "Notification failed ({}): {}",
+            os_res.backend,
+            os_res.warning.as_deref().unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}
+
+/// Schedule a daemon-backed non-blocking reminder persisted in `history.db`.
+pub async fn run_reminder_add(
+    cfg: &CopilotConfig,
+    title: String,
+    message: Option<String>,
+    in_seconds: Option<i64>,
+    at: Option<String>,
+    wake_prompt: Option<String>,
+    json_out: bool,
+) -> Result<()> {
+    let clock = Arc::new(SystemClock);
+    let fire_at = crate::copilot_mcp::resolve_reminder_fire_at(
+        desktop_copilot::Clock::now(clock.as_ref()),
+        in_seconds,
+        at.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let memory = MemoryStore::new(cfg.clone(), clock);
+    let rec = memory.add_reminder(ReminderInput {
+        title: title.clone(),
+        message: message.unwrap_or(title),
+        fire_at,
+        wake_prompt,
+    })?;
+    #[cfg(unix)]
+    let hud_notified = send_hud_control(
+        &default_hud_control_socket_path(),
+        HudControlAction::RemindersChanged,
+    )
+    .await
+    .is_ok_and(|r| r.ok);
+    #[cfg(not(unix))]
+    let hud_notified = false;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "reminder": rec,
+                "hud_notified": hud_notified,
+            }))?
+        );
+    } else {
+        let wake_note = if rec.wake_prompt.is_some() {
+            " [wake]"
+        } else {
+            ""
+        };
+        let daemon_note = if hud_notified {
+            "HUD daemon notified"
+        } else {
+            "persisted (start HUD daemon to fire automatically)"
+        };
+        println!(
+            "Scheduled reminder #{}{wake_note} for {} ({daemon_note}): {}",
+            rec.id,
+            rec.fire_at.to_rfc3339(),
+            rec.title
+        );
+    }
+    Ok(())
+}
+
+/// List persisted reminders in `history.db`.
+pub fn run_reminder_list(
+    cfg: &CopilotConfig,
+    include_completed: bool,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let items = memory.list_reminders(include_completed, limit)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if items.is_empty() {
+        println!("No reminders scheduled.");
+    } else {
+        for r in items {
+            let wake_tag = if r.wake_prompt.is_some() {
+                " [wake]"
+            } else {
+                ""
+            };
+            println!(
+                "#{} [{}]{wake_tag} at {} · {}: {}",
+                r.id,
+                r.status,
+                r.fire_at.to_rfc3339(),
+                r.title,
+                r.message
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Cancel a pending reminder by ID and wake the HUD scheduler.
+pub async fn run_reminder_cancel(cfg: &CopilotConfig, id: i64, json_out: bool) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let cancelled = memory.cancel_reminder(id)?;
+    if cancelled.is_some() {
+        #[cfg(unix)]
+        let _ = send_hud_control(
+            &default_hud_control_socket_path(),
+            HudControlAction::RemindersChanged,
+        )
+        .await;
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "cancelled": cancelled.is_some(),
+                "reminder": cancelled,
+            }))?
+        );
+    } else if let Some(rec) = cancelled {
+        println!("Cancelled reminder #{} ({}).", rec.id, rec.title);
+    } else {
+        println!("Reminder #{id} was not pending or does not exist.");
+    }
+    Ok(())
+}
+
+/// List tracked T3 threads in `desk_state.json`.
+pub fn run_threads_list(cfg: &CopilotConfig, include_archived: bool, json_out: bool) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let state = memory.load_desk_state()?;
+    let items: Vec<_> = state
+        .active_threads
+        .into_iter()
+        .filter(|t| include_archived || !t.archived)
+        .collect();
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if items.is_empty() {
+        println!("No tracked threads.");
+    } else {
+        for t in items {
+            let mut tags = String::new();
+            if t.pinned {
+                tags.push_str(" [pinned]");
+            }
+            if t.archived {
+                tags.push_str(" [archived]");
+            }
+            if t.wake_prompt.is_some() {
+                tags.push_str(" [wake]");
+            } else if t.notify_on_settle {
+                tags.push_str(" [notify]");
+            }
+            println!(
+                "{} [{}]{tags} {} ({}) — {}",
+                t.thread_id, t.status, t.project, t.host, t.topic
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Register/watch a T3 thread with settle notification and optional Copilot wakeup.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_threads_watch(
+    cfg: &CopilotConfig,
+    thread_id: &str,
+    host: Option<&str>,
+    project: Option<&str>,
+    topic: Option<&str>,
+    status: Option<&str>,
+    notify_on_settle: bool,
+    wake_prompt: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let watched = memory.watch_thread(
+        thread_id,
+        host,
+        project,
+        topic,
+        status,
+        notify_on_settle,
+        wake_prompt,
+    )?;
+    #[cfg(unix)]
+    let _ = send_hud_control(
+        &default_hud_control_socket_path(),
+        HudControlAction::ThreadsChanged,
+    )
+    .await;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&watched)?);
+    } else {
+        println!(
+            "Watching {} [{}] (notify={}, wake={}).",
+            watched.thread_id,
+            watched.status,
+            watched.notify_on_settle,
+            watched.wake_prompt.is_some()
+        );
+    }
+    Ok(())
+}
+
+/// Pin or unpin a tracked T3 thread in `desk_state.json`.
+pub fn run_threads_pin(
+    cfg: &CopilotConfig,
+    thread_id: &str,
+    pinned: bool,
+    json_out: bool,
+) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let updated = memory.set_thread_pinned(thread_id, pinned)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    } else if let Some(t) = updated {
+        println!(
+            "{} {} ({}).",
+            if pinned { "Pinned" } else { "Unpinned" },
+            t.thread_id,
+            t.topic
+        );
+    } else {
+        println!("Thread {thread_id:?} not found in desk_state.");
+    }
+    Ok(())
+}
+
+/// Archive or unarchive a tracked T3 thread in `desk_state.json`.
+pub async fn run_threads_archive(
+    cfg: &CopilotConfig,
+    thread_id: &str,
+    archived: bool,
+    json_out: bool,
+) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let updated = memory.set_thread_archived(thread_id, archived)?;
+    if updated.is_some() {
+        #[cfg(unix)]
+        let _ = send_hud_control(
+            &default_hud_control_socket_path(),
+            HudControlAction::ThreadsChanged,
+        )
+        .await;
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    } else if let Some(t) = updated {
+        println!(
+            "{} {} ({}).",
+            if archived { "Archived" } else { "Unarchived" },
+            t.thread_id,
+            t.topic
+        );
+    } else {
+        println!("Thread {thread_id:?} not found in desk_state.");
+    }
+    Ok(())
+}
+
+/// Prune stale/settled non-pinned tracked threads from `desk_state.json`.
+pub async fn run_threads_prune(
+    cfg: &CopilotConfig,
+    max_age_hours: Option<u64>,
+    remove_archived: bool,
+    json_out: bool,
+) -> Result<()> {
+    let memory = MemoryStore::new(cfg.clone(), Arc::new(SystemClock));
+    let max_age_secs = max_age_hours.map(|h| h.saturating_mul(3600));
+    let report = memory.prune_tracked_threads(max_age_secs, remove_archived)?;
+    if !report.archived_ids.is_empty() || !report.removed_ids.is_empty() {
+        #[cfg(unix)]
+        let _ = send_hud_control(
+            &default_hud_control_socket_path(),
+            HudControlAction::ThreadsChanged,
+        )
+        .await;
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Pruned desk_state threads: archived={}, removed={}, remaining_active={}, remaining_archived={}.",
+            report.archived_ids.len(),
+            report.removed_ids.len(),
+            report.remaining_active,
+            report.remaining_archived
+        );
+    }
+    Ok(())
+}
+
 /// List recently persisted background events stored in `history.db` (`events`
 /// table) for post-hoc investigation.
 pub fn run_memory_events(
@@ -2739,13 +3147,40 @@ async fn run_hud_coordinator(
     cmd_rx: std::sync::mpsc::Receiver<desktop_macos::hud::HudCommand>,
     mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
 ) {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use desktop_copilot::{
-        CopilotError, LocalT3Runner, ThreadWatcher, WatcherConfig, count_active_tracked_threads,
+        CopilotError, LocalT3Runner, ReminderScheduler, ThreadWatcher, WatcherConfig,
+        count_active_tracked_threads,
     };
     use desktop_macos::hud::{HudCommand as MacHudCommand, HudLiveUpdate, HudShutdownAction};
+
+    const MAX_PENDING_WAKEUPS: usize = 8;
+
+    #[derive(Debug, Clone)]
+    struct WakeupTurn {
+        title: String,
+        prompt: String,
+    }
+
+    let dispatch_hud_notification = |hud_handle: &desktop_macos::hud::HudHandle,
+                                     req: NotificationRequest| {
+        if let Ok(clean) = sanitize_notification(&req) {
+            if req.badge {
+                hud_handle.increment_unread_badge();
+            }
+            if req.toast {
+                hud_handle.show_toast(&clean.title, &clean.body);
+            }
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = send_os_notification(&req) {
+                    tracing::debug!(error = %err, "background OS notification failed");
+                }
+            });
+        }
+    };
 
     let client = Arc::new(DesktopClient::new_with_fleet(
         socket.clone(),
@@ -2888,13 +3323,25 @@ async fn run_hud_coordinator(
     let watcher_notifier = watcher.notifier();
     let (watcher_handle, mut watcher_events) = watcher.spawn(watcher_stop.clone());
 
+    let reminder_stop = Arc::new(AtomicBool::new(false));
+    let reminder_scheduler = ReminderScheduler::new(memory.clone(), clock.clone());
+    let reminder_notifier = reminder_scheduler.notifier();
+    let (reminder_handle, mut reminder_events) = reminder_scheduler.spawn(reminder_stop.clone());
+
+    let control_sock_path = default_hud_control_socket_path();
+
     let prompt_gate = Arc::new(PermissionPromptGate::default());
     let interrupt_epoch = Arc::new(AtomicU64::new(0));
     let active_turn_stop_shared: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
     let make_session = |cfg_for_session: &CopilotConfig| {
+        let mcp_servers: Vec<McpServerSpec> =
+            build_copilot_mcp_server_spec(cfg_for_session, &control_sock_path)
+                .into_iter()
+                .collect();
         Arc::new(
             AgyStreamSession::new(cfg_for_session.clone(), clock.clone(), memory.clone())
+                .with_mcp_servers(mcp_servers)
                 .with_permission_handler(make_hud_permission_handler(
                     hud.clone(),
                     Arc::clone(&prompt_gate),
@@ -2918,8 +3365,8 @@ async fn run_hud_coordinator(
     let last_cached_tokens = Arc::new(AtomicU64::new(0));
 
     // Bind local 0600 control socket so `desktop copilot reload [--restart]`
-    // (or a running Copilot turn itself) can trigger soft reload or clean self-restart.
-    let control_sock_path = default_hud_control_socket_path();
+    // (or the built-in `copilot` MCP server) can trigger notifications, reminders,
+    // thread watcher wakeups, soft reload, or clean self-restart.
     let (mut control_server, mut control_cmd_rx) = match HudControlServer::bind(
         control_sock_path.clone(),
     ) {
@@ -3004,8 +3451,244 @@ async fn run_hud_coordinator(
     let mut active_turn_stop: Option<Arc<AtomicBool>> = None;
     let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending_control: Option<PendingControlAction> = None;
+    let mut pending_wakeups: VecDeque<WakeupTurn> = VecDeque::new();
     let mut restart_requested = false;
     let mut watcher_open = true;
+    let mut reminder_open = true;
+
+    macro_rules! start_wakeup_turn {
+        ($wakeup:expr) => {{
+            let wake: WakeupTurn = $wakeup;
+            prompt_gate.clear_any(|| hud.clear_permission_prompt());
+            hud.set_turn_step_count(0);
+
+            let turn_stop = Arc::new(AtomicBool::new(false));
+            active_turn_stop = Some(turn_stop.clone());
+            if let Ok(mut guard) = active_turn_stop_shared.lock() {
+                *guard = Some(turn_stop.clone());
+            }
+
+            let active_model = session.model();
+            let tracked_now = memory
+                .load_desk_state()
+                .map(|s| count_active_tracked_threads(&s.active_threads))
+                .unwrap_or(0);
+            let ctx_now = last_ctx_tokens.load(Ordering::Relaxed);
+            let cached_now = last_cached_tokens.load(Ordering::Relaxed);
+            let tracker = Arc::new(Mutex::new(HudActivityTracker::new_starting()));
+
+            hud.push_live_update(HudLiveUpdate {
+                working: true,
+                phase_label: Some(format!("Auto: {}", wake.title)),
+                model_slug: Some(active_model.clone()),
+                model_label: Some(hud_chip_model_label(&active_model)),
+                context_tokens: Some(ctx_now),
+                cached_tokens: Some(cached_now),
+                tracked_threads: Some(tracked_now),
+                activity_lines: Some(vec![format!("⠋ Wakeup: {}", wake.title)]),
+                reply_text: Some(String::new()),
+                append_reply_delta: None,
+            });
+
+            let session_ref = Arc::clone(&session);
+            let memory_ref = Arc::clone(&memory);
+            let client_ref = Arc::clone(&client);
+            let hud_ref = hud.clone();
+            let host_ref = host.clone();
+            let cwd_ref = cwd_override.clone();
+            let ctx_ref = Arc::clone(&last_ctx_tokens);
+            let cached_ref = Arc::clone(&last_cached_tokens);
+            let notifier_ref = watcher_notifier.clone();
+            let reminder_notifier_ref = reminder_notifier.clone();
+            let gate_ref = Arc::clone(&prompt_gate);
+
+            active_turn_task = Some(tokio::spawn(async move {
+                let needs_identity = session_ref.needs_turn1_preamble();
+                let runtime_identity = if needs_identity {
+                    Some(fetch_runtime_identity(&client_ref, &host_ref, cwd_ref.as_deref()).await)
+                } else {
+                    None
+                };
+                let cb_hud = hud_ref.clone();
+                let cb_tracker = Arc::clone(&tracker);
+                let cb_ctx = Arc::clone(&ctx_ref);
+                let cb_cached = Arc::clone(&cached_ref);
+                let cb_step_count = Arc::new(AtomicUsize::new(0));
+
+                let opts = StreamTurnOptions {
+                    host: Some(host_ref),
+                    focused_app: None,
+                    focused_bundle_id: None,
+                    focused_window: None,
+                    focused_window_id: None,
+                    runtime_identity,
+                    cwd: cwd_ref,
+                    timeout_ms: None,
+                    on_event: Some(Arc::new(move |ev| match ev {
+                        StreamTurnEvent::Phase(phase) => {
+                            let lines = cb_tracker
+                                .lock()
+                                .map(|mut t| {
+                                    t.on_phase(&phase);
+                                    t.lines()
+                                })
+                                .unwrap_or_default();
+                            cb_hud.push_live_update(HudLiveUpdate {
+                                working: true,
+                                phase_label: Some(phase),
+                                activity_lines: Some(lines),
+                                ..HudLiveUpdate::default()
+                            });
+                        }
+                        StreamTurnEvent::ToolStart {
+                            step_index,
+                            name,
+                            detail,
+                        } => {
+                            let step_count = cb_step_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            cb_hud.set_turn_step_count(step_count);
+                            let lines = cb_tracker
+                                .lock()
+                                .map(|mut t| {
+                                    t.on_tool_start(step_index, &name, detail.as_deref());
+                                    t.lines()
+                                })
+                                .unwrap_or_default();
+                            cb_hud.push_live_update(HudLiveUpdate {
+                                working: true,
+                                phase_label: Some(format!("Running {name}…")),
+                                activity_lines: Some(lines),
+                                ..HudLiveUpdate::default()
+                            });
+                        }
+                        StreamTurnEvent::ToolDone {
+                            step_index,
+                            name,
+                            detail,
+                            duration_secs,
+                            failed,
+                        } => {
+                            let lines = cb_tracker
+                                .lock()
+                                .map(|mut t| {
+                                    t.on_tool_done(
+                                        step_index,
+                                        &name,
+                                        detail.as_deref(),
+                                        duration_secs,
+                                        failed,
+                                    );
+                                    t.lines()
+                                })
+                                .unwrap_or_default();
+                            cb_hud.push_live_update(HudLiveUpdate {
+                                working: true,
+                                activity_lines: Some(lines),
+                                ..HudLiveUpdate::default()
+                            });
+                        }
+                        StreamTurnEvent::TextDelta(delta) => {
+                            cb_hud.push_live_update(HudLiveUpdate {
+                                working: true,
+                                phase_label: Some("Responding…".into()),
+                                append_reply_delta: Some(delta),
+                                ..HudLiveUpdate::default()
+                            });
+                        }
+                        StreamTurnEvent::Usage(u) => {
+                            cb_ctx.store(u.context_tokens, Ordering::Relaxed);
+                            cb_cached.store(u.cache_read_tokens, Ordering::Relaxed);
+                            cb_hud.push_live_update(HudLiveUpdate {
+                                working: true,
+                                context_tokens: Some(u.context_tokens),
+                                cached_tokens: Some(u.cache_read_tokens),
+                                ..HudLiveUpdate::default()
+                            });
+                        }
+                        StreamTurnEvent::Init { .. }
+                        | StreamTurnEvent::TurnDone { .. }
+                        | StreamTurnEvent::Error(_) => {}
+                    })),
+                };
+
+                let res = session_ref.send_turn(&wake.prompt, opts, &turn_stop).await;
+                gate_ref.clear_any(|| hud_ref.clear_permission_prompt());
+                notifier_ref.notify_threads_changed();
+                reminder_notifier_ref.notify_reminders_changed();
+                let tracked = memory_ref
+                    .load_desk_state()
+                    .map(|s| count_active_tracked_threads(&s.active_threads))
+                    .unwrap_or(0);
+
+                match res {
+                    Ok(outcome) => {
+                        ctx_ref.store(outcome.usage.context_tokens, Ordering::Relaxed);
+                        cached_ref.store(outcome.usage.cache_read_tokens, Ordering::Relaxed);
+                        let lines = tracker
+                            .lock()
+                            .map(|mut t| t.finish_lines())
+                            .unwrap_or_default();
+                        hud_ref.push_live_update(HudLiveUpdate {
+                            working: false,
+                            phase_label: Some("Idle".into()),
+                            model_slug: Some(outcome.model.clone()),
+                            model_label: Some(hud_chip_model_label(&outcome.model)),
+                            context_tokens: Some(outcome.usage.context_tokens),
+                            cached_tokens: Some(outcome.usage.cache_read_tokens),
+                            tracked_threads: Some(tracked),
+                            activity_lines: Some(lines),
+                            reply_text: Some(outcome.reply.clone()),
+                            append_reply_delta: None,
+                        });
+                        hud_ref.increment_unread_badge();
+                        let reply_preview = desktop_proto::sanitize_text(&outcome.reply, 200);
+                        let notify_req = NotificationRequest {
+                            title: format!("Copilot: {}", wake.title),
+                            body: if reply_preview.is_empty() {
+                                "Background follow-up finished.".to_string()
+                            } else {
+                                reply_preview
+                            },
+                            subtitle: None,
+                            sound: false,
+                            toast: false,
+                            badge: true,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let _ = send_os_notification(&notify_req);
+                        });
+                    }
+                    Err(CopilotError::Cancelled(_)) => {
+                        let usage = session_ref.usage();
+                        ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
+                        cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
+                        hud_ref.push_live_update(HudLiveUpdate {
+                            working: false,
+                            phase_label: Some("Stopped".into()),
+                            context_tokens: Some(usage.context_tokens),
+                            cached_tokens: Some(usage.cache_read_tokens),
+                            tracked_threads: Some(tracked),
+                            ..HudLiveUpdate::default()
+                        });
+                    }
+                    Err(err) => {
+                        let usage = session_ref.usage();
+                        ctx_ref.store(usage.context_tokens, Ordering::Relaxed);
+                        cached_ref.store(usage.cache_read_tokens, Ordering::Relaxed);
+                        hud_ref.push_live_update(HudLiveUpdate {
+                            working: false,
+                            phase_label: Some("Error".into()),
+                            context_tokens: Some(usage.context_tokens),
+                            cached_tokens: Some(usage.cache_read_tokens),
+                            tracked_threads: Some(tracked),
+                            reply_text: Some(format!("Background wakeup error: {err}")),
+                            ..HudLiveUpdate::default()
+                        });
+                    }
+                }
+            }));
+        }};
+    }
 
     let spawn_oob_stop = |ctrl: &Arc<DesktopClient>, target_host: &str| {
         let ctrl = Arc::clone(ctrl);
@@ -3616,7 +4299,7 @@ async fn run_hud_coordinator(
                 };
                 let turn_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
                 let my_pid = std::process::id();
-                match ctrl_cmd.action {
+                match ctrl_cmd.request.action {
                     HudControlAction::Ping => {
                         let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
                             ok: true,
@@ -3624,6 +4307,76 @@ async fn run_hud_coordinator(
                             deferred: false,
                             pid: my_pid,
                             message: format!("Copilot HUD running (pid {my_pid})."),
+                        });
+                    }
+                    HudControlAction::Notify => {
+                        match ctrl_cmd.request.notification {
+                            Some(notif) => match sanitize_notification(&notif) {
+                                Ok(clean) => {
+                                    dispatch_hud_notification(&hud, notif);
+                                    let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                        ok: true,
+                                        action: HudControlAction::Notify,
+                                        deferred: false,
+                                        pid: my_pid,
+                                        message: format!(
+                                            "Notified via HUD daemon: {} — {}",
+                                            clean.title, clean.body
+                                        ),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                        ok: false,
+                                        action: HudControlAction::Notify,
+                                        deferred: false,
+                                        pid: my_pid,
+                                        message: format!("Invalid notification payload: {err}"),
+                                    });
+                                }
+                            },
+                            None => {
+                                let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                                    ok: false,
+                                    action: HudControlAction::Notify,
+                                    deferred: false,
+                                    pid: my_pid,
+                                    message: "Notify action requires `notification` payload."
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    HudControlAction::RemindersChanged => {
+                        reminder_notifier.notify_reminders_changed();
+                        let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                            ok: true,
+                            action: HudControlAction::RemindersChanged,
+                            deferred: false,
+                            pid: my_pid,
+                            message: "Woke HUD reminder scheduler.".to_string(),
+                        });
+                    }
+                    HudControlAction::ThreadsChanged => {
+                        watcher_notifier.notify_threads_changed();
+                        let tracked = memory
+                            .load_desk_state()
+                            .map(|s| count_active_tracked_threads(&s.active_threads))
+                            .unwrap_or(0);
+                        hud.push_live_update(build_watcher_hud_live_update(
+                            turn_running,
+                            last_ctx_tokens.load(Ordering::Relaxed),
+                            last_cached_tokens.load(Ordering::Relaxed),
+                            tracked,
+                        ));
+                        let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                            ok: true,
+                            action: HudControlAction::ThreadsChanged,
+                            deferred: false,
+                            pid: my_pid,
+                            message: format!(
+                                "Woke HUD thread watcher ({tracked} active thread(s))."
+                            ),
                         });
                     }
                     HudControlAction::Reload => {
@@ -3710,6 +4463,50 @@ async fn run_hud_coordinator(
                         }
                     }
                 }
+                if let Some(next_wakeup) = pending_wakeups.pop_front() {
+                    start_wakeup_turn!(next_wakeup);
+                }
+            }
+            maybe_rem = reminder_events.recv(), if reminder_open => {
+                let Some(ev) = maybe_rem else {
+                    reminder_open = false;
+                    continue;
+                };
+                tracing::info!(
+                    reminder_id = ev.reminder.id,
+                    title = %ev.reminder.title,
+                    has_wake = ev.reminder.wake_prompt.is_some(),
+                    "daemon reminder fired"
+                );
+                dispatch_hud_notification(
+                    &hud,
+                    NotificationRequest {
+                        title: ev.reminder.title.clone(),
+                        body: ev.reminder.message.clone(),
+                        subtitle: Some("Copilot Reminder".to_string()),
+                        sound: true,
+                        toast: true,
+                        badge: true,
+                    },
+                );
+                if let Some(wake_prompt) = ev.reminder.wake_prompt {
+                    let wakeup = WakeupTurn {
+                        title: ev.reminder.title.clone(),
+                        prompt: format!(
+                            "[daemon-reminder #{}] title=\"{}\" message=\"{}\"\n\n{}",
+                            ev.reminder.id, ev.reminder.title, ev.reminder.message, wake_prompt
+                        ),
+                    };
+                    let turn_running = active_turn_task.as_ref().is_some_and(|t| !t.is_finished());
+                    if turn_running {
+                        if pending_wakeups.len() >= MAX_PENDING_WAKEUPS {
+                            pending_wakeups.pop_front();
+                        }
+                        pending_wakeups.push_back(wakeup);
+                    } else {
+                        start_wakeup_turn!(wakeup);
+                    }
+                }
             }
             maybe_ev = watcher_events.recv(), if watcher_open => {
                 let Some(ev) = maybe_ev else {
@@ -3717,9 +4514,9 @@ async fn run_hud_coordinator(
                     continue;
                 };
                 // Background events are persisted in `history.db` (`events` table) by
-                // `ThreadWatcher` and stay internal to Copilot's state/context. Never call
-                // `hud.show_toast(...)` or inject them into the user's HUD chat transcript;
-                // only quietly refresh the tracked-thread count badge in the footer/menu.
+                // `ThreadWatcher`. Update the tracked-thread count badge quietly, send a
+                // non-blocking OS notification + menu-bar unread badge when enabled, and
+                // optionally enqueue a Copilot follow-up turn if `wake_prompt` was configured.
                 let tracked = memory
                     .load_desk_state()
                     .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -3730,7 +4527,9 @@ async fn run_hud_coordinator(
                     previous_status = %ev.previous_status,
                     status = %ev.status,
                     tracked_threads = tracked,
-                    "processed background watcher event quietly without disrupting HUD chat"
+                    notify_on_settle = ev.notify_on_settle,
+                    has_wake = ev.wake_prompt.is_some(),
+                    "processed background watcher event"
                 );
                 hud.push_live_update(build_watcher_hud_live_update(
                     is_working,
@@ -3738,6 +4537,47 @@ async fn run_hud_coordinator(
                     last_cached_tokens.load(Ordering::Relaxed),
                     tracked,
                 ));
+                if active_cfg.notify_on_thread_events || ev.notify_on_settle {
+                    let urgent = matches!(
+                        ev.status.trim().to_ascii_lowercase().as_str(),
+                        "failed" | "error" | "errored" | "blocked" | "waiting" | "waiting_for_user" | "needs_input" | "attention"
+                    );
+                    dispatch_hud_notification(
+                        &hud,
+                        NotificationRequest {
+                            title: ev.title.clone(),
+                            body: ev.notification.clone(),
+                            subtitle: Some(format!("{} ({})", ev.project, ev.host)),
+                            sound: urgent,
+                            toast: false,
+                            badge: true,
+                        },
+                    );
+                }
+                if let Some(wake_prompt) = ev.wake_prompt {
+                    let wakeup = WakeupTurn {
+                        title: ev.title.clone(),
+                        prompt: format!(
+                            "[t3-thread-event] thread={} project={} host={} status={} ({} -> {})\nSummary: {}\n\n{}",
+                            ev.thread_id,
+                            ev.project,
+                            ev.host,
+                            ev.status,
+                            ev.previous_status,
+                            ev.status,
+                            ev.notification,
+                            wake_prompt
+                        ),
+                    };
+                    if is_working {
+                        if pending_wakeups.len() >= MAX_PENDING_WAKEUPS {
+                            pending_wakeups.pop_front();
+                        }
+                        pending_wakeups.push_back(wakeup);
+                    } else {
+                        start_wakeup_turn!(wakeup);
+                    }
+                }
             }
         }
     }
@@ -3772,6 +4612,8 @@ async fn run_hud_coordinator(
     }
     watcher_stop.store(true, Ordering::Relaxed);
     watcher_handle.shutdown().await;
+    reminder_stop.store(true, Ordering::Relaxed);
+    reminder_handle.shutdown().await;
     stop_and_await_prewarm(&prewarm_stop, &mut prewarm_task).await;
     if let Some(mut task) = active_turn_task
         && tokio::time::timeout(std::time::Duration::from_secs(4), &mut task)
@@ -4734,17 +5576,16 @@ done
         let handler = tokio::spawn(async move {
             let mut handled = Vec::new();
             while let Some(cmd) = rx.recv().await {
-                handled.push(cmd.action);
-                let deferred = matches!(
-                    cmd.action,
-                    HudControlAction::Reload | HudControlAction::Restart
-                );
+                let action = cmd.request.action;
+                handled.push(action);
+                let deferred =
+                    matches!(action, HudControlAction::Reload | HudControlAction::Restart);
                 let _ = cmd.reply_tx.send(HudControlResponse {
                     ok: true,
-                    action: cmd.action,
+                    action,
                     deferred,
                     pid: std::process::id(),
-                    message: format!("handled {:?}", cmd.action),
+                    message: format!("handled {:?}", action),
                 });
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(500), cmd.flushed_rx)
                     .await;

@@ -251,6 +251,25 @@ pub trait PlatformBackend: Send + Sync {
             "Use open_app on a browser or upgrade desktopd on the target host.",
         ))
     }
+    /// Resolve the OS default application that opens a local file path, if discoverable.
+    fn default_file_app(&self, _path: &str) -> Result<Option<AppInfo>, RpcError> {
+        Ok(None)
+    }
+    /// Open an already-validated local file or directory without moving the cursor.
+    fn open_file(
+        &self,
+        path: &str,
+        app: Option<&str>,
+        reveal: bool,
+        background: bool,
+    ) -> Result<(), RpcError> {
+        let _ = (path, app, reveal, background);
+        Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "open_file is not supported on this backend",
+            "Upgrade desktopd on the target host.",
+        ))
+    }
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError>;
 
     fn snapshot(
@@ -426,4 +445,14 @@ pub trait PlatformBackend: Send + Sync {
         mode: ReadTextMode,
         redact_passwords: bool,
     ) -> Result<ReadTextResult, RpcError>;
+
+    /// Write plain UTF-8 text directly to the system clipboard without stealing focus or moving the cursor.
+    fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
+        let _ = text;
+        Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "set_clipboard is not supported on this backend",
+            "Upgrade desktopd on the target host.",
+        ))
+    }
 }

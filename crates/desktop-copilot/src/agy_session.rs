@@ -64,8 +64,9 @@ use crate::memory::MemoryStore;
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
 pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
-    CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, MemoryBundle,
-    RuntimeIdentity, TrackedThread, display_model_name, resolve_default_agy, validate_gemini_model,
+    CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, McpServerSpec,
+    MemoryBundle, RuntimeIdentity, TrackedThread, display_model_name, resolve_default_agy,
+    validate_gemini_model,
 };
 
 /// Maximum recursion depth when parsing JSON-encoded string payloads inside
@@ -408,6 +409,7 @@ pub fn is_auto_allowed_permission(
 
     // 1. Trusted MCP servers (direct prefixes).
     if name.starts_with("mcp_desktop_")
+        || name.starts_with("mcp_copilot_")
         || name.starts_with("mcp_t3-code_")
         || name.starts_with("mcp_board_")
         || name.starts_with("mcp_gemini-notebook_")
@@ -420,7 +422,7 @@ pub fn is_auto_allowed_permission(
         && let Some(server) = extract_mcp_server_name(args)
         && matches!(
             server.as_str(),
-            "desktop" | "t3-code" | "board" | "gemini-notebook"
+            "desktop" | "copilot" | "t3-code" | "board" | "gemini-notebook"
         )
     {
         return true;
@@ -432,7 +434,7 @@ pub fn is_auto_allowed_permission(
         return match extract_mcp_server_name(args) {
             Some(server) => matches!(
                 server.as_str(),
-                "desktop" | "t3-code" | "board" | "gemini-notebook"
+                "desktop" | "copilot" | "t3-code" | "board" | "gemini-notebook"
             ),
             None => true,
         };
@@ -814,11 +816,14 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
+  - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`\n\
   - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?,auto?}`, `task_note{id,text,kind?}`\n\
   - `t3-code`: `t3_project_list{limit?}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?,notifyOnCompletion?}`\n\
 - Inspect large offloaded tool outputs (`steps/*/output.txt`) with built-in `grep_search` or `read_file` — NEVER shell out to `python3` or `uv run` to parse them.\n\
 - Avoid speculative broad calls (such as `t3_thread_list(allProjects: true)` or `task_list(all_boards: true)`) when the user only asked about one repo or board.\n\
-- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); rely on `t3_thread_launch` (auto-tracked by `ThreadWatcher`) or direct follow-up.\n\
+- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); use `copilot` MCP `reminder` for delayed follow-ups/timers and `threads(action:\"watch\", notify_on_settle:true, wake_prompt?)` after `t3_thread_launch`.\n\
+- For direct zero-cursor OS helpers (clipboard read/write, open app/URL/file, focus window), use `desktop` MCP `read_text(mode:\"clipboard\")` and `act` (`set_clipboard`, `open_app`, `open_url`, `open_file`, `focus_window`).\n\
+- For past Copilot recall, use `copilot` MCP `history_search` instead of shelling out to `sqlite3`.\n\
 - The HUD's **Reset Session** control cleanly restarts `agy acp` (reloading updated MCP binaries like `board` and edited `profile.md`) without quitting the HUD.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
 - To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), or read `desk_state_path` / query `history_db_path`.\n\
@@ -907,7 +912,9 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
     }
 
     let ds = &memory.desk_state;
-    if !ds.active_threads.is_empty()
+    let visible_threads: Vec<&TrackedThread> =
+        ds.active_threads.iter().filter(|t| !t.archived).collect();
+    if !visible_threads.is_empty()
         || !ds.recent_actions.is_empty()
         || !ds.known_t3_projects.is_empty()
     {
@@ -933,12 +940,21 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
                 let _ = write!(out, "\nKnown T3 Projects: {pairs}");
             }
         }
-        if !ds.active_threads.is_empty() {
+        if !visible_threads.is_empty() {
             out.push_str("\nTracked T3 Threads:");
-            for t in &ds.active_threads {
+            for t in &visible_threads {
+                let mut tags = String::new();
+                if t.pinned {
+                    tags.push_str(" [pinned]");
+                }
+                if t.wake_prompt.is_some() {
+                    tags.push_str(" [wake]");
+                } else if t.notify_on_settle {
+                    tags.push_str(" [notify]");
+                }
                 let _ = write!(
                     out,
-                    "\n- {} [{}] {} ({}): {}",
+                    "\n- {} [{}]{tags} {} ({}): {}",
                     sanitize_single_line(&t.thread_id),
                     sanitize_single_line(&t.status),
                     sanitize_single_line(&t.project),
@@ -2846,6 +2862,7 @@ pub struct AgyStreamSession {
     cancel_grace_timeout: Duration,
     http_mcp_settle_ms: u64,
     mcp_config_path: PathBuf,
+    mcp_servers: Vec<McpServerSpec>,
 }
 
 impl fmt::Debug for AgyStreamSession {
@@ -2928,7 +2945,16 @@ impl AgyStreamSession {
             cancel_grace_timeout: CANCEL_GRACE_TIMEOUT,
             http_mcp_settle_ms,
             mcp_config_path: default_mcp_config_path(),
+            mcp_servers: Vec::new(),
         }
+    }
+
+    /// Attach session-scoped stdio MCP servers injected via ACP `session/new`
+    /// (`mcpServers`), such as the built-in `desktop copilot mcp` server.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, servers: Vec<McpServerSpec>) -> Self {
+        self.mcp_servers = servers;
+        self
     }
 
     /// Override the bounded HTTP MCP readiness settle window in milliseconds
@@ -3139,6 +3165,7 @@ impl AgyStreamSession {
             self.config.unsafe_skip_permissions,
             memory_dir_for_agy,
             &spawn_cwd,
+            &self.mcp_servers,
             stop,
             deadline,
             PREWARM_TIMEOUT,
@@ -3584,6 +3611,7 @@ impl AgyStreamSession {
                     self.config.unsafe_skip_permissions,
                     memory_dir_for_agy,
                     &spawn_cwd,
+                    &self.mcp_servers,
                     stop,
                     deadline,
                     timeout,
@@ -3747,6 +3775,7 @@ impl AgyStreamSession {
                             self.config.unsafe_skip_permissions,
                             memory_dir_for_agy,
                             &spawn_cwd,
+                            &self.mcp_servers,
                             stop,
                             deadline,
                             timeout,
@@ -4784,6 +4813,10 @@ impl AgyStreamSession {
                         .unwrap_or_else(|| sanitize_text(prompt, 64)),
                     status: effective_status,
                     updated_at: self.clock.now(),
+                    pinned: prev.is_some_and(|p| p.pinned),
+                    archived: prev.is_some_and(|p| p.archived),
+                    notify_on_settle: prev.is_some_and(|p| p.notify_on_settle),
+                    wake_prompt: prev.and_then(|p| p.wake_prompt.clone()),
                 };
                 if let Err(err) = self.memory.upsert_tracked_thread(tracked) {
                     tracing::warn!(error = %err, "failed auto-registering observed T3 thread");
@@ -5021,6 +5054,7 @@ async fn spawn_and_handshake_acp(
     unsafe_skip_permissions: bool,
     memory_dir: Option<&Path>,
     cwd: &Path,
+    mcp_servers: &[McpServerSpec],
     stop: &AtomicBool,
     deadline: Instant,
     timeout: Duration,
@@ -5063,7 +5097,7 @@ async fn spawn_and_handshake_acp(
             "method": "session/new",
             "params": {
                 "cwd": cwd.to_string_lossy(),
-                "mcpServers": [],
+                "mcpServers": mcp_servers,
             }
         });
         let new_resp =
@@ -8036,5 +8070,71 @@ done
         assert!(agent.starts_with("antigravity:copilot-"));
         assert!(agent.len() <= "antigravity:copilot-".len() + 64);
         assert!(!agent.ends_with('-'));
+    }
+
+    #[test]
+    fn copilot_mcp_is_auto_allowed_and_preamble_hides_archived_threads() {
+        let tmp = TempDir::new().unwrap();
+        let mem = tmp.path();
+
+        assert!(is_auto_allowed_permission(
+            "mcp_copilot_notify",
+            None,
+            mem,
+            false
+        ));
+        assert!(is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&json!({ "ServerName": "copilot", "ToolName": "reminder" })),
+            mem,
+            false
+        ));
+        assert!(is_auto_allowed_permission(
+            "list_resources",
+            Some(&json!({ "ServerName": "copilot" })),
+            mem,
+            false
+        ));
+
+        let cfg = CopilotConfig::with_memory_dir(mem);
+        let now = sample_time();
+        let bundle = MemoryBundle {
+            profile: String::new(),
+            playbooks: Vec::new(),
+            desk_state: crate::types::DeskState {
+                active_threads: vec![
+                    TrackedThread {
+                        thread_id: "t3-visible".into(),
+                        host: "local".into(),
+                        project: "agent-desktop".into(),
+                        topic: "Active work".into(),
+                        status: "running".into(),
+                        updated_at: now,
+                        pinned: true,
+                        archived: false,
+                        notify_on_settle: true,
+                        wake_prompt: Some("Summarize".into()),
+                    },
+                    TrackedThread {
+                        thread_id: "t3-hidden".into(),
+                        host: "local".into(),
+                        project: "agent-desktop".into(),
+                        topic: "Archived work".into(),
+                        status: "completed".into(),
+                        updated_at: now,
+                        pinned: false,
+                        archived: true,
+                        notify_on_settle: false,
+                        wake_prompt: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let preamble = build_turn1_preamble(&bundle, &cfg, None);
+        assert!(preamble.contains("t3-visible [running] [pinned] [wake]"));
+        assert!(!preamble.contains("t3-hidden"));
+        assert!(preamble.contains("history_search"));
+        assert!(preamble.contains("set_clipboard"));
     }
 }

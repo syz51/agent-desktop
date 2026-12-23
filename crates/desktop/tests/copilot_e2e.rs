@@ -317,6 +317,10 @@ async fn thread_watcher_e2e_over_real_uds_desktop_engine() {
             topic: "copilot-v2".into(),
             status: "running".into(),
             updated_at: sample_time(),
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
         })
         .unwrap();
     watcher_handle.notify_threads_changed();

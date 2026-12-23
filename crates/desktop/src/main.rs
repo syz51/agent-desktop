@@ -358,10 +358,128 @@ enum CopilotSubcommand {
         #[arg(long)]
         restart: bool,
     },
+    /// Run the built-in stdio MCP server (`notify`, `reminder`, `history_search`, `threads`)
+    /// injected into Copilot's warm `agy acp` session.
+    Mcp {
+        /// Optional override for the running HUD's local control socket.
+        #[arg(long)]
+        control_socket: Option<PathBuf>,
+    },
+    /// Send a non-blocking macOS/OS notification and update the HUD unread badge/optional toast.
+    Notify {
+        /// Short notification title.
+        #[arg(long)]
+        title: String,
+        /// Notification message body.
+        #[arg(long)]
+        body: String,
+        /// Optional subtitle.
+        #[arg(long)]
+        subtitle: Option<String>,
+        /// Play the default macOS notification chime.
+        #[arg(long)]
+        sound: bool,
+        /// Also show a brief non-activating HUD toast banner if the HUD daemon is running.
+        #[arg(long)]
+        toast: bool,
+        /// Do not increment the HUD menu-bar unread badge.
+        #[arg(long)]
+        no_badge: bool,
+    },
+    /// Manage daemon-backed non-blocking reminders and scheduled Copilot follow-up turns.
+    Reminder {
+        #[command(subcommand)]
+        action: CopilotReminderSubcommand,
+    },
+    /// Inspect, watch (notify/wake on settle), pin/unpin, archive, or prune tracked T3 threads.
+    Threads {
+        #[command(subcommand)]
+        action: CopilotThreadsSubcommand,
+    },
     /// Inspect, update, or search Tiered Copilot Memory (`profile.md`, playbooks, SQLite FTS5 history).
     Memory {
         #[command(subcommand)]
         action: CopilotMemorySubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CopilotReminderSubcommand {
+    /// Schedule a non-blocking daemon-backed reminder (using `--in-seconds` or `--at`).
+    Add {
+        /// Short reminder title.
+        #[arg(long)]
+        title: String,
+        /// Detailed reminder message (defaults to title).
+        #[arg(long)]
+        message: Option<String>,
+        /// Delay in seconds from now (1..=31536000).
+        #[arg(long, conflicts_with = "at")]
+        in_seconds: Option<i64>,
+        /// Absolute RFC3339 timestamp (e.g. `2026-12-23T18:00:00Z`).
+        #[arg(long, conflicts_with = "in_seconds")]
+        at: Option<String>,
+        /// Optional follow-up prompt run automatically by Copilot in the HUD daemon when due.
+        #[arg(long)]
+        wake_prompt: Option<String>,
+    },
+    /// List pending (or all) reminders stored in `history.db`.
+    List {
+        /// Include already fired and cancelled reminders.
+        #[arg(long)]
+        all: bool,
+        /// Maximum number of reminders to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Cancel a pending reminder by numeric ID.
+    Cancel {
+        /// Reminder ID to cancel.
+        id: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CopilotThreadsSubcommand {
+    /// List tracked T3 threads in `desk_state.json`.
+    List {
+        /// Include archived threads.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Register/watch a T3 thread with settle notification and optional Copilot wakeup.
+    Watch {
+        /// T3 thread ID (e.g. `mcp:<uuid>` or `<uuid>`).
+        thread_id: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        /// Disable automatic settle notification for this thread.
+        #[arg(long)]
+        no_notify: bool,
+        /// Optional follow-up prompt sent to Copilot automatically when the thread settles or needs input.
+        #[arg(long)]
+        wake_prompt: Option<String>,
+    },
+    /// Pin a tracked thread so pruning never archives or removes it.
+    Pin { thread_id: String },
+    /// Unpin a tracked thread.
+    Unpin { thread_id: String },
+    /// Archive a tracked thread (hides it from Turn 1 context and stops polling).
+    Archive { thread_id: String },
+    /// Unarchive a previously archived tracked thread.
+    Unarchive { thread_id: String },
+    /// Archive (or remove with `--remove`) stale non-pinned terminal threads from `desk_state.json`.
+    Prune {
+        /// Only prune settled threads older than this many hours (default: prune all non-pinned settled threads).
+        #[arg(long)]
+        max_age_hours: Option<u64>,
+        /// Permanently delete archived non-pinned threads from `desk_state.json`.
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -1551,6 +1669,125 @@ async fn run_cli_command(
             }
             CopilotSubcommand::Reload { restart } => {
                 desktop::copilot::run_reload(restart, json_out).await?;
+            }
+            CopilotSubcommand::Mcp { control_socket } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                desktop::copilot_mcp::serve_stdio(cfg, control_socket).await?;
+            }
+            CopilotSubcommand::Notify {
+                title,
+                body,
+                subtitle,
+                sound,
+                toast,
+                no_badge,
+            } => {
+                desktop::copilot::run_notify(
+                    desktop_copilot::NotificationRequest {
+                        title,
+                        body,
+                        subtitle,
+                        sound,
+                        toast,
+                        badge: !no_badge,
+                    },
+                    json_out,
+                )
+                .await?;
+            }
+            CopilotSubcommand::Reminder { action } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                match action {
+                    CopilotReminderSubcommand::Add {
+                        title,
+                        message,
+                        in_seconds,
+                        at,
+                        wake_prompt,
+                    } => {
+                        desktop::copilot::run_reminder_add(
+                            &cfg,
+                            title,
+                            message,
+                            in_seconds,
+                            at,
+                            wake_prompt,
+                            json_out,
+                        )
+                        .await?;
+                    }
+                    CopilotReminderSubcommand::List { all, limit } => {
+                        desktop::copilot::run_reminder_list(&cfg, all, limit, json_out)?;
+                    }
+                    CopilotReminderSubcommand::Cancel { id } => {
+                        desktop::copilot::run_reminder_cancel(&cfg, id, json_out).await?;
+                    }
+                }
+            }
+            CopilotSubcommand::Threads { action } => {
+                let cfg = desktop::copilot::build_copilot_config(
+                    desktop::copilot::CopilotConfigOverrides {
+                        memory_dir,
+                        ..Default::default()
+                    },
+                )?;
+                match action {
+                    CopilotThreadsSubcommand::List { all } => {
+                        desktop::copilot::run_threads_list(&cfg, all, json_out)?;
+                    }
+                    CopilotThreadsSubcommand::Watch {
+                        thread_id,
+                        project,
+                        topic,
+                        status,
+                        no_notify,
+                        wake_prompt,
+                    } => {
+                        desktop::copilot::run_threads_watch(
+                            &cfg,
+                            &thread_id,
+                            explicit_host,
+                            project.as_deref(),
+                            topic.as_deref(),
+                            status.as_deref(),
+                            !no_notify,
+                            wake_prompt.as_deref(),
+                            json_out,
+                        )
+                        .await?;
+                    }
+                    CopilotThreadsSubcommand::Pin { thread_id } => {
+                        desktop::copilot::run_threads_pin(&cfg, &thread_id, true, json_out)?;
+                    }
+                    CopilotThreadsSubcommand::Unpin { thread_id } => {
+                        desktop::copilot::run_threads_pin(&cfg, &thread_id, false, json_out)?;
+                    }
+                    CopilotThreadsSubcommand::Archive { thread_id } => {
+                        desktop::copilot::run_threads_archive(&cfg, &thread_id, true, json_out)
+                            .await?;
+                    }
+                    CopilotThreadsSubcommand::Unarchive { thread_id } => {
+                        desktop::copilot::run_threads_archive(&cfg, &thread_id, false, json_out)
+                            .await?;
+                    }
+                    CopilotThreadsSubcommand::Prune {
+                        max_age_hours,
+                        remove,
+                    } => {
+                        desktop::copilot::run_threads_prune(&cfg, max_age_hours, remove, json_out)
+                            .await?;
+                    }
+                }
             }
             CopilotSubcommand::Memory { action } => {
                 let cfg = desktop::copilot::build_copilot_config(

@@ -81,6 +81,12 @@ pub struct WatcherEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
     pub observed_at: DateTime<Utc>,
+    /// True if this tracked thread explicitly requested notification on settle/attention.
+    #[serde(default)]
+    pub notify_on_settle: bool,
+    /// Optional follow-up prompt configured on the tracked thread to wake Copilot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prompt: Option<String>,
 }
 
 impl WatcherEvent {
@@ -136,7 +142,7 @@ pub fn is_attention_status(status: &str) -> bool {
 /// Returns `true` if a tracked thread is still active and needs polling.
 #[must_use]
 pub fn is_active_pollable_thread(thread: &TrackedThread) -> bool {
-    !is_attention_status(&thread.status)
+    !thread.archived && !is_attention_status(&thread.status)
 }
 
 /// Count how many tracked threads are still actively running (not yet in a
@@ -352,6 +358,15 @@ impl ThreadWatcher {
                 let _ = self
                     .memory
                     .update_thread_status(&thread.thread_id, new_status)?;
+                if thread.wake_prompt.is_some()
+                    && let Err(err) = self.memory.clear_thread_wake_prompt(&thread.thread_id)
+                {
+                    tracing::warn!(
+                        thread_id = %thread.thread_id,
+                        error = %err,
+                        "watcher failed clearing consumed wake_prompt on tracked thread"
+                    );
+                }
                 let (title, notification) = format_watcher_notification(&thread, &summary);
                 let event = WatcherEvent {
                     thread_id: thread.thread_id.clone(),
@@ -364,6 +379,8 @@ impl ThreadWatcher {
                     notification,
                     last_message: summary.last_message.clone(),
                     observed_at: self.clock.now(),
+                    notify_on_settle: thread.notify_on_settle,
+                    wake_prompt: thread.wake_prompt.clone(),
                 };
                 if let Err(err) = self.memory.record_event(&event.to_background_event()) {
                     tracing::warn!(
@@ -420,6 +437,8 @@ impl ThreadWatcher {
                     notification,
                     last_message: summary.last_message.clone(),
                     observed_at: self.clock.now(),
+                    notify_on_settle: false,
+                    wake_prompt: None,
                 };
                 if let Err(err) = self.memory.record_event(&transition.to_background_event()) {
                     tracing::warn!(
@@ -760,6 +779,10 @@ mod tests {
                 topic: "engine wiring".into(),
                 status: "running".into(),
                 updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
             })
             .unwrap();
         handle.notify_threads_changed();
@@ -818,6 +841,10 @@ mod tests {
                 topic: "ci fix".into(),
                 status: "running".into(),
                 updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
             })
             .unwrap();
         t3.push_status(
@@ -908,6 +935,10 @@ mod tests {
                 topic: "Fix active_threads registration".into(),
                 status: "preparing".into(),
                 updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
             })
             .unwrap();
 
@@ -987,6 +1018,10 @@ mod tests {
                 topic: "quiet events".into(),
                 status: "preparing".into(),
                 updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
             })
             .unwrap();
         t3.push_status("t3-seq", "running", None);
@@ -1016,5 +1051,66 @@ mod tests {
         assert_eq!(recorded[0].status.as_deref(), Some("done"));
         assert_eq!(recorded[1].previous_status.as_deref(), Some("preparing"));
         assert_eq!(recorded[1].status.as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn watcher_ignores_archived_threads_and_consumes_wake_prompt_on_settle() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let stop = AtomicBool::new(false);
+
+        // Archived running thread must never be polled.
+        memory
+            .watch_thread(
+                "t3-archived",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("old task"),
+                Some("running"),
+                true,
+                None,
+            )
+            .unwrap();
+        memory.set_thread_archived("t3-archived", true).unwrap();
+
+        // Watched thread with wake_prompt + notify_on_settle.
+        memory
+            .watch_thread(
+                "t3-wake",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("deploy fix"),
+                Some("running"),
+                true,
+                Some("Summarize the deploy result and notify user."),
+            )
+            .unwrap();
+        t3.push_status("t3-wake", "needs_input", Some("Approve migration?"));
+
+        let watcher =
+            ThreadWatcher::new(memory.clone(), t3.clone(), clock, WatcherConfig::default());
+        let events = watcher.poll_once(&stop).await.unwrap();
+        assert_eq!(t3.show_calls(), 1, "archived thread must not be polled");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].thread_id, "t3-wake");
+        assert_eq!(events[0].status, "needs_input");
+        assert!(events[0].notify_on_settle);
+        assert_eq!(
+            events[0].wake_prompt.as_deref(),
+            Some("Summarize the deploy result and notify user.")
+        );
+
+        // wake_prompt must be cleared in desk_state.json once consumed.
+        let ds = memory.load_desk_state().unwrap();
+        let wake_entry = ds
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-wake")
+            .expect("t3-wake present");
+        assert_eq!(wake_entry.wake_prompt, None);
+        assert_eq!(wake_entry.status, "needs_input");
     }
 }

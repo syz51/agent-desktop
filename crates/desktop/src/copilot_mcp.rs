@@ -1,0 +1,926 @@
+//! Built-in stdio MCP server (`desktop copilot mcp`) injected exclusively into
+//! `desktop-copilot`'s warm `agy acp --stdio` sessions via ACP `session/new`
+//! `mcpServers`.
+//!
+//! Exposes 4 lean, auto-allowed Copilot-native tools without adding schema
+//! bloat to the general-purpose 14-tool `desktop mcp` server:
+//! - `notify`: non-blocking native OS notification + HUD unread badge/toast
+//! - `reminder`: daemon-backed non-blocking timers/reminders (`add`/`list`/`cancel`)
+//! - `history_search`: fast SQLite FTS5 `bm25` recall over `history.db` episodes & events
+//! - `threads`: inspect, watch (settle notify / Copilot wakeup), pin/unpin, archive, and prune tracked T3 threads
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use desktop_copilot::{
+    Clock, CopilotConfig, MemoryStore, NotificationRequest, ReminderInput, SystemClock,
+    sanitize_notification, send_os_notification,
+};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData, ServerHandler, ServiceExt as _};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::copilot::{
+    HudControlAction, HudControlRequest, default_hud_control_socket_path, send_hud_control_request,
+};
+
+const MAX_REMINDER_DELAY_SECS: i64 = 365 * 24 * 3600;
+const DEFAULT_HISTORY_LIMIT: usize = 10;
+const MAX_HISTORY_LIMIT: usize = 50;
+
+const INSTRUCTIONS: &str = "Copilot-native helpers (zero focus steal, non-blocking). \
+Use `notify` to ping the user via macOS notification + HUD badge/toast; \
+`reminder` for daemon-backed delayed reminders or follow-up wakeup turns (never use blocking `schedule`); \
+`history_search` for fast SQLite FTS5 recall over past Copilot episodes and background events; \
+`threads` to watch (notify/wake on settle), pin/unpin, archive, or prune tracked T3 threads.";
+
+#[must_use]
+pub fn instructions() -> &'static str {
+    INSTRUCTIONS
+}
+
+pub struct CopilotMcp {
+    memory: Arc<MemoryStore>,
+    clock: Arc<dyn Clock>,
+    control_sock: Option<PathBuf>,
+}
+
+impl CopilotMcp {
+    #[must_use]
+    pub fn new(cfg: CopilotConfig, control_sock: Option<PathBuf>) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let memory = Arc::new(MemoryStore::new(cfg, Arc::clone(&clock)));
+        Self {
+            memory,
+            clock,
+            control_sock,
+        }
+    }
+
+    #[must_use]
+    pub fn with_clock(
+        cfg: CopilotConfig,
+        clock: Arc<dyn Clock>,
+        control_sock: Option<PathBuf>,
+    ) -> Self {
+        let memory = Arc::new(MemoryStore::new(cfg, Arc::clone(&clock)));
+        Self {
+            memory,
+            clock,
+            control_sock,
+        }
+    }
+
+    pub async fn dispatch(&self, name: &str, args: Value) -> Result<Vec<ContentBlock>, String> {
+        match name {
+            "notify" => self.handle_notify(args).await,
+            "reminder" => self.handle_reminder(args).await,
+            "history_search" => self.handle_history_search(args),
+            "threads" => self.handle_threads(args).await,
+            other => Err(format!("unknown copilot tool {other:?}; call tools/list")),
+        }
+    }
+
+    async fn ping_hud(&self, req: HudControlRequest) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let sock = self.control_sock.as_deref()?;
+            match send_hud_control_request(sock, req).await {
+                Ok(resp) if resp.ok => Some(resp.message),
+                Ok(resp) => {
+                    tracing::debug!(message = %resp.message, "HUD control socket returned non-ok");
+                    None
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "HUD control socket unavailable");
+                    None
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = req;
+            None
+        }
+    }
+
+    async fn handle_notify(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: NotifyToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for notify: {e}"))?;
+        let notif = NotificationRequest {
+            title: req.title,
+            body: req.body,
+            subtitle: req.subtitle,
+            sound: req.sound,
+            toast: req.toast,
+            badge: req.badge,
+        };
+        let clean = sanitize_notification(&notif).map_err(|e| e.to_string())?;
+
+        if let Some(msg) = self
+            .ping_hud(HudControlRequest::notify(notif.clone()))
+            .await
+        {
+            return Ok(vec![ContentBlock::text(msg)]);
+        }
+
+        // HUD daemon is not running (e.g. CLI `desktop copilot ask` mode): deliver OS notification directly.
+        let os_res = tokio::task::spawn_blocking(move || send_os_notification(&notif))
+            .await
+            .map_err(|e| format!("notification task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+
+        let summary = if os_res.delivered {
+            format!(
+                "notify: delivered via {} (HUD daemon not connected) — {}: {}",
+                os_res.backend, clean.title, clean.body
+            )
+        } else {
+            format!(
+                "notify: {} failed ({}) — {}: {}",
+                os_res.backend,
+                os_res.warning.as_deref().unwrap_or("unknown error"),
+                clean.title,
+                clean.body
+            )
+        };
+        Ok(vec![ContentBlock::text(summary)])
+    }
+
+    async fn handle_reminder(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: ReminderToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for reminder: {e}"))?;
+
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "add" => {
+                let fire_at =
+                    resolve_reminder_fire_at(self.clock.now(), req.in_seconds, req.at.as_deref())?;
+                let title = req
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Copilot Reminder")
+                    .to_string();
+                let message = req
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&title)
+                    .to_string();
+                let rec = self
+                    .memory
+                    .add_reminder(ReminderInput {
+                        title,
+                        message,
+                        fire_at,
+                        wake_prompt: req.wake_prompt,
+                    })
+                    .map_err(|e| e.to_string())?;
+
+                let hud_acked = self
+                    .ping_hud(HudControlRequest::simple(
+                        HudControlAction::RemindersChanged,
+                    ))
+                    .await
+                    .is_some();
+
+                let mode = if rec.wake_prompt.is_some() {
+                    "notify+wake"
+                } else {
+                    "notify"
+                };
+                let daemon_note = if hud_acked {
+                    "HUD daemon scheduled"
+                } else {
+                    "saved in history.db (start `desktop copilot hud` to fire automatically)"
+                };
+                Ok(vec![ContentBlock::text(format!(
+                    "reminder #{} scheduled for {} ({mode}; {daemon_note}): {} — {}",
+                    rec.id,
+                    rec.fire_at.to_rfc3339(),
+                    rec.title,
+                    rec.message
+                ))])
+            }
+            "list" => {
+                let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                let items = self
+                    .memory
+                    .list_reminders(req.include_completed, limit)
+                    .map_err(|e| e.to_string())?;
+                if items.is_empty() {
+                    return Ok(vec![ContentBlock::text("reminders: none")]);
+                }
+                let mut out = format!("reminders ({}):", items.len());
+                for r in items {
+                    let wake_tag = if r.wake_prompt.is_some() {
+                        " [wake]"
+                    } else {
+                        ""
+                    };
+                    let _ = write!(
+                        out,
+                        "\n- #{} [{}]{wake_tag} at {} · {}: {}",
+                        r.id,
+                        r.status,
+                        r.fire_at.to_rfc3339(),
+                        r.title,
+                        r.message
+                    );
+                }
+                Ok(vec![ContentBlock::text(out)])
+            }
+            "cancel" => {
+                let id = req
+                    .id
+                    .ok_or_else(|| "reminder cancel requires numeric `id`".to_string())?;
+                let cancelled = self.memory.cancel_reminder(id).map_err(|e| e.to_string())?;
+                if let Some(rec) = cancelled {
+                    let _ = self
+                        .ping_hud(HudControlRequest::simple(
+                            HudControlAction::RemindersChanged,
+                        ))
+                        .await;
+                    Ok(vec![ContentBlock::text(format!(
+                        "reminder #{} cancelled ({})",
+                        rec.id, rec.title
+                    ))])
+                } else {
+                    Ok(vec![ContentBlock::text(format!(
+                        "reminder #{id} was not pending or does not exist"
+                    ))])
+                }
+            }
+            other => Err(format!(
+                "unknown reminder action {other:?}; expected \"add\", \"list\", or \"cancel\""
+            )),
+        }
+    }
+
+    fn handle_history_search(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: HistorySearchToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for history_search: {e}"))?;
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_HISTORY_LIMIT)
+            .clamp(1, MAX_HISTORY_LIMIT);
+
+        match req
+            .kind
+            .as_deref()
+            .unwrap_or("episodes")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "episodes" => {
+                let query = req
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "history_search(kind:\"episodes\") requires a non-empty `query`".to_string()
+                    })?;
+                let hits = self
+                    .memory
+                    .search_episodes(query, req.app.as_deref(), req.host.as_deref(), limit)
+                    .map_err(|e| e.to_string())?;
+                if hits.is_empty() {
+                    return Ok(vec![ContentBlock::text(format!(
+                        "history_search: 0 episode matches for {query:?}"
+                    ))]);
+                }
+                let mut out = format!("history_search: {} episode match(es)", hits.len());
+                for hit in hits {
+                    let r = hit.record;
+                    let _ = write!(
+                        out,
+                        "\n- #{} [{}] host={} app={}: {}",
+                        r.id,
+                        r.timestamp.to_rfc3339(),
+                        r.host,
+                        r.app.as_deref().unwrap_or("-"),
+                        r.summary
+                    );
+                    let mut ptrs = Vec::new();
+                    if let Some(tid) = r.thread_id {
+                        ptrs.push(format!("thread={tid}"));
+                    }
+                    if let Some(pr) = r.pr_url {
+                        ptrs.push(format!("pr={pr}"));
+                    }
+                    if let Some(bid) = r.board_id {
+                        ptrs.push(format!("board={bid}"));
+                    }
+                    if !ptrs.is_empty() {
+                        let _ = write!(out, " ({})", ptrs.join(", "));
+                    }
+                }
+                Ok(vec![ContentBlock::text(out)])
+            }
+            "events" => {
+                let events = self
+                    .memory
+                    .list_recent_events(req.event_kind.as_deref(), req.thread_id.as_deref(), limit)
+                    .map_err(|e| e.to_string())?;
+                if events.is_empty() {
+                    return Ok(vec![ContentBlock::text(
+                        "history_search: 0 background events found",
+                    )]);
+                }
+                let mut out = format!("history_search: {} background event(s)", events.len());
+                for ev in events {
+                    let transition = match (ev.previous_status.as_deref(), ev.status.as_deref()) {
+                        (Some(prev), Some(curr)) => format!(" ({prev} -> {curr})"),
+                        (None, Some(curr)) => format!(" ({curr})"),
+                        _ => String::new(),
+                    };
+                    let _ = write!(
+                        out,
+                        "\n- #{} [{}] {} via {}{transition}: {}",
+                        ev.id,
+                        ev.timestamp.to_rfc3339(),
+                        ev.kind,
+                        ev.source,
+                        ev.summary
+                    );
+                }
+                Ok(vec![ContentBlock::text(out)])
+            }
+            other => Err(format!(
+                "unknown history_search kind {other:?}; expected \"episodes\" or \"events\""
+            )),
+        }
+    }
+
+    async fn handle_threads(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: ThreadsToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for threads: {e}"))?;
+
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "list" => {
+                let state = self.memory.load_desk_state().map_err(|e| e.to_string())?;
+                let items: Vec<_> = state
+                    .active_threads
+                    .iter()
+                    .filter(|t| req.include_archived || !t.archived)
+                    .collect();
+                if items.is_empty() {
+                    return Ok(vec![ContentBlock::text("threads: none")]);
+                }
+                let mut out = format!("threads ({}):", items.len());
+                for t in items {
+                    let mut tags = String::new();
+                    if t.pinned {
+                        tags.push_str(" [pinned]");
+                    }
+                    if t.archived {
+                        tags.push_str(" [archived]");
+                    }
+                    if t.wake_prompt.is_some() {
+                        tags.push_str(" [wake]");
+                    } else if t.notify_on_settle {
+                        tags.push_str(" [notify]");
+                    }
+                    let _ = write!(
+                        out,
+                        "\n- {} [{}]{tags} {} ({}): {}",
+                        t.thread_id, t.status, t.project, t.host, t.topic
+                    );
+                }
+                Ok(vec![ContentBlock::text(out)])
+            }
+            "watch" => {
+                let tid = req
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "threads watch requires `thread_id`".to_string())?;
+                let notify_on_settle = req.notify_on_settle.unwrap_or(true);
+                let watched = self
+                    .memory
+                    .watch_thread(
+                        tid,
+                        req.host.as_deref(),
+                        req.project.as_deref(),
+                        req.topic.as_deref(),
+                        req.status.as_deref(),
+                        notify_on_settle,
+                        req.wake_prompt.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let _ = self
+                    .ping_hud(HudControlRequest::simple(HudControlAction::ThreadsChanged))
+                    .await;
+                let wake_note = if watched.wake_prompt.is_some() {
+                    " + Copilot wakeup"
+                } else {
+                    ""
+                };
+                Ok(vec![ContentBlock::text(format!(
+                    "threads: watching {} [{}] (notify={}{wake_note})",
+                    watched.thread_id, watched.status, watched.notify_on_settle
+                ))])
+            }
+            "pin" | "unpin" => {
+                let pinned = req.action.eq_ignore_ascii_case("pin");
+                let tid = req
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("threads {} requires `thread_id`", req.action))?;
+                let updated = self
+                    .memory
+                    .set_thread_pinned(tid, pinned)
+                    .map_err(|e| e.to_string())?;
+                match updated {
+                    Some(t) => Ok(vec![ContentBlock::text(format!(
+                        "threads: {} {} ({})",
+                        if pinned { "pinned" } else { "unpinned" },
+                        t.thread_id,
+                        t.topic
+                    ))]),
+                    None => Ok(vec![ContentBlock::text(format!(
+                        "threads: {tid} is not in desk_state"
+                    ))]),
+                }
+            }
+            "archive" | "unarchive" => {
+                let archived = req.action.eq_ignore_ascii_case("archive");
+                let tid = req
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("threads {} requires `thread_id`", req.action))?;
+                let updated = self
+                    .memory
+                    .set_thread_archived(tid, archived)
+                    .map_err(|e| e.to_string())?;
+                if updated.is_some() {
+                    let _ = self
+                        .ping_hud(HudControlRequest::simple(HudControlAction::ThreadsChanged))
+                        .await;
+                }
+                match updated {
+                    Some(t) => Ok(vec![ContentBlock::text(format!(
+                        "threads: {} {} ({})",
+                        if archived { "archived" } else { "unarchived" },
+                        t.thread_id,
+                        t.topic
+                    ))]),
+                    None => Ok(vec![ContentBlock::text(format!(
+                        "threads: {tid} is not in desk_state"
+                    ))]),
+                }
+            }
+            "prune" => {
+                let max_age_secs = req.max_age_hours.map(|h| h.saturating_mul(3600));
+                let report = self
+                    .memory
+                    .prune_tracked_threads(max_age_secs, req.remove_archived)
+                    .map_err(|e| e.to_string())?;
+                if !report.archived_ids.is_empty() || !report.removed_ids.is_empty() {
+                    let _ = self
+                        .ping_hud(HudControlRequest::simple(HudControlAction::ThreadsChanged))
+                        .await;
+                }
+                Ok(vec![ContentBlock::text(format!(
+                    "threads pruned: archived={} removed={} remaining_active={} remaining_archived={}",
+                    report.archived_ids.len(),
+                    report.removed_ids.len(),
+                    report.remaining_active,
+                    report.remaining_archived
+                ))])
+            }
+            other => Err(format!(
+                "unknown threads action {other:?}; expected \"list\", \"watch\", \"pin\", \"unpin\", \"archive\", \"unarchive\", or \"prune\""
+            )),
+        }
+    }
+}
+
+pub(crate) fn resolve_reminder_fire_at(
+    now: DateTime<Utc>,
+    in_seconds: Option<i64>,
+    at: Option<&str>,
+) -> Result<DateTime<Utc>, String> {
+    match (in_seconds, at.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(_), Some(_)) => Err("pass either `in_seconds` or `at`, not both".to_string()),
+        (None, None) => Err(
+            "reminder add requires either `in_seconds` (1..=31536000) or RFC3339 `at`".to_string(),
+        ),
+        (Some(secs), None) => {
+            if !(1..=MAX_REMINDER_DELAY_SECS).contains(&secs) {
+                return Err(format!(
+                    "`in_seconds` must be between 1 and {MAX_REMINDER_DELAY_SECS}"
+                ));
+            }
+            Ok(now + ChronoDuration::seconds(secs))
+        }
+        (None, Some(ts_raw)) => DateTime::parse_from_rfc3339(ts_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|err| format!("invalid RFC3339 `at` timestamp {ts_raw:?}: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotifyToolArgs {
+    title: String,
+    body: String,
+    #[serde(default)]
+    subtitle: Option<String>,
+    #[serde(default)]
+    sound: bool,
+    #[serde(default)]
+    toast: bool,
+    #[serde(default = "default_true")]
+    badge: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReminderToolArgs {
+    action: String,
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    in_seconds: Option<i64>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    wake_prompt: Option<String>,
+    #[serde(default)]
+    include_completed: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistorySearchToolArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    event_kind: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadsToolArgs {
+    action: String,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    notify_on_settle: Option<bool>,
+    #[serde(default)]
+    wake_prompt: Option<String>,
+    #[serde(default)]
+    max_age_hours: Option<u64>,
+    #[serde(default)]
+    remove_archived: bool,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn make_tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
+    let obj: JsonObject = schema.as_object().cloned().unwrap_or_default();
+    Tool::new(
+        Cow::Borrowed(name),
+        Cow::Borrowed(description),
+        Arc::new(obj),
+    )
+}
+
+#[must_use]
+pub fn tools() -> Vec<Tool> {
+    vec![
+        make_tool(
+            "notify",
+            "Send a non-blocking macOS/OS notification and update the HUD unread badge/optional toast without stealing focus.",
+            json!({
+                "type": "object",
+                "required": ["title", "body"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "subtitle": { "type": "string" },
+                    "sound": { "type": "boolean", "default": false },
+                    "toast": { "type": "boolean", "default": false },
+                    "badge": { "type": "boolean", "default": true }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "reminder",
+            "Schedule, list, or cancel daemon-backed non-blocking timers/reminders (optionally waking Copilot with wake_prompt).",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["add", "list", "cancel"] },
+                    "id": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "message": { "type": "string" },
+                    "in_seconds": { "type": "integer", "minimum": 1, "maximum": 31536000 },
+                    "at": { "type": "string", "description": "RFC3339 timestamp" },
+                    "wake_prompt": { "type": "string", "description": "Optional follow-up prompt run automatically by Copilot when due" },
+                    "include_completed": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "history_search",
+            "Fast SQLite FTS5 search over past Copilot episodes or recent background events in history.db.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "FTS5 search keywords (required for kind=\"episodes\")" },
+                    "kind": { "type": "string", "enum": ["episodes", "events"], "default": "episodes" },
+                    "app": { "type": "string" },
+                    "host": { "type": "string" },
+                    "event_kind": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "threads",
+            "List, watch (notify/wake on settle), pin/unpin, archive/unarchive, or prune tracked T3 threads in desk_state.json.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "watch", "pin", "unpin", "archive", "unarchive", "prune"] },
+                    "thread_id": { "type": "string" },
+                    "host": { "type": "string" },
+                    "project": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "status": { "type": "string" },
+                    "notify_on_settle": { "type": "boolean", "default": true },
+                    "wake_prompt": { "type": "string", "description": "Optional follow-up prompt run by Copilot when thread settles or needs input" },
+                    "max_age_hours": { "type": "integer", "minimum": 0 },
+                    "remove_archived": { "type": "boolean", "default": false },
+                    "include_archived": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+impl ServerHandler for CopilotMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "agent-desktop-copilot",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        let result = match self.dispatch(&request.name, args).await {
+            Ok(blocks) => CallToolResult::success(blocks),
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!("error: {err}"))]),
+        };
+        Ok(result.into())
+    }
+}
+
+/// Serve the built-in `copilot` MCP protocol over stdio until EOF.
+pub async fn serve_stdio(cfg: CopilotConfig, control_sock: Option<PathBuf>) -> Result<()> {
+    let sock = control_sock.or_else(|| Some(default_hud_control_socket_path()));
+    let handler = CopilotMcp::new(cfg, sock);
+    let running = handler.serve(rmcp::transport::stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use desktop_copilot::{EpisodicRecord, MockClock};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn sample_time() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 23, 8, 0, 0)
+            .single()
+            .expect("valid timestamp")
+    }
+
+    #[tokio::test]
+    async fn copilot_mcp_tools_cover_reminders_history_search_and_thread_pruning() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let mcp = CopilotMcp::with_clock(cfg.clone(), clock.clone(), None);
+
+        assert_eq!(tools().len(), 4);
+
+        // 1. Reminders: add, list, cancel.
+        let added = mcp
+            .dispatch(
+                "reminder",
+                json!({
+                    "action": "add",
+                    "title": "Follow up on PR #71",
+                    "message": "Check CI status",
+                    "in_seconds": 300,
+                    "wake_prompt": "Check PR #71 checks and ping me if failing."
+                }),
+            )
+            .await
+            .expect("add reminder");
+        let added_txt = added[0].as_text().unwrap().text.as_str();
+        assert!(added_txt.contains("reminder #1 scheduled"));
+        assert!(added_txt.contains("notify+wake"));
+
+        let listed = mcp
+            .dispatch("reminder", json!({ "action": "list" }))
+            .await
+            .expect("list reminders");
+        let listed_txt = listed[0].as_text().unwrap().text.as_str();
+        assert!(listed_txt.contains("#1 [pending] [wake]"));
+        assert!(listed_txt.contains("Follow up on PR #71"));
+
+        let cancelled = mcp
+            .dispatch("reminder", json!({ "action": "cancel", "id": 1 }))
+            .await
+            .expect("cancel reminder");
+        assert!(cancelled[0].as_text().unwrap().text.contains("cancelled"));
+
+        // 2. History search over FTS5 episodes.
+        let store = MemoryStore::new(cfg.clone(), clock.clone());
+        store
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                timestamp: sample_time(),
+                app: Some("Terminal".into()),
+                host: "local".into(),
+                summary: "Fixed overlay clamping bug on Retina displays".into(),
+                thread_id: Some("t3-42".into()),
+                pr_url: Some("https://github.com/example/repo/pull/42".into()),
+                board_id: Some("agent-desktop-42".into()),
+            })
+            .unwrap();
+        let search = mcp
+            .dispatch(
+                "history_search",
+                json!({ "query": "overlay clamping", "app": "Terminal", "limit": 5 }),
+            )
+            .await
+            .expect("history search");
+        let search_txt = search[0].as_text().unwrap().text.as_str();
+        assert!(search_txt.contains("1 episode match"));
+        assert!(search_txt.contains("thread=t3-42"));
+        assert!(search_txt.contains("board=agent-desktop-42"));
+
+        // 3. Threads: watch, pin, archive, prune.
+        let watched = mcp
+            .dispatch(
+                "threads",
+                json!({
+                    "action": "watch",
+                    "thread_id": "t3-active",
+                    "project": "agent-desktop",
+                    "topic": "Implement reminders",
+                    "notify_on_settle": true,
+                    "wake_prompt": "Summarize t3-active result"
+                }),
+            )
+            .await
+            .expect("watch thread");
+        assert!(
+            watched[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("watching t3-active")
+        );
+        assert!(
+            watched[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("Copilot wakeup")
+        );
+
+        mcp.dispatch(
+            "threads",
+            json!({
+                "action": "watch",
+                "thread_id": "t3-done-stale",
+                "project": "agent-desktop",
+                "topic": "Old finished thread",
+                "status": "completed",
+                "notify_on_settle": false
+            }),
+        )
+        .await
+        .expect("register completed thread");
+
+        mcp.dispatch(
+            "threads",
+            json!({
+                "action": "watch",
+                "thread_id": "t3-done-pinned",
+                "project": "agent-desktop",
+                "topic": "Important reference",
+                "status": "completed",
+                "notify_on_settle": false
+            }),
+        )
+        .await
+        .expect("register pinned candidate");
+
+        mcp.dispatch(
+            "threads",
+            json!({ "action": "pin", "thread_id": "t3-done-pinned" }),
+        )
+        .await
+        .expect("pin thread");
+
+        let pruned = mcp
+            .dispatch(
+                "threads",
+                json!({ "action": "prune", "remove_archived": true }),
+            )
+            .await
+            .expect("prune threads");
+        let pruned_txt = pruned[0].as_text().unwrap().text.as_str();
+        assert!(pruned_txt.contains("archived=1"));
+        assert!(pruned_txt.contains("removed=1"));
+        assert!(pruned_txt.contains("remaining_active=2"));
+
+        let list_after = mcp
+            .dispatch("threads", json!({ "action": "list" }))
+            .await
+            .expect("list threads");
+        let list_after_txt = list_after[0].as_text().unwrap().text.as_str();
+        assert!(list_after_txt.contains("t3-active"));
+        assert!(list_after_txt.contains("t3-done-pinned [completed] [pinned]"));
+        assert!(!list_after_txt.contains("t3-done-stale"));
+    }
+}
