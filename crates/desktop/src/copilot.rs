@@ -484,6 +484,8 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("  mode:               {:?}", cfg.stt.mode);
     println!("  auto_submit:        {}", cfg.stt.auto_submit);
     println!("  threads:            {}", cfg.stt.threads);
+    println!("  min_silence_ms:     {}", cfg.stt.min_silence_ms);
+    println!("  pause_grace_ms:     {}", cfg.stt.pause_grace_ms);
     println!("  preroll_ms:         {}", cfg.stt.preroll_ms);
     println!("  idle_unload_secs:   {}", cfg.stt.idle_unload_secs);
     println!("  models_dir:         {}", stt_models.models_dir.display());
@@ -3992,6 +3994,23 @@ fn format_watcher_os_notification(
     (title, subtitle, body)
 }
 
+/// Build a silent native OS notification + HUD unread-badge request for a
+/// `ThreadWatcher` settle/attention event.
+#[cfg(any(target_os = "macos", test))]
+fn build_watcher_os_notification_request(
+    ev: &desktop_copilot::WatcherEvent,
+) -> NotificationRequest {
+    let (title, subtitle, body) = format_watcher_os_notification(ev);
+    NotificationRequest {
+        title,
+        body,
+        subtitle,
+        sound: false,
+        toast: false,
+        badge: true,
+    }
+}
+
 /// Build a quiet HUD badge-only update for background `ThreadWatcher` events so
 /// incoming thread status updates never inject text into or disrupt the user's
 /// HUD chat transcript.
@@ -6008,29 +6027,7 @@ async fn run_hud_coordinator(
                     || ((active_cfg.notify_on_thread_events || watcher_notifications_enabled())
                         && should_notify_for_watcher_event(&ev.previous_status, &ev.status));
                 if should_notify {
-                    let urgent = matches!(
-                        ev.status.trim().to_ascii_lowercase().as_str(),
-                        "failed"
-                            | "error"
-                            | "errored"
-                            | "blocked"
-                            | "waiting"
-                            | "waiting_for_user"
-                            | "needs_input"
-                            | "attention"
-                    );
-                    let (title, subtitle, body) = format_watcher_os_notification(&ev);
-                    dispatch_hud_notification(
-                        &hud,
-                        NotificationRequest {
-                            title,
-                            body,
-                            subtitle,
-                            sound: urgent,
-                            toast: false,
-                            badge: true,
-                        },
-                    );
+                    dispatch_hud_notification(&hud, build_watcher_os_notification_request(&ev));
                 }
                 if let Some(wake_prompt) = ev.wake_prompt {
                     let wakeup = WakeupTurn {
@@ -7478,6 +7475,55 @@ done
         assert_eq!(title2, "T3 thread failed");
         assert_eq!(subtitle2.as_deref(), Some("agent-desktop"));
         assert_eq!(body2, "Nightly build");
+    }
+
+    #[test]
+    fn build_watcher_os_notification_request_keeps_visual_fields_and_disables_sound() {
+        for status in [
+            "completed",
+            "done",
+            "failed",
+            "error",
+            "errored",
+            "blocked",
+            "waiting",
+            "waiting_for_user",
+            "needs_input",
+            "attention",
+        ] {
+            let ev = desktop_copilot::WatcherEvent {
+                thread_id: "t3-99".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "Background task".into(),
+                previous_status: "running".into(),
+                status: status.into(),
+                title: format!("T3 {status}: Background task"),
+                notification: format!("[t3-99] agent-desktop -> {status}"),
+                last_message: Some("Done".into()),
+                observed_at: chrono::Utc::now(),
+                notify_on_settle: true,
+                wake_prompt: None,
+            };
+            let req = build_watcher_os_notification_request(&ev);
+            assert!(
+                !req.sound,
+                "watcher notification must stay silent for status {status:?}"
+            );
+            assert!(!req.toast);
+            assert!(req.badge);
+            assert_eq!(req.title, format!("T3 {status}: Background task"));
+            assert_eq!(req.subtitle.as_deref(), Some("agent-desktop"));
+            assert_eq!(req.body, format!("[t3-99] agent-desktop -> {status}"));
+
+            let clean = sanitize_notification(&req).expect("valid watcher notification");
+            let args = desktop_copilot::build_macos_osascript_args(&clean);
+            assert!(
+                args.iter()
+                    .all(|a| !a.to_string_lossy().contains("sound name")),
+                "osascript args must omit sound name for status {status:?}"
+            );
+        }
     }
 
     #[test]

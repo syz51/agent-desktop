@@ -95,8 +95,9 @@ pub struct SttTestReport {
 }
 
 enum SttControlMsg {
-    /// Start listening; `auto_stop_on_pause = true` stops automatically after the first
-    /// finalized VAD pause (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
+    /// Start listening; `auto_stop_on_pause = true` stops automatically after Silero VAD closes
+    /// a spoken segment and the configured `pause_grace_ms` continuation window elapses without
+    /// resumed speech (tap-to-toggle), whereas `false` accumulates until `Stop` (push-to-talk).
     Start { auto_stop_on_pause: bool },
     /// Upgrade an active capture session between tap-to-toggle and push-to-talk mode.
     SetAutoStopOnPause(bool),
@@ -119,6 +120,9 @@ struct ActiveCapture {
     rms_rx: watch::Receiver<f32>,
     auto_stop_on_pause: bool,
     segments: Vec<SttSegment>,
+    /// Armed after Silero VAD closes a segment in hands-free toggle mode (`auto_stop_on_pause`)
+    /// so natural mid-sentence continuation pauses do not prematurely submit the turn.
+    pause_deadline: Option<Instant>,
     last_rms_publish: Instant,
 }
 
@@ -231,9 +235,10 @@ impl SttController {
 
     /// Begin voice capture.
     ///
-    /// When `auto_stop_on_pause` is `true`, recording stops automatically as soon as Silero VAD
-    /// finalizes a spoken phrase after a brief pause; when `false` (push-to-talk), recording
-    /// continues until [`Self::stop_listening`] is called.
+    /// When `auto_stop_on_pause` is `true`, recording stops automatically once Silero VAD closes
+    /// a spoken segment and `stt.pause_grace_ms` elapses without resumed speech (joining any
+    /// continuation segments spoken during the grace window); when `false` (push-to-talk),
+    /// recording continues until [`Self::stop_listening`] is called.
     pub fn start_listening(&self, auto_stop_on_pause: bool) {
         let _ = self
             .cmd_tx
@@ -403,6 +408,7 @@ async fn run_stt_coordinator(
                                 rms_rx,
                                 auto_stop_on_pause,
                                 segments: Vec::new(),
+                                pause_deadline: None,
                                 last_rms_publish: Instant::now(),
                             });
                         }
@@ -468,8 +474,11 @@ async fn run_stt_coordinator(
             match msg {
                 SttControlMsg::Start { .. } => {}
                 SttControlMsg::SetAutoStopOnPause(val) => {
-                    if let Some(cap) = active.as_mut() {
-                        cap.auto_stop_on_pause = val;
+                    if let Some(cap) = active.as_mut()
+                        && apply_set_auto_stop_on_pause(cap, val, pipeline.as_ref(), &cfg)
+                    {
+                        should_finalize = true;
+                        break;
                     }
                 }
                 SttControlMsg::Stop => {
@@ -481,10 +490,12 @@ async fn run_stt_coordinator(
                     break;
                 }
                 SttControlMsg::UpdateConfig(new_cfg) => {
-                    if stt_config_requires_reload(&cfg, &new_cfg) {
-                        pending_reload = true;
-                    }
-                    cfg = new_cfg;
+                    apply_active_config_update(
+                        &mut cfg,
+                        new_cfg,
+                        &mut pending_reload,
+                        active.as_mut(),
+                    );
                 }
                 SttControlMsg::UnloadModels => {
                     should_cancel = true;
@@ -596,13 +607,24 @@ async fn run_stt_coordinator(
 
             match feed_res {
                 Ok((returned, Ok(mut segs))) => {
+                    let vad_active = returned.is_vad_speech_detected();
                     pipeline = Some(returned);
-                    if !segs.is_empty()
-                        && let Some(cap) = active.as_mut()
-                    {
-                        cap.segments.append(&mut segs);
-                        if cap.auto_stop_on_pause {
-                            should_finalize = true;
+                    if let Some(cap) = active.as_mut() {
+                        let got_new_segments = !segs.is_empty();
+                        if got_new_segments {
+                            cap.segments.append(&mut segs);
+                        }
+                        if vad_active {
+                            // User resumed speaking (or continued past `max_speech_ms`): cancel
+                            // any pending auto-stop grace countdown so the utterance continues.
+                            cap.pause_deadline = None;
+                        } else if cap.auto_stop_on_pause && !cap.segments.is_empty() {
+                            if cfg.pause_grace_ms == 0 {
+                                should_finalize = true;
+                            } else if got_new_segments || cap.pause_deadline.is_none() {
+                                cap.pause_deadline =
+                                    Some(Instant::now() + cfg.pause_grace_duration());
+                            }
                         }
                     }
                 }
@@ -632,6 +654,17 @@ async fn run_stt_coordinator(
                     continue;
                 }
             }
+        }
+
+        if !should_finalize
+            && let Some(cap) = active.as_ref()
+            && cap.auto_stop_on_pause
+            && !cap.segments.is_empty()
+            && cap
+                .pause_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            should_finalize = true;
         }
 
         if should_finalize || source_closed {
@@ -665,8 +698,26 @@ async fn run_stt_coordinator(
                 match msg {
                     SttControlMsg::Start { .. } => {}
                     SttControlMsg::SetAutoStopOnPause(val) => {
-                        if let Some(cap) = active.as_mut() {
-                            cap.auto_stop_on_pause = val;
+                        let finalize_now = active.as_mut().is_some_and(|cap| {
+                            apply_set_auto_stop_on_pause(cap, val, pipeline.as_ref(), &cfg)
+                        });
+                        if finalize_now && let Some(cap) = active.take() {
+                            finalize_active_capture(
+                                cap,
+                                &mut pipeline,
+                                &listening,
+                                &model_loaded,
+                                &mut last_used,
+                                &status_tx,
+                                &transcript_tx,
+                                cfg.auto_submit,
+                            )
+                            .await;
+                            if pending_reload && pipeline.take().is_some() {
+                                model_loaded.store(false, Ordering::Release);
+                                status_tx.send_modify(|s| s.model_loaded = false);
+                            }
+                            pending_reload = false;
                         }
                     }
                     SttControlMsg::Stop => {
@@ -710,10 +761,12 @@ async fn run_stt_coordinator(
                         });
                     }
                     SttControlMsg::UpdateConfig(new_cfg) => {
-                        if stt_config_requires_reload(&cfg, &new_cfg) {
-                            pending_reload = true;
-                        }
-                        cfg = new_cfg;
+                        apply_active_config_update(
+                            &mut cfg,
+                            new_cfg,
+                            &mut pending_reload,
+                            active.as_mut(),
+                        );
                     }
                     SttControlMsg::Shutdown(reply) => {
                         if let Some(cap) = active.take() {
@@ -834,6 +887,44 @@ async fn finalize_active_capture(
                 auto_submit,
             });
         }
+    }
+}
+
+fn apply_set_auto_stop_on_pause(
+    cap: &mut ActiveCapture,
+    auto_stop_on_pause: bool,
+    pipeline: Option<&VoicePipeline>,
+    cfg: &SttConfig,
+) -> bool {
+    cap.auto_stop_on_pause = auto_stop_on_pause;
+    if !auto_stop_on_pause {
+        cap.pause_deadline = None;
+        return false;
+    }
+    if !cap.segments.is_empty() && !pipeline.is_some_and(VoicePipeline::is_vad_speech_detected) {
+        if cfg.pause_grace_ms == 0 {
+            return true;
+        }
+        cap.pause_deadline
+            .get_or_insert_with(|| Instant::now() + cfg.pause_grace_duration());
+    }
+    false
+}
+
+fn apply_active_config_update(
+    cfg: &mut SttConfig,
+    new_cfg: SttConfig,
+    pending_reload: &mut bool,
+    active: Option<&mut ActiveCapture>,
+) {
+    if stt_config_requires_reload(cfg, &new_cfg) {
+        *pending_reload = true;
+    }
+    *cfg = new_cfg;
+    if let Some(cap) = active
+        && let Some(deadline) = cap.pause_deadline
+    {
+        cap.pause_deadline = Some(deadline.min(Instant::now() + cfg.pause_grace_duration()));
     }
 }
 
@@ -1230,5 +1321,426 @@ mod tests {
             serde_json::from_str(r#"{"hotkey": "none"}"#).expect("parse none");
         assert_eq!(parsed_none.hotkey, None);
         parsed_none.validate().expect("valid none hotkey");
+    }
+
+    struct ChannelPcmHandle {
+        stop_flag: Arc<AtomicBool>,
+    }
+
+    impl AudioInputHandle for ChannelPcmHandle {
+        fn stop(self: Box<Self>) {
+            self.stop_flag.store(true, Ordering::Release);
+        }
+
+        fn take_error(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// Test-controlled live PCM source that keeps the capture open until explicitly closed or
+    /// stopped, allowing deterministic mid-utterance pauses and continuations.
+    struct LiveChannelPcmSource {
+        inbound_rx: Mutex<Option<std::sync::mpsc::Receiver<Vec<f32>>>>,
+    }
+
+    impl LiveChannelPcmSource {
+        fn new() -> (Arc<Self>, std::sync::mpsc::Sender<Vec<f32>>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(Self {
+                    inbound_rx: Mutex::new(Some(rx)),
+                }),
+                tx,
+            )
+        }
+    }
+
+    impl AudioInputSource for LiveChannelPcmSource {
+        fn start(
+            &self,
+            _echo_guard: Arc<TtsEchoGuard>,
+            chunk_tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+            rms_tx: watch::Sender<f32>,
+            stop_flag: Arc<AtomicBool>,
+        ) -> Result<Box<dyn AudioInputHandle>, CopilotError> {
+            let rx = self
+                .inbound_rx
+                .lock()
+                .expect("lock")
+                .take()
+                .ok_or_else(|| CopilotError::Stt("channel source already started".into()))?;
+            let thread_stop = Arc::clone(&stop_flag);
+            std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    match rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(chunk) => {
+                            let _ = rms_tx.send(compute_rms_level(&chunk));
+                            if chunk_tx.send(chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+            Ok(Box::new(ChannelPcmHandle { stop_flag }))
+        }
+    }
+
+    /// Mock VAD requiring at least `min_speech_windows` loud windows before closing a real
+    /// segment; shorter bursts briefly flip `is_speech_detected()` true and then discard cleanly
+    /// (mirroring Silero VAD discarding transient clicks below `min_speech_duration`).
+    struct MinSpeechMockVad {
+        min_speech_windows: usize,
+        speech_windows: usize,
+        in_speech: bool,
+        quiet_run: usize,
+        total_samples: usize,
+        current_start: usize,
+        buf: Vec<f32>,
+        ready: VecDeque<VadSegment>,
+    }
+
+    impl MinSpeechMockVad {
+        fn new(min_speech_windows: usize) -> Self {
+            Self {
+                min_speech_windows,
+                speech_windows: 0,
+                in_speech: false,
+                quiet_run: 0,
+                total_samples: 0,
+                current_start: 0,
+                buf: Vec::new(),
+                ready: VecDeque::new(),
+            }
+        }
+    }
+
+    impl VadDetector for MinSpeechMockVad {
+        fn accept_waveform(&mut self, window: &[f32]) {
+            let window_start = self.total_samples;
+            self.total_samples += window.len();
+            let peak = window.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            if peak >= 0.4 {
+                if !self.in_speech {
+                    self.current_start = window_start;
+                    self.speech_windows = 0;
+                }
+                self.in_speech = true;
+                self.speech_windows += 1;
+                self.quiet_run = 0;
+                self.buf.extend_from_slice(window);
+            } else if self.in_speech {
+                self.buf.extend_from_slice(window);
+                self.quiet_run += 1;
+                if self.speech_windows < self.min_speech_windows {
+                    // Discard transient click without emitting a segment.
+                    self.in_speech = false;
+                    self.speech_windows = 0;
+                    self.quiet_run = 0;
+                    self.buf.clear();
+                } else if self.quiet_run >= 4 {
+                    self.in_speech = false;
+                    self.speech_windows = 0;
+                    self.quiet_run = 0;
+                    self.ready.push_back(VadSegment {
+                        start_sample: self.current_start,
+                        samples: std::mem::take(&mut self.buf),
+                    });
+                }
+            }
+        }
+
+        fn is_speech_detected(&self) -> bool {
+            self.in_speech
+        }
+
+        fn pop_segment(&mut self) -> Option<VadSegment> {
+            self.ready.pop_front()
+        }
+
+        fn flush(&mut self) {
+            if !self.buf.is_empty() && self.speech_windows >= self.min_speech_windows {
+                self.in_speech = false;
+                self.speech_windows = 0;
+                self.quiet_run = 0;
+                self.ready.push_back(VadSegment {
+                    start_sample: self.current_start,
+                    samples: std::mem::take(&mut self.buf),
+                });
+            } else {
+                self.in_speech = false;
+                self.speech_windows = 0;
+                self.quiet_run = 0;
+                self.buf.clear();
+            }
+        }
+
+        fn reset(&mut self) {
+            self.in_speech = false;
+            self.speech_windows = 0;
+            self.quiet_run = 0;
+            self.total_samples = 0;
+            self.current_start = 0;
+            self.buf.clear();
+            self.ready.clear();
+        }
+    }
+
+    struct SequencedMockDecoder {
+        replies: VecDeque<String>,
+    }
+
+    impl SttDecoder for SequencedMockDecoder {
+        fn decode(&mut self, samples_16k: &[f32]) -> Result<Option<String>, CopilotError> {
+            let peak = samples_16k.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            if peak < 0.2 {
+                return Ok(None);
+            }
+            Ok(self.replies.pop_front())
+        }
+    }
+
+    struct SequencedMockFactory {
+        replies: Vec<String>,
+        min_speech_windows: usize,
+    }
+
+    impl SttEngineFactory for SequencedMockFactory {
+        fn create(&self, _cfg: &SttConfig) -> Result<SttEnginePair, CopilotError> {
+            Ok((
+                Box::new(SequencedMockDecoder {
+                    replies: self.replies.iter().cloned().collect(),
+                }),
+                Box::new(MinSpeechMockVad::new(self.min_speech_windows)),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_pause_grace_combines_continuation_after_mid_sentence_pause() {
+        let cfg = SttConfig {
+            pause_grace_ms: 280,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Check PR 78".into(), "and summarize CI failures".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // First clause + silence closing VAD segment 1.
+        let mut clause1 = vec![0.7_f32; 2_048];
+        clause1.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(clause1).expect("send clause 1");
+
+        // Mid-sentence pause shorter than pause_grace_ms (280 ms): must stay listening and NOT submit!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            ctrl.is_listening(),
+            "controller must stay listening during mid-sentence pause grace"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "first clause must not prematurely auto-send before pause_grace_ms expires"
+        );
+
+        // User resumes speaking within the grace window -> cancels grace and appends second clause.
+        let mut clause2 = vec![0.7_f32; 2_048];
+        clause2.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(clause2).expect("send clause 2");
+
+        // Now remain quiet past pause_grace_ms while keeping the mic stream open -> auto-sends both!
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("combined transcript timeout")
+            .expect("combined transcript");
+        assert_eq!(ev.text, "Check PR 78 and summarize CI failures");
+        assert_eq!(ev.segments.len(), 2);
+        assert!(!ctrl.is_listening());
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_pause_grace_recovers_after_transient_click_and_still_finalizes() {
+        let cfg = SttConfig {
+            pause_grace_ms: 200,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Open terminal".into(), "phantom click hallucination".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Real utterance + silence closing segment 1.
+        let mut seg1 = vec![0.7_f32; 2_048];
+        seg1.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(seg1).expect("send seg 1");
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(ctrl.is_listening());
+
+        // Single-window click (< min_speech_windows = 2) flickers VAD on then off without emitting.
+        pcm_tx.send(vec![0.7_f32; 512]).expect("send click");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        pcm_tx
+            .send(vec![0.0_f32; 1_024])
+            .expect("send post-click silence");
+
+        // Grace window must re-arm and finalize cleanly instead of hanging forever.
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("transcript after click timeout")
+            .expect("transcript after click");
+        assert_eq!(ev.text, "Open terminal");
+        assert!(!ctrl.is_listening());
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_zero_pause_grace_finalizes_immediately_on_first_segment() {
+        let cfg = SttConfig {
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Immediate send".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut seg1 = vec![0.7_f32; 2_048];
+        seg1.extend(vec![0.0_f32; 2_560]);
+        let t0 = Instant::now();
+        pcm_tx.send(seg1).expect("send seg 1");
+
+        let ev = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("zero-grace transcript timeout")
+            .expect("zero-grace transcript");
+        assert_eq!(ev.text, "Immediate send");
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "pause_grace_ms=0 should finalize immediately without waiting"
+        );
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_manual_stop_during_pause_grace_finalizes_immediately() {
+        let cfg = SttConfig {
+            pause_grace_ms: 2_500,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Send right now".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        ctrl.start_listening(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut seg1 = vec![0.7_f32; 2_048];
+        seg1.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(seg1).expect("send seg 1");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(ctrl.is_listening());
+
+        let stop_t0 = Instant::now();
+        ctrl.stop_listening();
+        let ev = tokio::time::timeout(Duration::from_millis(600), rx.recv())
+            .await
+            .expect("manual stop transcript timeout")
+            .expect("manual stop transcript");
+        assert_eq!(ev.text, "Send right now");
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(500),
+            "manual stop must bypass the remaining pause grace window"
+        );
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_set_auto_stop_after_segment_arms_pause_grace_and_finalizes() {
+        let cfg = SttConfig {
+            pause_grace_ms: 150,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Quick tap release".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        // Start in hybrid pre-release mode (auto_stop_on_pause = false).
+        ctrl.start_listening(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut seg1 = vec![0.7_f32; 2_048];
+        seg1.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(seg1).expect("send seg 1");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(ctrl.is_listening());
+
+        // Switching to auto-stop after segment 1 already closed must arm grace and finalize.
+        ctrl.set_auto_stop_on_pause(true);
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("post-toggle transcript timeout")
+            .expect("post-toggle transcript");
+        assert_eq!(ev.text, "Quick tap release");
+        assert!(!ctrl.is_listening());
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
     }
 }

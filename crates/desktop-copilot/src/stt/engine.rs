@@ -138,10 +138,16 @@ impl VoicePipeline {
         }
     }
 
-    /// True if VAD currently reports active speech in progress.
+    /// True if the pipeline has entered an open speech span that has not yet popped a segment.
     #[must_use]
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
+    }
+
+    /// True if the underlying VAD currently detects live speech on the most recent window.
+    #[must_use]
+    pub fn is_vad_speech_detected(&self) -> bool {
+        self.vad.is_speech_detected()
     }
 
     fn push_history(&mut self, window: &[f32]) {
@@ -203,7 +209,7 @@ impl VoicePipeline {
             }
 
             let popped_any = self.drain_vad_segments(&mut out)?;
-            if popped_any {
+            if popped_any || !detected {
                 self.in_speech = false;
                 self.active_speech.clear();
                 self.active_speech_start_sample = None;

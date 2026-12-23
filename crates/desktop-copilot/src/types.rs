@@ -104,8 +104,13 @@ pub const DEFAULT_STT_THREADS: u32 = 4;
 pub const MAX_STT_THREADS: u32 = 16;
 /// Default Silero VAD probability threshold expressed as integer percent (`30` => `0.30`).
 pub const DEFAULT_STT_VAD_THRESHOLD_PERCENT: u8 = 30;
-/// Default Silero VAD minimum trailing silence duration (ms) before finalizing an utterance.
-pub const DEFAULT_STT_MIN_SILENCE_MS: u32 = 450;
+/// Default Silero VAD minimum trailing silence duration (ms) before closing a speech segment
+/// (`1000 ms` keeps natural mid-sentence breaths and clause pauses inside one contiguous segment).
+pub const DEFAULT_STT_MIN_SILENCE_MS: u32 = 1_000;
+/// Default post-segment continuation grace window (ms) in hands-free toggle mode (`auto_stop_on_pause`)
+/// before auto-finalizing, so users can resume speaking after a thinking pause or `max_speech_ms` split
+/// (`0` finalizes immediately when Silero VAD closes a segment).
+pub const DEFAULT_STT_PAUSE_GRACE_MS: u32 = 600;
 /// Default Silero VAD minimum speech duration (ms) to accept an utterance.
 pub const DEFAULT_STT_MIN_SPEECH_MS: u32 = 200;
 /// Default Silero VAD maximum single-segment speech duration (ms).
@@ -333,9 +338,13 @@ pub struct SttConfig {
     /// Silero VAD speech probability threshold in percent (`1..=99`; default `30` => `0.30`).
     #[serde(default = "default_stt_vad_threshold_percent")]
     pub vad_threshold_percent: u8,
-    /// Trailing silence duration (ms) before Silero VAD finalizes a phrase (default `450`).
+    /// Trailing silence duration (ms) before Silero VAD closes a speech segment (default `1000`).
     #[serde(default = "default_stt_min_silence_ms")]
     pub min_silence_ms: u32,
+    /// Post-segment continuation grace window (ms) in hands-free toggle mode before auto-sending
+    /// (`0..=5000`; default `600`, cancelled automatically if speech resumes).
+    #[serde(default = "default_stt_pause_grace_ms")]
+    pub pause_grace_ms: u32,
     /// Minimum speech duration (ms) for Silero VAD to emit a segment (default `200`).
     #[serde(default = "default_stt_min_speech_ms")]
     pub min_speech_ms: u32,
@@ -430,6 +439,10 @@ const fn default_stt_min_silence_ms() -> u32 {
     DEFAULT_STT_MIN_SILENCE_MS
 }
 
+const fn default_stt_pause_grace_ms() -> u32 {
+    DEFAULT_STT_PAUSE_GRACE_MS
+}
+
 const fn default_stt_min_speech_ms() -> u32 {
     DEFAULT_STT_MIN_SPEECH_MS
 }
@@ -454,6 +467,7 @@ impl Default for SttConfig {
             idle_unload_secs: DEFAULT_STT_IDLE_UNLOAD_SECS,
             vad_threshold_percent: DEFAULT_STT_VAD_THRESHOLD_PERCENT,
             min_silence_ms: DEFAULT_STT_MIN_SILENCE_MS,
+            pause_grace_ms: DEFAULT_STT_PAUSE_GRACE_MS,
             min_speech_ms: DEFAULT_STT_MIN_SPEECH_MS,
             max_speech_ms: DEFAULT_STT_MAX_SPEECH_MS,
             preroll_ms: DEFAULT_STT_PREROLL_MS,
@@ -512,6 +526,12 @@ impl SttConfig {
         (self.min_silence_ms as f32) / 1000.0
     }
 
+    /// Post-segment continuation grace window as a [`Duration`].
+    #[must_use]
+    pub fn pause_grace_duration(&self) -> Duration {
+        Duration::from_millis(u64::from(self.pause_grace_ms))
+    }
+
     /// Minimum speech duration in seconds (`min_speech_ms / 1000.0`).
     #[must_use]
     pub fn min_speech_secs(&self) -> f32 {
@@ -561,6 +581,12 @@ impl SttConfig {
             return Err(CopilotError::Config(format!(
                 "stt.min_silence_ms must be within 50..=5000 (got {})",
                 self.min_silence_ms
+            )));
+        }
+        if self.pause_grace_ms > 5_000 {
+            return Err(CopilotError::Config(format!(
+                "stt.pause_grace_ms must be within 0..=5000 (got {})",
+                self.pause_grace_ms
             )));
         }
         if !(50..=5_000).contains(&self.min_speech_ms) {
