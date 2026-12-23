@@ -300,6 +300,18 @@ pub struct CopilotConfig {
     /// Local SenseVoice + Silero VAD Speech-to-Text voice input configuration (`[stt]` in `copilot.toml`).
     #[serde(default)]
     pub stt: SttConfig,
+    /// Background thread watcher preferences (`[watcher]` in `copilot.toml`).
+    #[serde(default)]
+    pub watcher: CopilotWatcherConfig,
+}
+
+/// Background T3 thread watcher preferences (`[watcher]` in `copilot.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotWatcherConfig {
+    /// Default value for `notify_on_settle` when `threads(action:"watch")` omits
+    /// `notify_on_settle` (default `false`).
+    #[serde(default)]
+    pub notify_on_settle_default: bool,
 }
 
 /// Configuration for local SenseVoice + Silero VAD voice input (`[stt]` in `copilot.toml`).
@@ -906,6 +918,7 @@ impl Default for CopilotConfig {
             extra_add_dirs: Vec::new(),
             tts: TtsConfig::default(),
             stt: SttConfig::default(),
+            watcher: CopilotWatcherConfig::default(),
         }
     }
 }
@@ -1058,6 +1071,8 @@ struct CopilotConfigDef {
     tts: Option<TtsConfig>,
     #[serde(default)]
     stt: Option<SttConfig>,
+    #[serde(default)]
+    watcher: Option<CopilotWatcherConfig>,
 }
 
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -1142,6 +1157,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(stt) = raw.stt {
             cfg.stt = stt;
+        }
+        if let Some(watcher) = raw.watcher {
+            cfg.watcher = watcher;
         }
         cfg
     }

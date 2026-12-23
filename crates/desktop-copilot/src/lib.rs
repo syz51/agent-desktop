@@ -22,7 +22,8 @@ pub use agy_session::{
     DEFAULT_STREAM_TURN_TIMEOUT_MS, PermissionDecision, PermissionPromptHandler, PermissionRequest,
     SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome,
     build_agy_acp_args, build_agy_acp_args_with_extra_dirs, build_agy_stream_args,
-    format_tool_activity_line, has_enabled_http_mcp_servers, is_auto_allowed_permission,
+    format_tool_activity_line, has_enabled_http_mcp_servers, infer_agent_desktop_config_dir,
+    is_auto_allowed_permission,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
@@ -67,9 +68,9 @@ pub use tts::{
 };
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
-    CopilotError, DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES,
-    DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
-    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
+    CopilotError, CopilotWatcherConfig, DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
+    DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST,
+    DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
     DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS,
     DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS,
     DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME,
@@ -367,7 +368,15 @@ mod tests {
             with_extra.extra_add_dirs,
             vec![PathBuf::from("/tmp/repo-a"), PathBuf::from("/tmp/repo-b")]
         );
+        assert!(!with_extra.watcher.notify_on_settle_default);
         with_extra.validate().expect("valid extra_add_dirs config");
+
+        // Partial JSON deserialization supports optional [watcher] config.
+        let with_watcher: CopilotConfig = serde_json::from_str(
+            r#"{"memory_dir":"/tmp/isolated-copilot","watcher":{"notify_on_settle_default":true}}"#,
+        )
+        .expect("deserialize config with watcher");
+        assert!(with_watcher.watcher.notify_on_settle_default);
     }
 
     #[test]
