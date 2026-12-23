@@ -598,20 +598,27 @@ dependencies = [
 name = "desktop-copilot"
 version = "0.4.11"
 dependencies = [
+ "axum",
  "base64 0.23.1",
  "chrono",
  "cpal",
  "desktop-core",
  "desktop-proto",
  "dirs",
+ "futures-util",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "sherpa-onnx",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

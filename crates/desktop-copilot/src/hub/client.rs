@@ -1,0 +1,1341 @@
+//! Offline-first Fleet Copilot Spoke client (`HubSyncClient`) and background
+//! sync worker (`HubSyncWorker`).
+//!
+//! Latency guarantee:
+//! - Interactive HUD turns NEVER block on Hub network I/O; they read/write the
+//!   local mirror (`MemoryStore`) first and wake `HubSyncWorker` asynchronously.
+//! - Outbound NDJSON stream (`/v1/copilot/stream`) pushes real-time deltas, doc
+//!   updates, and Hub-scheduled reminder deliveries with automatic reconnect backoff.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use desktop_core::Clock;
+use desktop_proto::resolve_token;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc, watch};
+
+use crate::hub::merge::sha256_hex;
+use crate::hub::{
+    DOC_KEY_PROFILE, DOC_KEY_SHARED_CONFIG, FleetContextState, HostPresence, HubDelta, HubDoc,
+    HubDocPushRequest, HubDocPushResponse, HubHealth, HubPushAck, HubPushBatch, HubSnapshot,
+    HubStreamEvent, parse_playbook_doc_key, playbook_doc_key,
+};
+use crate::memory::{DEFAULT_PROFILE_TEMPLATE, MemoryStore};
+use crate::types::{CopilotConfig, CopilotError, HubRole, ReminderRecord};
+
+const MAX_OUTBOX_BATCH: usize = 100;
+const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
+const DOC_META_KEY_PREFIX: &str = "hub_doc_state:";
+
+/// Live snapshot of spoke-to-hub synchronization health (0 ms lock-free read for CLI/HUD).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubSyncStatus {
+    pub role: HubRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    pub connected: bool,
+    pub last_hub_seq: i64,
+    pub queued_outbox: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers_presence: Vec<HostPresence>,
+}
+
+/// Real-time fleet events forwarded from `HubSyncWorker` to the local HUD coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubDeliveryEvent {
+    /// One or more synced docs (`profile.md`, `playbooks/*.md`, `copilot.shared.toml`) changed
+    /// on the local mirror; HUD should schedule a deferred soft reload when idle.
+    DocsUpdated {
+        doc_keys: Vec<String>,
+        conflict_paths: Vec<PathBuf>,
+    },
+    /// Hub-scheduled reminder fired and resolved to this host for delivery.
+    ReminderFired {
+        reminder: ReminderRecord,
+        fired_at: DateTime<Utc>,
+    },
+    /// Tracked thread state changed from another host; HUD should refresh its badge count.
+    ThreadsUpdated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SyncedDocMeta {
+    rev: i64,
+    sha256: String,
+    content: String,
+}
+
+/// Thin async HTTP + NDJSON client talking to `/v1/copilot/*` on the Fleet Hub.
+#[derive(Debug, Clone)]
+pub struct HubSyncClient {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+    stream_http: reqwest::Client,
+}
+
+impl HubSyncClient {
+    /// Build a `HubSyncClient` from `CopilotConfig::hub`.
+    pub fn from_config(cfg: &CopilotConfig) -> Result<Self, CopilotError> {
+        let base_url = cfg
+            .hub
+            .normalized_url()
+            .ok_or_else(|| CopilotError::Config("hub.url is required for spoke sync".into()))?;
+        let home = dirs::home_dir();
+        let token = resolve_token(
+            cfg.hub.token.as_deref(),
+            cfg.hub.token_file.as_deref(),
+            home.as_deref(),
+        )
+        .map_err(|err| CopilotError::Config(format!("hub spoke bearer token: {err}")))?;
+        Self::new(
+            base_url,
+            token,
+            Duration::from_millis(cfg.hub.connect_timeout_ms),
+        )
+    }
+
+    /// Construct a `HubSyncClient` with explicit base URL, bearer token, and connect timeout.
+    pub fn new(
+        base_url: String,
+        token: String,
+        connect_timeout: Duration,
+    ) -> Result<Self, CopilotError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|err| CopilotError::Hub(format!("build hub http client: {err}")))?;
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .build()
+            .map_err(|err| CopilotError::Hub(format!("build hub stream client: {err}")))?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+            http,
+            stream_http,
+        })
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn health(&self) -> Result<HubHealth, CopilotError> {
+        let url = format!("{}/v1/copilot/health", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("GET {url}: {err}")))?;
+        decode_json_response(resp, &url).await
+    }
+
+    pub async fn snapshot(&self) -> Result<HubSnapshot, CopilotError> {
+        let url = format!("{}/v1/copilot/snapshot", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("GET {url}: {err}")))?;
+        decode_json_response(resp, &url).await
+    }
+
+    pub async fn delta(&self, since_seq: i64) -> Result<HubDelta, CopilotError> {
+        let url = format!("{}/v1/copilot/delta?since_seq={since_seq}", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("GET {url}: {err}")))?;
+        decode_json_response(resp, &url).await
+    }
+
+    pub async fn push_doc(
+        &self,
+        req: &HubDocPushRequest,
+    ) -> Result<HubDocPushResponse, CopilotError> {
+        let url = format!("{}/v1/copilot/docs", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("POST {url}: {err}")))?;
+        decode_json_response(resp, &url).await
+    }
+
+    pub async fn push_batch(&self, batch: &HubPushBatch) -> Result<HubPushAck, CopilotError> {
+        let url = format!("{}/v1/copilot/push", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(batch)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("POST {url}: {err}")))?;
+        decode_json_response(resp, &url).await
+    }
+
+    pub async fn open_stream(
+        &self,
+        host_alias: &str,
+        since_seq: i64,
+    ) -> Result<HubEventStream, CopilotError> {
+        let url = format!(
+            "{}/v1/copilot/stream?host={}&since_seq={since_seq}",
+            self.base_url,
+            url_encode_component(host_alias)
+        );
+        let resp = self
+            .stream_http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("GET {url}: {err}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CopilotError::Hub(format!(
+                "hub stream rejected ({status}): {}",
+                body.trim()
+            )));
+        }
+        Ok(HubEventStream {
+            response: resp,
+            buf: Vec::new(),
+        })
+    }
+}
+
+/// NDJSON stream reader returned by [`HubSyncClient::open_stream`].
+pub struct HubEventStream {
+    response: reqwest::Response,
+    buf: Vec<u8>,
+}
+
+impl HubEventStream {
+    /// Read the next [`HubStreamEvent`], returning `Ok(None)` when closed cleanly.
+    pub async fn next_event(&mut self) -> Result<Option<HubStreamEvent>, CopilotError> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+                let trimmed = String::from_utf8_lossy(&line_bytes);
+                let trimmed = trimmed.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let ev: HubStreamEvent = serde_json::from_str(trimmed)
+                    .map_err(|err| CopilotError::Hub(format!("decode hub stream event: {err}")))?;
+                return Ok(Some(ev));
+            }
+            match self.response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if self.buf.len().saturating_add(chunk.len()) > MAX_STREAM_LINE_BYTES {
+                        return Err(CopilotError::Hub(
+                            "hub stream line exceeds 8 MiB limit".into(),
+                        ));
+                    }
+                    self.buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    let tail = String::from_utf8_lossy(&self.buf);
+                    let trimmed = tail.trim();
+                    if trimmed.is_empty() {
+                        self.buf.clear();
+                        return Ok(None);
+                    }
+                    let ev: HubStreamEvent = serde_json::from_str(trimmed).map_err(|err| {
+                        CopilotError::Hub(format!("decode trailing hub stream event: {err}"))
+                    })?;
+                    self.buf.clear();
+                    return Ok(Some(ev));
+                }
+                Err(err) => {
+                    return Err(CopilotError::Hub(format!("hub stream read error: {err}")));
+                }
+            }
+        }
+    }
+}
+
+/// Cloneable control & status handle for a running [`HubSyncWorker`].
+#[derive(Clone)]
+pub struct HubSyncHandle {
+    notifier: Arc<Notify>,
+    status: Arc<Mutex<HubSyncStatus>>,
+    presence_state: Arc<Mutex<LocalPresenceState>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for HubSyncHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubSyncHandle")
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalPresenceState {
+    screen_locked: bool,
+    hud_open: bool,
+    last_activity_at: DateTime<Utc>,
+}
+
+impl HubSyncHandle {
+    /// Wake the background sync worker immediately after a local edit/turn (`0 ms`).
+    pub fn notify_local_change(&self) {
+        self.notifier.notify_one();
+    }
+
+    /// Return the underlying [`Notify`] handle (e.g. to wire into `AgyStreamSession`).
+    #[must_use]
+    pub fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.notifier)
+    }
+
+    /// Update this spoke's presence state (e.g. HUD opened, prompt submitted, voice triggered)
+    /// and wake the background sync worker to publish it asynchronously.
+    pub fn report_presence(&self, screen_locked: bool, hud_open: bool, now: DateTime<Utc>) {
+        if let Ok(mut guard) = self.presence_state.lock() {
+            guard.screen_locked = screen_locked;
+            guard.hud_open = hud_open;
+            if !screen_locked {
+                guard.last_activity_at = now;
+            }
+        }
+        self.notifier.notify_one();
+    }
+
+    /// Read the latest cached [`HubSyncStatus`] without any network I/O (`0 ms`).
+    #[must_use]
+    pub fn status(&self) -> HubSyncStatus {
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Signal the background sync worker to shut down.
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.notifier.notify_one();
+    }
+}
+
+/// Background offline-first Fleet Hub synchronization worker for a spoke host.
+pub struct HubSyncWorker {
+    config: CopilotConfig,
+    shared_config_path: PathBuf,
+    memory: Arc<MemoryStore>,
+    clock: Arc<dyn Clock>,
+    client: HubSyncClient,
+    notifier: Arc<Notify>,
+    status: Arc<Mutex<HubSyncStatus>>,
+    presence_state: Arc<Mutex<LocalPresenceState>>,
+}
+
+impl HubSyncWorker {
+    /// Construct a new spoke sync worker using `config`, `shared_config_path`
+    /// (`copilot.shared.toml`), `memory`, `clock`, and `client`.
+    #[must_use]
+    pub fn new(
+        config: CopilotConfig,
+        shared_config_path: PathBuf,
+        memory: Arc<MemoryStore>,
+        clock: Arc<dyn Clock>,
+        client: HubSyncClient,
+    ) -> Self {
+        let now = clock.now();
+        let initial_seq = memory.last_hub_seq().unwrap_or(0);
+        let queued = memory.count_unsynced_outbox().unwrap_or(0);
+        let status = HubSyncStatus {
+            role: config.hub.role,
+            host_alias: config.canonical_host_alias().map(ToString::to_string),
+            hub_url: Some(client.base_url().to_string()),
+            connected: false,
+            last_hub_seq: initial_seq,
+            queued_outbox: queued,
+            last_sync_at: None,
+            last_error: None,
+            peers_presence: Vec::new(),
+        };
+        Self {
+            config,
+            shared_config_path,
+            memory,
+            clock,
+            client,
+            notifier: Arc::new(Notify::new()),
+            status: Arc::new(Mutex::new(status)),
+            presence_state: Arc::new(Mutex::new(LocalPresenceState {
+                screen_locked: false,
+                hud_open: false,
+                last_activity_at: now,
+            })),
+        }
+    }
+
+    fn host_alias(&self) -> String {
+        self.config
+            .canonical_host_alias()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.config.normalize_host(&self.config.default_host))
+    }
+
+    fn current_presence(&self) -> HostPresence {
+        let alias = self.host_alias();
+        let state = self
+            .presence_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| LocalPresenceState {
+                screen_locked: false,
+                hud_open: false,
+                last_activity_at: self.clock.now(),
+            });
+        let meta = self.config.fleet_meta.get(&alias).cloned();
+        HostPresence {
+            host_alias: alias,
+            hostname: meta.as_ref().and_then(|m| m.hostname.clone()),
+            platform: Some(std::env::consts::OS.to_string()),
+            online: true,
+            screen_locked: state.screen_locked,
+            hud_open: state.hud_open,
+            last_activity_at: state.last_activity_at,
+            updated_at: self.clock.now(),
+            meta,
+        }
+    }
+
+    /// Execute one full deterministic push + pull sync pass against the Hub.
+    ///
+    /// Safe to call directly from CLI (`desktop copilot fleet sync`) or tests.
+    pub async fn sync_once(&self) -> Result<Vec<HubDeliveryEvent>, CopilotError> {
+        let mut deliveries = Vec::new();
+        let alias = self.host_alias();
+
+        // 1. Push any locally edited docs (profile.md, playbooks/*.md, copilot.shared.toml).
+        let (doc_conflicts, pushed_doc_updates) = self.push_local_doc_changes(&alias).await?;
+        if !doc_conflicts.is_empty() || !pushed_doc_updates.is_empty() {
+            deliveries.push(HubDeliveryEvent::DocsUpdated {
+                doc_keys: pushed_doc_updates,
+                conflict_paths: doc_conflicts,
+            });
+        }
+
+        // 2. Flush local outbox (episodes, events, reminders, threads, fleet_context, presence).
+        let episodes = self.memory.unsynced_episodes(MAX_OUTBOX_BATCH)?;
+        let events = self.memory.unsynced_events(MAX_OUTBOX_BATCH)?;
+        let reminders = self.memory.unsynced_reminders(MAX_OUTBOX_BATCH)?;
+        let desk = self.memory.load_desk_state()?;
+        let local_threads: Vec<_> = desk
+            .active_threads
+            .iter()
+            .filter(|t| t.host.eq_ignore_ascii_case("local") || t.host.eq_ignore_ascii_case(&alias))
+            .cloned()
+            .collect();
+
+        let mut known_by_host = desk.known_t3_projects_by_host.clone();
+        if !desk.known_t3_projects.is_empty() {
+            known_by_host
+                .entry(alias.clone())
+                .or_default()
+                .extend(desk.known_t3_projects.clone());
+        }
+        let tagged_files: Vec<String> = desk
+            .recent_files
+            .iter()
+            .map(|p| tag_file_with_host(&alias, p))
+            .collect();
+        let fleet_context = if desk.last_pr.is_some()
+            || desk.last_thread_id.is_some()
+            || desk.preferred_model.is_some()
+            || !tagged_files.is_empty()
+            || !desk.recent_actions.is_empty()
+            || !known_by_host.is_empty()
+        {
+            Some(FleetContextState {
+                last_pr: desk.last_pr.clone(),
+                last_thread_id: desk.last_thread_id.clone(),
+                preferred_model: desk.preferred_model.clone(),
+                recent_files: tagged_files,
+                recent_actions: desk.recent_actions.clone(),
+                known_t3_projects_by_host: known_by_host,
+                updated_at: desk.updated_at,
+                hub_seq: 0,
+            })
+        } else {
+            None
+        };
+
+        let batch = HubPushBatch {
+            origin_host: alias.clone(),
+            episodes,
+            events,
+            reminders,
+            threads: local_threads,
+            fleet_context,
+            presence: Some(self.current_presence()),
+        };
+        let ack = self.client.push_batch(&batch).await?;
+        self.memory.mark_episodes_synced(&ack.acked_episodes)?;
+        self.memory.mark_events_synced(&ack.acked_events)?;
+        self.memory.mark_reminders_synced(&ack.acked_reminders)?;
+
+        // 3. Pull remote changes (snapshot on first sync, delta thereafter).
+        let cur_seq = self.memory.last_hub_seq()?;
+        let (
+            new_seq,
+            remote_docs,
+            remote_eps,
+            remote_evs,
+            remote_rems,
+            remote_threads,
+            remote_ctx,
+            presence,
+        ) = if cur_seq <= 0 {
+            let snap = self.client.snapshot().await?;
+            (
+                snap.hub_seq,
+                snap.docs,
+                snap.episodes,
+                snap.events,
+                snap.reminders,
+                snap.threads,
+                Some(snap.fleet_context),
+                snap.presence,
+            )
+        } else {
+            let delta = self.client.delta(cur_seq).await?;
+            (
+                delta.hub_seq,
+                delta.docs,
+                delta.episodes,
+                delta.events,
+                delta.reminders,
+                delta.threads,
+                delta.fleet_context,
+                delta.presence,
+            )
+        };
+
+        let applied_doc_keys = self.apply_remote_docs(&remote_docs)?;
+        if !applied_doc_keys.is_empty() {
+            deliveries.push(HubDeliveryEvent::DocsUpdated {
+                doc_keys: applied_doc_keys,
+                conflict_paths: Vec::new(),
+            });
+        }
+        for ep in &remote_eps {
+            self.memory.upsert_synced_episode(ep)?;
+        }
+        for ev in &remote_evs {
+            self.memory.upsert_synced_event(ev)?;
+        }
+        for rem in &remote_rems {
+            self.memory.upsert_synced_reminder(rem)?;
+        }
+        if !remote_threads.is_empty() || remote_ctx.is_some() {
+            let threads_changed =
+                self.apply_remote_desk_state(&alias, &remote_threads, remote_ctx.as_ref())?;
+            if threads_changed {
+                deliveries.push(HubDeliveryEvent::ThreadsUpdated);
+            }
+        }
+        if new_seq > cur_seq {
+            self.memory.set_last_hub_seq(new_seq)?;
+        }
+
+        let queued = self.memory.count_unsynced_outbox().unwrap_or(0);
+        if let Ok(mut st) = self.status.lock() {
+            st.connected = true;
+            st.last_hub_seq = new_seq.max(cur_seq);
+            st.queued_outbox = queued;
+            st.last_sync_at = Some(self.clock.now());
+            st.last_error = None;
+            st.peers_presence = presence;
+        }
+        Ok(deliveries)
+    }
+
+    async fn push_local_doc_changes(
+        &self,
+        alias: &str,
+    ) -> Result<(Vec<PathBuf>, Vec<String>), CopilotError> {
+        let mut conflict_paths = Vec::new();
+        let mut merged_keys = Vec::new();
+
+        // Check `profile.md` if it exists on disk.
+        if self.config.profile_path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&self.config.profile_path)
+            && content.trim() != DEFAULT_PROFILE_TEMPLATE.trim()
+        {
+            self.maybe_push_single_doc(
+                DOC_KEY_PROFILE,
+                &self.config.profile_path,
+                &content,
+                alias,
+                &mut merged_keys,
+                &mut conflict_paths,
+            )
+            .await?;
+        }
+
+        // Check `copilot.shared.toml` if it exists on disk.
+        if self.shared_config_path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&self.shared_config_path)
+        {
+            self.maybe_push_single_doc(
+                DOC_KEY_SHARED_CONFIG,
+                &self.shared_config_path,
+                &content,
+                alias,
+                &mut merged_keys,
+                &mut conflict_paths,
+            )
+            .await?;
+        }
+
+        // Check local playbooks (`playbooks/<slug>.md`).
+        for slug in self.memory.list_playbooks()? {
+            let path = self.config.playbooks_dir.join(format!("{slug}.md"));
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let key = playbook_doc_key(&slug);
+                self.maybe_push_single_doc(
+                    &key,
+                    &path,
+                    &content,
+                    alias,
+                    &mut merged_keys,
+                    &mut conflict_paths,
+                )
+                .await?;
+            }
+        }
+
+        Ok((conflict_paths, merged_keys))
+    }
+
+    async fn maybe_push_single_doc(
+        &self,
+        doc_key: &str,
+        local_path: &Path,
+        content: &str,
+        alias: &str,
+        merged_keys: &mut Vec<String>,
+        conflict_paths: &mut Vec<PathBuf>,
+    ) -> Result<(), CopilotError> {
+        let sha = sha256_hex(content);
+        let prev = self.load_synced_doc_meta(doc_key);
+        if prev.as_ref().is_some_and(|m| m.sha256 == sha) {
+            return Ok(());
+        }
+        let expected_rev = prev.as_ref().map_or(0, |m| m.rev);
+        let base_content = prev.map(|m| m.content);
+        let resp = self
+            .client
+            .push_doc(&HubDocPushRequest {
+                doc_key: doc_key.to_string(),
+                expected_rev,
+                base_content,
+                content: content.to_string(),
+                origin_host: alias.to_string(),
+                deleted: false,
+            })
+            .await?;
+
+        if resp.doc.sha256 != sha {
+            // Hub produced a merged document: write merged result back to local mirror.
+            self.write_mirrored_doc(doc_key, &resp.doc.content, false)?;
+            merged_keys.push(doc_key.to_string());
+        }
+        if let Some(conflict) = resp.conflict_copy
+            && let Ok(cpath) = self
+                .memory
+                .write_conflict_copy(local_path, alias, &conflict)
+        {
+            conflict_paths.push(cpath);
+        }
+        self.save_synced_doc_meta(
+            doc_key,
+            &SyncedDocMeta {
+                rev: resp.doc.rev,
+                sha256: resp.doc.sha256,
+                content: resp.doc.content,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn apply_remote_docs(&self, docs: &[HubDoc]) -> Result<Vec<String>, CopilotError> {
+        let mut changed = Vec::new();
+        for doc in docs {
+            let prev = self.load_synced_doc_meta(&doc.doc_key);
+            if prev
+                .as_ref()
+                .is_some_and(|m| m.rev >= doc.rev && m.sha256 == doc.sha256)
+            {
+                continue;
+            }
+            self.write_mirrored_doc(&doc.doc_key, &doc.content, doc.deleted)?;
+            self.save_synced_doc_meta(
+                &doc.doc_key,
+                &SyncedDocMeta {
+                    rev: doc.rev,
+                    sha256: doc.sha256.clone(),
+                    content: doc.content.clone(),
+                },
+            )?;
+            changed.push(doc.doc_key.clone());
+        }
+        Ok(changed)
+    }
+
+    fn write_mirrored_doc(
+        &self,
+        doc_key: &str,
+        content: &str,
+        deleted: bool,
+    ) -> Result<(), CopilotError> {
+        if doc_key == DOC_KEY_PROFILE {
+            if !deleted {
+                self.memory.replace_profile_content(content)?;
+            }
+            return Ok(());
+        }
+        if doc_key == DOC_KEY_SHARED_CONFIG {
+            if deleted {
+                let _ = std::fs::remove_file(&self.shared_config_path);
+            } else {
+                write_private_file(&self.shared_config_path, content)?;
+            }
+            return Ok(());
+        }
+        if let Some(slug) = parse_playbook_doc_key(doc_key) {
+            if deleted {
+                let _ = self.memory.delete_playbook(slug)?;
+            } else {
+                let _ = self.memory.replace_playbook_content(slug, content)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_remote_desk_state(
+        &self,
+        local_alias: &str,
+        remote_threads: &[crate::types::TrackedThread],
+        remote_ctx: Option<&FleetContextState>,
+    ) -> Result<bool, CopilotError> {
+        let mut state = self.memory.load_desk_state()?;
+        let before_threads = state.active_threads.clone();
+
+        for th in remote_threads {
+            if let Some(existing) = state
+                .active_threads
+                .iter_mut()
+                .find(|t| t.thread_id == th.thread_id)
+            {
+                if th.updated_at >= existing.updated_at {
+                    *existing = th.clone();
+                }
+            } else {
+                state.active_threads.push(th.clone());
+            }
+        }
+
+        if let Some(ctx) = remote_ctx {
+            if let Some(ref pr) = ctx.last_pr {
+                state.last_pr = Some(pr.clone());
+            }
+            if let Some(ref tid) = ctx.last_thread_id {
+                state.last_thread_id = Some(tid.clone());
+            }
+            if let Some(ref model) = ctx.preferred_model
+                && state.preferred_model.is_none()
+            {
+                state.preferred_model = Some(model.clone());
+            }
+            for f in ctx.recent_files.iter().rev() {
+                state.recent_files.retain(|x| x != f);
+                state.recent_files.insert(0, f.clone());
+            }
+            for act in &ctx.recent_actions {
+                if !state
+                    .recent_actions
+                    .iter()
+                    .any(|a| a.timestamp == act.timestamp && a.summary == act.summary)
+                {
+                    state.recent_actions.push(act.clone());
+                }
+            }
+            state.recent_actions.sort_by_key(|a| a.timestamp);
+            for (host_key, projs) in &ctx.known_t3_projects_by_host {
+                let entry = state
+                    .known_t3_projects_by_host
+                    .entry(host_key.clone())
+                    .or_default();
+                for (name, id) in projs {
+                    entry.insert(name.clone(), id.clone());
+                }
+                if host_key.eq_ignore_ascii_case(local_alias) {
+                    for (name, id) in projs {
+                        state.known_t3_projects.insert(name.clone(), id.clone());
+                    }
+                }
+            }
+        }
+
+        let threads_changed = state.active_threads != before_threads;
+        self.memory.save_desk_state(&state)?;
+        Ok(threads_changed)
+    }
+
+    fn load_synced_doc_meta(&self, doc_key: &str) -> Option<SyncedDocMeta> {
+        let key = format!("{DOC_META_KEY_PREFIX}{doc_key}");
+        self.memory
+            .get_sync_meta(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    fn save_synced_doc_meta(
+        &self,
+        doc_key: &str,
+        meta: &SyncedDocMeta,
+    ) -> Result<(), CopilotError> {
+        let key = format!("{DOC_META_KEY_PREFIX}{doc_key}");
+        let raw = serde_json::to_string(meta)
+            .map_err(|err| CopilotError::Hub(format!("serialize doc meta: {err}")))?;
+        self.memory.set_sync_meta(&key, &raw)
+    }
+
+    /// Spawn the background Tokio sync + outbound NDJSON stream worker.
+    ///
+    /// Returns a cloneable [`HubSyncHandle`] and an unbounded delivery channel for
+    /// real-time HUD events (`DocsUpdated`, `ReminderFired`, `ThreadsUpdated`).
+    #[must_use]
+    pub fn spawn(
+        self,
+        stop: Arc<AtomicBool>,
+    ) -> (HubSyncHandle, mpsc::UnboundedReceiver<HubDeliveryEvent>) {
+        let (delivery_tx, delivery_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let handle = HubSyncHandle {
+            notifier: Arc::clone(&self.notifier),
+            status: Arc::clone(&self.status),
+            presence_state: Arc::clone(&self.presence_state),
+            shutdown_tx,
+        };
+
+        let sync_interval = Duration::from_secs(self.config.hub.sync_interval_secs.max(5));
+        let alias = self.host_alias();
+
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            let max_backoff = Duration::from_secs(30);
+            let mut periodic = tokio::time::interval(sync_interval);
+            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            periodic.tick().await;
+
+            // Initial best-effort sync pass (never blocks caller).
+            self.run_sync_and_forward(&delivery_tx).await;
+
+            loop {
+                if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
+                    break;
+                }
+
+                let cur_seq = self.memory.last_hub_seq().unwrap_or(0);
+                match self.client.open_stream(&alias, cur_seq).await {
+                    Ok(mut stream) => {
+                        backoff = Duration::from_secs(1);
+                        if let Ok(mut st) = self.status.lock() {
+                            st.connected = true;
+                            st.last_error = None;
+                        }
+                        loop {
+                            if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                                () = self.notifier.notified() => {
+                                    self.run_sync_and_forward(&delivery_tx).await;
+                                }
+                                _ = periodic.tick() => {
+                                    self.run_sync_and_forward(&delivery_tx).await;
+                                }
+                                ev_res = stream.next_event() => {
+                                    match ev_res {
+                                        Ok(Some(HubStreamEvent::Hello { hub_seq, .. })) => {
+                                            if hub_seq > self.memory.last_hub_seq().unwrap_or(0) {
+                                                self.run_sync_and_forward(&delivery_tx).await;
+                                            }
+                                        }
+                                        Ok(Some(HubStreamEvent::Delta { hub_seq, origin_host })) => {
+                                            let local_seq = self.memory.last_hub_seq().unwrap_or(0);
+                                            if hub_seq > local_seq && !origin_host.eq_ignore_ascii_case(&alias) {
+                                                self.run_sync_and_forward(&delivery_tx).await;
+                                            }
+                                        }
+                                        Ok(Some(HubStreamEvent::DocUpdated { origin_host, .. })) => {
+                                            if !origin_host.eq_ignore_ascii_case(&alias) {
+                                                self.run_sync_and_forward(&delivery_tx).await;
+                                            }
+                                        }
+                                        Ok(Some(HubStreamEvent::ReminderFired {
+                                            reminder,
+                                            fired_at,
+                                            resolved_target,
+                                            ..
+                                        })) => {
+                                            let _ = self.memory.upsert_synced_reminder(&reminder);
+                                            if resolved_target.eq_ignore_ascii_case(&alias) {
+                                                let _ = delivery_tx.send(HubDeliveryEvent::ReminderFired {
+                                                    reminder,
+                                                    fired_at,
+                                                });
+                                            }
+                                        }
+                                        Ok(Some(HubStreamEvent::PresenceUpdated { presence })) => {
+                                            if let Ok(mut st) = self.status.lock() {
+                                                if let Some(existing) = st
+                                                    .peers_presence
+                                                    .iter_mut()
+                                                    .find(|p| p.host_alias.eq_ignore_ascii_case(&presence.host_alias))
+                                                {
+                                                    *existing = presence;
+                                                } else {
+                                                    st.peers_presence.push(presence);
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(HubStreamEvent::Heartbeat { .. })) => {}
+                                        Ok(None) => {
+                                            tracing::debug!("hub stream closed; reconnecting");
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            self.record_offline_error(&err.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.record_offline_error(&err.to_string());
+                    }
+                }
+
+                // Offline wait: still flush if woken or periodic ticks, with exponential reconnect.
+                let timer = tokio::time::sleep(backoff);
+                tokio::pin!(timer);
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = &mut timer => {}
+                    () = self.notifier.notified() => {
+                        self.run_sync_and_forward(&delivery_tx).await;
+                    }
+                }
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        });
+
+        (handle, delivery_rx)
+    }
+
+    async fn run_sync_and_forward(&self, delivery_tx: &mpsc::UnboundedSender<HubDeliveryEvent>) {
+        match self.sync_once().await {
+            Ok(events) => {
+                for ev in events {
+                    let _ = delivery_tx.send(ev);
+                }
+            }
+            Err(err) => {
+                self.record_offline_error(&err.to_string());
+            }
+        }
+    }
+
+    fn record_offline_error(&self, msg: &str) {
+        let queued = self.memory.count_unsynced_outbox().unwrap_or(0);
+        if let Ok(mut st) = self.status.lock() {
+            st.connected = false;
+            st.queued_outbox = queued;
+            st.last_error = Some(msg.to_string());
+        }
+        tracing::debug!(error = %msg, queued, "hub unreachable; continuing offline-first");
+    }
+}
+
+fn tag_file_with_host(alias: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve already host-tagged entries like `mac-a:/Users/...`.
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && !prefix.is_empty()
+        && !prefix.contains('/')
+        && (rest.starts_with('/') || rest.starts_with('~'))
+    {
+        return trimmed.to_string();
+    }
+    if alias.eq_ignore_ascii_case("local") {
+        trimmed.to_string()
+    } else {
+        format!("{alias}:{trimmed}")
+    }
+}
+
+fn write_private_file(path: &Path, content: &str) -> Result<(), CopilotError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            CopilotError::Memory(format!("create dir {}: {err}", parent.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|err| CopilotError::Memory(format!("write {}: {err}", tmp.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        CopilotError::Memory(format!(
+            "rename {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        ))
+    })
+}
+
+async fn decode_json_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    url: &str,
+) -> Result<T, CopilotError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CopilotError::Hub(format!(
+            "{url} returned {status}: {}",
+            body.trim()
+        )));
+    }
+    resp.json::<T>()
+        .await
+        .map_err(|err| CopilotError::Hub(format!("decode JSON from {url}: {err}")))
+}
+
+fn url_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration as ChronoDuration, TimeZone};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::MockClock;
+    use crate::hub::server::{bind_hub_http, serve_hub_http};
+    use crate::hub::store::HubStore;
+    use crate::types::{EpisodicRecord, HubConfig, ReminderInput, SHARED_CONFIG_FILENAME};
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 24, 2, 0, 0)
+            .single()
+            .expect("valid timestamp")
+    }
+
+    #[tokio::test]
+    async fn two_spokes_sync_docs_episodes_and_single_owner_reminders_over_http_and_stream() {
+        let clock = Arc::new(MockClock::new(t0()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("test-fleet-bearer-token-256bit".into()),
+            require_tailscale: false,
+            allow_non_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .expect("bind hub");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, router, shutdown_rx).await;
+        });
+
+        let hub_url = format!("http://{addr}");
+
+        // Configure Spoke A (`mac-a`) and Spoke B (`mac-b`).
+        let dir_a = TempDir::new().unwrap();
+        let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
+        cfg_a.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(hub_url.clone()),
+            token: Some("test-fleet-bearer-token-256bit".into()),
+            ..HubConfig::default()
+        };
+        let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
+        let client_a = HubSyncClient::from_config(&cfg_a).unwrap();
+        let worker_a = HubSyncWorker::new(
+            cfg_a.clone(),
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            mem_a.clone(),
+            clock.clone(),
+            client_a,
+        );
+
+        let dir_b = TempDir::new().unwrap();
+        let mut cfg_b = CopilotConfig::with_memory_dir(dir_b.path());
+        cfg_b.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-b".into()),
+            url: Some(hub_url.clone()),
+            token: Some("test-fleet-bearer-token-256bit".into()),
+            ..HubConfig::default()
+        };
+        let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
+        let client_b = HubSyncClient::from_config(&cfg_b).unwrap();
+        let worker_b = HubSyncWorker::new(
+            cfg_b.clone(),
+            dir_b.path().join(SHARED_CONFIG_FILENAME),
+            mem_b.clone(),
+            clock.clone(),
+            client_b,
+        );
+
+        // Unauthorized token is rejected (401).
+        let bad_client = HubSyncClient::new(
+            hub_url.clone(),
+            "wrong-token".into(),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(bad_client.health().await.is_err());
+
+        // Spoke A adds a standing rule, a playbook, an episode, and a reminder.
+        mem_a
+            .append_profile_rule("Prefer Guide Mode overlays over clicking.")
+            .unwrap();
+        mem_a
+            .save_playbook("ci-triage", "# CI Triage\nCheck failing job logs first.\n")
+            .unwrap();
+        mem_a
+            .record_episode(&EpisodicRecord {
+                id: 0,
+                uid: None,
+                timestamp: t0(),
+                app: Some("Terminal".into()),
+                host: "local".into(),
+                summary: "Launched T3 refactor thread on mac-a".into(),
+                thread_id: Some("t3-fleet-1".into()),
+                pr_url: Some("https://github.com/example/repo/pull/99".into()),
+                board_id: None,
+                hub_seq: None,
+            })
+            .unwrap();
+        mem_a
+            .add_reminder(ReminderInput {
+                title: "Check release".into(),
+                message: "Verify tag v0.5.0".into(),
+                fire_at: t0() + ChronoDuration::seconds(30),
+                wake_prompt: Some("Check v0.5.0 CI status".into()),
+                target_host: Some("active".into()),
+            })
+            .unwrap();
+
+        // Spoke A syncs to Hub -> outbox empties.
+        worker_a.sync_once().await.expect("spoke A sync");
+        assert_eq!(mem_a.count_unsynced_outbox().unwrap(), 0);
+
+        // Spoke B syncs -> immediately receives profile, playbook, episode (FTS5 searchable!), and reminder.
+        worker_b.sync_once().await.expect("spoke B sync");
+        assert!(
+            mem_b
+                .load_profile()
+                .unwrap()
+                .contains("Prefer Guide Mode overlays over clicking.")
+        );
+        assert_eq!(
+            mem_b.list_playbooks().unwrap(),
+            vec!["ci-triage".to_string()]
+        );
+        let hits = mem_b
+            .search_episodes("refactor", None, Some("mac-a"), 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.host, "mac-a");
+        assert_eq!(mem_b.list_reminders(false, 10).unwrap().len(), 1);
+
+        // Spoke B spawns live stream worker; Hub fires due reminder -> Spoke B receives ReminderFired!
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        clock.advance(ChronoDuration::seconds(35));
+        hub_handle.notify_reminders_changed();
+
+        let fired = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx_b.recv().await {
+                    Some(HubDeliveryEvent::ReminderFired { reminder, .. }) => break reminder,
+                    Some(_) => continue,
+                    None => panic!("delivery channel closed before reminder fired"),
+                }
+            }
+        })
+        .await
+        .expect("spoke B should receive hub-fired reminder over NDJSON stream");
+        assert_eq!(fired.title, "Check release");
+        assert_eq!(fired.wake_prompt.as_deref(), Some("Check v0.5.0 CI status"));
+
+        handle_b.request_shutdown();
+        let _ = shutdown_tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn spoke_offline_first_queues_outbox_without_blocking_and_drains_on_hub_recovery() {
+        let clock = Arc::new(MockClock::new(t0()));
+        let dir = TempDir::new().unwrap();
+
+        // Point spoke at an unreachable loopback port (closed socket).
+        let free_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = free_listener.local_addr().unwrap();
+        drop(free_listener);
+
+        let mut cfg = CopilotConfig::with_memory_dir(dir.path());
+        cfg.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(format!("http://{dead_addr}")),
+            token: Some("offline-test-token".into()),
+            connect_timeout_ms: 200,
+            ..HubConfig::default()
+        };
+        let mem = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        mem.record_episode(&EpisodicRecord {
+            id: 0,
+            uid: None,
+            timestamp: t0(),
+            app: Some("Terminal".into()),
+            host: "local".into(),
+            summary: "Worked offline on mac-a".into(),
+            thread_id: None,
+            pr_url: None,
+            board_id: None,
+            hub_seq: None,
+        })
+        .unwrap();
+
+        // Local FTS5 search works immediately offline without touching network!
+        let local_hits = mem.search_episodes("offline", None, None, 5).unwrap();
+        assert_eq!(local_hits.len(), 1);
+        assert_eq!(mem.count_unsynced_outbox().unwrap(), 1);
+
+        let client = HubSyncClient::from_config(&cfg).unwrap();
+        let worker = HubSyncWorker::new(
+            cfg,
+            dir.path().join(SHARED_CONFIG_FILENAME),
+            mem.clone(),
+            clock.clone(),
+            client,
+        );
+        assert!(worker.sync_once().await.is_err());
+        assert_eq!(mem.count_unsynced_outbox().unwrap(), 1);
+
+        // Bring Hub online on the same address -> outbox drains cleanly on next sync.
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: dead_addr.ip().to_string(),
+            port: dead_addr.port(),
+            token: Some("offline-test-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, _addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, router, rx).await;
+        });
+
+        worker
+            .sync_once()
+            .await
+            .expect("outbox drains once hub is up");
+        assert_eq!(mem.count_unsynced_outbox().unwrap(), 0);
+        assert_eq!(hub_store.snapshot().unwrap().episodes.len(), 1);
+
+        let _ = tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
+    }
+}

@@ -12,6 +12,7 @@ pub mod mock;
 pub mod policy;
 pub mod ref_store;
 pub mod stream_hub;
+pub mod tailscale;
 pub mod tree;
 
 pub use annotate::{draw_annotations_bgra, draw_annotations_rgba};

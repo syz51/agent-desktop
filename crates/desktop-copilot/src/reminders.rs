@@ -50,11 +50,16 @@ impl ReminderFiredEvent {
     pub fn to_background_event(&self) -> BackgroundEventRecord {
         BackgroundEventRecord {
             id: 0,
+            uid: None,
             timestamp: self.fired_at,
             kind: "reminder".to_string(),
             source: "reminder_scheduler".to_string(),
             thread_id: None,
-            host: Some("local".to_string()),
+            host: self
+                .reminder
+                .origin_host
+                .clone()
+                .or_else(|| Some("local".to_string())),
             project: None,
             topic: Some(self.reminder.title.clone()),
             previous_status: Some("pending".to_string()),
@@ -62,6 +67,7 @@ impl ReminderFiredEvent {
             title: self.reminder.title.clone(),
             summary: self.reminder.message.clone(),
             payload_json: serde_json::to_string(&self.reminder).ok(),
+            hub_seq: None,
         }
     }
 }
@@ -372,6 +378,7 @@ mod tests {
                 message: "Verify CI green on feat/copilot-empowerment".into(),
                 fire_at: sample_time() + ChronoDuration::seconds(30),
                 wake_prompt: Some("Check PR #71 CI status and notify me if failing.".into()),
+                target_host: None,
             })
             .expect("add reminder");
         assert_eq!(added.status, ReminderStatus::Pending);

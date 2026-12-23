@@ -34,6 +34,32 @@ pub const MAX_EXTRA_ADD_DIRS: usize = 16;
 pub const DEFAULT_HOST: &str = "local";
 /// Default global hotkey for summoning the copilot HUD (`Option+Space` / `⌥Space`).
 pub const DEFAULT_HOTKEY: &str = "option+space";
+/// Default TCP port for the Tailscale Fleet Copilot Hub (`desktop copilot hub`).
+pub const DEFAULT_HUB_PORT: u16 = 9488;
+/// Default connect timeout (ms) for spoke-to-hub HTTP calls (bounded so HUD turns never stall).
+pub const DEFAULT_HUB_CONNECT_TIMEOUT_MS: u64 = 750;
+/// Minimum allowed spoke-to-hub connect timeout (ms).
+pub const MIN_HUB_CONNECT_TIMEOUT_MS: u64 = 100;
+/// Maximum allowed spoke-to-hub connect timeout (ms).
+pub const MAX_HUB_CONNECT_TIMEOUT_MS: u64 = 10_000;
+/// Default periodic fallback reconciliation interval (seconds) alongside live NDJSON push.
+pub const DEFAULT_HUB_SYNC_INTERVAL_SECS: u64 = 30;
+/// Minimum allowed periodic fallback reconciliation interval (seconds).
+pub const MIN_HUB_SYNC_INTERVAL_SECS: u64 = 5;
+/// Maximum allowed periodic fallback reconciliation interval (seconds).
+pub const MAX_HUB_SYNC_INTERVAL_SECS: u64 = 3_600;
+/// Maximum number of cross-host episodes injected into a warm `[fleet-delta]` turn header.
+pub const MAX_FLEET_DELTA_EPISODES: usize = 5;
+/// Maximum character length of a warm `[fleet-delta]` turn header (bounds prompt overhead).
+pub const MAX_FLEET_DELTA_CHARS: usize = 1_200;
+/// Default reminder delivery target (`"active"` routes to the most recently active unlocked host).
+pub const DEFAULT_REMINDER_TARGET_HOST: &str = "active";
+/// File name for synced shared Copilot preferences (`~/.config/agent-desktop/copilot.shared.toml`).
+pub const SHARED_CONFIG_FILENAME: &str = "copilot.shared.toml";
+/// File name for host-local Copilot overrides (`~/.config/agent-desktop/copilot.local.toml`).
+pub const LOCAL_CONFIG_FILENAME: &str = "copilot.local.toml";
+/// Legacy monolithic Copilot config file name (`~/.config/agent-desktop/copilot.toml`).
+pub const LEGACY_CONFIG_FILENAME: &str = "copilot.toml";
 /// Default timeout for a single `t3`/`board` CLI invocation.
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
 /// Default maximum combined byte capture for `t3`/`board` command output.
@@ -300,6 +326,232 @@ pub struct CopilotConfig {
     /// Local SenseVoice + Silero VAD Speech-to-Text voice input configuration (`[stt]` in `copilot.toml`).
     #[serde(default)]
     pub stt: SttConfig,
+    /// Fleet Hub synchronization & server role configuration (`[hub]` in `copilot.local.toml`).
+    #[serde(default)]
+    pub hub: HubConfig,
+    /// Canonical fleet host directory mapping host aliases to hostnames, T3 environment IDs,
+    /// board device names, and capabilities (`[fleet_meta.<alias>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fleet_meta: BTreeMap<String, FleetHostMeta>,
+}
+
+/// Participation role for fleet-wide Copilot memory and state synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubRole {
+    /// Host-local Copilot only (default; zero network sync).
+    #[default]
+    Standalone,
+    /// Always-on canonical Hub serving `/v1/copilot/*` over Tailscale HTTP + NDJSON.
+    Hub,
+    /// Offline-first spoke mirroring the Hub locally and syncing via write-through outbox + NDJSON.
+    Spoke,
+}
+
+impl HubRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Hub => "hub",
+            Self::Spoke => "spoke",
+        }
+    }
+}
+
+impl fmt::Display for HubRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration for fleet-wide Copilot Hub / Spoke operation (`[hub]` in `copilot.local.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubConfig {
+    /// Fleet role (`standalone`, `hub`, or `spoke`).
+    #[serde(default)]
+    pub role: HubRole,
+    /// Canonical fleet alias for this machine (e.g. `"mac-a"`, `"mac-b"`, `"hub"`).
+    /// Used to normalize `"local"` before writing shared state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_alias: Option<String>,
+    /// Hub base URL or `host[:port]` for `spoke` mode (e.g. `"http://100.64.0.2:9488"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Bind address for `hub` mode (`"tailscale"` or an explicit Tailscale/loopback IP).
+    #[serde(default = "default_hub_bind")]
+    pub bind: String,
+    /// TCP port for `hub` mode (default `9488`).
+    #[serde(default = "default_hub_port")]
+    pub port: u16,
+    /// Inline bearer token (prefer `token_file` with `0600` permissions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Path to a `0600` file containing the bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+    /// Verify remote Tailscale peers belong to our own tailnet via `tailscale whois`.
+    #[serde(default = "default_true")]
+    pub require_tailscale: bool,
+    /// Refuse binding non-Tailscale / non-loopback addresses unless explicitly set `true`.
+    #[serde(default)]
+    pub allow_non_tailscale: bool,
+    /// Optional explicit SQLite path for `hub.db` in `hub` mode.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_expanded_path"
+    )]
+    pub db_path: Option<PathBuf>,
+    /// Connect timeout (ms) for spoke-to-hub HTTP calls (default `750`).
+    #[serde(default = "default_hub_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Periodic fallback reconciliation interval (seconds) alongside live NDJSON push (default `30`).
+    #[serde(default = "default_hub_sync_interval_secs")]
+    pub sync_interval_secs: u64,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            role: HubRole::Standalone,
+            host_alias: None,
+            url: None,
+            bind: default_hub_bind(),
+            port: DEFAULT_HUB_PORT,
+            token: None,
+            token_file: None,
+            require_tailscale: true,
+            allow_non_tailscale: false,
+            db_path: None,
+            connect_timeout_ms: DEFAULT_HUB_CONNECT_TIMEOUT_MS,
+            sync_interval_secs: DEFAULT_HUB_SYNC_INTERVAL_SECS,
+        }
+    }
+}
+
+impl HubConfig {
+    /// Normalized `http://host:port` base URL when `url` is configured.
+    #[must_use]
+    pub fn normalized_url(&self) -> Option<String> {
+        let raw = self.url.as_deref()?.trim().trim_end_matches('/');
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            return Some(raw.to_string());
+        }
+        let has_port = (raw.contains(':') && !raw.starts_with('['))
+            || (raw.starts_with('[') && raw.contains("]:"));
+        if has_port {
+            Some(format!("http://{raw}"))
+        } else {
+            Some(format!("http://{raw}:{DEFAULT_HUB_PORT}"))
+        }
+    }
+
+    /// Resolve the canonical host alias if explicitly set and non-empty.
+    #[must_use]
+    pub fn canonical_host_alias(&self) -> Option<&str> {
+        self.host_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+    }
+
+    /// Resolve `hub.db` storage path (explicit `db_path` or `<memory_dir>/hub.db`).
+    #[must_use]
+    pub fn effective_db_path(&self, memory_dir: &Path) -> PathBuf {
+        self.db_path
+            .clone()
+            .unwrap_or_else(|| memory_dir.join("hub.db"))
+    }
+
+    /// Validate Hub/Spoke configuration invariants.
+    pub fn validate(&self) -> Result<(), CopilotError> {
+        if let Some(alias) = self.host_alias.as_deref() {
+            let trimmed = alias.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(CopilotError::Config(format!(
+                    "hub.host_alias {alias:?} must be 1..=64 ASCII alphanumeric/dash/underscore/dot characters"
+                )));
+            }
+        }
+        if self.port == 0 {
+            return Err(CopilotError::Config(
+                "hub.port must be within 1..=65535".into(),
+            ));
+        }
+        if !(MIN_HUB_CONNECT_TIMEOUT_MS..=MAX_HUB_CONNECT_TIMEOUT_MS)
+            .contains(&self.connect_timeout_ms)
+        {
+            return Err(CopilotError::Config(format!(
+                "hub.connect_timeout_ms must be within {MIN_HUB_CONNECT_TIMEOUT_MS}..={MAX_HUB_CONNECT_TIMEOUT_MS} (got {})",
+                self.connect_timeout_ms
+            )));
+        }
+        if !(MIN_HUB_SYNC_INTERVAL_SECS..=MAX_HUB_SYNC_INTERVAL_SECS)
+            .contains(&self.sync_interval_secs)
+        {
+            return Err(CopilotError::Config(format!(
+                "hub.sync_interval_secs must be within {MIN_HUB_SYNC_INTERVAL_SECS}..={MAX_HUB_SYNC_INTERVAL_SECS} (got {})",
+                self.sync_interval_secs
+            )));
+        }
+        if self.role == HubRole::Spoke && self.normalized_url().is_none() {
+            return Err(CopilotError::Config(
+                "hub.role = \"spoke\" requires a non-empty hub.url".into(),
+            ));
+        }
+        if self.role == HubRole::Hub && self.bind.trim().is_empty() {
+            return Err(CopilotError::Config(
+                "hub.bind must not be empty when hub.role = \"hub\"".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Canonical fleet metadata for a single host alias (`[fleet_meta.<alias>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetHostMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+fn default_hub_bind() -> String {
+    "tailscale".to_string()
+}
+
+const fn default_hub_port() -> u16 {
+    DEFAULT_HUB_PORT
+}
+
+const fn default_hub_connect_timeout_ms() -> u64 {
+    DEFAULT_HUB_CONNECT_TIMEOUT_MS
+}
+
+const fn default_hub_sync_interval_secs() -> u64 {
+    DEFAULT_HUB_SYNC_INTERVAL_SECS
+}
+
+fn deserialize_optional_expanded_path<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<PathBuf>::deserialize(deserializer)?;
+    Ok(raw.map(expand_tilde_path))
 }
 
 /// Configuration for local SenseVoice + Silero VAD voice input (`[stt]` in `copilot.toml`).
@@ -906,6 +1158,8 @@ impl Default for CopilotConfig {
             extra_add_dirs: Vec::new(),
             tts: TtsConfig::default(),
             stt: SttConfig::default(),
+            hub: HubConfig::default(),
+            fleet_meta: BTreeMap::new(),
         }
     }
 }
@@ -995,8 +1249,199 @@ impl CopilotConfig {
         }
         self.tts.validate()?;
         self.stt.validate()?;
+        self.hub.validate()?;
         Ok(())
     }
+
+    /// Return this machine's canonical fleet host alias when configured.
+    #[must_use]
+    pub fn canonical_host_alias(&self) -> Option<&str> {
+        self.hub.canonical_host_alias()
+    }
+
+    /// Normalize a host string so bare `"local"` resolves to this machine's
+    /// configured canonical `hub.host_alias` (if set), never storing ambiguous
+    /// `"local"` labels in fleet-shared state.
+    #[must_use]
+    pub fn normalize_host(&self, host: &str) -> String {
+        let trimmed = host.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+            if let Some(alias) = self.canonical_host_alias() {
+                return alias.to_string();
+            }
+            return DEFAULT_HOST.to_string();
+        }
+        trimmed.to_string()
+    }
+
+    /// Resolve the fleet alias corresponding to a T3 `environment_id`, if mapped in `fleet_meta`.
+    #[must_use]
+    pub fn resolve_host_by_t3_environment_id(&self, env_id: &str) -> Option<&str> {
+        let needle = env_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.fleet_meta.iter().find_map(|(alias, meta)| {
+            meta.t3_environment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| *id == needle)
+                .map(|_| alias.as_str())
+        })
+    }
+
+    /// Return the configured local T3 `environment_id` for this machine, if present in `fleet_meta`.
+    #[must_use]
+    pub fn local_t3_environment_id(&self) -> Option<&str> {
+        let alias = self.canonical_host_alias()?;
+        self.fleet_meta
+            .get(alias)
+            .and_then(|m| m.t3_environment_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Deep-merge `overlay` into `base` (nested TOML tables merge key-by-key; scalar/array
+/// values in `overlay` replace `base`).
+pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (k, v) in overlay {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(base_tbl)), toml::Value::Table(overlay_tbl)) => {
+                merge_toml_tables(base_tbl, overlay_tbl);
+            }
+            (_, replacement) => {
+                base.insert(k, replacement);
+            }
+        }
+    }
+}
+
+/// Result of loading layered Copilot TOML configuration files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayeredConfigLoad {
+    pub config: CopilotConfig,
+    /// Source files loaded, in precedence order (lowest to highest).
+    pub loaded_paths: Vec<PathBuf>,
+    /// Shared config path (`copilot.shared.toml`) in the active config directory.
+    pub shared_path: PathBuf,
+    /// Host-local override path (`copilot.local.toml`) in the active config directory.
+    pub local_path: PathBuf,
+}
+
+/// Load Copilot TOML configuration using layered precedence:
+/// `copilot.toml` (legacy base, if present) → `copilot.shared.toml` (synced preferences)
+/// → `copilot.local.toml` (host-local overrides, always wins).
+///
+/// When `memory_dir_override` is `Some(dir)`, looks inside `dir` directly.
+/// Otherwise looks in the parent of the default `memory_dir` (`~/.config/agent-desktop/`)
+/// as well as `<memory_dir>/` for legacy `copilot.toml`.
+pub fn load_layered_copilot_config(
+    memory_dir_override: Option<&Path>,
+) -> Result<Option<LayeredConfigLoad>, CopilotError> {
+    let default_mem = CopilotConfig::default().memory_dir;
+    let config_root = match memory_dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None => default_mem
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_mem.clone()),
+    };
+
+    let legacy_in_mem = memory_dir_override
+        .is_none()
+        .then(|| default_mem.join(LEGACY_CONFIG_FILENAME));
+    let legacy_path = config_root.join(LEGACY_CONFIG_FILENAME);
+    let shared_path = config_root.join(SHARED_CONFIG_FILENAME);
+    let local_path = config_root.join(LOCAL_CONFIG_FILENAME);
+
+    let mut candidate_layers: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(p) = legacy_in_mem
+        && p != legacy_path
+    {
+        candidate_layers.push(p);
+    }
+    candidate_layers.push(legacy_path);
+    candidate_layers.push(shared_path.clone());
+    candidate_layers.push(local_path.clone());
+
+    let mut merged = toml::Table::new();
+    let mut loaded_paths = Vec::new();
+    for path in candidate_layers {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            CopilotError::Config(format!("failed reading {}: {err}", path.display()))
+        })?;
+        let parsed: toml::Table = toml::from_str(&raw).map_err(|err| {
+            CopilotError::Config(format!("failed parsing {}: {err}", path.display()))
+        })?;
+        merge_toml_tables(&mut merged, parsed);
+        loaded_paths.push(path);
+    }
+
+    if loaded_paths.is_empty() {
+        return Ok(None);
+    }
+
+    let serialized = toml::to_string(&merged).map_err(|err| {
+        CopilotError::Config(format!("failed re-serializing merged config: {err}"))
+    })?;
+    let mut config: CopilotConfig = toml::from_str(&serialized)
+        .map_err(|err| CopilotError::Config(format!("invalid merged copilot config: {err}")))?;
+    if let Some(dir) = memory_dir_override {
+        let dir_buf = dir.to_path_buf();
+        if config.memory_dir != dir_buf {
+            let rerooted = CopilotConfig::with_memory_dir(&dir_buf);
+            config.memory_dir = rerooted.memory_dir;
+            config.profile_path = rerooted.profile_path;
+            config.playbooks_dir = rerooted.playbooks_dir;
+            config.desk_state_path = rerooted.desk_state_path;
+            config.history_db_path = rerooted.history_db_path;
+        }
+    }
+
+    Ok(Some(LayeredConfigLoad {
+        config,
+        loaded_paths,
+        shared_path,
+        local_path,
+    }))
+}
+
+/// Resolve the target file to update when persisting a host-local toggle (such as
+/// `[tts].enabled`). Prefers `copilot.local.toml` whenever split config files exist
+/// (or when a legacy file does not yet exist); falls back to an existing legacy
+/// `copilot.toml` only when split files are not in use.
+#[must_use]
+pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> PathBuf {
+    let default_mem = CopilotConfig::default().memory_dir;
+    let config_root = match memory_dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None => default_mem
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_mem.clone()),
+    };
+
+    let local_path = config_root.join(LOCAL_CONFIG_FILENAME);
+    let shared_path = config_root.join(SHARED_CONFIG_FILENAME);
+    if local_path.is_file() || shared_path.is_file() {
+        return local_path;
+    }
+
+    if memory_dir_override.is_none() {
+        let legacy_in_mem = default_mem.join(LEGACY_CONFIG_FILENAME);
+        if legacy_in_mem.is_file() {
+            return legacy_in_mem;
+        }
+    }
+    let legacy_root = config_root.join(LEGACY_CONFIG_FILENAME);
+    if legacy_root.is_file() {
+        return legacy_root;
+    }
+    local_path
 }
 
 fn validate_non_empty_path(field: &str, path: &Path) -> Result<(), CopilotError> {
@@ -1058,6 +1503,10 @@ struct CopilotConfigDef {
     tts: Option<TtsConfig>,
     #[serde(default)]
     stt: Option<SttConfig>,
+    #[serde(default)]
+    hub: Option<HubConfig>,
+    #[serde(default)]
+    fleet_meta: Option<BTreeMap<String, FleetHostMeta>>,
 }
 
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -1142,6 +1591,12 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(stt) = raw.stt {
             cfg.stt = stt;
+        }
+        if let Some(hub) = raw.hub {
+            cfg.hub = hub;
+        }
+        if let Some(fleet_meta) = raw.fleet_meta {
+            cfg.fleet_meta = fleet_meta;
         }
         cfg
     }
@@ -1279,6 +1734,9 @@ pub(crate) fn resolve_default_board(configured: &Path) -> PathBuf {
 pub struct TrackedThread {
     pub thread_id: String,
     pub host: String,
+    /// Optional T3 Code environment UUID owning this thread (prevents local CLI polling of remote threads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
     pub project: String,
     pub topic: String,
     pub status: String,
@@ -1351,12 +1809,17 @@ pub struct ReminderInput {
     pub fire_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_prompt: Option<String>,
+    /// Delivery target host: `"active"` (default, follow-me) or a canonical host alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
 }
 
 /// Persisted daemon-backed reminder row stored in `history.db::reminders`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderRecord {
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub created_at: DateTime<Utc>,
     pub fire_at: DateTime<Utc>,
     pub title: String,
@@ -1366,6 +1829,12 @@ pub struct ReminderRecord {
     pub status: ReminderStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_seq: Option<i64>,
 }
 
 /// Environment variable pair for an ACP stdio MCP server specification.
@@ -1416,6 +1885,10 @@ pub struct DeskState {
     /// Cached mapping of T3 project name -> project ID (capped at [`MAX_KNOWN_T3_PROJECTS`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_t3_projects: BTreeMap<String, String>,
+    /// Host-scoped T3 project maps (`host_alias -> (project_name -> project_id)`) so
+    /// per-instance T3 project IDs never collide across fleet hosts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub known_t3_projects_by_host: BTreeMap<String, BTreeMap<String, String>>,
     /// Rolling list of recently read/edited working files (most-recent-first,
     /// capped at [`MAX_RECENT_FILES`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1423,6 +1896,9 @@ pub struct DeskState {
     /// Most recently observed or interacted T3 thread ID across turns/reloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_thread_id: Option<String>,
+    /// Last applied monotonic sequence number from the Fleet Copilot Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hub_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -1434,12 +1910,24 @@ pub struct FleetPeerSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_name: Option<String>,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<DateTime<Utc>>,
 }
 
 /// Grounded machine, workspace, and fleet identity injected on Turn 1 of a fresh
 /// warm `agy` session so the model always knows which machine it is running on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_hostname: Option<String>,
     #[serde(default)]
@@ -1459,6 +1947,7 @@ pub struct RuntimeIdentity {
 impl Default for RuntimeIdentity {
     fn default() -> Self {
         Self {
+            local_alias: None,
             local_hostname: None,
             platform: std::env::consts::OS.to_string(),
             username: None,
@@ -1494,6 +1983,8 @@ pub struct MemoryBundle {
 pub struct EpisodicRecord {
     #[serde(default)]
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub timestamp: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
@@ -1505,6 +1996,8 @@ pub struct EpisodicRecord {
     pub pr_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_seq: Option<i64>,
 }
 
 /// Ranked FTS5 search hit from episodic history.
@@ -1522,6 +2015,8 @@ pub struct MemorySearchHit {
 pub struct BackgroundEventRecord {
     #[serde(default)]
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub timestamp: DateTime<Utc>,
     /// Event category (e.g. `"t3_thread_status"`, `"milestone"`).
     pub kind: String,
@@ -1543,6 +2038,8 @@ pub struct BackgroundEventRecord {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_seq: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,6 +2169,8 @@ pub enum CopilotError {
     Tts(String),
     #[error("stt error: {0}")]
     Stt(String),
+    #[error("hub error: {0}")]
+    Hub(String),
     #[error("cancelled: {0}")]
     Cancelled(String),
     #[error("policy denied: {0}")]
