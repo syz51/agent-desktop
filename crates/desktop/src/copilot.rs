@@ -1148,6 +1148,10 @@ fn non_macos_lifecycle_error(action: CopilotLifecycleAction) -> anyhow::Error {
 const BOOTOUT_WAIT_POLLS: usize = 30;
 #[cfg(any(target_os = "macos", test))]
 const BOOTOUT_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(any(target_os = "macos", test))]
+const START_WAIT_POLLS: usize = 30;
+#[cfg(any(target_os = "macos", test))]
+const START_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1260,28 +1264,59 @@ fn is_launchctl_service_not_found(exit_code: Option<i32>, stderr: &str) -> bool 
         || lower.contains("service not found")
 }
 
-/// Parse top-level `state` and `pid` fields from `launchctl print gui/<uid>/<label>` output,
-/// ignoring nested blocks such as `resource coalition = { state = active }` or `environment = { ... }`.
+#[cfg(any(target_os = "macos", test))]
+fn is_launchctl_bootout_in_progress(exit_code: Option<i32>, stderr: &str) -> bool {
+    exit_code == Some(36)
+        || stderr
+            .to_ascii_lowercase()
+            .contains("operation now in progress")
+}
+
+/// Parse top-level `state` and `pid` fields from `launchctl print gui/<uid>/<label>` output.
+///
+/// `launchctl print` indents top-level service attributes by exactly one leading tab (`\tkey = value`)
+/// and opens/closes nested blocks at one leading tab (`\tblock = {` ... `\t}`), while nested entries
+/// use two or more tabs. Matching on single-tab structure ignores nested coalition blocks and
+/// prevents arbitrary environment variable values (e.g. JSON or multi-line strings containing `{` or
+/// `}`) from corrupting block tracking before `pid`.
 #[cfg(any(target_os = "macos", test))]
 fn parse_launchctl_print_status(stdout: &str) -> LaunchAgentStatus {
-    let mut depth: usize = 0;
+    let mut in_service_block = false;
+    let mut in_nested_block = false;
     let mut state: Option<String> = None;
     let mut pid: Option<u32> = None;
 
     for raw_line in stdout.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed == "}" {
-            depth = depth.saturating_sub(1);
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !in_service_block {
+            if !line.starts_with('\t') && line.trim_end().ends_with(" = {") {
+                in_service_block = true;
+            }
             continue;
         }
-        if trimmed.ends_with('{') {
-            depth = depth.saturating_add(1);
+        if line == "}" && !in_nested_block {
+            break;
+        }
+
+        let is_top_level = line.starts_with('\t') && !line.starts_with("\t\t");
+        if !is_top_level {
             continue;
         }
 
-        if depth == 1
-            && let Some((key, value)) = trimmed.split_once(" = ")
-        {
+        if in_nested_block {
+            if line == "\t}" {
+                in_nested_block = false;
+            }
+            continue;
+        }
+
+        if line.trim_end().ends_with(" = {") {
+            in_nested_block = true;
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if let Some((key, value)) = trimmed.split_once(" = ") {
             match key.trim() {
                 "state" if state.is_none() => {
                     let v = value.trim();
@@ -1391,6 +1426,103 @@ fn format_pid_suffix(pid: Option<u32>) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn wait_until_running<F>(
+    target: &LaunchctlTarget,
+    action: CopilotLifecycleAction,
+    previous_pid: Option<u32>,
+    run_launchctl: &mut F,
+    sleep_fn: &mut impl FnMut(std::time::Duration),
+) -> Result<LaunchAgentStatus>
+where
+    F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
+{
+    let is_ready = |st: &LaunchAgentStatus| {
+        st.loaded
+            && st.running
+            && match previous_pid {
+                Some(old_pid) => st.pid.is_some_and(|p| p != old_pid),
+                None => true,
+            }
+    };
+
+    let mut status = query_launch_agent_status(target, run_launchctl)?;
+    for _ in 0..START_WAIT_POLLS {
+        if is_ready(&status) {
+            return Ok(status);
+        }
+        sleep_fn(START_WAIT_INTERVAL);
+        status = query_launch_agent_status(target, run_launchctl)?;
+    }
+
+    if is_ready(&status) {
+        return Ok(status);
+    }
+
+    let state_desc = status.state.as_deref().unwrap_or(if status.loaded {
+        "unknown"
+    } else {
+        "not loaded"
+    });
+    if let Some(old_pid) = previous_pid
+        && status.running
+        && status.pid == Some(old_pid)
+    {
+        anyhow::bail!(
+            "timed out waiting for Copilot HUD LaunchAgent ({}) to respawn with a new PID after `desktop copilot {}` (still running pid {old_pid})",
+            target.service(),
+            action.as_str()
+        );
+    }
+    anyhow::bail!(
+        "Copilot HUD LaunchAgent ({}) did not reach running state after `desktop copilot {}` (state={state_desc}); check ~/.local/state/agent-desktop/copilot.err.log",
+        target.service(),
+        action.as_str()
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+enum BootstrapOutcome {
+    Bootstrapped(LaunchAgentStatus),
+    AlreadyLoaded(LaunchAgentStatus),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bootstrap_and_start<F>(
+    target: &LaunchctlTarget,
+    action: CopilotLifecycleAction,
+    run_launchctl: &mut F,
+    sleep_fn: &mut impl FnMut(std::time::Duration),
+) -> Result<BootstrapOutcome>
+where
+    F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
+{
+    let bootstrap_args = target.bootstrap_args();
+    let out = run_launchctl(&bootstrap_args)?;
+    if !out.success() {
+        // Reconcile TOCTOU race where another caller bootstrapped the agent concurrently.
+        let current = query_launch_agent_status(target, run_launchctl)?;
+        if current.loaded {
+            return Ok(BootstrapOutcome::AlreadyLoaded(current));
+        }
+        return Err(format_launchctl_failure(&bootstrap_args, &out));
+    }
+
+    let after = query_launch_agent_status(target, run_launchctl)?;
+    if after.loaded && after.running {
+        return Ok(BootstrapOutcome::Bootstrapped(after));
+    }
+    if after.loaded && !after.running {
+        let kickstart_args = target.kickstart_args(false);
+        let ks = run_launchctl(&kickstart_args)?;
+        if !ks.success() {
+            return Err(format_launchctl_failure(&kickstart_args, &ks));
+        }
+    }
+    let running = wait_until_running(target, action, None, run_launchctl, sleep_fn)?;
+    Ok(BootstrapOutcome::Bootstrapped(running))
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn execute_copilot_launch_agent_action<F>(
     action: CopilotLifecycleAction,
     target: &LaunchctlTarget,
@@ -1408,32 +1540,62 @@ where
             }
             let current = query_launch_agent_status(target, &mut run_launchctl)?;
             if !current.loaded {
-                let bootstrap_args = target.bootstrap_args();
-                let out = run_launchctl(&bootstrap_args)?;
-                if !out.success() {
-                    return Err(format_launchctl_failure(&bootstrap_args, &out));
-                }
-                let mut after = query_launch_agent_status(target, &mut run_launchctl)?;
-                if after.loaded && !after.running {
-                    let kickstart_args = target.kickstart_args(false);
-                    let ks = run_launchctl(&kickstart_args)?;
-                    if !ks.success() {
-                        return Err(format_launchctl_failure(&kickstart_args, &ks));
+                match bootstrap_and_start(target, action, &mut run_launchctl, &mut sleep_fn)? {
+                    BootstrapOutcome::Bootstrapped(after) => {
+                        let msg = format!(
+                            "Started Copilot HUD LaunchAgent ({}{}).",
+                            target.label,
+                            format_pid_suffix(after.pid)
+                        );
+                        Ok(build_lifecycle_report(
+                            action,
+                            "bootstrapped",
+                            target,
+                            after,
+                            msg,
+                        ))
                     }
-                    after = query_launch_agent_status(target, &mut run_launchctl)?;
+                    BootstrapOutcome::AlreadyLoaded(loaded) if loaded.running => {
+                        let msg = format!(
+                            "Copilot HUD LaunchAgent is already running ({}{}).",
+                            target.label,
+                            format_pid_suffix(loaded.pid)
+                        );
+                        Ok(build_lifecycle_report(
+                            action,
+                            "already_running",
+                            target,
+                            loaded,
+                            msg,
+                        ))
+                    }
+                    BootstrapOutcome::AlreadyLoaded(_) => {
+                        let kickstart_args = target.kickstart_args(false);
+                        let out = run_launchctl(&kickstart_args)?;
+                        if !out.success() {
+                            return Err(format_launchctl_failure(&kickstart_args, &out));
+                        }
+                        let after = wait_until_running(
+                            target,
+                            action,
+                            None,
+                            &mut run_launchctl,
+                            &mut sleep_fn,
+                        )?;
+                        let msg = format!(
+                            "Started Copilot HUD LaunchAgent ({}{}).",
+                            target.label,
+                            format_pid_suffix(after.pid)
+                        );
+                        Ok(build_lifecycle_report(
+                            action,
+                            "kickstarted",
+                            target,
+                            after,
+                            msg,
+                        ))
+                    }
                 }
-                let msg = format!(
-                    "Started Copilot HUD LaunchAgent ({}{}).",
-                    target.label,
-                    format_pid_suffix(after.pid)
-                );
-                Ok(build_lifecycle_report(
-                    action,
-                    "bootstrapped",
-                    target,
-                    after,
-                    msg,
-                ))
             } else if current.running {
                 let msg = format!(
                     "Copilot HUD LaunchAgent is already running ({}{}).",
@@ -1451,9 +1613,35 @@ where
                 let kickstart_args = target.kickstart_args(false);
                 let out = run_launchctl(&kickstart_args)?;
                 if !out.success() {
+                    if is_launchctl_service_not_found(out.exit_code, &out.stderr) {
+                        // Agent was unloaded concurrently between `print` and `kickstart`.
+                        match bootstrap_and_start(
+                            target,
+                            action,
+                            &mut run_launchctl,
+                            &mut sleep_fn,
+                        )? {
+                            BootstrapOutcome::Bootstrapped(after)
+                            | BootstrapOutcome::AlreadyLoaded(after) => {
+                                let msg = format!(
+                                    "Started Copilot HUD LaunchAgent ({}{}).",
+                                    target.label,
+                                    format_pid_suffix(after.pid)
+                                );
+                                return Ok(build_lifecycle_report(
+                                    action,
+                                    "bootstrapped",
+                                    target,
+                                    after,
+                                    msg,
+                                ));
+                            }
+                        }
+                    }
                     return Err(format_launchctl_failure(&kickstart_args, &out));
                 }
-                let after = query_launch_agent_status(target, &mut run_launchctl)?;
+                let after =
+                    wait_until_running(target, action, None, &mut run_launchctl, &mut sleep_fn)?;
                 let msg = format!(
                     "Started Copilot HUD LaunchAgent ({}{}).",
                     target.label,
@@ -1489,7 +1677,10 @@ where
 
             let bootout_args = target.bootout_args();
             let out = run_launchctl(&bootout_args)?;
-            if !out.success() && !is_launchctl_service_not_found(out.exit_code, &out.stderr) {
+            if !out.success()
+                && !is_launchctl_service_not_found(out.exit_code, &out.stderr)
+                && !is_launchctl_bootout_in_progress(out.exit_code, &out.stderr)
+            {
                 return Err(format_launchctl_failure(&bootout_args, &out));
             }
 
@@ -1534,9 +1725,40 @@ where
                 let kickstart_args = target.kickstart_args(true);
                 let out = run_launchctl(&kickstart_args)?;
                 if !out.success() {
+                    if is_launchctl_service_not_found(out.exit_code, &out.stderr) {
+                        // Agent was unloaded concurrently between `print` and `kickstart -k`.
+                        match bootstrap_and_start(
+                            target,
+                            action,
+                            &mut run_launchctl,
+                            &mut sleep_fn,
+                        )? {
+                            BootstrapOutcome::Bootstrapped(after)
+                            | BootstrapOutcome::AlreadyLoaded(after) => {
+                                let msg = format!(
+                                    "Started Copilot HUD LaunchAgent ({}{}; was not loaded).",
+                                    target.label,
+                                    format_pid_suffix(after.pid)
+                                );
+                                return Ok(build_lifecycle_report(
+                                    action,
+                                    "bootstrapped",
+                                    target,
+                                    after,
+                                    msg,
+                                ));
+                            }
+                        }
+                    }
                     return Err(format_launchctl_failure(&kickstart_args, &out));
                 }
-                let after = query_launch_agent_status(target, &mut run_launchctl)?;
+                let after = wait_until_running(
+                    target,
+                    action,
+                    current.pid,
+                    &mut run_launchctl,
+                    &mut sleep_fn,
+                )?;
                 let msg = format!(
                     "Restarted Copilot HUD LaunchAgent ({}{}).",
                     target.label,
@@ -1550,32 +1772,48 @@ where
                     msg,
                 ))
             } else {
-                let bootstrap_args = target.bootstrap_args();
-                let out = run_launchctl(&bootstrap_args)?;
-                if !out.success() {
-                    return Err(format_launchctl_failure(&bootstrap_args, &out));
-                }
-                let mut after = query_launch_agent_status(target, &mut run_launchctl)?;
-                if after.loaded && !after.running {
-                    let kickstart_args = target.kickstart_args(false);
-                    let ks = run_launchctl(&kickstart_args)?;
-                    if !ks.success() {
-                        return Err(format_launchctl_failure(&kickstart_args, &ks));
+                match bootstrap_and_start(target, action, &mut run_launchctl, &mut sleep_fn)? {
+                    BootstrapOutcome::Bootstrapped(after) => {
+                        let msg = format!(
+                            "Started Copilot HUD LaunchAgent ({}{}; was not loaded).",
+                            target.label,
+                            format_pid_suffix(after.pid)
+                        );
+                        Ok(build_lifecycle_report(
+                            action,
+                            "bootstrapped",
+                            target,
+                            after,
+                            msg,
+                        ))
                     }
-                    after = query_launch_agent_status(target, &mut run_launchctl)?;
+                    BootstrapOutcome::AlreadyLoaded(loaded) => {
+                        let kickstart_args = target.kickstart_args(true);
+                        let out = run_launchctl(&kickstart_args)?;
+                        if !out.success() {
+                            return Err(format_launchctl_failure(&kickstart_args, &out));
+                        }
+                        let after = wait_until_running(
+                            target,
+                            action,
+                            loaded.pid,
+                            &mut run_launchctl,
+                            &mut sleep_fn,
+                        )?;
+                        let msg = format!(
+                            "Restarted Copilot HUD LaunchAgent ({}{}).",
+                            target.label,
+                            format_pid_suffix(after.pid)
+                        );
+                        Ok(build_lifecycle_report(
+                            action,
+                            "restarted",
+                            target,
+                            after,
+                            msg,
+                        ))
+                    }
                 }
-                let msg = format!(
-                    "Started Copilot HUD LaunchAgent ({}{}; was not loaded).",
-                    target.label,
-                    format_pid_suffix(after.pid)
-                );
-                Ok(build_lifecycle_report(
-                    action,
-                    "bootstrapped",
-                    target,
-                    after,
-                    msg,
-                ))
             }
         }
     }
@@ -3213,7 +3451,32 @@ done
             }
         );
 
-        // Nested `state = active` before top-level fields must not pollute top-level status.
+        // Nested `state = active` and environment values containing braces before top-level
+        // fields must not corrupt top-level `state`/`pid` parsing.
+        let env_with_braces = "gui/501/com.syz.agent-desktop-copilot = {\n\
+\tstate = running\n\
+\tinherited environment = {\n\
+\t\tJSON_OPEN => {\"a\": {\n\
+}\n\
+\t\tSNIPPET => fn() {\n\
+\t}\n\
+\tpid = 61332\n\
+\tresource coalition = {\n\
+\t\tstate = active\n\
+\t\tpid = 999\n\
+\t}\n\
+}\n";
+        let parsed_braces = parse_launchctl_print_status(env_with_braces);
+        assert_eq!(
+            parsed_braces,
+            LaunchAgentStatus {
+                loaded: true,
+                running: true,
+                state: Some("running".to_string()),
+                pid: Some(61332),
+            }
+        );
+
         let nested_only = r#"gui/501/com.syz.agent-desktop-copilot = {
 	resource coalition = {
 		state = active
@@ -3244,6 +3507,15 @@ done
         assert!(!is_launchctl_service_not_found(
             Some(5),
             "Bootstrap failed: 5: Input/output error"
+        ));
+        assert!(is_launchctl_bootout_in_progress(Some(36), ""));
+        assert!(is_launchctl_bootout_in_progress(
+            Some(1),
+            "Boot-out failed: 36: Operation now in progress"
+        ));
+        assert!(!is_launchctl_bootout_in_progress(
+            Some(5),
+            "Input/output error"
         ));
     }
 
@@ -3593,5 +3865,178 @@ done
         .unwrap_err()
         .to_string();
         assert!(err.contains("./packaging/macos/build-app.sh --copilot"));
+    }
+
+    #[test]
+    fn lifecycle_handles_races_polling_timeouts_orphaned_stop_and_errors() {
+        let target = sample_launchctl_target();
+
+        // 1. Restart polls past stale pre-restart PID until new PID appears.
+        let mut sleeps = 0usize;
+        let mut replies = std::collections::VecDeque::from([
+            ok_out(SAMPLE_RUNNING_PRINT), // initial pid 4242
+            ok_out(""),                   // kickstart -k
+            ok_out(SAMPLE_RUNNING_PRINT), // still old pid 4242 while shutting down
+            ok_out(SAMPLE_STOPPED_PRINT), // spawning
+            ok_out(
+                "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 8888\n}\n",
+            ),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |_| Ok(replies.pop_front().expect("stubbed reply")),
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(report.operation, "restarted");
+        assert_eq!(report.pid, Some(8888));
+        assert_eq!(sleeps, 2);
+
+        // 2. Restart TOCTOU: agent unloaded between `print` and `kickstart -k` -> falls back to bootstrap.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies = std::collections::VecDeque::from([
+            ok_out(SAMPLE_RUNNING_PRINT),
+            not_found_out(), // kickstart -k sees unloaded
+            ok_out(""),      // bootstrap fallback
+            ok_out(SAMPLE_RUNNING_PRINT),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                Ok(replies.pop_front().expect("stubbed reply"))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "bootstrapped");
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("bootstrap"))
+        );
+
+        // 3. Start TOCTOU: concurrent bootstrap before our bootstrap -> reconciles as already_running.
+        let mut replies = std::collections::VecDeque::from([
+            not_found_out(),
+            CommandOutput {
+                exit_code: Some(5),
+                stdout: String::new(),
+                stderr: "Bootstrap failed: 5: Input/output error".into(),
+            },
+            ok_out(SAMPLE_RUNNING_PRINT),
+        ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Start,
+            &target,
+            true,
+            |_| Ok(replies.pop_front().expect("stubbed reply")),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "already_running");
+        assert_eq!(report.pid, Some(4242));
+
+        // 4. Stop tolerates EINPROGRESS (exit 36) and exit 3 from bootout, and supports orphaned loaded agent without plist.
+        for bootout_reply in [
+            CommandOutput {
+                exit_code: Some(36),
+                stdout: String::new(),
+                stderr: "Boot-out failed: 36: Operation now in progress".into(),
+            },
+            CommandOutput {
+                exit_code: Some(3),
+                stdout: String::new(),
+                stderr: "Boot-out failed: 3: No such process".into(),
+            },
+        ] {
+            let mut replies = std::collections::VecDeque::from([
+                ok_out(SAMPLE_RUNNING_PRINT),
+                bootout_reply,
+                not_found_out(),
+            ]);
+            let report = execute_copilot_launch_agent_action(
+                CopilotLifecycleAction::Stop,
+                &target,
+                false,
+                |_| Ok(replies.pop_front().expect("stubbed reply")),
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(report.operation, "booted_out");
+            assert!(!report.loaded);
+            assert!(!report.message.contains("plist preserved"));
+        }
+
+        // 5. Stop timeout after BOOTOUT_WAIT_POLLS returns a clear error.
+        let mut poll_sleeps = 0usize;
+        let mut first = true;
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Stop,
+            &target,
+            true,
+            |args| {
+                if args.first().and_then(|s| s.to_str()) == Some("bootout") {
+                    first = false;
+                    Ok(ok_out(""))
+                } else {
+                    Ok(ok_out(SAMPLE_RUNNING_PRINT))
+                }
+            },
+            |_| poll_sleeps += 1,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!first);
+        assert_eq!(poll_sleeps, BOOTOUT_WAIT_POLLS);
+        assert!(err.contains("timed out waiting"));
+
+        // 6. Start timeout when service fails to reach running state points to copilot.err.log.
+        let mut start_sleeps = 0usize;
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Start,
+            &target,
+            true,
+            |args| {
+                if args.first().and_then(|s| s.to_str()) == Some("kickstart") {
+                    Ok(ok_out(""))
+                } else {
+                    Ok(ok_out(SAMPLE_STOPPED_PRINT))
+                }
+            },
+            |_| start_sleeps += 1,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start_sleeps, START_WAIT_POLLS);
+        assert!(err.contains("copilot.err.log"));
+
+        // 7. Non-not-found launchctl errors surface command, exit code, and stderr/stdout detail.
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Stop,
+            &target,
+            true,
+            |_| {
+                Ok(CommandOutput {
+                    exit_code: Some(125),
+                    stdout: String::new(),
+                    stderr: "Domain does not support specified action".into(),
+                })
+            },
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("launchctl print"));
+        assert!(err.contains("exit 125"));
+        assert!(err.contains("Domain does not support specified action"));
     }
 }
