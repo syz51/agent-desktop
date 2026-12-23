@@ -746,9 +746,11 @@ impl MemoryStore {
 
     /// Prune stale/settled tracked threads in `desk_state.json`.
     ///
-    /// - Preserves all `pinned == true` threads and all still-running threads.
+    /// - Preserves all `pinned == true` threads, actively running threads, and
+    ///   non-stale transient `"waiting"` threads.
     /// - Archives non-pinned terminal/attention threads (optionally restricted to
-    ///   entries older than `max_age_secs`).
+    ///   entries older than `max_age_secs`) as well as non-pinned `"waiting"`
+    ///   threads unchanged for at least [`WAITING_THREAD_STALE_TTL_SECS`] (24h).
     /// - When `remove_archived == true`, deletes archived non-pinned entries from
     ///   `desk_state.json` to keep the file compact.
     pub fn prune_tracked_threads(
@@ -762,13 +764,18 @@ impl MemoryStore {
             let cutoff = max_age_secs
                 .and_then(|s| i64::try_from(s).ok())
                 .map(|secs| now - chrono::Duration::seconds(secs));
+            let waiting_ttl = chrono::Duration::seconds(
+                i64::try_from(WAITING_THREAD_STALE_TTL_SECS).unwrap_or(86_400),
+            );
 
             let mut archived_ids = Vec::new();
             for entry in &mut state.active_threads {
                 if entry.pinned || entry.archived {
                     continue;
                 }
-                if !is_attention_status(&entry.status) {
+                let is_stale_waiting = is_waiting_thread_status(&entry.status)
+                    && now.signed_duration_since(entry.updated_at) >= waiting_ttl;
+                if !is_attention_status(&entry.status) && !is_stale_waiting {
                     continue;
                 }
                 let old_enough = cutoff.is_none_or(|c| entry.updated_at <= c);
@@ -4475,5 +4482,39 @@ mod tests {
             .unwrap();
         assert_eq!(rem_updated.environment_id.as_deref(), Some("env-peer-1"));
         assert_eq!(rem_updated.status, "waiting");
+
+        // prune_tracked_threads archives stale waiting threads (>= 24h) while keeping fresh waiting threads.
+        let stale_wait_state = DeskState {
+            active_threads: vec![
+                mk("t3-wait-fresh-prune", "waiting", 3600, None),
+                mk("t3-wait-stale-prune", "waiting", 24 * 60 * 60 + 60, None),
+            ],
+            ..DeskState::default()
+        };
+        // Write raw JSON directly so save_desk_state's automatic pruning doesn't drop it before testing prune_tracked_threads.
+        std::fs::write(
+            &store.config().desk_state_path,
+            serde_json::to_vec_pretty(&stale_wait_state).unwrap(),
+        )
+        .unwrap();
+        let report = store.prune_tracked_threads(None, false).unwrap();
+        assert_eq!(report.archived_ids, vec!["t3-wait-stale-prune".to_string()]);
+        let after_prune = store.load_desk_state().unwrap();
+        assert!(
+            !after_prune
+                .active_threads
+                .iter()
+                .find(|t| t.thread_id == "t3-wait-fresh-prune")
+                .unwrap()
+                .archived
+        );
+        assert!(
+            after_prune
+                .active_threads
+                .iter()
+                .find(|t| t.thread_id == "t3-wait-stale-prune")
+                .unwrap()
+                .archived
+        );
     }
 }

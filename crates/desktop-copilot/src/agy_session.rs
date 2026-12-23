@@ -70,7 +70,8 @@ pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, McpServerSpec,
     MemoryBundle, RuntimeIdentity, TrackedThread, TtsAckMode, TtsSpokenMode, display_model_name,
-    normalize_remote_environment_id, resolve_default_agy, validate_gemini_model,
+    is_local_t3_environment_id, normalize_remote_environment_id, resolve_default_agy,
+    validate_gemini_model,
 };
 
 /// Maximum recursion depth when parsing JSON-encoded string payloads inside
@@ -1845,7 +1846,7 @@ pub(crate) fn extract_memory_pointers(
                     &mut tool_output_threads,
                     &mut tool_output_index,
                     true,
-                    None,
+                    input_hints.environment_id.as_deref(),
                     0,
                 );
             }
@@ -1859,11 +1860,6 @@ pub(crate) fn extract_memory_pointers(
                 }
                 if thread.host.is_none() {
                     thread.host.clone_from(&input_hints.host);
-                }
-                if thread.environment_id.is_none() {
-                    thread
-                        .environment_id
-                        .clone_from(&input_hints.environment_id);
                 }
             }
             for thread in tool_output_threads {
@@ -2325,11 +2321,6 @@ fn collect_t3_threads_from_value(
     }
 }
 
-fn is_local_t3_env(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.is_empty() || matches!(lower.as_str(), "local" | "environment-local")
-}
-
 fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(env_obj) = map.get("environment").and_then(Value::as_object) {
         let env_id = env_obj
@@ -2338,7 +2329,7 @@ fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Op
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if is_local_t3_env(env_id) && !env_id.is_empty() {
+        if is_local_t3_environment_id(env_id) && !env_id.is_empty() {
             return None;
         }
         let label = env_obj
@@ -2349,7 +2340,7 @@ fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Op
             .filter(|s| !s.is_empty())
             .or_else(|| (!env_id.is_empty()).then_some(env_id));
         if let Some(l) = label
-            && !is_local_t3_env(l)
+            && !is_local_t3_environment_id(l)
         {
             return Some(l.to_string());
         }
@@ -2361,7 +2352,7 @@ fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Op
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return (!is_local_t3_env(raw)).then(|| raw.to_string());
+            return (!is_local_t3_environment_id(raw)).then(|| raw.to_string());
         }
     }
     None
@@ -2386,7 +2377,10 @@ fn extract_t3_remote_env_label(inputs: &[Value]) -> Option<String> {
 }
 
 fn qualify_project_cache_key(name: &str, remote_env: Option<&str>) -> String {
-    match remote_env.map(str::trim).filter(|s| !is_local_t3_env(s)) {
+    match remote_env
+        .map(str::trim)
+        .filter(|s| !is_local_t3_environment_id(s))
+    {
         Some(env) => format!("{name}@{env}"),
         None => name.to_string(),
     }
@@ -5625,6 +5619,17 @@ impl AgyStreamSession {
                     .environment_id
                     .clone()
                     .or_else(|| prev.and_then(|p| p.environment_id.clone()));
+                // Preserve `updated_at` when re-observing an unchanged transient `waiting`
+                // thread so read/list calls do not reset its 24h stale-waiting TTL.
+                let effective_updated_at = match prev {
+                    Some(prev_thread)
+                        if crate::watcher::is_waiting_thread_status(&prev_thread.status)
+                            && prev_thread.status.eq_ignore_ascii_case(&effective_status) =>
+                    {
+                        prev_thread.updated_at
+                    }
+                    _ => now,
+                };
                 let tracked = TrackedThread {
                     thread_id: obs.thread_id.clone(),
                     host: obs
@@ -5635,7 +5640,7 @@ impl AgyStreamSession {
                     project: resolved_project,
                     topic: resolved_topic,
                     status: effective_status.clone(),
-                    updated_at: now,
+                    updated_at: effective_updated_at,
                     pinned: prev.is_some_and(|p| p.pinned),
                     archived: prev.is_some_and(|p| p.archived)
                         && crate::watcher::is_attention_status(&effective_status),
@@ -10102,5 +10107,100 @@ done
         };
         let preamble = build_turn1_preamble_at(&bundle, &cfg, None, sample_time());
         assert!(preamble.contains("[env=env-remote-peer-42]"));
+
+        // 4. Explicit `environment-local` in output must override a remote `environmentId`
+        //    in tool inputs (never backfilled as remote).
+        let mixed_env_tool = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_list",
+                "Arguments": {
+                    "environmentId": "env-remote-peer-42"
+                }
+            })],
+            outputs: vec![json!([
+                {
+                    "threadId": "t3-explicit-local",
+                    "environmentId": "environment-local",
+                    "title": "Local thread",
+                    "status": "running"
+                },
+                {
+                    "threadId": "t3-inherited-remote",
+                    "title": "Inherited remote thread",
+                    "status": "running"
+                }
+            ])],
+        }];
+        let mixed_ptrs = extract_memory_pointers(&mixed_env_tool, "list threads", "listed");
+        let explicit_local = mixed_ptrs
+            .observed_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-explicit-local")
+            .expect("explicit local thread");
+        assert_eq!(
+            explicit_local.environment_id, None,
+            "explicit environment-local in output must not be overwritten by remote input hint"
+        );
+        let inherited_remote = mixed_ptrs
+            .observed_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-inherited-remote")
+            .expect("inherited remote thread");
+        assert_eq!(
+            inherited_remote.environment_id.as_deref(),
+            Some("env-remote-peer-42")
+        );
+
+        // 5. Re-observing an unchanged `waiting` thread via t3_thread_read must preserve updated_at.
+        let wait_t0 = clock.now();
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-wait-keep-ts".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "Waiting job".into(),
+                status: "waiting".into(),
+                updated_at: wait_t0,
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+                environment_id: None,
+            })
+            .unwrap();
+        clock.advance(ChronoDuration::hours(2));
+        let read_waiting = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_read",
+                "Arguments": {"threadId": "t3-wait-keep-ts"}
+            })],
+            outputs: vec![json!({
+                "output": r#"{"threadId":"t3-wait-keep-ts","title":"Waiting job","status":"waiting"}"#
+            })],
+        }];
+        session.record_turn_memory(
+            "local",
+            None,
+            None,
+            "gemini-4-hydrogen",
+            "Check waiting job",
+            &read_waiting,
+            TurnOutcomeStatus::Ok,
+            "Still waiting.",
+        );
+        let ds_wait = memory.load_desk_state().unwrap();
+        let wait_entry = ds_wait
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-wait-keep-ts")
+            .expect("waiting thread present");
+        assert_eq!(
+            wait_entry.updated_at, wait_t0,
+            "unchanged waiting read must preserve original updated_at for 24h stale TTL"
+        );
     }
 }

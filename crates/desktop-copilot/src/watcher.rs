@@ -302,7 +302,6 @@ fn overlay_color_for_status(status: &str) -> &'static str {
 
 #[derive(Debug, Clone, Default)]
 struct ThreadPollState {
-    last_polled_at: Option<DateTime<Utc>>,
     waiting_since: Option<DateTime<Utc>>,
     consecutive_errors: u32,
     next_poll_at: Option<DateTime<Utc>>,
@@ -556,7 +555,6 @@ impl ThreadWatcher {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let entry = guard.entry(thread.thread_id.clone()).or_default();
                         entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
-                        entry.last_polled_at = Some(err_now);
                         entry.last_seen_updated_at = Some(thread.updated_at);
                         let attempts = entry.consecutive_errors;
                         let exceeded = self.config.max_consecutive_errors > 0
@@ -601,7 +599,6 @@ impl ThreadWatcher {
                 if let Ok(mut guard) = self.poll_state.lock() {
                     let entry = guard.entry(thread.thread_id.clone()).or_default();
                     entry.consecutive_errors = 0;
-                    entry.last_polled_at = Some(obs_now);
                     entry.last_seen_updated_at = Some(thread.updated_at);
                     if is_waiting_thread_status(&thread.status) {
                         entry.next_poll_at =
@@ -705,7 +702,6 @@ impl ThreadWatcher {
                 if let Ok(mut guard) = self.poll_state.lock() {
                     let entry = guard.entry(thread.thread_id.clone()).or_default();
                     entry.consecutive_errors = 0;
-                    entry.last_polled_at = Some(obs_now);
                     entry.last_seen_updated_at = Some(effective_updated_at);
                     if entry.waiting_since.is_none() {
                         entry.waiting_since = Some(effective_updated_at);
@@ -728,7 +724,6 @@ impl ThreadWatcher {
                 if let Ok(mut guard) = self.poll_state.lock() {
                     let entry = guard.entry(thread.thread_id.clone()).or_default();
                     entry.consecutive_errors = 0;
-                    entry.last_polled_at = Some(obs_now);
                     entry.last_seen_updated_at = Some(effective_updated_at);
                     entry.waiting_since = None;
                     entry.next_poll_at = None;
