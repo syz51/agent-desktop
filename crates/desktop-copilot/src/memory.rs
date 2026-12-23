@@ -1820,7 +1820,7 @@ pub fn prune_stale_active_threads(threads: &mut Vec<TrackedThread>, now: DateTim
 /// (`steps/*/output.txt`), or Copilot state/DB internals (`desk_state.json`,
 /// `history.db*`) that should not pollute `DeskState::recent_files`.
 #[must_use]
-pub fn is_excluded_recent_file_path(path: &str, memory_dir: &Path) -> bool {
+pub fn is_excluded_recent_file_path(path: &str, _memory_dir: &Path) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return true;
@@ -1848,16 +1848,6 @@ pub fn is_excluded_recent_file_path(path: &str, memory_dir: &Path) -> bool {
             last,
             "desk_state.json" | "history.db" | "history.db-wal" | "history.db-shm"
         )
-    {
-        return true;
-    }
-
-    let candidate = Path::new(trimmed);
-    if !memory_dir.as_os_str().is_empty()
-        && (candidate == memory_dir.join("desk_state.json")
-            || candidate == memory_dir.join("history.db")
-            || candidate == memory_dir.join("history.db-wal")
-            || candidate == memory_dir.join("history.db-shm"))
     {
         return true;
     }
