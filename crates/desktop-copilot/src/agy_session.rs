@@ -70,7 +70,7 @@ pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
     CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, McpServerSpec,
     MemoryBundle, RuntimeIdentity, TrackedThread, TtsAckMode, TtsSpokenMode, display_model_name,
-    resolve_default_agy, validate_gemini_model,
+    normalize_remote_environment_id, resolve_default_agy, validate_gemini_model,
 };
 
 /// Maximum recursion depth when parsing JSON-encoded string payloads inside
@@ -1120,6 +1120,9 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
                 if t.pinned {
                     tags.push_str(" [pinned]");
                 }
+                if let Some(env_id) = t.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let _ = write!(tags, " [env={}]", sanitize_single_line(env_id));
+                }
                 if t.wake_prompt.is_some() {
                     tags.push_str(" [wake]");
                 } else if t.notify_on_settle {
@@ -1550,9 +1553,14 @@ struct ActiveToolCall {
 pub(crate) struct ObservedT3Thread {
     pub thread_id: String,
     pub host: Option<String>,
+    pub environment_id: Option<String>,
     pub project: Option<String>,
     pub topic: Option<String>,
     pub status: Option<String>,
+    /// True when this thread was observed solely via `t3_thread_send` (not via
+    /// `launch`, `read`, or `list`), so fallback topic synthesis must not dump
+    /// raw user speech or overwrite an existing tracked thread's topic.
+    pub from_send: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1837,6 +1845,7 @@ pub(crate) fn extract_memory_pointers(
                     &mut tool_output_threads,
                     &mut tool_output_index,
                     true,
+                    None,
                     0,
                 );
             }
@@ -1850,6 +1859,11 @@ pub(crate) fn extract_memory_pointers(
                 }
                 if thread.host.is_none() {
                     thread.host.clone_from(&input_hints.host);
+                }
+                if thread.environment_id.is_none() {
+                    thread
+                        .environment_id
+                        .clone_from(&input_hints.environment_id);
                 }
             }
             for thread in tool_output_threads {
@@ -1871,6 +1885,7 @@ pub(crate) fn extract_memory_pointers(
                     &mut out.observed_threads,
                     &mut thread_index_by_id,
                     false,
+                    input_hints.environment_id.as_deref(),
                     0,
                 );
                 if tool_explicit_tid.is_none() {
@@ -2009,6 +2024,7 @@ struct T3InputHints {
     title: Option<String>,
     project: Option<String>,
     host: Option<String>,
+    environment_id: Option<String>,
 }
 
 fn extract_t3_input_hints(inputs: &[Value]) -> T3InputHints {
@@ -2052,6 +2068,9 @@ fn collect_t3_input_hints(val: &Value, hints: &mut T3InputHints, parse_depth: us
             if hints.host.is_none() {
                 hints.host = extract_normalized_t3_host(map);
             }
+            if hints.environment_id.is_none() {
+                hints.environment_id = extract_explicit_t3_environment_id(map).flatten();
+            }
         }
         Value::String(s) if parse_depth < MAX_JSON_STRING_PARSE_DEPTH => {
             let trimmed = s.trim();
@@ -2063,6 +2082,36 @@ fn collect_t3_input_hints(val: &Value, hints: &mut T3InputHints, parse_depth: us
         }
         _ => {}
     }
+}
+
+/// Extract an explicit environment field from a JSON map.
+///
+/// Returns:
+/// - `None` if no environment field is present on `map` (inherit from parent),
+/// - `Some(None)` if an explicit local environment (`"local"` / `"environment-local"`) is present,
+/// - `Some(Some(env_id))` if a non-local remote environment ID is present.
+fn extract_explicit_t3_environment_id(
+    map: &serde_json::Map<String, Value>,
+) -> Option<Option<String>> {
+    for key in ["environmentId", "environment_id"] {
+        if let Some(raw) = map.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(normalize_remote_environment_id(trimmed));
+            }
+        }
+    }
+    if let Some(env_obj) = map.get("environment").and_then(Value::as_object) {
+        for key in ["id", "environmentId", "environment_id"] {
+            if let Some(raw) = env_obj.get(key).and_then(Value::as_str) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(normalize_remote_environment_id(trimmed));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_normalized_t3_host(map: &serde_json::Map<String, Value>) -> Option<String> {
@@ -2079,6 +2128,7 @@ fn extract_normalized_t3_host(map: &serde_json::Map<String, Value>) -> Option<St
         })
         .or_else(|| {
             map.get("environmentId")
+                .or_else(|| map.get("environment_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| {
@@ -2099,6 +2149,9 @@ fn merge_observed_t3_thread(
         if existing.host.is_none() {
             existing.host = incoming.host;
         }
+        if existing.environment_id.is_none() {
+            existing.environment_id = incoming.environment_id;
+        }
         if existing.project.is_none() {
             existing.project = incoming.project;
         }
@@ -2108,6 +2161,7 @@ fn merge_observed_t3_thread(
         if incoming.status.is_some() && (overwrite_status || existing.status.is_none()) {
             existing.status = incoming.status;
         }
+        existing.from_send = existing.from_send && incoming.from_send;
     } else {
         let idx = out.len();
         index_by_id.insert(incoming.thread_id.clone(), idx);
@@ -2132,16 +2186,28 @@ fn collect_strings_from_value(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn is_send_only_t3_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    lower.contains("send") && !lower.contains("launch")
+}
+
 fn collect_t3_threads_from_value(
     val: &Value,
     tool_name: &str,
     out: &mut Vec<ObservedT3Thread>,
     index_by_id: &mut HashMap<String, usize>,
     overwrite_status: bool,
+    inherited_environment_id: Option<&str>,
     parse_depth: usize,
 ) {
     match val {
         Value::Object(map) => {
+            let effective_environment_id: Option<String> =
+                match extract_explicit_t3_environment_id(map) {
+                    Some(explicit) => explicit,
+                    None => inherited_environment_id.map(ToString::to_string),
+                };
+
             let direct_id = map
                 .get("threadId")
                 .or_else(|| map.get("thread_id"))
@@ -2203,9 +2269,11 @@ fn collect_t3_threads_from_value(
                     ObservedT3Thread {
                         thread_id: tid,
                         host,
+                        environment_id: effective_environment_id.clone(),
                         project,
                         topic: title,
                         status,
+                        from_send: is_send_only_t3_tool(tool_name),
                     },
                     overwrite_status,
                 );
@@ -2218,6 +2286,7 @@ fn collect_t3_threads_from_value(
                     out,
                     index_by_id,
                     overwrite_status,
+                    effective_environment_id.as_deref(),
                     parse_depth,
                 );
             }
@@ -2230,6 +2299,7 @@ fn collect_t3_threads_from_value(
                     out,
                     index_by_id,
                     overwrite_status,
+                    inherited_environment_id,
                     parse_depth,
                 );
             }
@@ -2246,6 +2316,7 @@ fn collect_t3_threads_from_value(
                     out,
                     index_by_id,
                     overwrite_status,
+                    inherited_environment_id,
                     parse_depth + 1,
                 );
             }
@@ -5544,6 +5615,16 @@ impl AgyStreamSession {
                     })
                     .or_else(|| prev.map(|p| p.project.clone()))
                     .unwrap_or_else(|| "unknown".to_string());
+                let resolved_topic = resolve_tracked_thread_topic(
+                    obs,
+                    prev.map(|p| p.topic.as_str()),
+                    &resolved_project,
+                    prompt,
+                );
+                let resolved_environment_id = obs
+                    .environment_id
+                    .clone()
+                    .or_else(|| prev.and_then(|p| p.environment_id.clone()));
                 let tracked = TrackedThread {
                     thread_id: obs.thread_id.clone(),
                     host: obs
@@ -5552,11 +5633,7 @@ impl AgyStreamSession {
                         .or_else(|| prev.map(|p| p.host.clone()))
                         .unwrap_or_else(|| host.to_string()),
                     project: resolved_project,
-                    topic: obs
-                        .topic
-                        .clone()
-                        .or_else(|| prev.map(|p| p.topic.clone()))
-                        .unwrap_or_else(|| sanitize_text(prompt, 64)),
+                    topic: resolved_topic,
                     status: effective_status.clone(),
                     updated_at: now,
                     pinned: prev.is_some_and(|p| p.pinned),
@@ -5564,6 +5641,7 @@ impl AgyStreamSession {
                         && crate::watcher::is_attention_status(&effective_status),
                     notify_on_settle: prev.is_some_and(|p| p.notify_on_settle),
                     wake_prompt: prev.and_then(|p| p.wake_prompt.clone()),
+                    environment_id: resolved_environment_id,
                 };
                 if let Err(err) = self.memory.upsert_tracked_thread(tracked) {
                     tracing::warn!(error = %err, "failed auto-registering observed T3 thread");
@@ -6139,6 +6217,81 @@ fn partial_or_default<'a>(streamed: &'a str, fallback: &'a str) -> &'a str {
         fallback
     } else {
         trimmed
+    }
+}
+
+fn short_thread_id_label(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    let core = trimmed
+        .strip_prefix("mcp:")
+        .or_else(|| trimmed.strip_prefix("thread:"))
+        .unwrap_or(trimmed);
+    if core.chars().count() <= 16 {
+        core.to_string()
+    } else {
+        core.chars().take(8).collect()
+    }
+}
+
+fn is_fallback_thread_topic(topic: &str, thread_id: &str) -> bool {
+    let trimmed = topic.trim();
+    if trimmed.is_empty() || trimmed == thread_id.trim() {
+        return true;
+    }
+    let short_id = short_thread_id_label(thread_id);
+    trimmed == format!("thread {short_id}") || trimmed.ends_with(&format!("({short_id})"))
+}
+
+fn resolve_tracked_thread_topic(
+    obs: &ObservedT3Thread,
+    prev_topic: Option<&str>,
+    resolved_project: &str,
+    prompt: &str,
+) -> String {
+    let prev_clean = prev_topic.map(str::trim).filter(|s| !s.is_empty());
+    let obs_clean = obs
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if obs.from_send {
+        // Sending to an already-tracked thread must preserve its existing meaningful
+        // topic rather than overwriting it or synthesizing from raw user speech.
+        if let Some(existing) = prev_clean {
+            if !is_fallback_thread_topic(existing, &obs.thread_id) {
+                return existing.to_string();
+            }
+            if let Some(title) = obs_clean {
+                return sanitize_text(title, 64);
+            }
+            return existing.to_string();
+        }
+        if let Some(title) = obs_clean {
+            return sanitize_text(title, 64);
+        }
+        let short_id = short_thread_id_label(&obs.thread_id);
+        let proj = resolved_project.trim();
+        if !proj.is_empty() && !proj.eq_ignore_ascii_case("unknown") {
+            return sanitize_text(&format!("{proj} ({short_id})"), 64);
+        }
+        return sanitize_text(&format!("thread {short_id}"), 64);
+    }
+
+    if let Some(title) = obs_clean {
+        return sanitize_text(title, 64);
+    }
+    if let Some(existing) = prev_clean {
+        return existing.to_string();
+    }
+    let fallback = sanitize_text(prompt, 64);
+    if !fallback.is_empty() {
+        fallback
+    } else {
+        sanitize_text(
+            &format!("thread {}", short_thread_id_label(&obs.thread_id)),
+            64,
+        )
     }
 }
 
@@ -7528,8 +7681,17 @@ done
             "environment-local must normalize to local"
         );
         assert_eq!(
+            t3_ptrs.observed_threads[0].environment_id, None,
+            "environment-local must not populate remote environment_id"
+        );
+        assert_eq!(
             t3_ptrs.observed_threads[1].host, None,
             "opaque environmentId UUID must not be stored as TrackedThread.host"
+        );
+        assert_eq!(
+            t3_ptrs.observed_threads[1].environment_id.as_deref(),
+            Some("env-uuid-9999"),
+            "remote environmentId UUID must be preserved in ObservedT3Thread.environment_id"
         );
     }
 
@@ -8871,6 +9033,7 @@ done
                         archived: false,
                         notify_on_settle: true,
                         wake_prompt: Some("Summarize".into()),
+                        environment_id: None,
                     },
                     TrackedThread {
                         thread_id: "t3-hidden".into(),
@@ -8883,6 +9046,7 @@ done
                         archived: true,
                         notify_on_settle: false,
                         wake_prompt: None,
+                        environment_id: None,
                     },
                 ],
                 ..Default::default()
@@ -9231,6 +9395,7 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             },
             TrackedThread {
                 thread_id: "t3-old-done".into(),
@@ -9243,6 +9408,7 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             },
             TrackedThread {
                 thread_id: "t3-active-live".into(),
@@ -9255,6 +9421,7 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             },
         ];
         for i in 0..10 {
@@ -9269,6 +9436,7 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             });
         }
         let bundle = MemoryBundle {
@@ -9419,6 +9587,7 @@ done
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             })
             .unwrap();
 
@@ -9778,5 +9947,160 @@ done
             !sent_override.contains("Before calling a tool that may take noticeable time"),
             "StreamTurnOptions::ack_mode = Some(Off) must suppress pre-tool ack guidance in Turn 1 preamble"
         );
+    }
+
+    #[test]
+    fn remote_environment_id_persists_on_send_and_read_and_send_preserves_clean_topic() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg.clone(), clock.clone(), memory.clone());
+
+        // 1. Pre-seed an existing tracked thread with a clean topic.
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-existing-local".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "Fix HUD focus restore".into(),
+                status: "waiting".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+                environment_id: None,
+            })
+            .unwrap();
+
+        // Sending to the existing tracked thread with a long messy user prompt must NOT overwrite topic.
+        let send_existing = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_send",
+                "Arguments": {
+                    "threadId": "t3-existing-local",
+                    "environmentId": "environment-local",
+                    "message": "Rebase onto main and re-run clippy"
+                }
+            })],
+            outputs: vec![json!({"output": r#"{"ok":true}"#})],
+        }];
+        session.record_turn_memory(
+            "local",
+            None,
+            None,
+            "gemini-4-hydrogen",
+            "Hey can you tell that thread to rebase onto main, fix all clippy warnings, and check CI?",
+            &send_existing,
+            TurnOutcomeStatus::Ok,
+            "Sent follow-up.",
+        );
+        let ds1 = memory.load_desk_state().unwrap();
+        let existing = ds1
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-existing-local")
+            .unwrap();
+        assert_eq!(existing.topic, "Fix HUD focus restore");
+        assert_eq!(existing.status, "running");
+        assert_eq!(existing.environment_id, None);
+
+        // 2. Sending to an UNTRACKED remote thread with remote `environmentId` and no server title:
+        //    must persist `environment_id` and use a clean short fallback instead of raw user prompt.
+        let remote_tid = "mcp:12345678-aaaa-bbbb-cccc-ddddeeeeffff";
+        let send_remote = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_send",
+                "Arguments": {
+                    "threadId": remote_tid,
+                    "environmentId": "env-remote-peer-42",
+                    "message": "Check build logs"
+                }
+            })],
+            outputs: vec![json!({"output": r#"{"ok":true}"#})],
+        }];
+        let messy_prompt = "Could you please ping the remote thread on peer to check build logs, rerun tests, and also summarize?";
+        session.record_turn_memory(
+            "local",
+            None,
+            None,
+            "gemini-4-hydrogen",
+            messy_prompt,
+            &send_remote,
+            TurnOutcomeStatus::Ok,
+            "Pinged remote thread.",
+        );
+        let ds2 = memory.load_desk_state().unwrap();
+        let remote_entry = ds2
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == remote_tid)
+            .expect("remote thread persisted");
+        assert_eq!(
+            remote_entry.environment_id.as_deref(),
+            Some("env-remote-peer-42")
+        );
+        assert_eq!(remote_entry.host, "local");
+        assert_eq!(remote_entry.topic, "thread 12345678");
+        assert!(!remote_entry.topic.contains("Could you please"));
+
+        // 3. Reading a remote thread where `environmentId` is in inputs (not echoed in output)
+        //    persists `environment_id` and upgrades fallback topic to the real server title.
+        let read_remote = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "t3-code",
+                "ToolName": "t3_thread_read",
+                "Arguments": {
+                    "threadId": remote_tid,
+                    "environmentId": "env-remote-peer-42",
+                    "limit": 6
+                }
+            })],
+            outputs: vec![json!({
+                "output": serde_json::to_string(&json!({
+                    "threadId": remote_tid,
+                    "title": "Remote CI investigation",
+                    "projectName": "agent-desktop",
+                    "status": "running"
+                }))
+                .unwrap()
+            })],
+        }];
+        session.record_turn_memory(
+            "local",
+            None,
+            None,
+            "gemini-4-hydrogen",
+            "Check status of remote thread",
+            &read_remote,
+            TurnOutcomeStatus::Ok,
+            "Still running.",
+        );
+        let ds3 = memory.load_desk_state().unwrap();
+        let remote_after_read = ds3
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == remote_tid)
+            .unwrap();
+        assert_eq!(
+            remote_after_read.environment_id.as_deref(),
+            Some("env-remote-peer-42")
+        );
+        assert_eq!(remote_after_read.topic, "Remote CI investigation");
+        assert_eq!(remote_after_read.project, "agent-desktop");
+
+        // Turn 1 preamble includes `[env=env-remote-peer-42]` tag for remote thread lookup.
+        let bundle = MemoryBundle {
+            desk_state: ds3,
+            ..MemoryBundle::default()
+        };
+        let preamble = build_turn1_preamble_at(&bundle, &cfg, None, sample_time());
+        assert!(preamble.contains("[env=env-remote-peer-42]"));
     }
 }

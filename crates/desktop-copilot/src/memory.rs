@@ -35,9 +35,10 @@ use crate::types::{
     ActionLogEntry, BackgroundEventRecord, CopilotConfig, CopilotError, DeskState, EpisodicRecord,
     ExecutionRung, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
     MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord,
-    ReminderStatus, TERMINAL_THREAD_RETENTION_SECS, TrackedThread, validate_gemini_model,
+    ReminderStatus, TERMINAL_THREAD_RETENTION_SECS, TrackedThread, WAITING_THREAD_STALE_TTL_SECS,
+    normalize_remote_environment_id, validate_gemini_model,
 };
-use crate::watcher::is_attention_status;
+use crate::watcher::{is_attention_status, is_waiting_thread_status};
 
 /// Recommended maximum size of `profile.md` before returning a size warning.
 pub const PROFILE_SIZE_WARNING_BYTES: usize = 4 * 1024;
@@ -461,6 +462,10 @@ impl MemoryStore {
             ));
         }
         thread.thread_id = trimmed_id.to_string();
+        thread.environment_id = thread
+            .environment_id
+            .as_deref()
+            .and_then(normalize_remote_environment_id);
 
         self.with_desk_state_write_lock(|| {
             let mut state = self.load_desk_state_unlocked()?;
@@ -494,6 +499,9 @@ impl MemoryStore {
                 }
                 if thread.wake_prompt.is_none() {
                     thread.wake_prompt = existing.wake_prompt.clone();
+                }
+                if thread.environment_id.is_none() {
+                    thread.environment_id = existing.environment_id.clone();
                 }
                 *existing = thread;
             } else {
@@ -694,6 +702,7 @@ impl MemoryStore {
                     archived: false,
                     notify_on_settle,
                     wake_prompt: clean_wake,
+                    environment_id: None,
                 };
                 state.active_threads.push(entry.clone());
                 entry
@@ -2265,8 +2274,8 @@ pub fn is_subagent_thread_id(thread_id: &str) -> bool {
 }
 
 /// Returns `true` if a tracked T3 thread status represents a terminal state
-/// eligible for automatic retention pruning (unlike `blocked`/`waiting`, which
-/// still need user attention).
+/// eligible for automatic retention pruning (unlike `blocked`/`needs_input` or
+/// transient `waiting`).
 #[must_use]
 pub fn is_terminal_thread_status(status: &str) -> bool {
     matches!(
@@ -2283,22 +2292,27 @@ pub fn is_terminal_thread_status(status: &str) -> bool {
             | "canceled"
             | "interrupted"
             | "stopped"
+            | "unreachable"
     )
 }
 
-/// Prune ephemeral subagent threads, expired non-pinned terminal threads, and excess
-/// entries from `DeskState::active_threads`.
+/// Prune ephemeral subagent threads, expired non-pinned terminal/stale-waiting
+/// threads, and excess entries from `DeskState::active_threads`.
 ///
 /// 1. Removes all `thread:subagent:*` entries.
 /// 2. Preserves all `pinned == true` threads regardless of age/status.
 /// 3. Removes non-pinned terminal entries (`completed`, `done`, `idle`, `failed`,
-///    `error`, `cancelled`, `stopped`, etc.) older than [`TERMINAL_THREAD_RETENTION_SECS`]
-///    (10 minutes) relative to `now`.
-/// 4. Caps the list to [`MAX_ACTIVE_THREADS`] (8), preferring pinned threads,
+///    `error`, `cancelled`, `stopped`, `unreachable`, etc.) older than
+///    [`TERMINAL_THREAD_RETENTION_SECS`] (10 minutes) relative to `now`.
+/// 4. Removes non-pinned transient `"waiting"` entries unchanged for at least
+///    [`WAITING_THREAD_STALE_TTL_SECS`] (24 hours) relative to `now`.
+/// 5. Caps the list to [`MAX_ACTIVE_THREADS`] (8), preferring pinned threads,
 ///    then active non-terminal non-archived threads, then newest `updated_at` first.
 pub fn prune_stale_active_threads(threads: &mut Vec<TrackedThread>, now: DateTime<Utc>) {
     let retention =
         chrono::Duration::seconds(i64::try_from(TERMINAL_THREAD_RETENTION_SECS).unwrap_or(600));
+    let waiting_ttl =
+        chrono::Duration::seconds(i64::try_from(WAITING_THREAD_STALE_TTL_SECS).unwrap_or(86_400));
     threads.retain(|t| {
         if is_subagent_thread_id(&t.thread_id) {
             return false;
@@ -2308,6 +2322,11 @@ pub fn prune_stale_active_threads(threads: &mut Vec<TrackedThread>, now: DateTim
         }
         if is_terminal_thread_status(&t.status)
             && now.signed_duration_since(t.updated_at) >= retention
+        {
+            return false;
+        }
+        if is_waiting_thread_status(&t.status)
+            && now.signed_duration_since(t.updated_at) >= waiting_ttl
         {
             return false;
         }
@@ -3217,6 +3236,7 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
+            environment_id: None,
         };
         let state = store
             .upsert_tracked_thread(t1.clone())
@@ -3612,6 +3632,7 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
+            environment_id: None,
         };
         let s1 = store.upsert_tracked_thread(t1).expect("upsert trimmed");
         assert_eq!(s1.active_threads.len(), 1);
@@ -3628,6 +3649,7 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
+            environment_id: None,
         };
         let s2 = store.upsert_tracked_thread(t1_v2).expect("overwrite v2");
         assert_eq!(s2.active_threads.len(), 1);
@@ -4150,6 +4172,7 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             })
             .unwrap();
         let entry = resumed
@@ -4177,6 +4200,7 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
+            environment_id: None,
         };
 
         // Pure helper checks: removes subagents, removes terminal >= 10 min (unless pinned),
@@ -4388,5 +4412,68 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Episode 3", "Episode 4", "Episode 5"]
         );
+    }
+
+    #[test]
+    fn prune_stale_active_threads_prunes_unreachable_and_stale_waiting_and_preserves_environment_id()
+     {
+        let (_dir, clock, store) = make_store();
+        let now = clock.now();
+
+        let mk = |id: &str, status: &str, age_secs: i64, env_id: Option<&str>| TrackedThread {
+            thread_id: id.into(),
+            host: "local".into(),
+            project: "agent-desktop".into(),
+            topic: format!("topic {id}"),
+            status: status.into(),
+            updated_at: now - chrono::Duration::seconds(age_secs),
+            pinned: false,
+            archived: false,
+            notify_on_settle: false,
+            wake_prompt: None,
+            environment_id: env_id.map(ToString::to_string),
+        };
+
+        let mut threads = vec![
+            mk("t3-unreachable-old", "unreachable", 600, None),
+            mk("t3-waiting-fresh", "waiting", 3600, None),
+            mk("t3-waiting-stale", "waiting", 24 * 60 * 60, None),
+        ];
+        let mut pinned_waiting = mk("t3-waiting-pinned", "waiting", 48 * 60 * 60, None);
+        pinned_waiting.pinned = true;
+        threads.push(pinned_waiting);
+
+        prune_stale_active_threads(&mut threads, now);
+        assert!(!threads.iter().any(|t| t.thread_id == "t3-unreachable-old"));
+        assert!(!threads.iter().any(|t| t.thread_id == "t3-waiting-stale"));
+        assert!(threads.iter().any(|t| t.thread_id == "t3-waiting-fresh"));
+        assert!(threads.iter().any(|t| t.thread_id == "t3-waiting-pinned"));
+
+        // upsert_tracked_thread normalizes local environment_id to None and preserves existing remote environment_id.
+        let s1 = store
+            .upsert_tracked_thread(mk("t3-local-env", "running", 0, Some("environment-local")))
+            .unwrap();
+        assert_eq!(s1.active_threads[0].environment_id, None);
+
+        let s2 = store
+            .upsert_tracked_thread(mk("t3-remote-env", "running", 0, Some("env-peer-1")))
+            .unwrap();
+        let rem = s2
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-remote-env")
+            .unwrap();
+        assert_eq!(rem.environment_id.as_deref(), Some("env-peer-1"));
+
+        let s3 = store
+            .upsert_tracked_thread(mk("t3-remote-env", "waiting", 0, None))
+            .unwrap();
+        let rem_updated = s3
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-remote-env")
+            .unwrap();
+        assert_eq!(rem_updated.environment_id.as_deref(), Some("env-peer-1"));
+        assert_eq!(rem_updated.status, "waiting");
     }
 }

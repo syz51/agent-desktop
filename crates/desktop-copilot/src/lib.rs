@@ -90,14 +90,18 @@ pub use types::{
     MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
     PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, SttConfig,
     SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, TrackedThread,
-    TtsAckMode, TtsConfig, TtsSpokenMode, default_stt_models_dir, display_model_name,
-    format_dictated_text, hotkeys_conflict, parse_double_tap_modifier_hotkey, resolve_executable,
+    TtsAckMode, TtsConfig, TtsSpokenMode, WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir,
+    display_model_name, format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
+    parse_double_tap_modifier_hotkey, resolve_executable,
 };
 pub use watcher::{
-    DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
-    ThreadWatcherHandle, WatcherConfig, WatcherEvent, WatcherNotifier,
+    DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS, DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS,
+    DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS,
+    DEFAULT_WATCHER_WAITING_POLL_INTERVAL_SECS, DEFAULT_WATCHER_WAITING_STALE_TTL_SECS,
+    ThreadWatcher, ThreadWatcherHandle, WatcherConfig, WatcherEvent, WatcherNotifier,
     count_active_tracked_threads, format_watcher_notification, is_active_pollable_thread,
-    is_attention_status,
+    is_attention_status, is_needs_input_status, is_permanent_t3_poll_error,
+    is_remote_environment_thread, is_waiting_thread_status,
 };
 
 #[cfg(test)]
@@ -411,6 +415,7 @@ mod tests {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
+            environment_id: None,
         };
         let bundle = MemoryBundle {
             profile: "Use concise answers.".into(),

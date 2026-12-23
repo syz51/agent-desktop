@@ -299,6 +299,7 @@ async fn thread_watcher_e2e_over_real_uds_desktop_engine() {
             show_guide_callout: true,
             overlay_host: Some("local".into()),
             overlay_ttl_ms: 3_000,
+            ..WatcherConfig::default()
         },
     )
     .with_desktop_transport(client);
@@ -321,6 +322,7 @@ async fn thread_watcher_e2e_over_real_uds_desktop_engine() {
             archived: false,
             notify_on_settle: false,
             wake_prompt: None,
+            environment_id: None,
         })
         .unwrap();
     watcher_handle.notify_threads_changed();
