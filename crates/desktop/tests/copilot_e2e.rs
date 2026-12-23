@@ -148,6 +148,11 @@ set -u
 PID=$$
 printf '%s\n' "$*" >> "{args_log}"
 printf 'AGENT_BOARD_HOOKS=%s\n' "${{AGENT_BOARD_HOOKS:-unset}}" >> "{env_log}"
+printf 'BOARD_AGENT=%s\n' "${{BOARD_AGENT:-unset}}" >> "{env_log}"
+printf 'T3CODE_THREAD_ID=%s\n' "${{T3CODE_THREAD_ID:-unset}}" >> "{env_log}"
+printf 'CLAUDE_CODE_SESSION_ID=%s\n' "${{CLAUDE_CODE_SESSION_ID:-unset}}" >> "{env_log}"
+printf 'OPENCODE_SESSION_ID=%s\n' "${{OPENCODE_SESSION_ID:-unset}}" >> "{env_log}"
+printf 'ANTIGRAVITY_CONVERSATION_ID=%s\n' "${{ANTIGRAVITY_CONVERSATION_ID:-unset}}" >> "{env_log}"
 
 SESSION_ID="acp-e2e-$PID"
 MODEL="gemini-4-hydrogen"
@@ -501,6 +506,12 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
 
         let out_ask_json = Command::new(bin)
             .env("HOME", tmp.path())
+            .env("HOST", "0.0.0.0")
+            .env("T3CODE_THREAD_ID", "t3-ambient-parent")
+            .env("CLAUDE_CODE_SESSION_ID", "claude-ambient-parent")
+            .env("OPENCODE_SESSION_ID", "opencode-ambient-parent")
+            .env("ANTIGRAVITY_CONVERSATION_ID", "ag-ambient-parent")
+            .env("BOARD_AGENT", "antigravity:stale-outer-worker")
             .args([
                 "--json",
                 "copilot",
@@ -534,13 +545,28 @@ async fn desktop_copilot_cli_state_reset_memory_and_ask_work_end_to_end() {
         assert!(ask_json["spawn_ms"].as_u64().is_some());
         assert!(ask_json["ttft_ms"].as_u64().is_some());
 
-        // Verify ACP launch uses `acp --stdio --add-dir`, sets AGENT_BOARD_HOOKS=off,
-        // and NEVER passes --dangerously-skip-permissions by default.
+        // Verify ACP launch uses `acp --stdio --add-dir`, sets AGENT_BOARD_HOOKS=off and
+        // BOARD_AGENT=antigravity:copilot-<host>, scrubs ambient runtime session env vars,
+        // ignores ambient HOST=0.0.0.0, and NEVER passes --dangerously-skip-permissions.
         let logged_args = fs::read_to_string(&args_log).unwrap();
         assert!(logged_args.contains("acp --stdio --add-dir"));
         assert!(!logged_args.contains("--dangerously-skip-permissions"));
         let logged_env = fs::read_to_string(&env_log).unwrap();
         assert!(logged_env.contains("AGENT_BOARD_HOOKS=off"));
+        let board_agent = logged_env
+            .lines()
+            .find_map(|line| line.strip_prefix("BOARD_AGENT="))
+            .expect("BOARD_AGENT must be logged");
+        assert!(
+            board_agent.starts_with("antigravity:copilot-")
+                && board_agent != "antigravity:stale-outer-worker"
+                && board_agent != "antigravity:copilot-0-0-0-0",
+            "unexpected BOARD_AGENT: {board_agent}"
+        );
+        assert!(logged_env.contains("T3CODE_THREAD_ID=unset"));
+        assert!(logged_env.contains("CLAUDE_CODE_SESSION_ID=unset"));
+        assert!(logged_env.contains("OPENCODE_SESSION_ID=unset"));
+        assert!(logged_env.contains("ANTIGRAVITY_CONVERSATION_ID=unset"));
 
         // Also test human-formatted output & stderr progress/footer.
         let out_ask_human = Command::new(bin)
