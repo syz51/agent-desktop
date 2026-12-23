@@ -4538,8 +4538,9 @@ mod tests {
         };
         assert_eq!((native_shot.width, native_shot.height), (2880, 1800));
 
-        // 3. Default PNG preserves full 2880x1800; explicit max_width caps PNG too.
-        let RpcResult::Screenshot(png_full) = engine
+        // 3. Default PNG keeps existing fit_screenshot cap; max_width: Some(0) gives full native
+        //    2880x1800; explicit max_width caps PNG too.
+        let RpcResult::Screenshot(png_default) = engine
             .handle(
                 Some(1),
                 None,
@@ -4553,7 +4554,27 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!((png_full.width, png_full.height), (2880, 1800));
+        assert_eq!(
+            (png_default.width, png_default.height),
+            desktop_proto::fit_screenshot(2880, 1800)
+        );
+
+        let RpcResult::Screenshot(png_native) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    format: ImageFormat::Png,
+                    max_width: Some(0),
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!((png_native.width, png_native.height), (2880, 1800));
 
         let RpcResult::Screenshot(png_capped) = engine
             .handle(

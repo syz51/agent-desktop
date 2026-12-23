@@ -39,7 +39,9 @@ pub fn fit_screenshot(width: u32, height: u32) -> (u32, u32) {
 /// - `max_width == None` with [`ImageFormat::Jpeg`]: caps width to [`DEFAULT_JPEG_MAX_WIDTH`]
 ///   (`1280` px) while also respecting [`MAX_SCREENSHOT_EDGE`] and [`MAX_SCREENSHOT_PIXELS`] for
 ///   tall portrait displays.
-/// - `max_width == None` with [`ImageFormat::Png`]: preserves full native resolution `(width, height)`.
+/// - `max_width == None` with [`ImageFormat::Png`]: keeps the existing [`fit_screenshot`] cap
+///   (`1568` px long edge / `1.15` MP) so default PNG captures and polled PNG streams stay bounded;
+///   pass `max_width: Some(0)` for uncapped native resolution.
 #[must_use]
 pub fn fit_screenshot_for(
     width: u32,
@@ -61,7 +63,7 @@ pub fn fit_screenshot_for(
             (cap, out_h)
         }
         None => match format {
-            ImageFormat::Png => (width, height),
+            ImageFormat::Png => fit_screenshot(width, height),
             ImageFormat::Jpeg => {
                 let w = f64::from(width);
                 let h = f64::from(height);
@@ -1607,10 +1609,10 @@ mod tests {
             (2880, 1800)
         );
 
-        // PNG with max_width = None preserves full native resolution.
+        // PNG with max_width = None keeps the existing fit_screenshot cap (bounded on 5K/6K).
         assert_eq!(
             fit_screenshot_for(2880, 1800, ImageFormat::Png, None),
-            (2880, 1800)
+            fit_screenshot(2880, 1800)
         );
 
         // Explicit max_width applies to both JPEG and PNG and never upscales.

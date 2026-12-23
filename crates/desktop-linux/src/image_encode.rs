@@ -316,7 +316,7 @@ mod tests {
         assert!((pt.x - 720.0).abs() < 1e-6);
         assert!((pt.y - 450.0).abs() < 1e-6);
 
-        // PNG default preserves native 2880x1800; explicit max_width caps PNG and aligns SoM boxes.
+        // PNG default keeps fit_screenshot bounds; explicit max_width caps PNG and aligns SoM boxes.
         let png_capped = encode_rgba_screenshot(
             rgba,
             src_w,

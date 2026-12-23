@@ -282,7 +282,7 @@ pub struct ScreenshotParams {
     #[serde(default)]
     pub focus_mode: FocusMode,
     /// Optional maximum output width in pixels:
-    /// - `None`: default smart sizing (`1280` px JPEG cap; full native resolution for PNG).
+    /// - `None`: default smart sizing (`1280` px JPEG cap; existing `1568` px / `1.15` MP cap for PNG).
     /// - `Some(0)`: uncapped full native capture resolution.
     /// - `Some(w)` (`64..=8192`): cap output width to `w` px preserving aspect ratio (never upscales).
     #[serde(default, skip_serializing_if = "Option::is_none")]

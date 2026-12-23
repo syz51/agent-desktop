@@ -10,7 +10,7 @@ use desktop_core::{
 };
 use desktop_proto::{
     DEFAULT_JPEG_QUALITY, ErrorCode, FocusMode, ImageFormat, Rect, RpcError, ScreenshotTarget,
-    fit_screenshot, fit_screenshot_for,
+    fit_screenshot_for,
 };
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -998,7 +998,8 @@ fn capture_window_filter(
     };
     let (native_w, native_h) = window_native_pixels(bounds, displays);
     let (w, h) = fit_screenshot_for(native_w, native_h, format, max_width);
-    let (warm_w, warm_h) = fit_screenshot(native_w, native_h);
+    // Match the default JPEG 1280px cap so warm window captures need zero CPU downscaling.
+    let (warm_w, warm_h) = fit_screenshot_for(native_w, native_h, ImageFormat::Jpeg, None);
     // `desktopIndependentWindow` captures occluded/background windows cleanly without focusing!
     // SAFETY: `sc_win` is a valid retained SCWindow from `SCShareableContent`.
     let filter = unsafe {
@@ -1752,10 +1753,10 @@ mod tests {
         assert!((pt.x - 720.0).abs() < 1e-6);
         assert!((pt.y - 450.0).abs() < 1e-6);
 
-        // CGImage finalize path: PNG default stays full native; explicit max_width resizes and
-        // draws crisp Set-of-Marks annotations aligned to the resized output coordinates.
+        // CGImage finalize path: PNG with max_width: Some(0) stays full native, default PNG keeps
+        // fit_screenshot bounds, and explicit max_width resizes + aligns Set-of-Marks boxes.
         let solid = make_solid_image(2880, 1800, [20, 40, 80, 255]);
-        let png_native = finalize_cg_image(
+        let png_default = finalize_cg_image(
             solid.clone(),
             2880,
             1800,
@@ -1763,6 +1764,20 @@ mod tests {
             ImageFormat::Png,
             &[],
             None,
+        )
+        .unwrap();
+        assert_eq!(
+            (png_default.width, png_default.height),
+            desktop_proto::fit_screenshot(2880, 1800)
+        );
+        let png_native = finalize_cg_image(
+            solid.clone(),
+            2880,
+            1800,
+            bounds,
+            ImageFormat::Png,
+            &[],
+            Some(0),
         )
         .unwrap();
         assert_eq!((png_native.width, png_native.height), (2880, 1800));
