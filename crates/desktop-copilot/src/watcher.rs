@@ -4,18 +4,28 @@
 //! - **Zero LLM tokens:** polls only via [`T3Runner::show_thread`] — never invokes
 //!   `agy` or any LLM session.
 //! - **Zero idle CPU:** when `DeskState.active_threads` contains no actively
-//!   running threads, the background loop parks on a [`tokio::sync::Notify`]
+//!   pollable local threads, the background loop parks on a [`tokio::sync::Notify`]
 //!   with no timer ticks and no polling until notified of a new tracked thread
 //!   (or shutdown).
+//! - **Transient `waiting` stays pollable:** threads paused in `"waiting"`
+//!   (e.g. waiting on background `cargo test`, Playwright, or PR checks) update
+//!   `DeskState` silently and continue polling at a reduced cadence until they
+//!   reach a terminal state or explicit user-input state (or exceed the stale TTL).
+//! - **Remote & permanent-error safety:** threads bound to a non-local T3
+//!   `environment_id` skip local-only CLI polling while remaining in `DeskState`;
+//!   permanent poll failures mark the thread `"unreachable"` immediately, and
+//!   transient failures apply bounded per-thread exponential backoff.
 //! - **Concise attention notifications:** when a tracked thread transitions into
-//!   a terminal or attention state (`done`, `completed`, `idle`, `failed`,
-//!   `error`, `blocked`, `waiting`, `cancelled`, `interrupted`), updates
-//!   `DeskState`, emits a [`WatcherEvent`], and optionally renders a
-//!   non-blocking Guide Mode callout overlay.
+//!   a terminal or explicit user-attention state (`done`, `completed`, `idle`,
+//!   `failed`, `error`, `blocked`, `needs_input`, `awaiting_approval`,
+//!   `permission_required`, `cancelled`, `interrupted`), updates `DeskState`,
+//!   emits a [`WatcherEvent`], and optionally renders a non-blocking Guide Mode
+//!   callout overlay.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -29,11 +39,24 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::memory::MemoryStore;
 use crate::t3_runner::run_blocking_aware;
 use crate::types::{
-    BackgroundEventRecord, CopilotError, DesktopTransport, T3Runner, T3ThreadSummary, TrackedThread,
+    BackgroundEventRecord, CopilotError, DesktopTransport, T3Runner, T3ThreadSummary,
+    TrackedThread, WAITING_THREAD_STALE_TTL_SECS, is_local_t3_environment_id,
 };
 
-/// Default polling interval while at least one tracked T3 thread is active.
+/// Default polling interval while at least one tracked T3 thread is actively running.
 pub const DEFAULT_WATCHER_POLL_INTERVAL_SECS: u64 = 5;
+
+/// Default reduced polling interval for threads in transient `"waiting"` status.
+pub const DEFAULT_WATCHER_WAITING_POLL_INTERVAL_SECS: u64 = 30;
+
+/// Default stale TTL for unchanged `"waiting"` threads before polling stops (24 hours).
+pub const DEFAULT_WATCHER_WAITING_STALE_TTL_SECS: u64 = WAITING_THREAD_STALE_TTL_SECS;
+
+/// Default maximum exponential backoff delay (seconds) for transient per-thread poll failures.
+pub const DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS: u64 = 300;
+
+/// Default maximum consecutive transient poll errors before marking a thread `"unreachable"`.
+pub const DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS: u32 = 8;
 
 /// Default auto-expire TTL for optional Guide Mode callout overlays (6 seconds).
 pub const DEFAULT_WATCHER_OVERLAY_TTL_MS: u64 = 6_000;
@@ -41,8 +64,18 @@ pub const DEFAULT_WATCHER_OVERLAY_TTL_MS: u64 = 6_000;
 /// Configuration for [`ThreadWatcher`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatcherConfig {
-    /// Interval between `t3 thread show` checks while active threads exist.
+    /// Interval between `t3 thread show` checks while actively running threads exist.
     pub poll_interval: Duration,
+    /// Reduced interval between `t3 thread show` checks for threads in transient `"waiting"` status.
+    pub waiting_poll_interval: Duration,
+    /// Maximum time a thread may remain unchanged in `"waiting"` status before polling stops
+    /// (`Duration::ZERO` disables stale-waiting expiration).
+    pub waiting_stale_ttl: Duration,
+    /// Maximum per-thread exponential backoff delay on transient `show_thread` errors.
+    pub max_error_backoff: Duration,
+    /// Consecutive transient `show_thread` errors after which a thread is marked `"unreachable"`
+    /// (`0` disables eviction and keeps backing off at `max_error_backoff`).
+    pub max_consecutive_errors: u32,
     /// When `true` and a [`DesktopTransport`] is attached, also display a
     /// non-blocking Guide Mode callout overlay upon thread completion/attention.
     pub show_guide_callout: bool,
@@ -56,6 +89,10 @@ impl Default for WatcherConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(DEFAULT_WATCHER_POLL_INTERVAL_SECS),
+            waiting_poll_interval: Duration::from_secs(DEFAULT_WATCHER_WAITING_POLL_INTERVAL_SECS),
+            waiting_stale_ttl: Duration::from_secs(DEFAULT_WATCHER_WAITING_STALE_TTL_SECS),
+            max_error_backoff: Duration::from_secs(DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS),
+            max_consecutive_errors: DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS,
             show_guide_callout: false,
             overlay_host: None,
             overlay_ttl_ms: DEFAULT_WATCHER_OVERLAY_TTL_MS,
@@ -64,8 +101,8 @@ impl Default for WatcherConfig {
 }
 
 /// Concise event emitted when a tracked T3 thread reaches a terminal or
-/// attention-requiring status (`done`, `completed`, `idle`, `failed`, `error`,
-/// `blocked`, `waiting`, etc.).
+/// explicit user-attention status (`done`, `completed`, `idle`, `failed`,
+/// `error`, `blocked`, `needs_input`, `awaiting_approval`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatcherEvent {
     pub thread_id: String,
@@ -113,48 +150,98 @@ impl WatcherEvent {
     }
 }
 
-/// Returns `true` if a T3 thread status represents a terminal or user-attention
-/// state that should trigger a notification and stop active polling.
+/// Returns `true` if a T3 thread status explicitly requests user input or approval
+/// (distinct from transient `"waiting"` on background tasks or PR checks).
 #[must_use]
-pub fn is_attention_status(status: &str) -> bool {
+pub fn is_needs_input_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "done"
-            | "completed"
-            | "complete"
-            | "finished"
-            | "idle"
-            | "failed"
-            | "error"
-            | "errored"
-            | "blocked"
-            | "waiting"
+        "blocked"
             | "waiting_for_user"
             | "needs_input"
+            | "awaiting_approval"
+            | "permission_required"
             | "attention"
-            | "cancelled"
-            | "canceled"
-            | "interrupted"
-            | "stopped"
     )
 }
 
-/// Returns `true` if a tracked thread is still active and needs polling.
+/// Returns `true` if a T3 thread status represents transient waiting on background
+/// work (e.g. `cargo test`, Playwright, subagents, or PR checks) that should
+/// remain pollable at a reduced cadence instead of triggering premature settle events.
+#[must_use]
+pub fn is_waiting_thread_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "waiting" | "waiting_for_children"
+    )
+}
+
+/// Returns `true` if a T3 thread status represents a terminal state or explicit
+/// user-input/approval state that should trigger a settle notification and stop
+/// active polling. Transient `"waiting"` returns `false`.
+#[must_use]
+pub fn is_attention_status(status: &str) -> bool {
+    crate::memory::is_terminal_thread_status(status) || is_needs_input_status(status)
+}
+
+/// Returns `true` if a tracked thread belongs to a remote linked T3 environment
+/// (`environment_id` is present and non-local), which cannot be queried via local
+/// `t3 thread show`.
+#[must_use]
+pub fn is_remote_environment_thread(thread: &TrackedThread) -> bool {
+    thread
+        .environment_id
+        .as_deref()
+        .is_some_and(|env| !is_local_t3_environment_id(env))
+}
+
+/// Returns `true` if a tracked thread is still active (running or waiting) and
+/// pollable via the local `t3` CLI.
 #[must_use]
 pub fn is_active_pollable_thread(thread: &TrackedThread) -> bool {
     !thread.archived
         && !crate::memory::is_subagent_thread_id(&thread.thread_id)
+        && !is_remote_environment_thread(thread)
         && !is_attention_status(&thread.status)
 }
 
-/// Count how many tracked threads are still actively running (not yet in a
-/// terminal or attention state).
+/// Count how many tracked threads are still actively in progress (not archived,
+/// not ephemeral subagents, and not in a terminal or explicit needs-input state).
+/// Includes actively running, transiently waiting, and active remote threads.
 #[must_use]
 pub fn count_active_tracked_threads(threads: &[TrackedThread]) -> usize {
     threads
         .iter()
-        .filter(|t| is_active_pollable_thread(t))
+        .filter(|t| {
+            !t.archived
+                && !crate::memory::is_subagent_thread_id(&t.thread_id)
+                && !is_attention_status(&t.status)
+        })
         .count()
+}
+
+/// Returns `true` if a `T3Runner::show_thread` failure represents a deterministic
+/// permanent error (such as a deleted/missing thread or environment mismatch)
+/// where retrying on local `t3` will never succeed.
+#[must_use]
+pub fn is_permanent_t3_poll_error(err: &CopilotError) -> bool {
+    let msg = match err {
+        CopilotError::T3(msg) | CopilotError::InvalidInput(msg) => msg.as_str(),
+        _ => return false,
+    };
+    let lower = msg.to_ascii_lowercase();
+    [
+        "is no longer available",
+        "thread_not_found",
+        "thread not found",
+        "no such thread",
+        "unknown thread",
+        "thread ids belong to one environment",
+        "belongs to a different environment",
+        "only targets the local t3 server",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Format a concise HUD toast title and notification body for a watcher event.
@@ -202,10 +289,27 @@ pub fn format_watcher_notification(
 
 fn overlay_color_for_status(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
-        "failed" | "error" | "errored" => "red",
-        "blocked" | "waiting" | "waiting_for_user" | "needs_input" | "attention" => "amber",
+        "failed" | "error" | "errored" | "unreachable" => "red",
+        "blocked"
+        | "waiting_for_user"
+        | "needs_input"
+        | "awaiting_approval"
+        | "permission_required"
+        | "attention" => "amber",
         _ => "green",
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ThreadPollState {
+    waiting_since: Option<DateTime<Utc>>,
+    consecutive_errors: u32,
+    next_poll_at: Option<DateTime<Utc>>,
+    last_seen_updated_at: Option<DateTime<Utc>>,
+}
+
+fn duration_to_chrono(dur: Duration) -> chrono::Duration {
+    chrono::Duration::from_std(dur).unwrap_or_else(|_| chrono::Duration::seconds(300))
 }
 
 /// Cloneable wakeup handle used by copilot runtimes or CLI callers to
@@ -249,6 +353,7 @@ pub struct ThreadWatcher {
     config: WatcherConfig,
     notifier: WatcherNotifier,
     desktop: Option<Arc<dyn DesktopTransport>>,
+    poll_state: Mutex<HashMap<String, ThreadPollState>>,
 }
 
 impl fmt::Debug for ThreadWatcher {
@@ -276,6 +381,7 @@ impl ThreadWatcher {
             config,
             notifier: WatcherNotifier::new(),
             desktop: None,
+            poll_state: Mutex::new(HashMap::new()),
         }
     }
 
@@ -300,21 +406,72 @@ impl ThreadWatcher {
         self.notifier.clone()
     }
 
-    /// Read `DeskState` and return only actively running (pollable) tracked threads.
+    fn is_stale_waiting_thread(&self, thread: &TrackedThread, now: DateTime<Utc>) -> bool {
+        if !is_waiting_thread_status(&thread.status) || self.config.waiting_stale_ttl.is_zero() {
+            return false;
+        }
+        let Ok(ttl) = chrono::Duration::from_std(self.config.waiting_stale_ttl) else {
+            return false;
+        };
+        let waiting_since = self
+            .poll_state
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&thread.thread_id).and_then(|st| st.waiting_since))
+            .unwrap_or(thread.updated_at);
+        now.signed_duration_since(waiting_since) >= ttl
+    }
+
+    /// Read `DeskState` and return actively running or non-stale waiting local
+    /// tracked threads that still need polling.
     pub fn pollable_threads(&self) -> Result<Vec<TrackedThread>, CopilotError> {
         let state = self.memory.load_desk_state()?;
+        let now = self.clock.now();
         Ok(state
             .active_threads
             .into_iter()
-            .filter(is_active_pollable_thread)
+            .filter(|t| is_active_pollable_thread(t) && !self.is_stale_waiting_thread(t, now))
             .collect())
     }
 
-    /// Execute a single zero-token poll pass across actively tracked threads.
+    fn next_sleep_duration(&self, pollable: &[TrackedThread]) -> Duration {
+        let base_interval = self.config.poll_interval.max(Duration::from_millis(20));
+        if pollable.is_empty() {
+            return base_interval;
+        }
+        let now = self.clock.now();
+        let Ok(guard) = self.poll_state.lock() else {
+            return base_interval;
+        };
+
+        let mut earliest_remaining: Option<Duration> = None;
+        for thread in pollable {
+            let Some(next_at) = guard.get(&thread.thread_id).and_then(|st| st.next_poll_at) else {
+                // At least one thread runs on normal fast cadence.
+                return base_interval;
+            };
+            let remaining = next_at.signed_duration_since(now);
+            if remaining <= chrono::Duration::zero() {
+                return base_interval;
+            }
+            if let Ok(std_rem) = remaining.to_std() {
+                earliest_remaining = Some(match earliest_remaining {
+                    Some(prev) => prev.min(std_rem),
+                    None => std_rem,
+                });
+            }
+        }
+        earliest_remaining
+            .unwrap_or(base_interval)
+            .max(base_interval)
+    }
+
+    /// Execute a single zero-token poll pass across actively pollable local threads.
     ///
-    /// Performs zero `T3Runner` calls when no actively running threads are
-    /// tracked. Updates `DeskState` and emits [`WatcherEvent`]s for any thread
-    /// that transitioned into an attention/terminal state.
+    /// Performs zero `T3Runner` calls when no actively pollable local threads are
+    /// tracked (or when all waiting/backed-off threads are not yet due). Updates
+    /// `DeskState` and emits [`WatcherEvent`]s for any thread that transitioned
+    /// into a terminal or explicit needs-input state.
     pub async fn poll_once(&self, stop: &AtomicBool) -> Result<Vec<WatcherEvent>, CopilotError> {
         if stop.load(Ordering::Relaxed) {
             return Err(CopilotError::Cancelled(
@@ -323,6 +480,10 @@ impl ThreadWatcher {
         }
 
         let pollable = self.pollable_threads()?;
+        if let Ok(mut guard) = self.poll_state.lock() {
+            let keep: HashSet<&str> = pollable.iter().map(|t| t.thread_id.as_str()).collect();
+            guard.retain(|tid, _| keep.contains(tid.as_str()));
+        }
         if pollable.is_empty() {
             return Ok(Vec::new());
         }
@@ -335,29 +496,125 @@ impl ThreadWatcher {
                 ));
             }
 
-            let host_opt = (!thread.host.trim().is_empty()).then_some(thread.host.as_str());
-            let summary =
-                match run_blocking_aware(|| self.t3.show_thread(&thread.thread_id, host_opt, stop))
+            let now = self.clock.now();
+            if let Ok(mut guard) = self.poll_state.lock()
+                && let Some(entry) = guard.get_mut(&thread.thread_id)
+            {
+                // If DeskState was updated externally (e.g. `t3_thread_send` or `watch_thread`)
+                // and the thread is no longer waiting, clear backoff/waiting schedule immediately.
+                if entry.last_seen_updated_at != Some(thread.updated_at)
+                    && !is_waiting_thread_status(&thread.status)
                 {
-                    Ok(summary) => summary,
-                    Err(CopilotError::Cancelled(msg)) => return Err(CopilotError::Cancelled(msg)),
-                    Err(err) => {
+                    entry.next_poll_at = None;
+                    entry.waiting_since = None;
+                    entry.consecutive_errors = 0;
+                    entry.last_seen_updated_at = Some(thread.updated_at);
+                } else if let Some(due_at) = entry.next_poll_at
+                    && now < due_at
+                {
+                    continue;
+                }
+            }
+
+            let host_opt = (!thread.host.trim().is_empty()).then_some(thread.host.as_str());
+            let summary = match run_blocking_aware(|| {
+                self.t3.show_thread(&thread.thread_id, host_opt, stop)
+            }) {
+                Ok(summary) => summary,
+                Err(CopilotError::Cancelled(msg)) => return Err(CopilotError::Cancelled(msg)),
+                Err(err) => {
+                    let err_now = self.clock.now();
+                    if is_permanent_t3_poll_error(&err) {
                         tracing::warn!(
                             thread_id = %thread.thread_id,
                             error = %err,
-                            "watcher failed to query T3 thread status; will retry"
+                            "watcher received permanent T3 error; marking thread unreachable and stopping polls"
                         );
+                        let _ = self
+                            .memory
+                            .update_thread_status(&thread.thread_id, "unreachable")?;
+                        if let Ok(mut guard) = self.poll_state.lock() {
+                            guard.remove(&thread.thread_id);
+                        }
                         continue;
                     }
-                };
 
+                    let (attempts, exceeded, delay) = {
+                        let base = if is_waiting_thread_status(&thread.status) {
+                            self.config
+                                .waiting_poll_interval
+                                .max(self.config.poll_interval)
+                                .max(Duration::from_millis(20))
+                        } else {
+                            self.config.poll_interval.max(Duration::from_millis(20))
+                        };
+                        let cap = self.config.max_error_backoff.max(base);
+                        let mut guard = self
+                            .poll_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let entry = guard.entry(thread.thread_id.clone()).or_default();
+                        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+                        entry.last_seen_updated_at = Some(thread.updated_at);
+                        let attempts = entry.consecutive_errors;
+                        let exceeded = self.config.max_consecutive_errors > 0
+                            && attempts >= self.config.max_consecutive_errors;
+                        let shift = attempts.saturating_sub(1).min(16);
+                        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+                        let delay = base.saturating_mul(factor).min(cap);
+                        if exceeded {
+                            guard.remove(&thread.thread_id);
+                        } else {
+                            entry.next_poll_at = Some(err_now + duration_to_chrono(delay));
+                        }
+                        (attempts, exceeded, delay)
+                    };
+
+                    if exceeded {
+                        tracing::warn!(
+                            thread_id = %thread.thread_id,
+                            consecutive_errors = attempts,
+                            error = %err,
+                            "watcher exceeded max consecutive T3 poll errors; marking thread unreachable"
+                        );
+                        let _ = self
+                            .memory
+                            .update_thread_status(&thread.thread_id, "unreachable")?;
+                    } else {
+                        tracing::warn!(
+                            thread_id = %thread.thread_id,
+                            consecutive_errors = attempts,
+                            retry_in_secs = delay.as_secs_f64(),
+                            error = %err,
+                            "watcher failed to query T3 thread status; backing off"
+                        );
+                    }
+                    continue;
+                }
+            };
+
+            let obs_now = self.clock.now();
             let new_status = summary.status.trim();
             if new_status.is_empty() {
+                if let Ok(mut guard) = self.poll_state.lock() {
+                    let entry = guard.entry(thread.thread_id.clone()).or_default();
+                    entry.consecutive_errors = 0;
+                    entry.last_seen_updated_at = Some(thread.updated_at);
+                    if is_waiting_thread_status(&thread.status) {
+                        entry.next_poll_at =
+                            Some(obs_now + duration_to_chrono(self.config.waiting_poll_interval));
+                    } else {
+                        entry.next_poll_at = None;
+                    }
+                }
                 continue;
             }
 
             if is_attention_status(new_status) {
                 if is_attention_status(&thread.status) {
+                    if let Ok(mut guard) = self.poll_state.lock() {
+                        guard.remove(&thread.thread_id);
+                    }
                     continue;
                 }
                 let _ = self
@@ -372,6 +629,9 @@ impl ThreadWatcher {
                         "watcher failed clearing consumed wake_prompt on tracked thread"
                     );
                 }
+                if let Ok(mut guard) = self.poll_state.lock() {
+                    guard.remove(&thread.thread_id);
+                }
                 let (title, notification) = format_watcher_notification(&thread, &summary);
                 let event = WatcherEvent {
                     thread_id: thread.thread_id.clone(),
@@ -383,7 +643,7 @@ impl ThreadWatcher {
                     title,
                     notification,
                     last_message: summary.last_message.clone(),
-                    observed_at: self.clock.now(),
+                    observed_at: obs_now,
                     notify_on_settle: thread.notify_on_settle,
                     wake_prompt: thread.wake_prompt.clone(),
                 };
@@ -426,13 +686,48 @@ impl ThreadWatcher {
                 }
 
                 events.push(event);
-            } else if !new_status.eq_ignore_ascii_case(&thread.status) {
+            } else if is_waiting_thread_status(new_status) {
+                // Update DeskState status to `waiting` silently on transitions without
+                // firing settle notifications, recording events, or consuming `wake_prompt`.
+                // When already `waiting`, preserve `updated_at` so stale TTL ages accurately
+                // across watcher restarts.
+                let effective_updated_at = if !new_status.eq_ignore_ascii_case(&thread.status) {
+                    self.memory
+                        .update_thread_status(&thread.thread_id, new_status)?
+                        .map(|t| t.updated_at)
+                        .unwrap_or(obs_now)
+                } else {
+                    thread.updated_at
+                };
+                if let Ok(mut guard) = self.poll_state.lock() {
+                    let entry = guard.entry(thread.thread_id.clone()).or_default();
+                    entry.consecutive_errors = 0;
+                    entry.last_seen_updated_at = Some(effective_updated_at);
+                    if entry.waiting_since.is_none() {
+                        entry.waiting_since = Some(effective_updated_at);
+                    }
+                    entry.next_poll_at =
+                        Some(obs_now + duration_to_chrono(self.config.waiting_poll_interval));
+                }
+            } else {
                 // Update DeskState status silently for non-terminal transitions
-                // (e.g. `preparing -> running`, `starting -> running`) without
+                // (e.g. `preparing -> running`, `waiting -> running`) without
                 // emitting WatcherEvents or polluting `history.db::events`.
-                let _ = self
-                    .memory
-                    .update_thread_status(&thread.thread_id, new_status)?;
+                let effective_updated_at = if !new_status.eq_ignore_ascii_case(&thread.status) {
+                    self.memory
+                        .update_thread_status(&thread.thread_id, new_status)?
+                        .map(|t| t.updated_at)
+                        .unwrap_or(obs_now)
+                } else {
+                    thread.updated_at
+                };
+                if let Ok(mut guard) = self.poll_state.lock() {
+                    let entry = guard.entry(thread.thread_id.clone()).or_default();
+                    entry.consecutive_errors = 0;
+                    entry.last_seen_updated_at = Some(effective_updated_at);
+                    entry.waiting_since = None;
+                    entry.next_poll_at = None;
+                }
             }
         }
 
@@ -453,7 +748,6 @@ impl ThreadWatcher {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let task = tokio::spawn(async move {
-            let poll_interval = self.config.poll_interval.max(Duration::from_millis(20));
             loop {
                 if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
                     break;
@@ -496,15 +790,13 @@ impl ThreadWatcher {
 
                 // Immediately re-check whether any active threads remain so we
                 // park with zero timer wakeups the moment the last thread finishes.
-                let still_active = self
-                    .pollable_threads()
-                    .map(|list| !list.is_empty())
-                    .unwrap_or(false);
-                if !still_active {
+                let remaining = self.pollable_threads().unwrap_or_default();
+                if remaining.is_empty() {
                     continue;
                 }
 
-                let timer = tokio::time::sleep(poll_interval);
+                let sleep_dur = self.next_sleep_duration(&remaining);
+                let timer = tokio::time::sleep(sleep_dur);
                 tokio::pin!(timer);
                 tokio::select! {
                     () = &mut timer => {}
@@ -598,8 +890,13 @@ mod tests {
             .expect("valid sample timestamp")
     }
 
+    enum MockShowResponse {
+        Ok(T3ThreadSummary),
+        Err(String),
+    }
+
     struct MockT3WatcherRunner {
-        statuses: Mutex<HashMap<String, Vec<T3ThreadSummary>>>,
+        statuses: Mutex<HashMap<String, Vec<MockShowResponse>>>,
         show_calls: AtomicUsize,
     }
 
@@ -616,13 +913,21 @@ mod tests {
             guard
                 .entry(thread_id.to_string())
                 .or_default()
-                .push(T3ThreadSummary {
+                .push(MockShowResponse::Ok(T3ThreadSummary {
                     thread_id: thread_id.to_string(),
                     status: status.to_string(),
                     title: format!("Thread {thread_id}"),
                     last_message: last_message.map(ToString::to_string),
                     raw_output: String::new(),
-                });
+                }));
+        }
+
+        fn push_t3_error(&self, thread_id: &str, message: &str) {
+            let mut guard = self.statuses.lock().expect("mock t3 mutex");
+            guard
+                .entry(thread_id.to_string())
+                .or_default()
+                .push(MockShowResponse::Err(message.to_string()));
         }
 
         fn show_calls(&self) -> usize {
@@ -670,10 +975,17 @@ mod tests {
             self.show_calls.fetch_add(1, Ordering::SeqCst);
             let mut guard = self.statuses.lock().expect("mock t3 mutex");
             let queue = guard.get_mut(thread_id).expect("thread configured");
-            if queue.len() > 1 {
-                Ok(queue.remove(0))
+            let next = if queue.len() > 1 {
+                queue.remove(0)
             } else {
-                Ok(queue[0].clone())
+                match &queue[0] {
+                    MockShowResponse::Ok(s) => MockShowResponse::Ok(s.clone()),
+                    MockShowResponse::Err(e) => MockShowResponse::Err(e.clone()),
+                }
+            };
+            match next {
+                MockShowResponse::Ok(summary) => Ok(summary),
+                MockShowResponse::Err(msg) => Err(CopilotError::T3(msg)),
             }
         }
 
@@ -769,6 +1081,7 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             })
             .unwrap();
         handle.notify_threads_changed();
@@ -831,6 +1144,7 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             })
             .unwrap();
         t3.push_status(
@@ -848,6 +1162,7 @@ mod tests {
                 show_guide_callout: true,
                 overlay_host: Some("local".into()),
                 overlay_ttl_ms: 4_000,
+                ..WatcherConfig::default()
             },
         )
         .with_desktop_transport(desktop.clone());
@@ -875,17 +1190,23 @@ mod tests {
     }
 
     #[test]
-    fn attention_status_classification_covers_terminal_and_active_states() {
+    fn attention_status_classification_covers_terminal_needs_input_waiting_and_active_states() {
         for status in [
             "done",
             "completed",
+            "complete",
             "idle",
             "failed",
             "error",
             "blocked",
-            "waiting",
+            "needs_input",
+            "waiting_for_user",
+            "awaiting_approval",
+            "permission_required",
             "cancelled",
+            "canceled",
             "interrupted",
+            "unreachable",
             "COMPLETED",
         ] {
             assert!(is_attention_status(status), "expected attention: {status}");
@@ -897,9 +1218,22 @@ mod tests {
             "running",
             "working",
             "in_progress",
+            "waiting",
+            "waiting_for_children",
         ] {
-            assert!(!is_attention_status(status), "expected active: {status}");
+            assert!(
+                !is_attention_status(status),
+                "expected active/pollable: {status}"
+            );
         }
+        assert!(is_waiting_thread_status("waiting"));
+        assert!(is_waiting_thread_status("WAITING"));
+        assert!(is_waiting_thread_status("waiting_for_children"));
+        assert!(!is_waiting_thread_status("waiting_for_user"));
+        assert!(is_needs_input_status("needs_input"));
+        assert!(is_needs_input_status("awaiting_approval"));
+        assert!(is_needs_input_status("permission_required"));
+        assert!(!is_needs_input_status("waiting"));
     }
 
     #[tokio::test]
@@ -925,6 +1259,7 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             })
             .unwrap();
 
@@ -942,6 +1277,7 @@ mod tests {
                 show_guide_callout: true,
                 overlay_host: Some("local".into()),
                 overlay_ttl_ms: 4_000,
+                ..WatcherConfig::default()
             },
         )
         .with_desktop_transport(desktop.clone());
@@ -1008,6 +1344,7 @@ mod tests {
                 archived: false,
                 notify_on_settle: false,
                 wake_prompt: None,
+                environment_id: None,
             })
             .unwrap();
         t3.push_status("t3-seq", "starting", None);
@@ -1119,5 +1456,347 @@ mod tests {
             .expect("t3-wake present");
         assert_eq!(wake_entry.wake_prompt, None);
         assert_eq!(wake_entry.status, "needs_input");
+    }
+
+    #[tokio::test]
+    async fn watcher_keeps_polling_waiting_thread_at_reduced_cadence_until_terminal_settle() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let stop = AtomicBool::new(false);
+
+        memory
+            .watch_thread(
+                "t3-wait-settle",
+                Some("local"),
+                Some("agent-desktop"),
+                Some("PR verification"),
+                Some("running"),
+                true,
+                Some("Report final CI result."),
+            )
+            .unwrap();
+
+        t3.push_status(
+            "t3-wait-settle",
+            "waiting",
+            Some("Waiting on background cargo test"),
+        );
+        t3.push_status(
+            "t3-wait-settle",
+            "waiting",
+            Some("Still waiting on Playwright"),
+        );
+        t3.push_status("t3-wait-settle", "running", Some("Resuming after tests"));
+        t3.push_status("t3-wait-settle", "completed", Some("PR #204 merged."));
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            t3.clone(),
+            clock.clone(),
+            WatcherConfig {
+                poll_interval: Duration::from_secs(5),
+                waiting_poll_interval: Duration::from_secs(30),
+                waiting_stale_ttl: Duration::from_secs(24 * 60 * 60),
+                ..WatcherConfig::default()
+            },
+        );
+
+        // 1. running -> waiting: updates DeskState silently, NO settle event, wake_prompt kept!
+        let evs = watcher.poll_once(&stop).await.unwrap();
+        assert!(
+            evs.is_empty(),
+            "running -> waiting must not fire settle event"
+        );
+        assert_eq!(t3.show_calls(), 1);
+        let ds = memory.load_desk_state().unwrap();
+        let entry = &ds.active_threads[0];
+        assert_eq!(entry.status, "waiting");
+        assert_eq!(
+            entry.wake_prompt.as_deref(),
+            Some("Report final CI result.")
+        );
+        assert_eq!(count_active_tracked_threads(&ds.active_threads), 1);
+        assert!(
+            memory
+                .list_recent_events(Some("t3_thread_status"), Some("t3-wait-settle"), 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Within waiting_poll_interval (5s, 29s): skipped with 0 show_thread calls.
+        clock.advance(chrono::Duration::seconds(5));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 1);
+        clock.advance(chrono::Duration::seconds(24));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 1);
+
+        // 3. At 30s: polled again, still waiting -> DeskState updated_at preserved, no event.
+        let waiting_entered_at = entry.updated_at;
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 2);
+        let ds2 = memory.load_desk_state().unwrap();
+        assert_eq!(ds2.active_threads[0].status, "waiting");
+        assert_eq!(
+            ds2.active_threads[0].updated_at, waiting_entered_at,
+            "unchanged waiting poll must preserve waiting entry timestamp for stale TTL"
+        );
+
+        // 4. At 60s: resumes running -> DeskState updated silently, returns to fast cadence.
+        clock.advance(chrono::Duration::seconds(30));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 3);
+        let ds3 = memory.load_desk_state().unwrap();
+        assert_eq!(ds3.active_threads[0].status, "running");
+        assert_eq!(
+            ds3.active_threads[0].wake_prompt.as_deref(),
+            Some("Report final CI result.")
+        );
+
+        // 5. Immediately pollable on next tick (no waiting delay) -> completed fires settle + consumes wake_prompt!
+        clock.advance(chrono::Duration::seconds(5));
+        let final_evs = watcher.poll_once(&stop).await.unwrap();
+        assert_eq!(t3.show_calls(), 4);
+        assert_eq!(final_evs.len(), 1);
+        assert_eq!(final_evs[0].previous_status, "running");
+        assert_eq!(final_evs[0].status, "completed");
+        assert_eq!(
+            final_evs[0].wake_prompt.as_deref(),
+            Some("Report final CI result.")
+        );
+        let ds4 = memory.load_desk_state().unwrap();
+        assert_eq!(ds4.active_threads[0].status, "completed");
+        assert_eq!(ds4.active_threads[0].wake_prompt, None);
+        assert_eq!(count_active_tracked_threads(&ds4.active_threads), 0);
+    }
+
+    #[tokio::test]
+    async fn watcher_stops_polling_waiting_thread_after_stale_ttl() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let stop = AtomicBool::new(false);
+
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-stale-wait".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "long wait".into(),
+                status: "waiting".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+                environment_id: None,
+            })
+            .unwrap();
+        t3.push_status("t3-stale-wait", "waiting", None);
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            t3.clone(),
+            clock.clone(),
+            WatcherConfig {
+                waiting_poll_interval: Duration::from_secs(30),
+                waiting_stale_ttl: Duration::from_secs(24 * 60 * 60),
+                ..WatcherConfig::default()
+            },
+        );
+
+        // Polled once immediately on first sight.
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 1);
+
+        // Advance past 24h TTL -> excluded from pollable_threads and 0 further calls.
+        clock.advance(chrono::Duration::hours(24));
+        assert!(watcher.pollable_threads().unwrap().is_empty());
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_skips_remote_environment_threads_and_evicts_permanent_and_excess_transient_errors()
+     {
+        let tmp = TempDir::new().unwrap();
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg, clock.clone()));
+        let t3 = Arc::new(MockT3WatcherRunner::new());
+        let stop = AtomicBool::new(false);
+
+        // 1. Remote environmentId thread is retained in DeskState and counted active,
+        //    but NEVER polled via local `t3 thread show`.
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-remote-1".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "remote worker".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+                environment_id: Some("env-uuid-remote-1".into()),
+            })
+            .unwrap();
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            t3.clone(),
+            clock.clone(),
+            WatcherConfig {
+                poll_interval: Duration::from_secs(5),
+                max_error_backoff: Duration::from_secs(60),
+                max_consecutive_errors: 3,
+                ..WatcherConfig::default()
+            },
+        );
+
+        assert!(watcher.pollable_threads().unwrap().is_empty());
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 0);
+        let ds_remote = memory.load_desk_state().unwrap();
+        assert_eq!(ds_remote.active_threads.len(), 1);
+        assert_eq!(
+            ds_remote.active_threads[0].environment_id.as_deref(),
+            Some("env-uuid-remote-1")
+        );
+        assert_eq!(count_active_tracked_threads(&ds_remote.active_threads), 1);
+
+        // 2. Permanent error immediately marks thread `unreachable` and stops polling.
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-gone".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "deleted thread".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: true,
+                wake_prompt: None,
+                environment_id: None,
+            })
+            .unwrap();
+        t3.push_t3_error(
+            "t3-gone",
+            "t3 exited with code 1: Thread t3-gone is no longer available",
+        );
+
+        let evs = watcher.poll_once(&stop).await.unwrap();
+        assert!(
+            evs.is_empty(),
+            "permanent error must not emit fake completion"
+        );
+        assert_eq!(t3.show_calls(), 1);
+        let ds_gone = memory.load_desk_state().unwrap();
+        let gone = ds_gone
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-gone")
+            .unwrap();
+        assert_eq!(gone.status, "unreachable");
+        // Subsequent poll makes 0 calls for `t3-gone`.
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 1);
+
+        // 3. Transient error applies exponential backoff (5s, 10s) and marks unreachable on 3rd failure.
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-flaky".into(),
+                host: "local".into(),
+                project: "agent-desktop".into(),
+                topic: "flaky daemon".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+                environment_id: None,
+            })
+            .unwrap();
+        t3.push_t3_error("t3-flaky", "t3 command timed out after 30000 ms");
+
+        // Failure #1 -> backoff 5s.
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 2);
+        clock.advance(chrono::Duration::seconds(4));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(
+            t3.show_calls(),
+            2,
+            "must respect 5s backoff after 1st error"
+        );
+
+        // Failure #2 at +5s -> backoff 10s.
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 3);
+        clock.advance(chrono::Duration::seconds(9));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(
+            t3.show_calls(),
+            3,
+            "must respect 10s backoff after 2nd error"
+        );
+
+        // Failure #3 at +10s -> hits max_consecutive_errors (3) -> marked unreachable, polling stops.
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(t3.show_calls(), 4);
+        let ds_flaky = memory.load_desk_state().unwrap();
+        let flaky = ds_flaky
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "t3-flaky")
+            .unwrap();
+        assert_eq!(flaky.status, "unreachable");
+
+        clock.advance(chrono::Duration::seconds(120));
+        assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+        assert_eq!(
+            t3.show_calls(),
+            4,
+            "unreachable thread must never be polled again"
+        );
+    }
+
+    #[test]
+    fn permanent_t3_poll_error_classifier_matches_known_deterministic_errors() {
+        for msg in [
+            "t3 exited with code 1: Thread abc is no longer available",
+            "t3 exited with code 1: thread_not_found",
+            "Thread ids belong to one environment (expected local)",
+            "LocalT3Runner only targets the local T3 server; remote host \"peer-1\" is unsupported",
+        ] {
+            assert!(
+                is_permanent_t3_poll_error(&CopilotError::T3(msg.into())),
+                "expected permanent error: {msg}"
+            );
+        }
+        for transient in [
+            "t3 command timed out after 30000 ms",
+            "t3 exited with code 1: connection refused",
+        ] {
+            assert!(
+                !is_permanent_t3_poll_error(&CopilotError::T3(transient.into())),
+                "expected transient error: {transient}"
+            );
+        }
+        assert!(!is_permanent_t3_poll_error(&CopilotError::Cancelled(
+            "stopped".into()
+        )));
     }
 }

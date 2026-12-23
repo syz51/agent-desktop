@@ -382,6 +382,11 @@ impl CopilotMcp {
                     if t.archived {
                         tags.push_str(" [archived]");
                     }
+                    if let Some(env_id) =
+                        t.environment_id.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        let _ = write!(tags, " [env={env_id}]");
+                    }
                     if t.wake_prompt.is_some() {
                         tags.push_str(" [wake]");
                     } else if t.notify_on_settle {
