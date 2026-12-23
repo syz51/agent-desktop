@@ -1690,6 +1690,24 @@ const WINDOW_READ_TEXT_BUDGET: Duration = Duration::from_millis(500);
 /// by bounds without a matching title.
 const WINDOW_BOUNDS_MATCH_TOLERANCE: f64 = 24.0;
 
+/// Write plain UTF-8 text directly to the macOS general pasteboard without stealing focus
+/// or moving the cursor.
+pub fn set_clipboard(text: &str) -> Result<(), RpcError> {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns_text = objc2_foundation::NSString::from_str(text);
+    // SAFETY: `NSPasteboardTypeString` is a static AppKit pasteboard type constant and `ns_text`
+    // is a valid retained `NSString`.
+    let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+    if !ok {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            "failed to write string to macOS NSPasteboard",
+        ));
+    }
+    Ok(())
+}
+
 /// Read text directly from an AX element, window, focused selection, or system clipboard.
 pub fn read_text(
     store: &AxRefStore,

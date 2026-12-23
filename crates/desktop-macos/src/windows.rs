@@ -387,6 +387,109 @@ pub fn open_url(url: &str, background: bool) -> Result<(), RpcError> {
     Ok(())
 }
 
+fn expand_open_file_path(path: &str) -> Result<std::path::PathBuf, RpcError> {
+    let trimmed = desktop_proto::validate_open_file_path(path)?;
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::InvalidInput,
+                "cannot expand '~' because HOME is not set",
+                "Pass an explicit absolute path starting with '/'.",
+            )
+        })?;
+        let mut expanded = std::path::PathBuf::from(home);
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            expanded.push(rest);
+        }
+        return Ok(expanded);
+    }
+    Ok(std::path::PathBuf::from(trimmed))
+}
+
+pub fn default_file_app(path: &str) -> Option<AppInfo> {
+    let resolved = expand_open_file_path(path).ok()?;
+    let path_str = resolved.to_str()?;
+    let ns_path = NSString::from_str(path_str);
+    let file_url = NSURL::fileURLWithPath(&ns_path);
+    let app_url = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&file_url)?;
+    let app_path = app_url.path()?;
+    bundle_info_from_path(Path::new(&app_path.to_string()))
+}
+
+pub(crate) fn open_file_command_args(
+    path: &str,
+    app: Option<&str>,
+    reveal: bool,
+    background: bool,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(5);
+    if background {
+        args.push("-g".into());
+    }
+    if reveal {
+        args.push("-R".into());
+    } else if let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty()) {
+        let flag = if app_name.contains('.') && !app_name.ends_with(".app") {
+            "-b"
+        } else {
+            "-a"
+        };
+        args.push(flag.into());
+        args.push(app_name.into());
+    }
+    args.push("--".into());
+    args.push(path.into());
+    args
+}
+
+pub fn open_file(
+    path: &str,
+    app: Option<&str>,
+    reveal: bool,
+    background: bool,
+) -> Result<(), RpcError> {
+    let resolved = expand_open_file_path(path)?;
+    if !resolved.exists() {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("file or directory not found: {}", resolved.display()),
+            "Verify the path exists on this host before calling open_file.",
+        ));
+    }
+    let resolved_str = resolved.to_str().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::InvalidInput,
+            "open_file path must be valid UTF-8",
+        )
+    })?;
+    let args = open_file_command_args(resolved_str, app, reveal, background);
+    let output = std::process::Command::new("/usr/bin/open")
+        .args(&args)
+        .output()
+        .map_err(|e| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("failed to invoke /usr/bin/open for file: {e}"),
+                "Verify macOS LaunchServices is available on this host.",
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("/usr/bin/open exited with {}", output.status)
+        } else {
+            format!("/usr/bin/open exited with {}: {detail}", output.status)
+        };
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            msg,
+            "Ensure the file exists and any requested application is installed.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn open_app(query: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
     let app = find_app(query).ok_or_else(|| {
         RpcError::with_next(
@@ -1313,5 +1416,35 @@ mod tests {
         );
         // Invalid schemes do not resolve a default URL handler either.
         assert!(default_url_app("file:///etc/passwd").is_none());
+    }
+
+    #[test]
+    fn open_file_command_args_respects_background_reveal_and_app_flags() {
+        assert_eq!(
+            open_file_command_args("/tmp/notes.pdf", None, false, false),
+            vec!["--", "/tmp/notes.pdf"]
+        );
+        assert_eq!(
+            open_file_command_args("/tmp/notes.pdf", None, false, true),
+            vec!["-g", "--", "/tmp/notes.pdf"]
+        );
+        assert_eq!(
+            open_file_command_args("/tmp/notes.pdf", None, true, true),
+            vec!["-g", "-R", "--", "/tmp/notes.pdf"]
+        );
+        assert_eq!(
+            open_file_command_args("/tmp/notes.pdf", Some("Preview"), false, false),
+            vec!["-a", "Preview", "--", "/tmp/notes.pdf"]
+        );
+        assert_eq!(
+            open_file_command_args("/tmp/notes.pdf", Some("com.apple.Preview"), false, true),
+            vec!["-g", "-b", "com.apple.Preview", "--", "/tmp/notes.pdf"]
+        );
+        assert_eq!(
+            open_file("relative.txt", None, false, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
     }
 }

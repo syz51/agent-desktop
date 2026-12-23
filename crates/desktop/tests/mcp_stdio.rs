@@ -113,9 +113,11 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(act_ops.len(), 15);
+    assert_eq!(act_ops.len(), 17);
     assert!(act_ops.contains(&"open_url"));
+    assert!(act_ops.contains(&"open_file"));
     assert!(act_ops.contains(&"read_text"));
+    assert!(act_ops.contains(&"set_clipboard"));
     assert!(act_ops.contains(&"overlay"));
     assert!(act_ops.contains(&"session_end"));
     assert_eq!(
@@ -323,4 +325,130 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
 
     let _ = tx.send(true);
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
+    let tmp = TempDir::new().unwrap();
+    let mem_dir = tmp.path().join("copilot-mem");
+    let missing_sock = tmp.path().join("no-hud.sock");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_desktop"))
+        .args([
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "mcp",
+            "--control-socket",
+            missing_sock.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn desktop copilot mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        init["result"]["serverInfo"]["name"],
+        "agent-desktop-copilot"
+    );
+
+    let mut notif = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }))
+    .unwrap();
+    notif.push('\n');
+    stdin.write_all(notif.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+
+    let list = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for expected in ["notify", "reminder", "history_search", "threads"] {
+        assert!(tools.iter().any(|t| t["name"] == expected));
+    }
+
+    // Add and list a reminder over live stdio MCP.
+    let add_rem = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "reminder",
+                "arguments": {
+                    "action": "add",
+                    "title": "Check CI",
+                    "in_seconds": 120
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(add_rem["result"]["isError"], Value::Bool(false));
+    assert!(
+        add_rem["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("reminder #1 scheduled")
+    );
+
+    // Watch, pin, and list a thread over live stdio MCP.
+    let watch = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "threads",
+                "arguments": {
+                    "action": "watch",
+                    "thread_id": "t3-stdio-1",
+                    "project": "agent-desktop",
+                    "topic": "stdio test",
+                    "notify_on_settle": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(watch["result"]["isError"], Value::Bool(false));
+    assert!(
+        watch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("watching t3-stdio-1")
+    );
+
+    drop(stdin);
+    let exit = child.wait().await.unwrap();
+    assert!(exit.success());
 }

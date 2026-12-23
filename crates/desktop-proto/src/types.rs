@@ -1062,6 +1062,15 @@ pub enum ActionStep {
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
     },
+    OpenFile {
+        file_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reveal: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
     FocusWindow {
         window_id: u32,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1080,6 +1089,11 @@ pub enum ActionStep {
         ref_id: Option<String>,
         #[serde(default)]
         window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
+    SetClipboard {
+        text: String,
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
     },
@@ -1122,9 +1136,11 @@ impl ActionStep {
             | Self::Key { confirm, .. }
             | Self::OpenApp { confirm, .. }
             | Self::OpenUrl { confirm, .. }
+            | Self::OpenFile { confirm, .. }
             | Self::FocusWindow { confirm, .. }
             | Self::Menu { confirm, .. }
             | Self::ReadText { confirm, .. }
+            | Self::SetClipboard { confirm, .. }
             | Self::Wait { confirm, .. }
             | Self::Sleep { confirm, .. }
             | Self::Overlay { confirm, .. }
@@ -1144,9 +1160,11 @@ impl ActionStep {
             | Self::Key { confirm, .. }
             | Self::OpenApp { confirm, .. }
             | Self::OpenUrl { confirm, .. }
+            | Self::OpenFile { confirm, .. }
             | Self::FocusWindow { confirm, .. }
             | Self::Menu { confirm, .. }
             | Self::ReadText { confirm, .. }
+            | Self::SetClipboard { confirm, .. }
             | Self::Wait { confirm, .. }
             | Self::Sleep { confirm, .. }
             | Self::Overlay { confirm, .. }

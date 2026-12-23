@@ -15,7 +15,7 @@ use desktop_proto::{
     ScreenshotParams, ScreenshotResult, ScreenshotTarget, ScrollDirection, SessionStartParams,
     Snapshot, SnapshotParams, StepOutcome, StreamParams, Target, WaitCondition, parse_key_combo,
     parse_modifiers, parse_overlay_color, sanitize_text, screenshot_to_global, truncate_read_text,
-    validate_open_url,
+    validate_open_file_path, validate_open_url,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1814,6 +1814,97 @@ impl DesktopEngine {
         Ok(())
     }
 
+    fn synthetic_app_for_query(query: &str) -> AppInfo {
+        let trimmed = query.trim();
+        let bundle_id =
+            (trimmed.contains('.') && !trimmed.ends_with(".app")).then(|| trimmed.to_string());
+        AppInfo {
+            name: trimmed.to_string(),
+            bundle_id,
+            pid: None,
+            path: None,
+            running: false,
+        }
+    }
+
+    fn check_open_file_policy_read_only(
+        &self,
+        path: &str,
+        app: Option<&str>,
+        reveal: bool,
+        policy: &PolicyConfig,
+    ) -> Result<bool, RpcError> {
+        if reveal {
+            if let Some(finder) = self.backend.find_app("Finder")? {
+                return self.check_app_policy_read_only(&finder, policy, false);
+            }
+        } else if let Some(explicit_app) = app {
+            let info = match self.backend.find_app(explicit_app)? {
+                Some(found) => found,
+                None => Self::synthetic_app_for_query(explicit_app),
+            };
+            return self.check_app_policy_read_only(&info, policy, false);
+        } else if let Some(info) = self.backend.default_file_app(path)? {
+            return self.check_app_policy_read_only(&info, policy, false);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .phase
+            .active_lease()
+            .and_then(|l| l.scoped_apps.as_ref())
+            .is_some()
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                "open_file cannot verify the target app against this session's requested app scope",
+                "Call session_start without an apps restriction or pass an explicit allowed `app`.",
+            ));
+        }
+        Ok(false)
+    }
+
+    fn ensure_open_file_allowed(
+        &self,
+        path: &str,
+        app: Option<&str>,
+        reveal: bool,
+        policy: &PolicyConfig,
+        already_confirmed: bool,
+    ) -> Result<(), RpcError> {
+        if reveal {
+            if let Some(finder) = self.backend.find_app("Finder")? {
+                return self.ensure_app_allowed_with_options(
+                    &finder,
+                    policy,
+                    false,
+                    already_confirmed,
+                );
+            }
+        } else if let Some(explicit_app) = app {
+            let info = match self.backend.find_app(explicit_app)? {
+                Some(found) => found,
+                None => Self::synthetic_app_for_query(explicit_app),
+            };
+            return self.ensure_app_allowed_with_options(&info, policy, false, already_confirmed);
+        } else if let Some(info) = self.backend.default_file_app(path)? {
+            return self.ensure_app_allowed_with_options(&info, policy, false, already_confirmed);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .phase
+            .active_lease()
+            .and_then(|l| l.scoped_apps.as_ref())
+            .is_some()
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                "open_file cannot verify the target app against this session's requested app scope",
+                "Call session_start without an apps restriction or pass an explicit allowed `app`.",
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_read_text_allowed_with_options(
         &self,
         ref_id: Option<&str>,
@@ -3308,6 +3399,34 @@ impl DesktopEngine {
                     requires_policy_confirm: policy_confirm,
                 })
             }
+            ActionStep::OpenFile {
+                file_path,
+                app,
+                reveal,
+                ..
+            } => {
+                let trimmed = validate_open_file_path(file_path)?;
+                let policy_confirm = self.check_open_file_policy_read_only(
+                    trimmed,
+                    app.as_deref(),
+                    *reveal,
+                    policy,
+                )?;
+                let safe_path = sanitize_text(trimmed, 120);
+                let target_label = if *reveal {
+                    format!("open_file (reveal) {safe_path}")
+                } else {
+                    format!("open_file {safe_path}")
+                };
+                Ok(StepPlan {
+                    summary: format!("dry_run: {target_label}"),
+                    target_label,
+                    preview_bounds: None,
+                    preview_point: None,
+                    overlay_geometries: Vec::new(),
+                    requires_policy_confirm: policy_confirm,
+                })
+            }
             ActionStep::FocusWindow { window_id, .. } => {
                 let win = self
                     .backend
@@ -3433,6 +3552,18 @@ impl DesktopEngine {
                     preview_point: bounds.map(|b| b.center()),
                     overlay_geometries,
                     requires_policy_confirm: policy_confirm,
+                })
+            }
+            ActionStep::SetClipboard { text, .. } => {
+                let chars = text.chars().count();
+                let target_label = format!("set_clipboard ({chars} chars)");
+                Ok(StepPlan {
+                    summary: format!("dry_run: {target_label}"),
+                    target_label,
+                    preview_bounds: None,
+                    preview_point: None,
+                    overlay_geometries: Vec::new(),
+                    requires_policy_confirm: false,
                 })
             }
             ActionStep::Wait {
@@ -3801,6 +3932,36 @@ impl DesktopEngine {
                 }
                 Ok(run)
             }
+            ActionStep::OpenFile {
+                file_path,
+                app,
+                reveal,
+                ..
+            } => {
+                let trimmed = validate_open_file_path(&file_path)?;
+                self.ensure_open_file_allowed(
+                    trimmed,
+                    app.as_deref(),
+                    reveal,
+                    policy,
+                    already_confirmed,
+                )?;
+                let background = focus_mode == FocusMode::Background;
+                self.backend
+                    .open_file(trimmed, app.as_deref(), reveal, background)?;
+                let safe_path = sanitize_text(trimmed, 160);
+                let verb = if reveal { "revealed" } else { "opened" };
+                let detail = if background {
+                    format!("{verb} file {safe_path} (background)")
+                } else {
+                    format!("{verb} file {safe_path}")
+                };
+                let mut run = StepRun::mutating(detail, background);
+                if !background {
+                    run.post_target = PostTargetUpdate::Clear;
+                }
+                Ok(run)
+            }
             ActionStep::FocusWindow { window_id, .. } => {
                 let win = self.backend.focus_window(window_id)?;
                 self.ensure_app_allowed_with_options(&win.app, policy, false, already_confirmed)?;
@@ -3852,6 +4013,18 @@ impl DesktopEngine {
                     detail,
                     used_background: true,
                     text: Some(res.text),
+                    released_session: false,
+                    mutated_screen: false,
+                    post_target: PostTargetUpdate::Keep,
+                })
+            }
+            ActionStep::SetClipboard { text, .. } => {
+                let chars = text.chars().count();
+                self.backend.set_clipboard(&text)?;
+                Ok(StepRun {
+                    detail: format!("wrote {chars} char(s) to clipboard"),
+                    used_background: true,
+                    text: None,
                     released_session: false,
                     mutated_screen: false,
                     post_target: PostTargetUpdate::Keep,
@@ -4320,9 +4493,11 @@ fn step_op_name(step: &ActionStep) -> &'static str {
         ActionStep::Key { .. } => "key",
         ActionStep::OpenApp { .. } => "open_app",
         ActionStep::OpenUrl { .. } => "open_url",
+        ActionStep::OpenFile { .. } => "open_file",
         ActionStep::FocusWindow { .. } => "focus_window",
         ActionStep::Menu { .. } => "menu",
         ActionStep::ReadText { .. } => "read_text",
+        ActionStep::SetClipboard { .. } => "set_clipboard",
         ActionStep::Wait { .. } => "wait",
         ActionStep::Sleep { .. } => "sleep",
         ActionStep::Overlay { .. } => "overlay",

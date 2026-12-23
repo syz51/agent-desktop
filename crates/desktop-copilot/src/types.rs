@@ -171,10 +171,17 @@ pub struct CopilotConfig {
     pub cli_timeout_secs: u64,
     /// Maximum byte size retained from `t3`/`board` stdout/stderr before truncation.
     pub cli_max_output_bytes: usize,
+    /// Emit non-blocking native OS notifications + HUD unread badge when tracked T3 threads
+    /// settle or require user input (never steals focus or interrupts HUD chat).
+    pub notify_on_thread_events: bool,
     /// Optional additional directories passed via `--add-dir` to `agy acp --stdio`
     /// (deduplicated against `memory_dir`; non-existent directories are skipped gracefully).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_add_dirs: Vec<PathBuf>,
+}
+
+const fn is_false_bool(v: &bool) -> bool {
+    !*v
 }
 
 impl Default for CopilotConfig {
@@ -209,6 +216,7 @@ impl Default for CopilotConfig {
             ),
             cli_timeout_secs: DEFAULT_CLI_TIMEOUT_SECS,
             cli_max_output_bytes: DEFAULT_CLI_MAX_OUTPUT_BYTES,
+            notify_on_thread_events: true,
             extra_add_dirs: Vec::new(),
         }
     }
@@ -353,6 +361,8 @@ struct CopilotConfigDef {
     #[serde(default)]
     cli_max_output_bytes: Option<usize>,
     #[serde(default)]
+    notify_on_thread_events: Option<bool>,
+    #[serde(default)]
     extra_add_dirs: Option<Vec<PathBuf>>,
 }
 
@@ -426,6 +436,9 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(cli_max_output_bytes) = raw.cli_max_output_bytes {
             cfg.cli_max_output_bytes = cli_max_output_bytes;
+        }
+        if let Some(notify_on_thread_events) = raw.notify_on_thread_events {
+            cfg.notify_on_thread_events = notify_on_thread_events;
         }
         if let Some(extra_add_dirs) = raw.extra_add_dirs {
             cfg.extra_add_dirs = extra_add_dirs;
@@ -570,6 +583,107 @@ pub struct TrackedThread {
     pub topic: String,
     pub status: String,
     pub updated_at: DateTime<Utc>,
+    /// Keep this thread pinned in `DeskState` so pruning never removes or archives it.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub pinned: bool,
+    /// Hide this thread from Turn 1 context and stop `ThreadWatcher` polling.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub archived: bool,
+    /// Explicitly notify the user when this thread settles or needs input.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub notify_on_settle: bool,
+    /// Optional follow-up prompt sent automatically to Copilot when this thread settles or needs input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prompt: Option<String>,
+}
+
+/// Summary returned by [`crate::MemoryStore::prune_tracked_threads`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneThreadsReport {
+    pub archived_ids: Vec<String>,
+    pub removed_ids: Vec<String>,
+    pub remaining_active: usize,
+    pub remaining_archived: usize,
+}
+
+/// Lifecycle state of a daemon-backed reminder stored in `history.db::reminders`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderStatus {
+    Pending,
+    Fired,
+    Cancelled,
+}
+
+impl ReminderStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Fired => "fired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CopilotError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "fired" => Ok(Self::Fired),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
+            other => Err(CopilotError::Memory(format!(
+                "unknown reminder status {other:?}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for ReminderStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Input parameters for scheduling a new daemon-backed reminder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReminderInput {
+    pub title: String,
+    pub message: String,
+    pub fire_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prompt: Option<String>,
+}
+
+/// Persisted daemon-backed reminder row stored in `history.db::reminders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReminderRecord {
+    pub id: i64,
+    pub created_at: DateTime<Utc>,
+    pub fire_at: DateTime<Utc>,
+    pub title: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prompt: Option<String>,
+    pub status: ReminderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_at: Option<DateTime<Utc>>,
+}
+
+/// Environment variable pair for an ACP stdio MCP server specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+/// Stdio MCP server passed in ACP `session/new` `mcpServers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<McpEnvVar>,
 }
 
 /// Compact audit entry recorded for each executed copilot action step.

@@ -18,11 +18,12 @@ pub use keys::{
 };
 pub use rpc::{
     ActParams, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, DEFAULT_OVERLAY_TTL_MS, ErrorCode,
-    ExcludeWindowsParams, FindParams, ListWindowsParams, MAX_EXCLUDED_WINDOWS, MAX_OPEN_URL_CHARS,
-    MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_OVERLAY_TTL_MS,
-    MAX_READ_TEXT_CHARS, MAX_SCREENSHOT_MAX_WIDTH, MIN_SCREENSHOT_MAX_WIDTH, MenuParams,
-    OverlayParams, ReadTextParams, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
-    ScreenshotParams, SessionStartParams, SnapshotParams, WaitParams, validate_open_url,
+    ExcludeWindowsParams, FindParams, ListWindowsParams, MAX_EXCLUDED_WINDOWS,
+    MAX_OPEN_FILE_PATH_CHARS, MAX_OPEN_URL_CHARS, MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS,
+    MAX_OVERLAY_LABEL_CHARS, MAX_OVERLAY_TTL_MS, MAX_READ_TEXT_CHARS, MAX_SCREENSHOT_MAX_WIDTH,
+    MIN_SCREENSHOT_MAX_WIDTH, MenuParams, OverlayParams, ReadTextParams, RpcError, RpcMethod,
+    RpcRequest, RpcResponse, RpcResult, ScreenshotParams, SessionStartParams, SnapshotParams,
+    WaitParams, validate_open_file_path, validate_open_url,
 };
 pub use stream::{
     DEFAULT_STREAM_FPS, DEFAULT_STREAM_HEARTBEAT_MS, DEFAULT_STREAM_MIN_DELTA, MAX_STREAM_FPS,

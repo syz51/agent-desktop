@@ -489,6 +489,91 @@ impl PlatformBackend for LinuxBackend {
         Ok(())
     }
 
+    fn open_file(
+        &self,
+        path: &str,
+        app: Option<&str>,
+        reveal: bool,
+        background: bool,
+    ) -> Result<(), RpcError> {
+        let trimmed = desktop_proto::validate_open_file_path(path)?;
+        ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
+        let resolved = if trimmed == "~" || trimmed.starts_with("~/") {
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    "cannot expand '~' because HOME is not set",
+                    "Pass an explicit absolute path starting with '/'.",
+                )
+            })?;
+            let mut p = std::path::PathBuf::from(home);
+            if let Some(rest) = trimmed.strip_prefix("~/") {
+                p.push(rest);
+            }
+            p
+        } else {
+            std::path::PathBuf::from(trimmed)
+        };
+        if !resolved.exists() {
+            return Err(RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("file or directory not found: {}", resolved.display()),
+                "Verify the path exists on this host before calling open_file.",
+            ));
+        }
+        let target = if reveal {
+            resolved
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or(resolved)
+        } else {
+            resolved
+        };
+        let mut cmd = if let Some(explicit_app) = app.map(str::trim).filter(|s| !s.is_empty())
+            && !reveal
+        {
+            if !command_exists(explicit_app) {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("application executable {explicit_app:?} not found on PATH"),
+                    "Pass an executable on PATH or omit `app` to use xdg-open.",
+                ));
+            }
+            let mut c = Command::new(explicit_app);
+            c.arg("--").arg(&target);
+            c
+        } else {
+            if !command_exists("xdg-open") {
+                return Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    "xdg-open not found on PATH",
+                    "Install xdg-utils or pass an explicit `app` binary.",
+                ));
+            }
+            let mut c = Command::new("xdg-open");
+            c.arg(&target);
+            c
+        };
+        if let Some(dpy) = self.launch_env_display() {
+            cmd.env("DISPLAY", dpy);
+        }
+        if let Some(auth) = self.xauth_path() {
+            cmd.env("XAUTHORITY", auth);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!("failed to launch file opener: {e}"),
+                    "Ensure xdg-open or the requested application is installed.",
+                )
+            })?;
+        Ok(())
+    }
+
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
         self.with_x11_action(|conn, _| conn.focus_window(window_id))
     }
@@ -839,6 +924,16 @@ impl PlatformBackend for LinuxBackend {
         })?;
         let entry = self.refs.get(rid)?;
         atspi::read_atspi_text(&entry, mode, redact_passwords)
+    }
+
+    fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
+        if self.session.is_wayland() && wayland::WaylandCapabilities::probe().has_wl_clipboard {
+            wayland::write_wayland_clipboard(text)
+        } else if let Some(dpy) = self.session.x11_display() {
+            x11::write_x11_clipboard(dpy, self.xauth_path(), text)
+        } else {
+            wayland::write_wayland_clipboard(text)
+        }
     }
 }
 
