@@ -78,6 +78,8 @@ pub struct SttStatus {
     pub model_loaded: bool,
     /// Monotonic counter incremented on every new error so UI layers can deduplicate toasts.
     pub error_seq: u64,
+    /// Target (`Copilot` vs `Dictation`) that produced `last_error`.
+    pub last_error_target: SttTarget,
     /// Most recent STT error; cleared once a capture starts or completes cleanly.
     pub last_error: Option<String>,
 }
@@ -377,7 +379,12 @@ async fn run_stt_coordinator(
                                 Ok(h) => h,
                                 Err(err) => {
                                     tracing::warn!(error = %err, "failed starting STT audio capture");
-                                    publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                                    publish_stt_error(
+                                        &status_tx,
+                                        &model_loaded,
+                                        target,
+                                        err.to_string(),
+                                    );
                                     continue;
                                 }
                             };
@@ -410,7 +417,12 @@ async fn run_stt_coordinator(
                                         handle.stop();
                                         listening.store(false, Ordering::Release);
                                         tracing::warn!(error = %err, "failed loading local SenseVoice/VAD models");
-                                        publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                                        publish_stt_error(
+                                            &status_tx,
+                                            &model_loaded,
+                                            target,
+                                            err.to_string(),
+                                        );
                                         continue;
                                     }
                                     Err(err) => {
@@ -419,6 +431,7 @@ async fn run_stt_coordinator(
                                         publish_stt_error(
                                             &status_tx,
                                             &model_loaded,
+                                            target,
                                             format!("STT model loader task failed: {err}"),
                                         );
                                         continue;
@@ -583,6 +596,7 @@ async fn run_stt_coordinator(
 
         // Abort capture cleanly if the OS audio backend reported a fatal disconnect.
         if let Some(err_msg) = active.as_ref().and_then(|cap| cap.handle.take_error()) {
+            let err_target = active.as_ref().map_or(SttTarget::Copilot, |cap| cap.target);
             if let Some(cap) = active.take() {
                 cap.stop_flag.store(true, Ordering::Release);
                 cap.handle.stop();
@@ -596,7 +610,7 @@ async fn run_stt_coordinator(
             }
             listening.store(false, Ordering::Release);
             last_used = Some(Instant::now());
-            publish_stt_error(&status_tx, &model_loaded, err_msg);
+            publish_stt_error(&status_tx, &model_loaded, err_target, err_msg);
             continue;
         }
 
@@ -668,16 +682,18 @@ async fn run_stt_coordinator(
                 }
                 Ok((returned, Err(err))) => {
                     pipeline = Some(returned);
+                    let err_target = active.as_ref().map_or(SttTarget::Copilot, |cap| cap.target);
                     if let Some(cap) = active.take() {
                         cap.stop_flag.store(true, Ordering::Release);
                         cap.handle.stop();
                     }
                     listening.store(false, Ordering::Release);
                     last_used = Some(Instant::now());
-                    publish_stt_error(&status_tx, &model_loaded, err.to_string());
+                    publish_stt_error(&status_tx, &model_loaded, err_target, err.to_string());
                     continue;
                 }
                 Err(err) => {
+                    let err_target = active.as_ref().map_or(SttTarget::Copilot, |cap| cap.target);
                     if let Some(cap) = active.take() {
                         cap.stop_flag.store(true, Ordering::Release);
                         cap.handle.stop();
@@ -687,6 +703,7 @@ async fn run_stt_coordinator(
                     publish_stt_error(
                         &status_tx,
                         &model_loaded,
+                        err_target,
                         format!("STT decode task failed: {err}"),
                     );
                     continue;
@@ -892,7 +909,7 @@ async fn finalize_active_capture(
                 *pipeline = Some(returned);
                 listening.store(false, Ordering::Release);
                 *last_used = Some(Instant::now());
-                publish_stt_error(status_tx, model_loaded, err.to_string());
+                publish_stt_error(status_tx, model_loaded, cap.target, err.to_string());
                 return;
             }
             Err(err) => {
@@ -901,6 +918,7 @@ async fn finalize_active_capture(
                 publish_stt_error(
                     status_tx,
                     model_loaded,
+                    cap.target,
                     format!("STT finalize task failed: {err}"),
                 );
                 return;
@@ -985,6 +1003,7 @@ fn stt_config_requires_reload(old: &SttConfig, new: &SttConfig) -> bool {
 fn publish_stt_error(
     status_tx: &watch::Sender<SttStatus>,
     model_loaded: &Arc<AtomicBool>,
+    target: SttTarget,
     message: String,
 ) {
     status_tx.send_modify(|s| {
@@ -993,6 +1012,7 @@ fn publish_stt_error(
         s.rms_level = 0.0;
         s.model_loaded = model_loaded.load(Ordering::Acquire);
         s.error_seq = s.error_seq.saturating_add(1);
+        s.last_error_target = target;
         s.last_error = Some(message);
     });
 }
@@ -1873,6 +1893,58 @@ mod tests {
             .expect("dictation ev");
         assert_eq!(ev2.text, "Dictated sentence");
         assert_eq!(ev2.target, SttTarget::Dictation);
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn controller_attributes_audio_start_error_to_failing_target() {
+        struct FailingAudioSource;
+        impl AudioInputSource for FailingAudioSource {
+            fn start(
+                &self,
+                _echo_guard: Arc<TtsEchoGuard>,
+                _chunk_tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+                _rms_tx: watch::Sender<f32>,
+                _stop_flag: Arc<AtomicBool>,
+            ) -> Result<Box<dyn AudioInputHandle>, CopilotError> {
+                Err(CopilotError::Stt("microphone permission denied".into()))
+            }
+        }
+
+        let cfg = SttConfig::default();
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let source = Arc::new(FailingAudioSource);
+        let factory = Arc::new(MockFactory {
+            reply: "unused".into(),
+        });
+        let (ctrl, _rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+        let mut status_rx = ctrl.subscribe_status();
+
+        // Dictation mic-open error must stamp `last_error_target == Dictation`.
+        ctrl.start_listening_for(true, SttTarget::Dictation);
+        tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
+            .await
+            .expect("dictation error status timeout")
+            .expect("status channel");
+        let st1 = status_rx.borrow().clone();
+        assert_eq!(st1.error_seq, 1);
+        assert_eq!(st1.last_error_target, SttTarget::Dictation);
+        assert!(
+            st1.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("microphone permission denied"))
+        );
+
+        // Subsequent Copilot mic-open error must stamp `last_error_target == Copilot`.
+        ctrl.start_listening_for(true, SttTarget::Copilot);
+        tokio::time::timeout(Duration::from_secs(2), status_rx.changed())
+            .await
+            .expect("copilot error status timeout")
+            .expect("status channel");
+        let st2 = status_rx.borrow().clone();
+        assert_eq!(st2.error_seq, 2);
+        assert_eq!(st2.last_error_target, SttTarget::Copilot);
 
         ctrl.shutdown().await;
     }

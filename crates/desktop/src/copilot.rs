@@ -368,6 +368,13 @@ pub fn run_voice_test(
             stt_cfg.models_dir = dir.to_path_buf();
         }
         stt_cfg.validate()?;
+        #[cfg(not(target_os = "macos"))]
+        if !dry_run {
+            anyhow::bail!(
+                "direct cursor insertion via `desktop dictate` is currently macOS-only (re-run with `--dry-run` to print recognized text)"
+            );
+        }
+
         let secs = duration_secs.unwrap_or(5).clamp(1, 60);
         if !json_out {
             eprintln!("Listening on default microphone for {secs}s (speak EN/ZH)...");
@@ -571,6 +578,13 @@ pub fn run_dictate(
             println!("  warning:            {warn}");
         }
         return Ok(());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if !dry_run {
+        anyhow::bail!(
+            "direct cursor insertion via `desktop dictate` is currently macOS-only (re-run with `--dry-run` to print recognized text)"
+        );
     }
 
     let secs = duration_secs.unwrap_or(5).clamp(1, 60);
@@ -4247,9 +4261,9 @@ pub fn run_hud(
 
     let hud_handle = HudHandle::new();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<MacHudCommand>();
-    let (wid_tx, wid_rx) = tokio::sync::mpsc::unbounded_channel::<Option<u32>>();
-    desktop_macos::hud::set_hud_window_id_hook(move |wid| {
-        let _ = wid_tx.send(wid);
+    let (wid_tx, wid_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u32>>();
+    desktop_macos::hud::set_hud_window_ids_hook(move |wids| {
+        let _ = wid_tx.send(wids);
     });
 
     let worker_hud = hud_handle.clone();
@@ -4325,7 +4339,7 @@ async fn run_hud_coordinator(
     cwd_override: Option<PathBuf>,
     hud: desktop_macos::hud::HudHandle,
     cmd_rx: std::sync::mpsc::Receiver<desktop_macos::hud::HudCommand>,
-    mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
+    mut wid_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u32>>,
 ) {
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -4364,7 +4378,7 @@ async fn run_hud_coordinator(
     // transient startup/restart failures retry with bounded backoff while the HUD is visible.
     let exclusion_client = DesktopClient::new_with_fleet(socket, fleet, "copilot-hud-excl");
     let excl_task = tokio::spawn(async move {
-        let mut desired: Option<u32> = None;
+        let mut desired: Vec<u32> = Vec::new();
         let mut pending_sync = false;
         let mut retry_delay = std::time::Duration::from_millis(250);
         loop {
@@ -4380,7 +4394,7 @@ async fn run_hud_coordinator(
                 retry_delay = std::time::Duration::from_millis(250);
             }
 
-            let window_ids: Vec<u32> = desired.into_iter().collect();
+            let window_ids = desired.clone();
             let res = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 exclusion_client.call(
@@ -4401,7 +4415,7 @@ async fn run_hud_coordinator(
                         error = %err,
                         "best-effort HUD capture exclusion update failed"
                     );
-                    if desired.is_none() {
+                    if desired.is_empty() {
                         pending_sync = false;
                     } else {
                         tokio::select! {
@@ -4423,7 +4437,7 @@ async fn run_hud_coordinator(
                 }
                 Err(_) => {
                     tracing::debug!("best-effort HUD capture exclusion update timed out");
-                    if desired.is_none() {
+                    if desired.is_empty() {
                         pending_sync = false;
                     } else {
                         tokio::select! {
@@ -4445,7 +4459,7 @@ async fn run_hud_coordinator(
                 }
             }
         }
-        if desired.is_some() {
+        if !desired.is_empty() {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(300),
                 exclusion_client.call(
@@ -4608,7 +4622,6 @@ async fn run_hud_coordinator(
     let stt_status_task = {
         let mut status_rx = stt.subscribe_status();
         let mut last_error_seq = status_rx.borrow().error_seq;
-        let mut last_active_target = SttTarget::Copilot;
         let hud_ref = hud.clone();
         tokio::spawn(async move {
             loop {
@@ -4616,9 +4629,6 @@ async fn run_hud_coordinator(
                     break;
                 }
                 let status = status_rx.borrow_and_update().clone();
-                if status.phase != SttPhase::Idle {
-                    last_active_target = status.target;
-                }
                 let hud_phase = match status.phase {
                     SttPhase::Idle => HudSttPhase::Idle,
                     SttPhase::Loading => HudSttPhase::Loading,
@@ -4633,11 +4643,43 @@ async fn run_hud_coordinator(
                 if status.error_seq > last_error_seq {
                     last_error_seq = status.error_seq;
                     if let Some(err) = status.last_error {
-                        let toast_title = match last_active_target {
+                        let toast_title = match status.last_error_target {
                             SttTarget::Copilot => "Voice input failed",
                             SttTarget::Dictation => "Dictation failed",
                         };
                         hud_ref.show_toast(toast_title, &err);
+                    }
+                }
+            }
+        })
+    };
+    // Serialize standalone dictation cursor insertions through a single FIFO worker so back-to-back
+    // utterances never race on NSPasteboard save/restore or interleave typed CGEvents.
+    let (dictation_insert_tx, mut dictation_insert_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, desktop_macos::TextInsertMethod)>();
+    let dictation_insert_task = {
+        let hud_ref = hud.clone();
+        tokio::spawn(async move {
+            while let Some((insert_text, insert_method)) = dictation_insert_rx.recv().await {
+                let res = tokio::task::spawn_blocking(move || {
+                    desktop_macos::insert_text_at_cursor(&insert_text, insert_method)
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed inserting dictated text at focused cursor"
+                        );
+                        hud_ref.show_toast("Dictation insert failed", &err.to_string());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "dictation cursor insertion task panicked or cancelled"
+                        );
+                        hud_ref.show_toast("Dictation insert failed", &err.to_string());
                     }
                 }
             }
@@ -5707,18 +5749,7 @@ async fn run_hud_coordinator(
                             method = ?active_cfg.dictation.insert_method,
                             "standalone local dictation transcript ready; inserting at focused cursor"
                         );
-                        let hud_ref = hud.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if let Err(err) =
-                                desktop_macos::insert_text_at_cursor(&insert_text, insert_method)
-                            {
-                                tracing::warn!(
-                                    error = %err,
-                                    "failed inserting dictated text at focused cursor"
-                                );
-                                hud_ref.show_toast("Dictation insert failed", &err.to_string());
-                            }
-                        });
+                        let _ = dictation_insert_tx.send((insert_text, insert_method));
                     }
                     SttTarget::Copilot => {
                         let text = ev.text.trim().to_string();
@@ -6055,6 +6086,18 @@ async fn run_hud_coordinator(
 
     prompt_gate.clear_any(|| hud.clear_permission_prompt());
     desktop_macos::hud::clear_hud_window_id_hook();
+    desktop_macos::hud::clear_hud_window_ids_hook();
+    drop(dictation_insert_tx);
+    let mut dictation_insert_task = dictation_insert_task;
+    if tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        &mut dictation_insert_task,
+    )
+    .await
+    .is_err()
+    {
+        dictation_insert_task.abort();
+    }
     // Dropping `wid_tx` lets `excl_task` send a best-effort clear and drop its UDS socket
     // cleanly; cap the wait so a stalled local daemon never delays HUD Quit/Restart.
     let mut excl_task = excl_task;
