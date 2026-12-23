@@ -44,11 +44,11 @@ pub use stt::{
     AudioInputHandle, AudioInputSource, DefaultSttEngineFactory, InMemoryPcmSource,
     SENSEVOICE_ARCHIVE_URL, SILERO_VAD_URL, STT_TARGET_SAMPLE_RATE, SttController, SttDecoder,
     SttEngineFactory, SttEnginePair, SttModelInspection, SttModelPaths, SttPhase, SttSegment,
-    SttStatus, SttTestReport, SttTranscriptEvent, TRAILING_SILENCE_SAMPLES, VAD_WINDOW_SAMPLES,
-    VadDetector, VadSegment, VoicePipeline, compute_rms_level, decode_wav_bytes_mono_16k,
-    default_audio_input_source, inspect_stt_models, is_local_stt_compiled,
-    is_trivial_filler_utterance, read_wav_mono_16k, setup_and_verify_stt_models,
-    transcribe_live_mic, transcribe_wav_file,
+    SttStatus, SttTarget, SttTestReport, SttTranscriptEvent, TRAILING_SILENCE_SAMPLES,
+    VAD_WINDOW_SAMPLES, VadDetector, VadSegment, VoicePipeline, compute_rms_level,
+    decode_wav_bytes_mono_16k, default_audio_input_source, inspect_stt_models,
+    is_local_stt_compiled, is_trivial_filler_utterance, read_wav_mono_16k,
+    setup_and_verify_stt_models, transcribe_live_mic, transcribe_wav_file,
 };
 pub use t3_runner::{
     LocalT3Runner, build_t3_interrupt_args, build_t3_list_args, build_t3_send_args,
@@ -69,28 +69,29 @@ pub use tts::{
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
     CopilotError, DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES,
-    DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_HOST, DEFAULT_HOTKEY,
-    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL,
-    DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS,
-    DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS,
-    DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME,
-    DEFAULT_STT_THREADS, DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
+    DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL, DEFAULT_DICTATION_HOTKEY,
+    DEFAULT_DICTATION_PASTE_SETTLE_MS, DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_IDLE_RESET_SECS,
+    DEFAULT_MAX_ACTION_LOG, DEFAULT_SMART_COPILOT_MODEL, DEFAULT_STT_HOTKEY,
+    DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS, DEFAULT_STT_MIN_SILENCE_MS,
+    DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS, DEFAULT_STT_PREROLL_MS,
+    DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS,
+    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
     DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MAX_ACK_CHARS,
     DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
     DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE,
     DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV,
-    DeskState, DesktopCallFuture, DesktopTransport, DoubleTapModifier, EpisodicRecord,
-    ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
-    MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
-    MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS,
-    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS,
-    MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_TTS_ACK_FALLBACK_DELAY_MS,
-    MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle,
-    MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus,
-    RuntimeIdentity, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
-    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
-    default_stt_models_dir, display_model_name, parse_double_tap_modifier_hotkey,
-    resolve_executable,
+    DeskState, DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod,
+    DoubleTapModifier, EpisodicRecord, ExecutionRung, FleetPeerSummary, LlmEffort, LoadedPlaybook,
+    MAX_ACTIVE_THREADS, MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS, MAX_HTTP_MCP_SETTLE_MS,
+    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS,
+    MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS,
+    MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
+    MIN_DICTATION_PASTE_SETTLE_MS, MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS,
+    MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
+    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity, SttConfig,
+    SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, TrackedThread,
+    TtsAckMode, TtsConfig, TtsSpokenMode, default_stt_models_dir, display_model_name,
+    format_dictated_text, hotkeys_conflict, parse_double_tap_modifier_hotkey, resolve_executable,
 };
 pub use watcher::{
     DEFAULT_WATCHER_OVERLAY_TTL_MS, DEFAULT_WATCHER_POLL_INTERVAL_SECS, ThreadWatcher,
@@ -714,5 +715,103 @@ mod tests {
             bad_cooldown.validate(),
             Err(CopilotError::Config(_))
         ));
+    }
+
+    #[test]
+    fn dictation_config_defaults_validation_conflicts_and_formatting() {
+        let cfg = CopilotConfig::default();
+        assert!(cfg.dictation.enabled);
+        assert_eq!(
+            cfg.dictation.hotkey.as_deref(),
+            Some(DEFAULT_DICTATION_HOTKEY)
+        );
+        assert_eq!(DEFAULT_DICTATION_HOTKEY, "double_control");
+        assert_eq!(cfg.dictation.mode, SttInputMode::Hybrid);
+        assert_eq!(cfg.dictation.insert_method, DictationInsertMethod::Paste);
+        assert!(cfg.dictation.restore_clipboard);
+        assert_eq!(
+            cfg.dictation.paste_settle_ms,
+            DEFAULT_DICTATION_PASTE_SETTLE_MS
+        );
+        assert!(!cfg.dictation.trailing_space);
+        cfg.validate()
+            .expect("default config with dictation must be valid");
+
+        // Partial TOML / JSON deserialization fills defaults and accepts empty/none hotkey.
+        let partial: CopilotConfig = serde_json::from_str(
+            r#"{"dictation":{"hotkey":"ctrl+shift+d","mode":"push_to_talk","insert_method":"type","restore_clipboard":false,"paste_settle_ms":250,"trailing_space":true}}"#,
+        )
+        .expect("partial dictation config");
+        assert!(partial.dictation.enabled);
+        assert_eq!(partial.dictation.hotkey.as_deref(), Some("ctrl+shift+d"));
+        assert_eq!(partial.dictation.mode, SttInputMode::PushToTalk);
+        assert_eq!(partial.dictation.insert_method, DictationInsertMethod::Type);
+        assert!(!partial.dictation.restore_clipboard);
+        assert_eq!(partial.dictation.paste_settle_ms, 250);
+        assert!(partial.dictation.trailing_space);
+        partial.validate().expect("custom dictation config valid");
+
+        let disabled_hk: CopilotConfig = serde_json::from_str(r#"{"dictation":{"hotkey":"none"}}"#)
+            .expect("none hotkey deserializes to None");
+        assert_eq!(disabled_hk.dictation.hotkey, None);
+        disabled_hk
+            .validate()
+            .expect("disabled dictation hotkey valid");
+
+        // Bounds checks on paste_settle_ms and invalid hotkey syntax.
+        let mut bad = CopilotConfig::default();
+        bad.dictation.paste_settle_ms = MIN_DICTATION_PASTE_SETTLE_MS - 1;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+        bad.dictation.paste_settle_ms = MAX_DICTATION_PASTE_SETTLE_MS + 1;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+        bad.dictation.paste_settle_ms = DEFAULT_DICTATION_PASTE_SETTLE_MS;
+        bad.dictation.hotkey = Some("double_hyper".into());
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        // Conflict checks against Copilot HUD hotkey (Option+Space) and Copilot voice (Double-Option).
+        assert!(hotkeys_conflict("option+space", "alt+space"));
+        assert!(hotkeys_conflict("double_option", "double-alt"));
+        assert!(hotkeys_conflict("double_control", "ctrl+ctrl"));
+        assert!(!hotkeys_conflict("double_control", "double_option"));
+        assert!(!hotkeys_conflict("double_control", "option+space"));
+
+        let mut conflict_hud = CopilotConfig::default();
+        conflict_hud.dictation.hotkey = Some("alt+space".into());
+        assert!(matches!(
+            conflict_hud.validate(),
+            Err(CopilotError::Config(_))
+        ));
+
+        let mut conflict_stt = CopilotConfig::default();
+        conflict_stt.dictation.hotkey = Some("double-alt".into());
+        assert!(matches!(
+            conflict_stt.validate(),
+            Err(CopilotError::Config(_))
+        ));
+
+        // Allowed when Copilot STT is explicitly disabled or dictation itself is disabled.
+        conflict_stt.stt.enabled = false;
+        conflict_stt
+            .validate()
+            .expect("no conflict when stt is disabled");
+
+        let mut disabled_dict = CopilotConfig::default();
+        disabled_dict.dictation.enabled = false;
+        disabled_dict.dictation.hotkey = Some("option+space".into());
+        disabled_dict
+            .validate()
+            .expect("no conflict when dictation is disabled");
+
+        // Text formatting helper.
+        assert_eq!(format_dictated_text("   \n\t ", false), None);
+        assert_eq!(format_dictated_text("   \n\t ", true), None);
+        assert_eq!(
+            format_dictated_text("  Hello 世界  ", false),
+            Some("Hello 世界".to_string())
+        );
+        assert_eq!(
+            format_dictated_text("  Hello world  ", true),
+            Some("Hello world ".to_string())
+        );
     }
 }

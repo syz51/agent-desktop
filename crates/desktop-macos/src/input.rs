@@ -936,21 +936,76 @@ pub fn set_text(
     })
 }
 
+/// Strategy for inserting dictated text directly at the currently focused cursor on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInsertMethod {
+    /// Save plain-text clipboard, write text, send synthetic `Cmd+V`, wait `settle_ms`, and
+    /// optionally restore the previous clipboard contents if unchanged.
+    Paste {
+        restore_clipboard: bool,
+        settle_ms: u64,
+    },
+    /// Inject chunked Unicode `CGEvent` keystrokes directly without touching the clipboard.
+    Type,
+}
+
+/// Insert `text` directly at the current cursor position in whatever macOS application currently
+/// holds keyboard focus, without stealing focus or moving the pointer.
+///
+/// All posted `CGEvent`s are tagged with [`SYNTHETIC_MARK`] and explicitly reset modifier flags
+/// so global hotkey monitors, double-tap triggers, and kill-switches ignore them.
+pub fn insert_text_at_cursor(text: &str, method: TextInsertMethod) -> Result<String, RpcError> {
+    if text.is_empty() {
+        return Ok("empty".to_string());
+    }
+    require_accessibility()?;
+    let stop = AtomicBool::new(false);
+    let paused = AtomicBool::new(false);
+    match method {
+        TextInsertMethod::Paste {
+            restore_clipboard,
+            settle_ms,
+        } => {
+            let settle = Duration::from_millis(settle_ms.clamp(50, 1_500));
+            paste_with_clipboard_restore_opts(&stop, &paused, text, restore_clipboard, settle)?;
+            Ok(format!("pasted {} chars", text.chars().count()))
+        }
+        TextInsertMethod::Type => {
+            type_unicode_chunks(&stop, &paused, text)?;
+            Ok(format!("typed {} chars", text.chars().count()))
+        }
+    }
+}
+
 /// Fastest bulk text entry: save current NSPasteboard string, paste via Cmd+V, restore original.
 fn paste_with_clipboard_restore(
     stop: &AtomicBool,
     paused: &AtomicBool,
     text: &str,
 ) -> Result<(), RpcError> {
+    paste_with_clipboard_restore_opts(stop, paused, text, true, PASTE_SETTLE_DELAY)
+}
+
+fn paste_with_clipboard_restore_opts(
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    text: &str,
+    restore_clipboard: bool,
+    settle_delay: Duration,
+) -> Result<(), RpcError> {
     let pb = NSPasteboard::generalPasteboard();
     // SAFETY: `NSPasteboardTypeString` is a static AppKit constant.
-    let saved = unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string());
+    let saved = if restore_clipboard {
+        unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string())
+    } else {
+        None
+    };
     let _ = pb.clearContents();
     let ns_text = NSString::from_str(text);
     // SAFETY: `NSPasteboardTypeString` is valid and `ns_text` is a retained NSString.
     let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
     if !ok {
-        if let Some(prev) = saved {
+        if restore_clipboard && let Some(prev) = saved {
             let ns_prev = NSString::from_str(&prev);
             // SAFETY: `NSPasteboardTypeString` is a static AppKit constant and `ns_prev` is retained.
             unsafe {
@@ -975,14 +1030,14 @@ fn paste_with_clipboard_restore(
     );
     // Chromium/Electron browsers read NSPasteboard asynchronously after Cmd+V; wait in short
     // stop/pause-aware slices so the target consumes the pasted text before we restore the clipboard.
-    let settle_res = if paste_res.is_ok() {
-        sleep_abortable(stop, paused, PASTE_SETTLE_DELAY)
+    let settle_res = if paste_res.is_ok() && restore_clipboard {
+        sleep_abortable(stop, paused, settle_delay)
     } else {
         Ok(())
     };
 
-    // Only restore if nothing else modified the clipboard in the meantime.
-    if pb.changeCount() == after_write_count {
+    // Only restore if requested and nothing else modified the clipboard in the meantime.
+    if restore_clipboard && pb.changeCount() == after_write_count {
         let _ = pb.clearContents();
         if let Some(prev) = saved {
             let ns_prev = NSString::from_str(&prev);
@@ -1556,5 +1611,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(return_err.code, ErrorCode::StoppedByUser);
+    }
+
+    #[test]
+    fn insert_text_at_cursor_short_circuits_empty_text() {
+        let res = insert_text_at_cursor(
+            "",
+            TextInsertMethod::Paste {
+                restore_clipboard: true,
+                settle_ms: 180,
+            },
+        )
+        .expect("empty text should succeed without touching clipboard or HID");
+        assert_eq!(res, "empty");
+
+        let res_type =
+            insert_text_at_cursor("", TextInsertMethod::Type).expect("empty type should succeed");
+        assert_eq!(res_type, "empty");
     }
 }
