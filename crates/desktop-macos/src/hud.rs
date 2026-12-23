@@ -144,6 +144,9 @@ const VOICE_TAP_THRESHOLD: Duration = Duration::from_millis(350);
 const VOICE_DOUBLE_TAP_MAX_FIRST_HOLD: Duration = Duration::from_millis(300);
 /// Maximum gap between first modifier release and second modifier press for a double-tap gesture.
 const VOICE_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(380);
+/// Maximum hold time for a single clean bare modifier tap while actively capturing to trigger
+/// manual early-send (immediately ending and flushing the utterance without waiting for VAD).
+const VOICE_EARLY_SEND_MAX_HOLD: Duration = Duration::from_millis(600);
 const MIN_SHORTCUT_HINT_WIDTH: f64 = 46.0;
 const MAX_SHORTCUT_HINT_WIDTH: f64 = 128.0;
 const FOOTER_BTN_HEIGHT: f64 = 22.0;
@@ -299,6 +302,17 @@ pub enum HudModifierKey {
 }
 
 impl HudModifierKey {
+    /// Compact macOS glyph for single-tap early-send display (e.g. `"⌥"`).
+    #[must_use]
+    pub const fn single_tap_label(self) -> &'static str {
+        match self {
+            Self::Option => "⌥",
+            Self::Command => "⌘",
+            Self::Control => "⌃",
+            Self::Shift => "⇧",
+        }
+    }
+
     /// Compact macOS glyph for double-tap display (e.g. `"⌥⌥"`).
     #[must_use]
     pub const fn double_tap_label(self) -> &'static str {
@@ -341,6 +355,16 @@ impl HudVoiceTrigger {
     pub fn display_shortcut(&self) -> String {
         match self {
             Self::DoubleTapModifier(mod_key) => mod_key.double_tap_label().to_string(),
+            Self::KeyCombo(combo) => combo.display_shortcut(),
+        }
+    }
+
+    /// Format the compact macOS shortcut label used to stop/send an active capture early
+    /// (single bare tap `"⌥"` for double-tap modifier triggers, or the configured key combo).
+    #[must_use]
+    pub fn stop_display_shortcut(&self) -> String {
+        match self {
+            Self::DoubleTapModifier(mod_key) => mod_key.single_tap_label().to_string(),
             Self::KeyCombo(combo) => combo.display_shortcut(),
         }
     }
@@ -1303,7 +1327,10 @@ pub(crate) fn voice_composer_placeholder(
             if speaking {
                 match voice_hotkey {
                     Some(vk) => {
-                        format!("Speaking… (click Mic or {} to send)", vk.display_shortcut())
+                        format!(
+                            "Speaking… (click Mic or {} to send)",
+                            vk.stop_display_shortcut()
+                        )
                     }
                     None => "Speaking… (click Mic to send)".to_string(),
                 }
@@ -1388,8 +1415,9 @@ pub(crate) const fn resolve_bar_mic_click_action(
 }
 
 /// Pure-Rust state machine implementing hybrid tap-to-toggle (`< 350 ms`) + hold push-to-talk
-/// (`>= 350 ms`), explicit `Toggle` / `PushToTalk` modes, and clean double-tap bare modifier
-/// recognition (e.g. `⌥⌥` with strict interruption guards against `Option+key` and `⌃⌥Space` chords).
+/// (`>= 350 ms`), explicit `Toggle` / `PushToTalk` modes, clean double-tap bare modifier
+/// recognition (e.g. `⌥⌥` with strict interruption guards against `Option+key` and `⌃⌥Space` chords),
+/// and single-tap early-send (`⌥`) while actively capturing in hands-free/auto-send mode.
 #[derive(Debug, Default)]
 pub(crate) struct VoiceHotkeyMachine {
     pressed_at: Option<Instant>,
@@ -1405,6 +1433,10 @@ pub(crate) struct VoiceHotkeyMachine {
     first_tap_interrupted: bool,
     /// Timestamp when a clean short first tap released, arming the double-tap window.
     last_clean_tap_up_at: Option<Instant>,
+    /// Set once a single-tap early-send emits [`HudCommand::StopVoiceInput`] during the active
+    /// capture so a habitual double-tap (`⌥⌥`) never emits a duplicate stop before `stt_phase`
+    /// transitions out of `Loading`/`Listening`.
+    early_send_emitted: bool,
 }
 
 impl VoiceHotkeyMachine {
@@ -1425,6 +1457,7 @@ impl VoiceHotkeyMachine {
             HudSttPhase::Transcribing => None,
             HudSttPhase::Idle => {
                 self.key_down_active = true;
+                self.early_send_emitted = false;
                 match mode {
                     HudVoiceMode::Toggle => {
                         self.pressed_at = None;
@@ -1465,8 +1498,8 @@ impl VoiceHotkeyMachine {
 
     /// Notify the machine whenever any non-modifier `KeyDown` or mouse button press occurs so
     /// chorded gestures like `Option+Left`, `Option+Click`, or `Control+Option+Space` never arm
-    /// a double-tap modifier trigger — and cancel a just-started double-tap press immediately if
-    /// the user turned the second modifier press into a chord.
+    /// a double-tap modifier trigger or single-tap early-send — and cancel a just-started
+    /// double-tap press immediately if the user turned the second modifier press into a chord.
     pub(crate) fn on_chording_interruption(&mut self) -> Option<HudCommand> {
         if self.first_tap_down_at.is_some() {
             self.first_tap_interrupted = true;
@@ -1482,6 +1515,12 @@ impl VoiceHotkeyMachine {
     }
 
     /// Process a `FlagsChanged` event for a `HudVoiceTrigger::DoubleTapModifier(target)` trigger.
+    ///
+    /// - While `Idle`: requires a clean bare double-tap (e.g. `⌥⌥`) to start capture.
+    /// - While actively capturing (`Loading | Listening`) in hands-free/auto-send mode
+    ///   (`!key_down_active`): a single clean bare tap (`<= VOICE_EARLY_SEND_MAX_HOLD`, with no
+    ///   chording key/mouse/modifier) immediately emits [`HudCommand::StopVoiceInput`] on release
+    ///   to end and flush the utterance early without waiting for VAD silence timeout.
     pub(crate) fn on_double_tap_flags_changed(
         &mut self,
         target: HudModifierKey,
@@ -1490,6 +1529,9 @@ impl VoiceHotkeyMachine {
         stt_phase: HudSttPhase,
         now: Instant,
     ) -> Option<HudCommand> {
+        if !stt_phase.is_active() {
+            self.early_send_emitted = false;
+        }
         let is_down = mods.is_set(target);
         let other_held = mods.any_other_than(target);
         let was_down = self.modifier_was_down;
@@ -1514,6 +1556,22 @@ impl VoiceHotkeyMachine {
 
         if is_down && !was_down && mods.only(target) {
             // Clean rising edge of target modifier alone.
+            if stt_phase.is_active() {
+                // Wait for clean bare release before early-sending so `Option+Space`,
+                // `Option-click`, and `Option+<key>` chords while speaking never misfire.
+                self.last_clean_tap_up_at = None;
+                if !self.key_down_active && !self.early_send_emitted {
+                    self.first_tap_down_at = Some(now);
+                    self.first_tap_interrupted = false;
+                }
+                return None;
+            }
+            if matches!(stt_phase, HudSttPhase::Transcribing) {
+                self.last_clean_tap_up_at = None;
+                self.first_tap_down_at = None;
+                self.first_tap_interrupted = false;
+                return None;
+            }
             if let Some(prev_up) = self.last_clean_tap_up_at.take()
                 && now.saturating_duration_since(prev_up) <= VOICE_DOUBLE_TAP_WINDOW
             {
@@ -1538,10 +1596,25 @@ impl VoiceHotkeyMachine {
                 return self.on_release(mode, now);
             }
             if let Some(down_at) = self.first_tap_down_at.take() {
-                let clean = !self.first_tap_interrupted
-                    && now.saturating_duration_since(down_at) <= VOICE_DOUBLE_TAP_MAX_FIRST_HOLD;
+                let interrupted = self.first_tap_interrupted;
                 self.first_tap_interrupted = false;
-                self.last_clean_tap_up_at = clean.then_some(now);
+                if stt_phase.is_active() {
+                    self.last_clean_tap_up_at = None;
+                    if !self.early_send_emitted
+                        && !interrupted
+                        && now.saturating_duration_since(down_at) <= VOICE_EARLY_SEND_MAX_HOLD
+                    {
+                        self.early_send_emitted = true;
+                        return Some(HudCommand::StopVoiceInput);
+                    }
+                } else if matches!(stt_phase, HudSttPhase::Idle) {
+                    let clean = !interrupted
+                        && now.saturating_duration_since(down_at)
+                            <= VOICE_DOUBLE_TAP_MAX_FIRST_HOLD;
+                    self.last_clean_tap_up_at = clean.then_some(now);
+                } else {
+                    self.last_clean_tap_up_at = None;
+                }
             }
         }
 
@@ -1560,6 +1633,7 @@ impl VoiceHotkeyMachine {
         self.first_tap_down_at = None;
         self.first_tap_interrupted = false;
         self.last_clean_tap_up_at = None;
+        self.early_send_emitted = false;
     }
 }
 
@@ -7643,9 +7717,17 @@ fn update_mic_visuals(mtm: MainThreadMarker, st: &mut HudState) {
             st.bar_mic_button
                 .set_pill_style(PillStyle::listening_crimson());
             st.bar_mic_button.set_styled_title(title, 11.5, &white);
-            st.bar_mic_button.setToolTip(Some(&NSString::from_str(
-                "Listening · Click to stop & send · Option-click or Esc to cancel",
-            )));
+            let tip = match st.config.voice_hotkey {
+                Some(vk) => format!(
+                    "Listening · Press {} or click to send · Option-click or Esc to cancel",
+                    vk.stop_display_shortcut()
+                ),
+                None => {
+                    "Listening · Click to stop & send · Option-click or Esc to cancel".to_string()
+                }
+            };
+            st.bar_mic_button
+                .setToolTip(Some(&NSString::from_str(&tip)));
             st.menu_voice_item
                 .setTitle(&NSString::from_str("Stop Voice Input"));
             st.menu_voice_item.setState(NSControlStateValueOn);
@@ -11431,7 +11513,8 @@ mod tests {
             Some(HudCommand::SetVoiceAutoStop(true))
         );
 
-        // Second `⌥⌥` while listening stops immediately.
+        // Single clean `⌥` tap while listening stops & sends immediately (and a habitual 2nd tap
+        // does not re-trigger or double-stop).
         let t_stop = t0 + Duration::from_secs(1);
         assert_eq!(
             m.on_double_tap_flags_changed(
@@ -11451,7 +11534,7 @@ mod tests {
                 HudSttPhase::Listening,
                 t_stop + Duration::from_millis(60),
             ),
-            None
+            Some(HudCommand::StopVoiceInput)
         );
         assert_eq!(
             m.on_double_tap_flags_changed(
@@ -11461,7 +11544,7 @@ mod tests {
                 HudSttPhase::Listening,
                 t_stop + Duration::from_millis(140),
             ),
-            Some(HudCommand::StopVoiceInput)
+            None
         );
         assert_eq!(
             m.on_double_tap_flags_changed(
@@ -11718,6 +11801,304 @@ mod tests {
     }
 
     #[test]
+    fn single_option_tap_early_sends_active_capture_and_guards_chords_and_other_modifiers() {
+        let none = HudModifiers::default();
+        let opt = HudModifiers {
+            option: true,
+            ..Default::default()
+        };
+        let ctrl = HudModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_opt = HudModifiers {
+            control: true,
+            option: true,
+            ..Default::default()
+        };
+        let target = HudModifierKey::Option;
+        let t0 = Instant::now();
+
+        // 1. After starting via quick double-tap Option (`⌥⌥`) into hands-free auto-send mode,
+        // a single clean Option tap immediately emits `StopVoiceInput` on release.
+        let mut m = VoiceHotkeyMachine::default();
+        m.on_double_tap_flags_changed(target, opt, HudVoiceMode::Hybrid, HudSttPhase::Idle, t0);
+        m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(70),
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(160),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(240),
+            ),
+            Some(HudCommand::SetVoiceAutoStop(true))
+        );
+
+        let t_send = t0 + Duration::from_secs(1);
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_send,
+            ),
+            None,
+            "Option key-down must wait for clean release so Option+Space / Option-click chords work"
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_send + Duration::from_millis(90),
+            ),
+            Some(HudCommand::StopVoiceInput),
+            "single clean Option tap while listening must immediately emit StopVoiceInput"
+        );
+
+        // 2. Habitual double-tap `⌥⌥` while listening must not emit a duplicate stop or start a new turn.
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_send + Duration::from_millis(170),
+            ),
+            None
+        );
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t_send + Duration::from_millis(230),
+            ),
+            None
+        );
+        // Even if STT already transitioned to Idle before the habitual second tap, no StartVoiceInput fires.
+        m.reset();
+        assert_eq!(
+            m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Idle,
+                t_send + Duration::from_millis(260),
+            ),
+            None
+        );
+
+        // 3. Single Option tap while started via Mic pill (no prior hotkey press) or while Loading also stops.
+        let mut mic_started = VoiceHotkeyMachine::default();
+        assert_eq!(
+            mic_started.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Loading,
+                t0,
+            ),
+            None
+        );
+        assert_eq!(
+            mic_started.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Loading,
+                t0 + Duration::from_millis(80),
+            ),
+            Some(HudCommand::StopVoiceInput)
+        );
+
+        // 4. Explicit Toggle mode supports single-tap early-send too.
+        let mut toggle_m = VoiceHotkeyMachine::default();
+        toggle_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Toggle,
+            HudSttPhase::Idle,
+            t0,
+        );
+        toggle_m.on_double_tap_flags_changed(
+            target,
+            none,
+            HudVoiceMode::Toggle,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(
+            toggle_m.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Toggle,
+                HudSttPhase::Idle,
+                t0 + Duration::from_millis(140),
+            ),
+            Some(HudCommand::StartVoiceInput {
+                auto_stop_on_pause: true
+            })
+        );
+        assert_eq!(
+            toggle_m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Toggle,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(200),
+            ),
+            None
+        );
+        toggle_m.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Toggle,
+            HudSttPhase::Listening,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            toggle_m.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Toggle,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(1120),
+            ),
+            Some(HudCommand::StopVoiceInput)
+        );
+
+        // 5. Chording while listening (`Option+Space`, `Option-click`, `Option+Left`, `Ctrl+Option`)
+        // must NOT trigger early-send.
+        let mut chord_active = VoiceHotkeyMachine::default();
+        chord_active.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Listening,
+            t0,
+        );
+        assert_eq!(chord_active.on_chording_interruption(), None);
+        assert_eq!(
+            chord_active.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(100),
+            ),
+            None,
+            "Option+Space / Option-click / Option+key must not trigger early-send"
+        );
+
+        let mut mod_chord_active = VoiceHotkeyMachine::default();
+        mod_chord_active.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Listening,
+            t0,
+        );
+        assert_eq!(
+            mod_chord_active.on_double_tap_flags_changed(
+                target,
+                ctrl_opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(40),
+            ),
+            None
+        );
+        assert_eq!(
+            mod_chord_active.on_double_tap_flags_changed(
+                target,
+                opt,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(80),
+            ),
+            None
+        );
+        assert_eq!(
+            mod_chord_active.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(120),
+            ),
+            None,
+            "Control+Option multi-modifier chord must not trigger early-send"
+        );
+
+        // 6. Long indecisive hold (> 600ms) while listening must not trigger early-send.
+        let mut long_hold = VoiceHotkeyMachine::default();
+        long_hold.on_double_tap_flags_changed(
+            target,
+            opt,
+            HudVoiceMode::Hybrid,
+            HudSttPhase::Listening,
+            t0,
+        );
+        assert_eq!(
+            long_hold.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(800),
+            ),
+            None
+        );
+
+        // 7. Non-target modifiers (e.g. Control used by standalone dictation `⌃⌃`) never trigger
+        // early-send on Copilot's Option voice machine.
+        let mut other_mod = VoiceHotkeyMachine::default();
+        assert_eq!(
+            other_mod.on_double_tap_flags_changed(
+                target,
+                ctrl,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0,
+            ),
+            None
+        );
+        assert_eq!(
+            other_mod.on_double_tap_flags_changed(
+                target,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(70),
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn ephemeral_ack_renders_above_activity_while_working_and_clears_on_reply_or_reset() {
         let mut vm = HudViewModel::default();
         vm.begin_user_turn("Check Air status".to_string());
@@ -11847,7 +12228,7 @@ mod tests {
                 "Ask Copilot…",
                 Some(HudVoiceTrigger::default_voice())
             ),
-            "Speaking… (click Mic or ⌥⌥ to send)"
+            "Speaking… (click Mic or ⌥ to send)"
         );
         assert_eq!(
             voice_composer_placeholder(
@@ -11856,7 +12237,22 @@ mod tests {
                 "Ask Copilot…",
                 Some(HudVoiceTrigger::DoubleTapModifier(HudModifierKey::Command))
             ),
-            "Speaking… (click Mic or ⌘⌘ to send)"
+            "Speaking… (click Mic or ⌘ to send)"
+        );
+        assert_eq!(
+            voice_composer_placeholder(
+                HudSttPhase::Listening,
+                true,
+                "Ask Copilot…",
+                Some(HudVoiceTrigger::KeyCombo(HudHotkey {
+                    key_code: KEY_CODE_SPACE,
+                    command: false,
+                    option: true,
+                    control: false,
+                    shift: true,
+                }))
+            ),
+            "Speaking… (click Mic or ⌥⇧Space to send)"
         );
         assert_eq!(
             voice_composer_placeholder(HudSttPhase::Listening, true, "Ask Copilot…", None),

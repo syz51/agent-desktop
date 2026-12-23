@@ -1743,4 +1743,66 @@ mod tests {
         drop(pcm_tx);
         ctrl.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn controller_manual_stop_mid_speech_in_auto_stop_mode_flushes_immediately() {
+        let cfg = SttConfig {
+            pause_grace_ms: 2_500,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec!["Check PR 85".into(), "right now".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+
+        // Start in hands-free auto-send mode (`auto_stop_on_pause = true`).
+        ctrl.start_listening(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_model_loaded() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // First clause closes VAD segment 1 and enters the 2.5s pause grace window; then user
+        // immediately begins speaking clause 2 with ZERO trailing silence (VAD still active).
+        let mut clause1 = vec![0.7_f32; 2_048];
+        clause1.extend(vec![0.0_f32; 2_560]);
+        pcm_tx.send(clause1).expect("send clause 1");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let clause2_mid_speech = vec![0.7_f32; 2_048];
+        pcm_tx
+            .send(clause2_mid_speech)
+            .expect("send mid-speech clause 2");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(ctrl.is_listening());
+        assert!(
+            rx.try_recv().is_err(),
+            "utterance must still be open before manual early-send stop"
+        );
+
+        // Manual early-send (`Option`/`Alt` tap -> `StopVoiceInput` -> `stop_listening()`) must
+        // immediately flush both the prior segment and the open mid-speech buffer without waiting
+        // for VAD silence or pause_grace_ms.
+        let stop_t0 = Instant::now();
+        ctrl.stop_listening();
+        let ev = tokio::time::timeout(Duration::from_millis(600), rx.recv())
+            .await
+            .expect("early-send mid-speech transcript timeout")
+            .expect("early-send mid-speech transcript");
+        assert_eq!(ev.text, "Check PR 85 right now");
+        assert_eq!(ev.segments.len(), 2);
+        assert!(ev.auto_submit);
+        assert!(!ctrl.is_listening());
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(500),
+            "early-send stop must flush immediately without waiting for silence timeout"
+        );
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+    }
 }
