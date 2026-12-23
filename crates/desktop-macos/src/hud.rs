@@ -44,7 +44,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary,
-    NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSMutableAttributedString, NSNotification, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::ui::is_synthetic_event;
@@ -122,6 +122,36 @@ const MAX_ACTIVITY_LINE_CHARS: usize = 160;
 const MAX_REPLY_LINES: usize = 200;
 const MAX_REPLY_CHARS: usize = 16_000;
 const MAX_TRANSCRIPT_TURNS: usize = 8;
+
+/// Smoked dark frosted-glass backing painted over `NSVisualEffectView` (`HUDWindow`, `DarkAqua`).
+///
+/// Leaves ~24% live behind-window blur visible while guaranteeing WCAG AA/AAA text and control
+/// contrast even when floating directly over pure white slides (PowerPoint, Helium, light pages).
+pub(crate) const HUD_SURFACE_SCRIM_RGBA: (f64, f64, f64, f64) = (0.07, 0.08, 0.11, 0.76);
+/// Crisp 1pt dark outer border so the rounded card edge separates cleanly from bright white backgrounds.
+const HUD_OUTER_BORDER_RGBA: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.48);
+/// Subtle 1pt inner specular bevel so the glass card stays defined over dark windows and desktops.
+const HUD_INNER_RIM_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.16);
+/// Internal hairline divider color between the command bar, body, and footer.
+const HUD_DIVIDER_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.13);
+
+pub(crate) const HUD_PRIMARY_TEXT_RGBA: (f64, f64, f64, f64) = (0.97, 0.98, 1.0, 0.98);
+pub(crate) const HUD_CONTROL_TEXT_RGBA: (f64, f64, f64, f64) = (0.90, 0.93, 0.98, 0.96);
+pub(crate) const HUD_SECONDARY_TEXT_RGBA: (f64, f64, f64, f64) = (0.84, 0.88, 0.95, 0.92);
+pub(crate) const HUD_PLACEHOLDER_RGBA: (f64, f64, f64, f64) = (0.88, 0.91, 0.97, 0.78);
+pub(crate) const HUD_SHORTCUT_HINT_RGBA: (f64, f64, f64, f64) = (0.88, 0.91, 0.97, 0.78);
+pub(crate) const HUD_USER_LABEL_RGBA: (f64, f64, f64, f64) = (0.70, 0.90, 1.0, 0.98);
+pub(crate) const HUD_USER_LABEL_MUTED_RGBA: (f64, f64, f64, f64) = (0.70, 0.90, 1.0, 0.88);
+pub(crate) const HUD_ARCHIVED_PROMPT_RGBA: (f64, f64, f64, f64) = (0.90, 0.93, 0.98, 0.88);
+pub(crate) const HUD_ARCHIVED_REPLY_RGBA: (f64, f64, f64, f64) = (0.84, 0.88, 0.95, 0.90);
+pub(crate) const HUD_EARLIER_LABEL_RGBA: (f64, f64, f64, f64) = (0.84, 0.88, 0.95, 0.82);
+pub(crate) const HUD_NOTICE_RGBA: (f64, f64, f64, f64) = (0.86, 0.90, 0.97, 0.94);
+const HUD_BRAND_ICON_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.94);
+const HUD_CARET_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.96);
+
+fn srgb_color((r, g, b, a): (f64, f64, f64, f64)) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
+}
 
 /// Status window level (`NSStatusWindowLevel` = 25) so the HUD floats above normal windows.
 const HUD_WINDOW_LEVEL: isize = 25;
@@ -1324,6 +1354,12 @@ pub(crate) fn hud_panel_height_for_full_state(
         content_h += lines as f64 * 18.0 + 10.0;
     }
 
+    let has_current_section = has_prompt || has_activity || has_reply || working;
+    if !transcript.is_empty() && has_current_section {
+        // Subtle "Earlier" section label + vertical breathing room above archived turns.
+        content_h += 24.0;
+    }
+
     let perm_h = permission_bar_height(has_permission, has_permission_detail);
     let body_padding = if content_h > 0.0 {
         BODY_TEXT_INSET_Y * 2.0
@@ -2002,6 +2038,159 @@ fn classify_activity_line(line: &str) -> ActivityTone {
     }
 }
 
+/// Ordered visual sections rendered top-to-bottom inside the HUD scrollable body.
+///
+/// The active/latest turn is always pinned at the top (with the latest reply directly beneath
+/// the active prompt and above any completed step trace), followed by archived prior turns in
+/// reverse-chronological order (newest archived first, oldest at the bottom).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HudBodySection<'a> {
+    Notice(&'a str),
+    CurrentPrompt(&'a str),
+    CurrentReply(&'a str),
+    WorkingHint(&'a str),
+    ActivityLines(&'a [String]),
+    EarlierDivider,
+    ArchivedTurn {
+        prompt: Option<&'a str>,
+        reply: &'a str,
+    },
+}
+
+#[must_use]
+pub(crate) fn plan_body_sections(vm: &HudViewModel) -> Vec<HudBodySection<'_>> {
+    let mut sections = Vec::new();
+
+    if let Some(notice) = vm
+        .notice_banner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(HudBodySection::Notice(notice));
+    }
+
+    let current_prompt = vm
+        .current_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_activity = !vm.activity_lines.is_empty();
+    let trimmed_reply = vm.response_text.trim_end();
+    let has_reply = !trimmed_reply.is_empty();
+    let has_working_hint = vm.working && !has_activity && !has_reply;
+    let has_current_section =
+        current_prompt.is_some() || has_activity || has_reply || has_working_hint;
+
+    // 1. Active / latest turn pinned at the top so the newest response is immediately visible.
+    if let Some(prompt) = current_prompt {
+        sections.push(HudBodySection::CurrentPrompt(prompt));
+    }
+    if has_reply {
+        sections.push(HudBodySection::CurrentReply(trimmed_reply));
+    } else if has_working_hint {
+        let hint_text = vm
+            .phase_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Thinking…");
+        sections.push(HudBodySection::WorkingHint(hint_text));
+    }
+    if has_activity {
+        sections.push(HudBodySection::ActivityLines(&vm.activity_lines));
+    }
+
+    // 2. Prior turns below in reverse-chronological order (most recent previous turn first).
+    let archived: Vec<(Option<&str>, &str)> = vm
+        .transcript
+        .iter()
+        .rev()
+        .filter_map(|turn| {
+            let prompt = turn
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reply = turn.reply.trim_end();
+            (prompt.is_some() || !reply.is_empty()).then_some((prompt, reply))
+        })
+        .collect();
+
+    if !archived.is_empty() {
+        if has_current_section {
+            sections.push(HudBodySection::EarlierDivider);
+        }
+        for (prompt, reply) in archived {
+            sections.push(HudBodySection::ArchivedTurn { prompt, reply });
+        }
+    }
+
+    sections
+}
+
+/// Whether a live update should snap the HUD body scroll view back to the top so the latest
+/// turn or reply is immediately visible without fighting manual scrolling during mid-stream
+/// deltas or quiet metadata-only refreshes.
+#[must_use]
+pub(crate) const fn should_scroll_body_to_top_on_live_update(
+    was_working: bool,
+    had_reply: bool,
+    update_working: bool,
+    has_reply_replacement: bool,
+    has_reply_now: bool,
+    has_activity_update: bool,
+) -> bool {
+    (!was_working && update_working)
+        || has_reply_replacement
+        || (!had_reply && has_reply_now)
+        || (!had_reply && !has_reply_now && has_activity_update)
+}
+
+#[cfg(test)]
+fn srgb_channel_to_linear(c: f64) -> f64 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+fn relative_luminance_srgb(rgb: (f64, f64, f64)) -> f64 {
+    0.2126 * srgb_channel_to_linear(rgb.0)
+        + 0.7152 * srgb_channel_to_linear(rgb.1)
+        + 0.0722 * srgb_channel_to_linear(rgb.2)
+}
+
+#[cfg(test)]
+fn composite_rgba_over_rgb(fg: (f64, f64, f64, f64), bg: (f64, f64, f64)) -> (f64, f64, f64) {
+    let a = fg.3.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    (
+        fg.0 * a + bg.0 * inv,
+        fg.1 * a + bg.1 * inv,
+        fg.2 * a + bg.2 * inv,
+    )
+}
+
+/// Compute the WCAG 2.1 contrast ratio of `fg` painted over `scrim` over an opaque `backdrop`
+/// (e.g. pure white `(1.0, 1.0, 1.0)` for bright slides or pure black `(0.0, 0.0, 0.0)`).
+#[cfg(test)]
+pub(crate) fn composited_contrast_ratio_over_backdrop(
+    fg: (f64, f64, f64, f64),
+    scrim: (f64, f64, f64, f64),
+    backdrop: (f64, f64, f64),
+) -> f64 {
+    let surface = composite_rgba_over_rgb(scrim, backdrop);
+    let blended_fg = composite_rgba_over_rgb(fg, surface);
+    let l1 = relative_luminance_srgb(blended_fg);
+    let l2 = relative_luminance_srgb(surface);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 // ---------------------------------------------------------------------------
 // Single reusable background scheduler for toast auto-hide, Copy reset & 1 Hz turn timer
 // ---------------------------------------------------------------------------
@@ -2312,40 +2501,68 @@ define_class!(
             let bounds = self.bounds();
             let bar_h = self.ivars().command_bar_height.get().max(COMMAND_BAR_HEIGHT);
 
-            // Crisp 1pt inner hairline border around the frosted glass card.
-            let border_rect = NSRect::new(
+            // Calibrated smoked dark frosted-glass backing over NSVisualEffectView so text and
+            // controls stay crisp over bright white slides (PowerPoint, Helium) while retaining
+            // live behind-window translucency.
+            let card_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                bounds,
+                PANEL_CORNER_RADIUS,
+                PANEL_CORNER_RADIUS,
+            );
+            srgb_color(HUD_SURFACE_SCRIM_RGBA).setFill();
+            card_bg.fill();
+
+            // Dual-rim border: crisp dark outer edge separates the card cleanly from pure white
+            // backgrounds, paired with a subtle bright inner bevel for dark desktops.
+            let outer_border_rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
                 NSSize::new(
                     (bounds.size.width - 1.0).max(1.0),
                     (bounds.size.height - 1.0).max(1.0),
                 ),
             );
-            let card_border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                border_rect,
+            let outer_border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                outer_border_rect,
                 PANEL_CORNER_RADIUS - 0.5,
                 PANEL_CORNER_RADIUS - 0.5,
             );
-            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.14).setStroke();
-            card_border.setLineWidth(1.0);
-            card_border.stroke();
+            srgb_color(HUD_OUTER_BORDER_RGBA).setStroke();
+            outer_border.setLineWidth(1.0);
+            outer_border.stroke();
+
+            let inner_rim_rect = NSRect::new(
+                NSPoint::new(bounds.origin.x + 1.5, bounds.origin.y + 1.5),
+                NSSize::new(
+                    (bounds.size.width - 3.0).max(1.0),
+                    (bounds.size.height - 3.0).max(1.0),
+                ),
+            );
+            let inner_rim = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                inner_rim_rect,
+                (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+                (PANEL_CORNER_RADIUS - 1.5).max(1.0),
+            );
+            srgb_color(HUD_INNER_RIM_RGBA).setStroke();
+            inner_rim.setLineWidth(1.0);
+            inner_rim.stroke();
 
             if self.ivars().expanded.get() {
                 // Hairline divider separating the dynamic command bar from the expanded body.
                 let top_div = NSBezierPath::bezierPath();
                 top_div.moveToPoint(NSPoint::new(1.0, bar_h + 0.5));
                 top_div.lineToPoint(NSPoint::new((bounds.size.width - 1.0).max(1.0), bar_h + 0.5));
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setStroke();
+                srgb_color(HUD_DIVIDER_RGBA).setStroke();
                 top_div.setLineWidth(1.0);
                 top_div.stroke();
 
                 let perm_h = self.ivars().permission_bar_height.get();
                 if perm_h > 0.0 {
-                    // Subtle warm amber-tinted approval strip right below the command bar.
+                    // Warm amber-tinted approval strip right below the command bar.
                     let strip_rect = NSRect::new(
                         NSPoint::new(1.0, bar_h + 1.0),
                         NSSize::new((bounds.size.width - 2.0).max(1.0), (perm_h - 1.0).max(1.0)),
                     );
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.66, 0.18, 0.11).setFill();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.66, 0.18, 0.16).setFill();
                     NSBezierPath::fillRect(strip_rect);
 
                     // Amber status indicator dot aligned on the left of the prompt strip.
@@ -2358,7 +2575,7 @@ define_class!(
                         NSSize::new(dot_size, dot_size),
                     );
                     let dot = NSBezierPath::bezierPathWithOvalInRect(dot_rect);
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.74, 0.22, 0.96).setFill();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.78, 0.28, 0.98).setFill();
                     dot.fill();
 
                     // Warm amber hairline separating the permission bar from the activity/reply body.
@@ -2369,7 +2586,7 @@ define_class!(
                         (bounds.size.width - 1.0).max(1.0),
                         perm_div_y,
                     ));
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.72, 0.24, 0.24).setStroke();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.74, 0.28, 0.32).setStroke();
                     perm_div.setLineWidth(1.0);
                     perm_div.stroke();
                 }
@@ -2382,7 +2599,7 @@ define_class!(
                     (bounds.size.width - 1.0).max(1.0),
                     footer_y + 0.5,
                 ));
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.07).setStroke();
+                srgb_color(HUD_DIVIDER_RGBA).setStroke();
                 footer_div.setLineWidth(1.0);
                 footer_div.stroke();
             }
@@ -2435,7 +2652,7 @@ impl PillStyle {
     const fn ghost() -> Self {
         Self {
             fill: (1.0, 1.0, 1.0, 0.0),
-            highlight_fill: (1.0, 1.0, 1.0, 0.12),
+            highlight_fill: (1.0, 1.0, 1.0, 0.18),
             border: (1.0, 1.0, 1.0, 0.0),
             radius: 6.0,
         }
@@ -2443,45 +2660,45 @@ impl PillStyle {
 
     const fn subtle_chip() -> Self {
         Self {
-            fill: (1.0, 1.0, 1.0, 0.08),
-            highlight_fill: (1.0, 1.0, 1.0, 0.16),
-            border: (1.0, 1.0, 1.0, 0.12),
+            fill: (1.0, 1.0, 1.0, 0.12),
+            highlight_fill: (1.0, 1.0, 1.0, 0.22),
+            border: (1.0, 1.0, 1.0, 0.22),
             radius: 7.0,
         }
     }
 
     const fn stop_crimson() -> Self {
         Self {
-            fill: (0.94, 0.27, 0.30, 0.18),
-            highlight_fill: (0.94, 0.27, 0.30, 0.30),
-            border: (0.98, 0.36, 0.38, 0.34),
+            fill: (0.94, 0.27, 0.30, 0.24),
+            highlight_fill: (0.94, 0.27, 0.30, 0.36),
+            border: (1.0, 0.42, 0.44, 0.46),
             radius: 7.0,
         }
     }
 
     const fn pinned_blue() -> Self {
         Self {
-            fill: (0.24, 0.56, 1.0, 0.20),
-            highlight_fill: (0.24, 0.56, 1.0, 0.32),
-            border: (0.42, 0.74, 1.0, 0.34),
+            fill: (0.24, 0.56, 1.0, 0.26),
+            highlight_fill: (0.24, 0.56, 1.0, 0.38),
+            border: (0.46, 0.78, 1.0, 0.48),
             radius: 6.0,
         }
     }
 
     const fn copied_emerald() -> Self {
         Self {
-            fill: (0.22, 0.78, 0.52, 0.18),
-            highlight_fill: (0.22, 0.78, 0.52, 0.28),
-            border: (0.38, 0.86, 0.62, 0.32),
+            fill: (0.22, 0.78, 0.52, 0.24),
+            highlight_fill: (0.22, 0.78, 0.52, 0.36),
+            border: (0.42, 0.90, 0.66, 0.46),
             radius: 6.0,
         }
     }
 
     const fn allow_emerald() -> Self {
         Self {
-            fill: (0.18, 0.76, 0.46, 0.24),
-            highlight_fill: (0.18, 0.76, 0.46, 0.38),
-            border: (0.34, 0.88, 0.58, 0.46),
+            fill: (0.18, 0.76, 0.46, 0.28),
+            highlight_fill: (0.18, 0.76, 0.46, 0.42),
+            border: (0.38, 0.90, 0.62, 0.56),
             radius: 7.0,
         }
     }
@@ -2632,7 +2849,7 @@ fn make_attributed_string(
 
 fn make_composer_typing_attributes() -> Retained<NSDictionary<NSAttributedStringKey, AnyObject>> {
     let font = NSFont::systemFontOfSize(INPUT_FONT_SIZE);
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.96);
+    let color = srgb_color(HUD_PRIMARY_TEXT_RGBA);
     let para = NSMutableParagraphStyle::new();
     para.setLineSpacing(2.5);
     // SAFETY: `NSFontAttributeName`, `NSForegroundColorAttributeName`, and
@@ -2662,15 +2879,15 @@ fn append_user_prompt_block(
     // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
     let label_font = NSFont::systemFontOfSize_weight(11.0, unsafe { NSFontWeightMedium });
     let label_color = if muted {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.72)
+        srgb_color(HUD_USER_LABEL_MUTED_RGBA)
     } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.94)
+        srgb_color(HUD_USER_LABEL_RGBA)
     };
     let text_font = NSFont::systemFontOfSize(13.0);
     let text_color = if muted {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.87, 0.92, 0.78)
+        srgb_color(HUD_ARCHIVED_PROMPT_RGBA)
     } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.94)
+        srgb_color(HUD_PRIMARY_TEXT_RGBA)
     };
 
     let para = NSMutableParagraphStyle::new();
@@ -2695,156 +2912,137 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
         &NSString::from_str(""),
     );
 
-    let has_current_prompt = vm
-        .current_prompt
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty());
-    let has_activity = !vm.activity_lines.is_empty();
-    let trimmed_reply = vm.response_text.trim_end();
-    let has_reply = !trimmed_reply.is_empty();
-    let has_working_hint = vm.working && !has_activity && !has_reply;
-    let has_notice = vm
-        .notice_banner
-        .as_deref()
-        .is_some_and(|n| !n.trim().is_empty());
-    let has_current_section = has_current_prompt || has_activity || has_reply || has_working_hint;
+    let sections = plan_body_sections(vm);
+    let last_section_idx = sections.len().saturating_sub(1);
 
-    // 1. Prior turns in this session (muted slightly so the active exchange pops cleanly).
-    let last_turn_idx = vm.transcript.len().saturating_sub(1);
-    for (idx, turn) in vm.transcript.iter().enumerate() {
-        let has_more = idx < last_turn_idx || has_current_section || has_notice;
-        let reply = turn.reply.trim_end();
-        let has_turn_reply = !reply.is_empty();
-        if let Some(prompt) = turn
-            .prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            append_user_prompt_block(&out, prompt, true, has_turn_reply || has_more);
-        }
-        if has_turn_reply {
-            let prev_font = NSFont::systemFontOfSize(13.0);
-            let prev_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.82);
-            let para = NSMutableParagraphStyle::new();
-            para.setLineSpacing(3.5);
-            para.setParagraphSpacing(if has_more { 12.0 } else { 2.0 });
-            let suffix = if has_more { "\n" } else { "" };
-            let attr = make_attributed_string(
-                &format!("{reply}{suffix}"),
-                &prev_font,
-                &prev_color,
-                Some(&para),
-            );
-            out.appendAttributedString(&attr);
-        }
-    }
-
-    // 2. Current user prompt.
-    if let Some(prompt) = vm
-        .current_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        append_user_prompt_block(
-            &out,
-            prompt,
-            false,
-            has_activity || has_reply || has_working_hint || has_notice,
-        );
-    }
-
-    // 3. Live step trace for the active/latest turn.
-    if has_activity {
-        // SAFETY: `NSFontWeightRegular` is a valid AppKit font weight constant.
-        let mono_font =
-            NSFont::monospacedSystemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
-        let last_idx = vm.activity_lines.len().saturating_sub(1);
-
-        for (idx, line) in vm.activity_lines.iter().enumerate() {
-            let color = match classify_activity_line(line) {
-                ActivityTone::Success => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.42, 0.85, 0.60, 0.94)
+    for (sec_idx, section) in sections.iter().enumerate() {
+        let has_more = sec_idx < last_section_idx;
+        match *section {
+            HudBodySection::Notice(notice) => {
+                let notice_font = NSFont::systemFontOfSize(12.0);
+                let notice_color = srgb_color(HUD_NOTICE_RGBA);
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(3.0);
+                if has_more {
+                    para.setParagraphSpacing(10.0);
                 }
-                ActivityTone::Error => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.56, 0.42, 0.95)
-                }
-                ActivityTone::Active => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.96)
-                }
-                ActivityTone::Neutral => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.88)
-                }
-            };
-            let para = NSMutableParagraphStyle::new();
-            para.setLineSpacing(2.5);
-            if idx == last_idx && (has_reply || has_notice) {
-                para.setParagraphSpacing(10.0);
-            } else {
-                para.setParagraphSpacing(2.0);
+                let suffix = if has_more { "\n" } else { "" };
+                let attr = make_attributed_string(
+                    &format!("{notice}{suffix}"),
+                    &notice_font,
+                    &notice_color,
+                    Some(&para),
+                );
+                out.appendAttributedString(&attr);
             }
-            let suffix = if idx < last_idx || has_reply || has_notice {
-                "\n"
-            } else {
-                ""
-            };
-            let chunk = format!("{line}{suffix}");
-            let attr = make_attributed_string(&chunk, &mono_font, &color, Some(&para));
-            out.appendAttributedString(&attr);
-        }
-    }
+            HudBodySection::CurrentPrompt(prompt) => {
+                append_user_prompt_block(&out, prompt, false, has_more);
+            }
+            HudBodySection::CurrentReply(reply) => {
+                let body_font = NSFont::systemFontOfSize(13.5);
+                let body_color = srgb_color(HUD_PRIMARY_TEXT_RGBA);
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(4.5);
+                if has_more {
+                    para.setParagraphSpacing(10.0);
+                }
+                let suffix = if has_more { "\n" } else { "" };
+                let attr = make_attributed_string(
+                    &format!("{reply}{suffix}"),
+                    &body_font,
+                    &body_color,
+                    Some(&para),
+                );
+                out.appendAttributedString(&attr);
+            }
+            HudBodySection::WorkingHint(hint_text) => {
+                let hint_font = NSFont::systemFontOfSize(13.0);
+                let hint_color = srgb_color(HUD_SECONDARY_TEXT_RGBA);
+                let para = NSMutableParagraphStyle::new();
+                para.setLineSpacing(3.5);
+                if has_more {
+                    para.setParagraphSpacing(10.0);
+                }
+                let suffix = if has_more { "\n" } else { "" };
+                let attr = make_attributed_string(
+                    &format!("{hint_text}{suffix}"),
+                    &hint_font,
+                    &hint_color,
+                    Some(&para),
+                );
+                out.appendAttributedString(&attr);
+            }
+            HudBodySection::ActivityLines(lines) => {
+                // SAFETY: `NSFontWeightRegular` is a valid AppKit font weight constant.
+                let mono_font =
+                    NSFont::monospacedSystemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
+                let last_idx = lines.len().saturating_sub(1);
 
-    // 4. Current reply or working placeholder.
-    if has_reply {
-        let body_font = NSFont::systemFontOfSize(13.5);
-        let body_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.96);
-        let para = NSMutableParagraphStyle::new();
-        para.setLineSpacing(4.5);
-        if has_notice {
-            para.setParagraphSpacing(10.0);
+                for (idx, line) in lines.iter().enumerate() {
+                    let color = match classify_activity_line(line) {
+                        ActivityTone::Success => {
+                            NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.92, 0.66, 0.98)
+                        }
+                        ActivityTone::Error => {
+                            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.60, 0.48, 0.98)
+                        }
+                        ActivityTone::Active => {
+                            NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.88, 1.0, 0.98)
+                        }
+                        ActivityTone::Neutral => srgb_color(HUD_SECONDARY_TEXT_RGBA),
+                    };
+                    let para = NSMutableParagraphStyle::new();
+                    para.setLineSpacing(2.5);
+                    if idx == last_idx && has_more {
+                        para.setParagraphSpacing(10.0);
+                    } else {
+                        para.setParagraphSpacing(2.0);
+                    }
+                    let suffix = if idx < last_idx || has_more { "\n" } else { "" };
+                    let chunk = format!("{line}{suffix}");
+                    let attr = make_attributed_string(&chunk, &mono_font, &color, Some(&para));
+                    out.appendAttributedString(&attr);
+                }
+            }
+            HudBodySection::EarlierDivider => {
+                // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
+                let label_font =
+                    NSFont::systemFontOfSize_weight(10.5, unsafe { NSFontWeightMedium });
+                let label_color = srgb_color(HUD_EARLIER_LABEL_RGBA);
+                let para = NSMutableParagraphStyle::new();
+                para.setParagraphSpacingBefore(6.0);
+                para.setParagraphSpacing(6.0);
+                let suffix = if has_more { "\n" } else { "" };
+                let attr = make_attributed_string(
+                    &format!("── Earlier ──{suffix}"),
+                    &label_font,
+                    &label_color,
+                    Some(&para),
+                );
+                out.appendAttributedString(&attr);
+            }
+            HudBodySection::ArchivedTurn { prompt, reply } => {
+                let has_turn_reply = !reply.is_empty();
+                if let Some(prompt_text) = prompt {
+                    append_user_prompt_block(&out, prompt_text, true, has_turn_reply || has_more);
+                }
+                if has_turn_reply {
+                    let prev_font = NSFont::systemFontOfSize(13.0);
+                    let prev_color = srgb_color(HUD_ARCHIVED_REPLY_RGBA);
+                    let para = NSMutableParagraphStyle::new();
+                    para.setLineSpacing(3.5);
+                    para.setParagraphSpacing(if has_more { 12.0 } else { 2.0 });
+                    let suffix = if has_more { "\n" } else { "" };
+                    let attr = make_attributed_string(
+                        &format!("{reply}{suffix}"),
+                        &prev_font,
+                        &prev_color,
+                        Some(&para),
+                    );
+                    out.appendAttributedString(&attr);
+                }
+            }
         }
-        let suffix = if has_notice { "\n" } else { "" };
-        let attr = make_attributed_string(
-            &format!("{trimmed_reply}{suffix}"),
-            &body_font,
-            &body_color,
-            Some(&para),
-        );
-        out.appendAttributedString(&attr);
-    } else if has_working_hint {
-        let hint_text = vm
-            .phase_label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Thinking…");
-        let hint_font = NSFont::systemFontOfSize(13.0);
-        let hint_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.72, 0.82, 0.82);
-        let para = NSMutableParagraphStyle::new();
-        para.setLineSpacing(3.5);
-        let suffix = if has_notice { "\n" } else { "" };
-        let attr = make_attributed_string(
-            &format!("{hint_text}{suffix}"),
-            &hint_font,
-            &hint_color,
-            Some(&para),
-        );
-        out.appendAttributedString(&attr);
-    }
-
-    // 5. Optional non-destructive quiet notice (only from explicit `show_toast`).
-    if let Some(notice) = vm
-        .notice_banner
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let notice_font = NSFont::systemFontOfSize(12.0);
-        let notice_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.72, 0.82, 0.86);
-        let para = NSMutableParagraphStyle::new();
-        para.setLineSpacing(3.0);
-        let attr = make_attributed_string(notice, &notice_font, &notice_color, Some(&para));
-        out.appendAttributedString(&attr);
     }
 
     out
@@ -3362,9 +3560,7 @@ pub fn install_hud_on_main(
     // Command bar left slot: crisp `◈` icon when idle, real native spinning indicator when busy.
     let brand_icon = NSTextField::labelWithString(&NSString::from_str("◈"), mtm);
     brand_icon.setFont(Some(&NSFont::systemFontOfSize(18.0)));
-    brand_icon.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 1.0, 1.0, 0.85,
-    )));
+    brand_icon.setTextColor(Some(&srgb_color(HUD_BRAND_ICON_RGBA)));
     brand_icon.setAlignment(NSTextAlignment::Center);
 
     let spinner = NSProgressIndicator::initWithFrame(
@@ -3389,9 +3585,7 @@ pub fn install_hud_on_main(
         NSTextField::labelWithString(&NSString::from_str(placeholder_text), mtm);
     let input_font = NSFont::systemFontOfSize(INPUT_FONT_SIZE);
     input_placeholder.setFont(Some(&input_font));
-    input_placeholder.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 1.0, 1.0, 0.36,
-    )));
+    input_placeholder.setTextColor(Some(&srgb_color(HUD_PLACEHOLDER_RGBA)));
     input_placeholder.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     input_placeholder.setMaximumNumberOfLines(1);
 
@@ -3424,12 +3618,8 @@ pub fn install_hud_on_main(
     input_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
     input_view.setTextContainerInset(NSSize::new(INPUT_TEXT_INSET_X, INPUT_TEXT_INSET_Y));
     input_view.setFont(Some(&input_font));
-    input_view.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 1.0, 1.0, 0.96,
-    )));
-    input_view.setInsertionPointColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 1.0, 1.0, 0.92,
-    )));
+    input_view.setTextColor(Some(&srgb_color(HUD_PRIMARY_TEXT_RGBA)));
+    input_view.setInsertionPointColor(Some(&srgb_color(HUD_CARET_RGBA)));
     let typing_attrs = make_composer_typing_attributes();
     // SAFETY: `typing_attrs` maps valid AppKit `NSAttributedStringKey` constants to matching
     // `NSFont`, `NSColor`, and `NSParagraphStyle` values.
@@ -3444,7 +3634,7 @@ pub fn install_hud_on_main(
     input_scroll.setDocumentView(Some(&input_view));
 
     // Command bar right slot: model pill + subtle shortcut hint when idle; Stop pill when working.
-    let bar_model_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.76);
+    let bar_model_color = srgb_color(HUD_CONTROL_TEXT_RGBA);
     let bar_model_button = HudPillButton::new(
         mtm,
         &initial_vm.model_label,
@@ -3462,14 +3652,12 @@ pub fn install_hud_on_main(
     shortcut_hint.setFont(Some(&NSFont::systemFontOfSize_weight(11.5, unsafe {
         NSFontWeightMedium
     })));
-    shortcut_hint.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 1.0, 1.0, 0.34,
-    )));
+    shortcut_hint.setTextColor(Some(&srgb_color(HUD_SHORTCUT_HINT_RGBA)));
     shortcut_hint.setAlignment(NSTextAlignment::Right);
     shortcut_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     shortcut_hint.setMaximumNumberOfLines(1);
 
-    let stop_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.54, 0.56, 0.98);
+    let stop_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.62, 0.64, 1.0);
     let stop_button = HudPillButton::new(
         mtm,
         "■ Stop",
@@ -3488,7 +3676,7 @@ pub fn install_hud_on_main(
         NSFontWeightMedium
     })));
     permission_title_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        1.0, 0.96, 0.88, 0.96,
+        1.0, 0.97, 0.90, 0.98,
     )));
     permission_title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     permission_title_label.setMaximumNumberOfLines(1);
@@ -3500,13 +3688,13 @@ pub fn install_hud_on_main(
         NSFontWeightRegular
     })));
     permission_detail_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.86, 0.80, 0.68, 0.80,
+        0.94, 0.89, 0.78, 0.92,
     )));
     permission_detail_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     permission_detail_label.setMaximumNumberOfLines(1);
     permission_detail_label.setHidden(true);
 
-    let allow_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.96, 0.72, 1.0);
+    let allow_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.98, 0.78, 1.0);
     let permission_allow_button = HudPillButton::new(
         mtm,
         "Allow",
@@ -3519,7 +3707,7 @@ pub fn install_hud_on_main(
     permission_allow_button.setToolTip(Some(&NSString::from_str("Allow tool request (Return)")));
     permission_allow_button.setHidden(true);
 
-    let deny_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.58, 0.60, 0.96);
+    let deny_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.62, 0.64, 1.0);
     let permission_deny_button = HudPillButton::new(
         mtm,
         "Deny",
@@ -3574,14 +3762,12 @@ pub fn install_hud_on_main(
         11.5,
         unsafe { NSFontWeightRegular },
     )));
-    footer_status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.66, 0.70, 0.78, 0.88,
-    )));
+    footer_status.setTextColor(Some(&srgb_color(HUD_SECONDARY_TEXT_RGBA)));
     footer_status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     footer_status.setMaximumNumberOfLines(1);
     footer_status.setHidden(true);
 
-    let ghost_text_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+    let ghost_text_color = srgb_color(HUD_CONTROL_TEXT_RGBA);
     let footer_model_button = HudPillButton::new(
         mtm,
         &format!("{} ▾", initial_vm.model_label),
@@ -4391,12 +4577,12 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
 
 fn update_pin_visuals(st: &HudState) {
     if st.vm.pinned {
-        let active_blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.78, 1.0, 1.0);
+        let active_blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.56, 0.84, 1.0, 1.0);
         st.pin_button.set_pill_style(PillStyle::pinned_blue());
         st.pin_button.set_styled_title("Pinned", 11.5, &active_blue);
         st.menu_pin_item.setState(NSControlStateValueOn);
     } else {
-        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+        let muted = srgb_color(HUD_CONTROL_TEXT_RGBA);
         st.pin_button.set_pill_style(PillStyle::ghost());
         st.pin_button.set_styled_title("Pin", 11.5, &muted);
         st.menu_pin_item.setState(NSControlStateValueOff);
@@ -4405,22 +4591,22 @@ fn update_pin_visuals(st: &HudState) {
 
 fn update_copy_visuals(st: &HudState) {
     if st.copy_feedback_active {
-        let emerald = NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.90, 0.65, 1.0);
+        let emerald = NSColor::colorWithSRGBRed_green_blue_alpha(0.54, 0.94, 0.72, 1.0);
         st.copy_button.set_pill_style(PillStyle::copied_emerald());
         st.copy_button.set_styled_title("Copied", 11.5, &emerald);
     } else {
-        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+        let muted = srgb_color(HUD_CONTROL_TEXT_RGBA);
         st.copy_button.set_pill_style(PillStyle::ghost());
         st.copy_button.set_styled_title("Copy", 11.5, &muted);
     }
 }
 
 fn update_model_visuals(st: &HudState) {
-    let bar_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.76);
+    let bar_color = srgb_color(HUD_CONTROL_TEXT_RGBA);
     st.bar_model_button
         .set_styled_title(&st.vm.model_label, 11.5, &bar_color);
 
-    let footer_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
+    let footer_color = srgb_color(HUD_CONTROL_TEXT_RGBA);
     st.footer_model_button.set_styled_title(
         &format!("{} ▾", st.vm.model_label),
         11.5,
@@ -4645,7 +4831,7 @@ fn clear_permission_prompt_on_main(mtm: MainThreadMarker) {
     resolve_permission_prompt_on_main(mtm, false);
 }
 
-fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_bottom: bool) {
+fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_to_top: bool) {
     // Update menu bar busy glyph (`◈` vs `◈·`) and dropdown live status line.
     if let Some(button) = st.status_item.button(mtm) {
         let bar_title = format_menu_bar_title(&st.config.menu_bar_title, st.vm.working);
@@ -4759,13 +4945,11 @@ fn refresh_hud_visuals_on_main(mtm: MainThreadMarker, st: &mut HudState, scroll_
         layout_hud_subviews(st, frame.width, frame.height);
     }
 
-    if (scroll_to_bottom || st.vm.working)
-        && body_changed
-        && st.vm.is_expanded()
-        && written_utf16_len > 0
-    {
-        st.body_view
-            .scrollRangeToVisible(NSRange::new(written_utf16_len, 0));
+    // Keep the active/latest reply immediately visible at the top whenever a new turn starts,
+    // a reply arrives, a toast appears, or the HUD is summoned from hidden. Quiet metadata-only
+    // refreshes and mid-stream deltas pass `scroll_to_top = false` so manual scrolling is preserved.
+    if scroll_to_top && st.vm.is_expanded() && written_utf16_len > 0 {
+        st.body_view.scrollPoint(NSPoint::new(0.0, 0.0));
     }
 }
 
@@ -4823,9 +5007,10 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         let target_h = st.vm.target_panel_height(target_w, st.input_height);
         let frame = current_hud_frame_on_main(mtm, st.saved_top_left, target_w, target_h);
         set_panel_frame_programmatic(&st.panel, frame, false);
+        let was_visible = st.visible;
         st.visible = true;
         st.toast_only_visible = false;
-        refresh_hud_visuals_on_main(mtm, st, st.vm.working);
+        refresh_hud_visuals_on_main(mtm, st, !was_visible);
         Some((st.panel.clone(), st.input_view.clone()))
     });
 
@@ -5126,10 +5311,10 @@ fn apply_status_update_on_main(mtm: MainThreadMarker, update: HudStatusUpdate) {
             return;
         };
         let was_working = st.vm.working;
-        let scroll = update.working || update.reply_text.is_some();
+        let scroll_to_top = update.reply_text.is_some() || (!was_working && update.working);
         st.vm.apply_status_update(update);
         sync_working_timer_on_main(st, was_working, false);
-        refresh_hud_visuals_on_main(mtm, st, scroll);
+        refresh_hud_visuals_on_main(mtm, st, scroll_to_top);
     });
 }
 
@@ -5140,12 +5325,28 @@ fn apply_live_update_on_main(mtm: MainThreadMarker, update: HudLiveUpdate) {
             return;
         };
         let was_working = st.vm.working;
-        let scroll = update.working
-            || update.append_reply_delta.is_some()
-            || update.activity_lines.is_some();
+        let had_reply = !st.vm.response_text.trim_end().is_empty();
+        let update_working = update.working;
+        let has_reply_replacement = update
+            .reply_text
+            .as_deref()
+            .is_some_and(|r| !r.trim_end().is_empty());
+        let has_activity_update = update
+            .activity_lines
+            .as_ref()
+            .is_some_and(|lines| !lines.is_empty());
         st.vm.apply_live_update(update);
+        let has_reply_now = !st.vm.response_text.trim_end().is_empty();
+        let scroll_to_top = should_scroll_body_to_top_on_live_update(
+            was_working,
+            had_reply,
+            update_working,
+            has_reply_replacement,
+            has_reply_now,
+            has_activity_update,
+        );
         sync_working_timer_on_main(st, was_working, false);
-        refresh_hud_visuals_on_main(mtm, st, scroll);
+        refresh_hud_visuals_on_main(mtm, st, scroll_to_top);
     });
 }
 
@@ -6379,5 +6580,162 @@ mod tests {
             "composer right edge ({}) overlapped right-slot controls ({right_controls_left})",
             INPUT_LEFT_X + composer_w
         );
+    }
+
+    #[test]
+    fn light_and_dark_backdrop_contrast_meets_legibility_targets() {
+        // Backing scrim must stay translucent (frosted glass) while dark enough to shield text
+        // from pure white slides behind NSVisualEffectView.
+        assert!(
+            (0.60..=0.85).contains(&HUD_SURFACE_SCRIM_RGBA.3),
+            "expected translucent smoked-glass scrim alpha in 0.60..=0.85, got {}",
+            HUD_SURFACE_SCRIM_RGBA.3
+        );
+
+        let backdrops = [
+            ("pure white slide", (1.0, 1.0, 1.0)),
+            ("pure black desktop", (0.0, 0.0, 0.0)),
+        ];
+        let checks = [
+            ("primary text", HUD_PRIMARY_TEXT_RGBA, 7.0),
+            ("control text", HUD_CONTROL_TEXT_RGBA, 6.0),
+            ("secondary text", HUD_SECONDARY_TEXT_RGBA, 5.5),
+            ("user label", HUD_USER_LABEL_RGBA, 6.0),
+            ("muted user label", HUD_USER_LABEL_MUTED_RGBA, 4.5),
+            ("archived prompt", HUD_ARCHIVED_PROMPT_RGBA, 5.5),
+            ("archived reply", HUD_ARCHIVED_REPLY_RGBA, 5.0),
+            ("notice text", HUD_NOTICE_RGBA, 5.5),
+            ("placeholder", HUD_PLACEHOLDER_RGBA, 4.5),
+            ("shortcut hint", HUD_SHORTCUT_HINT_RGBA, 4.5),
+            ("earlier label", HUD_EARLIER_LABEL_RGBA, 4.5),
+        ];
+
+        for (backdrop_name, backdrop) in backdrops {
+            for (token_name, fg, min_ratio) in checks {
+                let ratio =
+                    composited_contrast_ratio_over_backdrop(fg, HUD_SURFACE_SCRIM_RGBA, backdrop);
+                assert!(
+                    ratio >= min_ratio,
+                    "{token_name} contrast over {backdrop_name} was {ratio:.2}:1 (expected >= {min_ratio:.1}:1)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latest_reply_is_pinned_at_top_with_reverse_chronological_history_and_top_scroll_rules() {
+        let mut vm = HudViewModel::default();
+        vm.begin_user_turn("First question".to_string());
+        vm.apply_live_update(HudLiveUpdate {
+            working: false,
+            reply_text: Some("First answer".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        vm.begin_user_turn("Second question".to_string());
+        vm.apply_live_update(HudLiveUpdate {
+            working: false,
+            reply_text: Some("Second answer".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        vm.begin_user_turn("Third question".to_string());
+
+        // While working before any activity or tokens, show current prompt + Thinking… above history.
+        let thinking_sections = plan_body_sections(&vm);
+        assert_eq!(
+            thinking_sections,
+            vec![
+                HudBodySection::CurrentPrompt("Third question"),
+                HudBodySection::WorkingHint("Thinking…"),
+                HudBodySection::EarlierDivider,
+                HudBodySection::ArchivedTurn {
+                    prompt: Some("Second question"),
+                    reply: "Second answer",
+                },
+                HudBodySection::ArchivedTurn {
+                    prompt: Some("First question"),
+                    reply: "First answer",
+                },
+            ]
+        );
+
+        // When tool steps arrive before reply text, live activity sits directly under current prompt.
+        vm.apply_live_update(HudLiveUpdate {
+            working: true,
+            activity_lines: Some(vec!["✓ desktop_snapshot: PowerPoint".to_string()]),
+            ..HudLiveUpdate::default()
+        });
+        let trace_only_sections = plan_body_sections(&vm);
+        assert_eq!(
+            trace_only_sections[0],
+            HudBodySection::CurrentPrompt("Third question")
+        );
+        assert!(matches!(
+            trace_only_sections[1],
+            HudBodySection::ActivityLines(_)
+        ));
+        assert_eq!(trace_only_sections[2], HudBodySection::EarlierDivider);
+
+        // Once the latest reply arrives, it is pinned right beneath the active prompt and ABOVE
+        // both the completed tool trace and the reverse-chronological prior turns.
+        vm.apply_live_update(HudLiveUpdate {
+            working: false,
+            reply_text: Some("Third answer".to_string()),
+            ..HudLiveUpdate::default()
+        });
+        let completed_sections = plan_body_sections(&vm);
+        assert_eq!(
+            completed_sections,
+            vec![
+                HudBodySection::CurrentPrompt("Third question"),
+                HudBodySection::CurrentReply("Third answer"),
+                HudBodySection::ActivityLines(&vm.activity_lines),
+                HudBodySection::EarlierDivider,
+                HudBodySection::ArchivedTurn {
+                    prompt: Some("Second question"),
+                    reply: "Second answer",
+                },
+                HudBodySection::ArchivedTurn {
+                    prompt: Some("First question"),
+                    reply: "First answer",
+                },
+            ]
+        );
+
+        // A transient notice banner renders at the very top without altering transcript order.
+        assert!(vm.apply_toast("Model busy", "Retrying on Hydrogen."));
+        let notice_sections = plan_body_sections(&vm);
+        assert_eq!(
+            notice_sections[0],
+            HudBodySection::Notice("Model busy\nRetrying on Hydrogen.")
+        );
+        assert_eq!(
+            notice_sections[1],
+            HudBodySection::CurrentPrompt("Third question")
+        );
+        assert_eq!(
+            notice_sections[2],
+            HudBodySection::CurrentReply("Third answer")
+        );
+
+        // Top-scroll decision rules: snap to top on turn start, first token, final reply, or
+        // pre-reply activity; preserve manual scroll on mid-stream deltas & metadata refreshes.
+        assert!(should_scroll_body_to_top_on_live_update(
+            false, false, true, false, false, false
+        ));
+        assert!(should_scroll_body_to_top_on_live_update(
+            true, false, true, false, true, false
+        ));
+        assert!(should_scroll_body_to_top_on_live_update(
+            true, true, false, true, true, false
+        ));
+        assert!(should_scroll_body_to_top_on_live_update(
+            true, false, true, false, false, true
+        ));
+        assert!(!should_scroll_body_to_top_on_live_update(
+            true, true, true, false, true, false
+        ));
+        assert!(!should_scroll_body_to_top_on_live_update(
+            false, true, false, false, true, false
+        ));
     }
 }
