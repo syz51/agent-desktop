@@ -82,7 +82,6 @@ const MAX_INPUT_HEIGHT: f64 = 120.0;
 const INPUT_V_MARGIN: f64 = 12.0;
 const INPUT_TEXT_INSET_X: f64 = 8.0;
 const INPUT_TEXT_INSET_Y: f64 = 7.0;
-const INPUT_WELL_RADIUS: f64 = 10.0;
 const INPUT_FONT_SIZE: f64 = 14.5;
 const MIN_EXPANDED_HEIGHT: f64 = 176.0;
 const MAX_EXPANDED_HEIGHT: f64 = 560.0;
@@ -2285,8 +2284,6 @@ struct ChromeIvars {
     expanded: Cell<bool>,
     command_bar_height: Cell<f64>,
     permission_bar_height: Cell<f64>,
-    input_well_rect: Cell<NSRect>,
-    input_focused: Cell<bool>,
 }
 
 define_class!(
@@ -2315,17 +2312,6 @@ define_class!(
             let bounds = self.bounds();
             let bar_h = self.ivars().command_bar_height.get().max(COMMAND_BAR_HEIGHT);
 
-            // High-contrast dark obsidian-slate scrim painted over the NSVisualEffectView so
-            // white text, muted metadata, and composer content remain crisp over bright windows
-            // and macOS Liquid Glass translucency.
-            let card_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                bounds,
-                PANEL_CORNER_RADIUS,
-                PANEL_CORNER_RADIUS,
-            );
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.09, 0.12, 0.90).setFill();
-            card_bg.fill();
-
             // Crisp 1pt inner hairline border around the frosted glass card.
             let border_rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
@@ -2339,43 +2325,16 @@ define_class!(
                 PANEL_CORNER_RADIUS - 0.5,
                 PANEL_CORNER_RADIUS - 0.5,
             );
-            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.18).setStroke();
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.14).setStroke();
             card_border.setLineWidth(1.0);
             card_border.stroke();
-
-            // Clearly delineated composer input well so the typing surface is unmistakable.
-            let well = self.ivars().input_well_rect.get();
-            if well.size.width > 4.0 && well.size.height > 4.0 {
-                let well_rect = NSRect::new(
-                    NSPoint::new(well.origin.x + 0.5, well.origin.y + 0.5),
-                    NSSize::new(
-                        (well.size.width - 1.0).max(1.0),
-                        (well.size.height - 1.0).max(1.0),
-                    ),
-                );
-                let well_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    well_rect,
-                    INPUT_WELL_RADIUS,
-                    INPUT_WELL_RADIUS,
-                );
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.07).setFill();
-                well_path.fill();
-                if self.ivars().input_focused.get() {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.76, 1.0, 0.58).setStroke();
-                    well_path.setLineWidth(1.25);
-                } else {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16).setStroke();
-                    well_path.setLineWidth(1.0);
-                }
-                well_path.stroke();
-            }
 
             if self.ivars().expanded.get() {
                 // Hairline divider separating the dynamic command bar from the expanded body.
                 let top_div = NSBezierPath::bezierPath();
                 top_div.moveToPoint(NSPoint::new(1.0, bar_h + 0.5));
                 top_div.lineToPoint(NSPoint::new((bounds.size.width - 1.0).max(1.0), bar_h + 0.5));
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.12).setStroke();
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setStroke();
                 top_div.setLineWidth(1.0);
                 top_div.stroke();
 
@@ -2386,7 +2345,7 @@ define_class!(
                         NSPoint::new(1.0, bar_h + 1.0),
                         NSSize::new((bounds.size.width - 2.0).max(1.0), (perm_h - 1.0).max(1.0)),
                     );
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.66, 0.18, 0.14).setFill();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.66, 0.18, 0.11).setFill();
                     NSBezierPath::fillRect(strip_rect);
 
                     // Amber status indicator dot aligned on the left of the prompt strip.
@@ -2399,7 +2358,7 @@ define_class!(
                         NSSize::new(dot_size, dot_size),
                     );
                     let dot = NSBezierPath::bezierPathWithOvalInRect(dot_rect);
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.74, 0.22, 0.98).setFill();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.74, 0.22, 0.96).setFill();
                     dot.fill();
 
                     // Warm amber hairline separating the permission bar from the activity/reply body.
@@ -2410,7 +2369,7 @@ define_class!(
                         (bounds.size.width - 1.0).max(1.0),
                         perm_div_y,
                     ));
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.72, 0.24, 0.30).setStroke();
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.72, 0.24, 0.24).setStroke();
                     perm_div.setLineWidth(1.0);
                     perm_div.stroke();
                 }
@@ -2423,7 +2382,7 @@ define_class!(
                     (bounds.size.width - 1.0).max(1.0),
                     footer_y + 0.5,
                 ));
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.11).setStroke();
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.07).setStroke();
                 footer_div.setLineWidth(1.0);
                 footer_div.stroke();
             }
@@ -2437,8 +2396,6 @@ impl HudChromeView {
             expanded: Cell::new(false),
             command_bar_height: Cell::new(COMMAND_BAR_HEIGHT),
             permission_bar_height: Cell::new(0.0),
-            input_well_rect: Cell::new(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0))),
-            input_focused: Cell::new(false),
         });
         // SAFETY: `initWithFrame:` is the designated `NSView` initializer on a freshly allocated
         // `HudChromeView` whose ivars have been initialized above.
@@ -2450,7 +2407,6 @@ impl HudChromeView {
         expanded: bool,
         command_bar_height: f64,
         permission_bar_height: f64,
-        input_well_rect: NSRect,
     ) {
         let exp_changed = self.ivars().expanded.replace(expanded) != expanded;
         let prev_bar = self.ivars().command_bar_height.replace(command_bar_height);
@@ -2458,22 +2414,10 @@ impl HudChromeView {
             .ivars()
             .permission_bar_height
             .replace(permission_bar_height);
-        let prev_well = self.ivars().input_well_rect.replace(input_well_rect);
-        let well_changed = (prev_well.origin.x - input_well_rect.origin.x).abs() > 0.25
-            || (prev_well.origin.y - input_well_rect.origin.y).abs() > 0.25
-            || (prev_well.size.width - input_well_rect.size.width).abs() > 0.25
-            || (prev_well.size.height - input_well_rect.size.height).abs() > 0.25;
         if exp_changed
             || (prev_bar - command_bar_height).abs() > 0.25
             || (prev_perm - permission_bar_height).abs() > 0.25
-            || well_changed
         {
-            self.setNeedsDisplay(true);
-        }
-    }
-
-    fn set_input_focused(&self, focused: bool) {
-        if self.ivars().input_focused.replace(focused) != focused {
             self.setNeedsDisplay(true);
         }
     }
@@ -2688,7 +2632,7 @@ fn make_attributed_string(
 
 fn make_composer_typing_attributes() -> Retained<NSDictionary<NSAttributedStringKey, AnyObject>> {
     let font = NSFont::systemFontOfSize(INPUT_FONT_SIZE);
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.99, 1.0, 1.0);
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.96);
     let para = NSMutableParagraphStyle::new();
     para.setLineSpacing(2.5);
     // SAFETY: `NSFontAttributeName`, `NSForegroundColorAttributeName`, and
@@ -2718,15 +2662,15 @@ fn append_user_prompt_block(
     // SAFETY: `NSFontWeightMedium` is a valid AppKit font weight constant.
     let label_font = NSFont::systemFontOfSize_weight(11.0, unsafe { NSFontWeightMedium });
     let label_color = if muted {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.56, 0.74, 0.94, 0.80)
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.72)
     } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.58, 0.82, 1.0, 0.98)
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.94)
     };
     let text_font = NSFont::systemFontOfSize(13.0);
     let text_color = if muted {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.87, 0.94, 0.82)
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.87, 0.92, 0.78)
     } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.97, 1.0, 0.96)
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.94)
     };
 
     let para = NSMutableParagraphStyle::new();
@@ -2781,7 +2725,7 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
         }
         if has_turn_reply {
             let prev_font = NSFont::systemFontOfSize(13.0);
-            let prev_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.78, 0.81, 0.88, 0.84);
+            let prev_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.82);
             let para = NSMutableParagraphStyle::new();
             para.setLineSpacing(3.5);
             para.setParagraphSpacing(if has_more { 12.0 } else { 2.0 });
@@ -2821,16 +2765,16 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
         for (idx, line) in vm.activity_lines.iter().enumerate() {
             let color = match classify_activity_line(line) {
                 ActivityTone::Success => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.42, 0.92, 0.64, 1.0)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.42, 0.85, 0.60, 0.94)
                 }
                 ActivityTone::Error => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.50, 0.48, 1.0)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.56, 0.42, 0.95)
                 }
                 ActivityTone::Active => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.52, 0.82, 1.0, 1.0)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.62, 0.84, 1.0, 0.96)
                 }
                 ActivityTone::Neutral => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.80, 0.84, 0.91, 0.92)
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.74, 0.78, 0.86, 0.88)
                 }
             };
             let para = NSMutableParagraphStyle::new();
@@ -2854,7 +2798,7 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
     // 4. Current reply or working placeholder.
     if has_reply {
         let body_font = NSFont::systemFontOfSize(13.5);
-        let body_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.98, 1.0, 0.98);
+        let body_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.95, 0.98, 0.96);
         let para = NSMutableParagraphStyle::new();
         para.setLineSpacing(4.5);
         if has_notice {
@@ -2875,7 +2819,7 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Thinking…");
         let hint_font = NSFont::systemFontOfSize(13.0);
-        let hint_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.82, 0.92, 0.90);
+        let hint_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.72, 0.82, 0.82);
         let para = NSMutableParagraphStyle::new();
         para.setLineSpacing(3.5);
         let suffix = if has_notice { "\n" } else { "" };
@@ -2896,7 +2840,7 @@ fn build_body_attributed_string(vm: &HudViewModel) -> Retained<NSMutableAttribut
         .filter(|s| !s.is_empty())
     {
         let notice_font = NSFont::systemFontOfSize(12.0);
-        let notice_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.84, 0.96, 0.90);
+        let notice_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.66, 0.72, 0.82, 0.86);
         let para = NSMutableParagraphStyle::new();
         para.setLineSpacing(3.0);
         let attr = make_attributed_string(notice, &notice_font, &notice_color, Some(&para));
@@ -2923,7 +2867,6 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
-            set_input_focus_chrome_on_main(true);
             // If the user clicked a non-activating toast notice to type a follow-up, promote it
             // to an interactive HUD session so the background toast timer does not hide it.
             promote_toast_to_interactive_on_main();
@@ -2932,7 +2875,6 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            set_input_focus_chrome_on_main(false);
             if let Some(mtm) = MainThreadMarker::new() {
                 // User clicked outside or switched apps; hide unless pinned.
                 on_window_resigned_key_on_main(mtm);
@@ -3448,7 +3390,7 @@ pub fn install_hud_on_main(
     let input_font = NSFont::systemFontOfSize(INPUT_FONT_SIZE);
     input_placeholder.setFont(Some(&input_font));
     input_placeholder.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.72, 0.76, 0.84, 0.68,
+        1.0, 1.0, 1.0, 0.36,
     )));
     input_placeholder.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     input_placeholder.setMaximumNumberOfLines(1);
@@ -3483,10 +3425,10 @@ pub fn install_hud_on_main(
     input_view.setTextContainerInset(NSSize::new(INPUT_TEXT_INSET_X, INPUT_TEXT_INSET_Y));
     input_view.setFont(Some(&input_font));
     input_view.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.98, 0.99, 1.0, 1.0,
+        1.0, 1.0, 1.0, 0.96,
     )));
     input_view.setInsertionPointColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.48, 0.80, 1.0, 1.0,
+        1.0, 1.0, 1.0, 0.92,
     )));
     let typing_attrs = make_composer_typing_attributes();
     // SAFETY: `typing_attrs` maps valid AppKit `NSAttributedStringKey` constants to matching
@@ -3502,7 +3444,7 @@ pub fn install_hud_on_main(
     input_scroll.setDocumentView(Some(&input_view));
 
     // Command bar right slot: model pill + subtle shortcut hint when idle; Stop pill when working.
-    let bar_model_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.95, 1.0, 0.92);
+    let bar_model_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.76);
     let bar_model_button = HudPillButton::new(
         mtm,
         &initial_vm.model_label,
@@ -3521,7 +3463,7 @@ pub fn install_hud_on_main(
         NSFontWeightMedium
     })));
     shortcut_hint.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.74, 0.78, 0.86, 0.72,
+        1.0, 1.0, 1.0, 0.34,
     )));
     shortcut_hint.setAlignment(NSTextAlignment::Right);
     shortcut_hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -3633,13 +3575,13 @@ pub fn install_hud_on_main(
         unsafe { NSFontWeightRegular },
     )));
     footer_status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.78, 0.82, 0.90, 0.92,
+        0.66, 0.70, 0.78, 0.88,
     )));
     footer_status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     footer_status.setMaximumNumberOfLines(1);
     footer_status.setHidden(true);
 
-    let ghost_text_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.88, 0.95, 0.94);
+    let ghost_text_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
     let footer_model_button = HudPillButton::new(
         mtm,
         &format!("{} ▾", initial_vm.model_label),
@@ -4165,16 +4107,6 @@ fn measure_text_view_content_height(
     }
 }
 
-fn set_input_focus_chrome_on_main(focused: bool) {
-    HUD_STATE.with(|slot| {
-        if let Ok(guard) = slot.try_borrow()
-            && let Some(st) = guard.as_ref()
-        {
-            st.chrome.set_input_focused(focused);
-        }
-    });
-}
-
 fn clear_composer_on_main(st: &mut HudState) {
     st.input_view.setString(&NSString::from_str(""));
     let typing_attrs = make_composer_typing_attributes();
@@ -4295,10 +4227,10 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
         chip_x - 10.0
     };
 
-    // Multi-line auto-growing composer well & scroll view derived directly from the placed
+    // Multi-line auto-growing composer scroll view derived directly from the placed
     // right-slot control origin so the composer never overlaps the model pill or Stop button.
     let input_w = (right_controls_left - INPUT_LEFT_X).max(80.0);
-    let input_well_rect = NSRect::new(
+    let input_frame = NSRect::new(
         NSPoint::new(INPUT_LEFT_X, INPUT_V_MARGIN),
         NSSize::new(input_w, input_h),
     );
@@ -4310,10 +4242,9 @@ fn layout_hud_subviews(st: &mut HudState, width: f64, height: f64) {
         } else {
             0.0
         },
-        input_well_rect,
     );
 
-    st.input_scroll.setFrame(input_well_rect);
+    st.input_scroll.setFrame(input_frame);
     let input_content = st.input_scroll.contentSize();
     let input_content_w = input_content.width.max(120.0);
     let input_content_h = input_content.height.max(MIN_INPUT_HEIGHT);
@@ -4465,7 +4396,7 @@ fn update_pin_visuals(st: &HudState) {
         st.pin_button.set_styled_title("Pinned", 11.5, &active_blue);
         st.menu_pin_item.setState(NSControlStateValueOn);
     } else {
-        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.88, 0.95, 0.94);
+        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
         st.pin_button.set_pill_style(PillStyle::ghost());
         st.pin_button.set_styled_title("Pin", 11.5, &muted);
         st.menu_pin_item.setState(NSControlStateValueOff);
@@ -4478,18 +4409,18 @@ fn update_copy_visuals(st: &HudState) {
         st.copy_button.set_pill_style(PillStyle::copied_emerald());
         st.copy_button.set_styled_title("Copied", 11.5, &emerald);
     } else {
-        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.88, 0.95, 0.94);
+        let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
         st.copy_button.set_pill_style(PillStyle::ghost());
         st.copy_button.set_styled_title("Copy", 11.5, &muted);
     }
 }
 
 fn update_model_visuals(st: &HudState) {
-    let bar_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.95, 1.0, 0.92);
+    let bar_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.76);
     st.bar_model_button
         .set_styled_title(&st.vm.model_label, 11.5, &bar_color);
 
-    let footer_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.88, 0.95, 0.94);
+    let footer_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.80, 0.88, 0.88);
     st.footer_model_button.set_styled_title(
         &format!("{} ▾", st.vm.model_label),
         11.5,
@@ -4908,7 +4839,6 @@ fn show_hud_on_main(mtm: MainThreadMarker) {
         panel.makeKeyAndOrderFront(None);
         panel.invalidateShadow();
         panel.makeFirstResponder(Some(&input_view));
-        set_input_focus_chrome_on_main(true);
         publish_hud_panel_window_id(&panel);
     }
 }
