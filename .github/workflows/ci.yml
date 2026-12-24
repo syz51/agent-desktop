@@ -49,6 +49,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Xvfb & clipboard tools for live Linux tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xclip
+      - run: cargo check --locked -p desktop-daemon --bin desktopd
+      - run: cargo check --locked -p desktop --bin desktop
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run full workspace tests under live Xvfb display
         run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test --workspace --locked
