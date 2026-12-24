@@ -15,6 +15,9 @@ use crate::browser::ws::{LoopbackWsClient, resolve_http_version_ws_url};
 use crate::tree::{AxNodeData, RecordOutcome, SnapshotWalkBuilder, WalkBudget};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
+/// Handshake wait budget for Chromium M144+'s `chrome://inspect/#remote-debugging` consent prompt
+/// ("Allow remote debugging?"), which holds the HTTP 101 WebSocket Upgrade until the user clicks Allow.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(350);
 
@@ -139,6 +142,13 @@ impl CdpConnection {
     /// Connect to a validated loopback [`CdpEndpoint`] (resolving `GET /json/version` first
     /// when configured as an HTTP discovery port).
     pub fn connect(endpoint: &CdpEndpoint) -> Result<Self, RpcError> {
+        Self::connect_with_handshake_timeout(endpoint, HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn connect_with_handshake_timeout(
+        endpoint: &CdpEndpoint,
+        handshake_timeout: Duration,
+    ) -> Result<Self, RpcError> {
         let resolved = match endpoint {
             CdpEndpoint::Ws { .. } => endpoint.clone(),
             CdpEndpoint::HttpDiscovery { host, port } => {
@@ -157,7 +167,9 @@ impl CdpConnection {
                 "CDP discovery did not yield a ws:// endpoint",
             ));
         };
-        let ws = LoopbackWsClient::connect(&host, port, &path, CONNECT_TIMEOUT, IO_TIMEOUT)?;
+        let mut ws =
+            LoopbackWsClient::connect(&host, port, &path, CONNECT_TIMEOUT, handshake_timeout)?;
+        ws.set_io_timeout(IO_TIMEOUT);
         Ok(Self {
             ws,
             next_id: 1,
@@ -1345,5 +1357,55 @@ mod tests {
                 height: 36.0,
             }
         );
+    }
+
+    #[test]
+    fn handshake_timeout_waits_for_delayed_m144_consent_upgrade() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::browser::ws::compute_ws_accept;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((n, v)) = line.split_once(':')
+                    && n.trim().eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    key = v.trim().to_string();
+                }
+            }
+            // Simulate Chromium M144+ holding the 101 upgrade while user clicks Allow.
+            thread::sleep(Duration::from_millis(250));
+            let accept = compute_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 WebSocket Protocol Handshake\r\n\
+                 Upgrade: WebSocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+            reader.get_mut().flush().unwrap();
+        });
+
+        let ep = CdpEndpoint::Ws {
+            host: "127.0.0.1".into(),
+            port,
+            path: "/devtools/browser/consent-test".into(),
+        };
+        let conn = CdpConnection::connect_with_handshake_timeout(&ep, Duration::from_secs(2))
+            .expect("handshake timeout must wait for delayed 101 approval");
+        assert!(!conn.is_transport_broken());
+        server.join().unwrap();
     }
 }

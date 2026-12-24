@@ -21,8 +21,7 @@ use desktop_proto::{
     AppInfo, BrowserFastLaneConfig, ClickMode, DisplayInfo, ErrorCode, FindParams, FocusMode,
     ImageFormat, KeyCombo, MAX_READ_TEXT_CHARS, Modifiers, MouseButton, PermissionsStatus, Point,
     PolicyConfig, ReadTextMode, ReadTextResult, RpcError, ScreenState, ScreenshotTarget,
-    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo, best_matching_window,
-    truncate_read_text,
+    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo, truncate_read_text,
 };
 
 use crate::backend::{
@@ -111,14 +110,7 @@ impl BrowserFastLaneBackend {
         if let Some(wid) = window_id {
             return windows.into_iter().find(|w| w.id == wid);
         }
-        if let Some(app_query) = app {
-            return best_matching_window(&windows, app_query).cloned();
-        }
-        windows
-            .iter()
-            .find(|w| w.focused)
-            .or_else(|| windows.first())
-            .cloned()
+        select_browser_window(&windows, app).cloned()
     }
 
     fn with_connection<T, F>(&self, endpoint: &CdpEndpoint, f: F) -> Result<T, RpcError>
@@ -337,9 +329,11 @@ impl BrowserFastLaneBackend {
                 if explicit_browser_root {
                     return Err(err);
                 }
-                tracing::debug!(
+                tracing::info!(
                     app = %window.app.name,
-                    %err,
+                    window_id = window.id,
+                    code = ?err.code,
+                    detail = %err.message,
                     "CDP fast lane snapshot fell back to OS AX"
                 );
                 Ok(None)
@@ -982,6 +976,59 @@ impl PlatformBackend for BrowserFastLaneBackend {
     fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
         self.inner.set_clipboard(text)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BrowserWindowScore {
+    rank: Option<desktop_proto::AppMatchRank>,
+    primary_focus: bool,
+    normal_layer: bool,
+    not_minimized: bool,
+    has_title: bool,
+    substantial: bool,
+    secondary_focus: bool,
+    area: u64,
+}
+
+/// Select the real browser window when targeting by `--app` or implicit focus, skipping tiny
+/// untitled `layer == 0` helper windows (such as Chrome's hover-URL status bubble or tooltips)
+/// that often appear ahead of the main browser window in z-order.
+fn select_browser_window<'a>(
+    windows: &'a [WindowInfo],
+    app_query: Option<&str>,
+) -> Option<&'a WindowInfo> {
+    let mut best: Option<(BrowserWindowScore, &'a WindowInfo)> = None;
+    for w in windows {
+        let rank = if let Some(q) = app_query {
+            let Some(r) = w.app.match_rank(q) else {
+                continue;
+            };
+            Some(r)
+        } else {
+            None
+        };
+        let is_substantial =
+            w.bounds.is_finite() && w.bounds.width >= 200.0 && w.bounds.height >= 120.0;
+        let area = if w.bounds.is_finite() && w.bounds.width > 0.0 && w.bounds.height > 0.0 {
+            (w.bounds.width * w.bounds.height) as u64
+        } else {
+            0
+        };
+        let score = BrowserWindowScore {
+            rank,
+            primary_focus: app_query.is_none() && w.focused,
+            normal_layer: w.layer == 0,
+            not_minimized: !w.minimized,
+            has_title: !w.title.trim().is_empty(),
+            substantial: is_substantial,
+            secondary_focus: app_query.is_some() && w.focused,
+            area,
+        };
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, w));
+        }
+    }
+    best.map(|(_, w)| w)
 }
 
 #[cfg(test)]
@@ -2224,5 +2271,80 @@ mod tests {
             aliases.is_empty(),
             "OS AX (@e) -> CDP (@b) transition must not produce cross-prefix aliases: {aliases:?}"
         );
+    }
+
+    #[test]
+    fn select_browser_window_skips_chrome_untitled_helper_bubble() {
+        let chrome = AppInfo {
+            name: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            pid: Some(61712),
+            path: Some("/Applications/Google Chrome.app".into()),
+            running: true,
+        };
+        let windows = vec![
+            // Unrelated app appearing first in z-order must be skipped cleanly.
+            WindowInfo {
+                id: 100,
+                title: "Notes".into(),
+                app: AppInfo {
+                    name: "Notes".into(),
+                    bundle_id: Some("com.apple.Notes".into()),
+                    pid: Some(42),
+                    path: None,
+                    running: true,
+                },
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1200.0,
+                    height: 900.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: true,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            },
+            // Tiny untitled layer=0 hover-URL status bubble appearing first in z-order.
+            WindowInfo {
+                id: 46056,
+                title: String::new(),
+                app: chrome.clone(),
+                bounds: Rect {
+                    x: 55.0,
+                    y: 1330.0,
+                    width: 247.0,
+                    height: 22.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: false,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            },
+            // Real main browser window behind the status bubble.
+            WindowInfo {
+                id: 45346,
+                title: "Dashboard - Google Chrome".into(),
+                app: chrome,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 30.0,
+                    width: 2560.0,
+                    height: 1321.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: false,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            },
+        ];
+        let picked = select_browser_window(&windows, Some("Google Chrome")).unwrap();
+        assert_eq!(picked.id, 45346);
     }
 }
