@@ -242,7 +242,9 @@ desktop copilot memory search "overlay" --app Xcode --limit 5
 desktop copilot memory events --kind t3_thread_status --limit 20
 
 # Local bilingual (EN/ZH) voice I/O: SenseVoice INT8 + Silero VAD STT & OmniVoice 4-bit MLX TTS
-desktop copilot voice setup                 # provisions both OmniVoice TTS + SenseVoice/Silero STT models
+desktop copilot voice setup                 # provisions persistent tts-venv + OmniVoice TTS & SenseVoice/Silero STT models
+desktop copilot voice setup --check-only    # read-only check of tts-venv, voice refs, and STT models without modifying disk
+desktop copilot voice setup --force --tts-only  # force rebuild persistent tts-venv and re-verify OmniVoice worker
 desktop copilot voice setup --stt-only      # download & verify only SenseVoice INT8 + Silero VAD ONNX models
 desktop copilot voice status
 desktop copilot voice test --tts-text "Task 53 passed in v0.4.2. 第53个任务已完成。"
@@ -263,8 +265,11 @@ strictly while recording (`0%` idle CPU), SenseVoice + Silero VAD models load la
 unload after 10 min idle, and starting the mic automatically barges in on active TTS and gates playback
 via `TtsEchoGuard`.
 
-**Local TTS & private voice cloning (`~/.config/agent-desktop/voice/`):** Toggle spoken replies
-anytime from the **Speak / Mute** pill in the Copilot HUD bar (persisted under `[tts]` in
+**Local TTS & private voice cloning (`~/.local/share/agent-desktop/tts-venv`, `~/.config/agent-desktop/voice/`):**
+Run `desktop copilot voice setup` once to provision the persistent `~/.local/share/agent-desktop/tts-venv`
+environment (`mlx-audio` + `soundfile`) for fast, offline-safe wake-from-idle (falling back cleanly to
+ephemeral `uv run` if not provisioned yet; inspect readiness anytime with `desktop copilot voice status`).
+Toggle spoken replies anytime from the **Speak / Mute** pill in the Copilot HUD bar (persisted under `[tts]` in
 `~/.config/agent-desktop/copilot.toml`, alongside `steps = 8`, `normalize_digits = true`, and
 `idle_unload_secs = 600`). Pressing `Esc`, clicking `Stop`, muting, or submitting a new prompt
 triggers instant `< 20 ms` barge-in, and `TtsEchoGuard` gates local STT mic capture while audio

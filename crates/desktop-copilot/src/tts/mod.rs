@@ -33,8 +33,10 @@ pub use track::{
     split_dual_track_reply,
 };
 pub use worker::{
-    ClauseKind, OMNIVOICE_WORKER_SCRIPT, TtsClauseReport, TtsController, TtsSetupReport, TtsStatus,
-    TtsTestReport, TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig,
-    VoiceRefEntry, VoiceRefInspection, WorkerReadyInfo, inspect_voice_refs,
-    materialize_worker_script, setup_and_verify_tts, synthesize_and_test_tts,
+    ClauseKind, OMNIVOICE_WORKER_SCRIPT, TTS_VENV_PACKAGES, TtsClauseReport, TtsController,
+    TtsSetupOptions, TtsSetupReport, TtsStatus, TtsTestReport, TtsTurnStream, TtsVenvInspection,
+    TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig, VoiceRefEntry, VoiceRefInspection,
+    WorkerReadyInfo, inspect_tts_venv, inspect_voice_refs, materialize_worker_script,
+    setup_and_verify_tts, setup_and_verify_tts_with_options, synthesize_and_test_tts,
+    tts_venv_python_path,
 };
