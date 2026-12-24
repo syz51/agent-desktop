@@ -157,10 +157,9 @@ impl BrowserFastLaneBackend {
 
         let conn = entry.conn.as_mut().expect("checked connected above");
         let res = f(conn);
-        if let Err(ref err) = res
-            && matches!(err.code, ErrorCode::BackendError | ErrorCode::Timeout)
-        {
-            // Drop broken transport socket and apply backoff so next call falls back cleanly.
+        // Only tear down the persistent socket and apply reconnect backoff when the WebSocket
+        // transport itself broke (never on normal CDP JSON-RPC errors like detached DOM nodes).
+        if conn.is_transport_broken() {
             entry.conn = None;
             entry.backoff_until = Some(Instant::now() + CONNECT_FAILURE_BACKOFF);
         }
@@ -170,6 +169,7 @@ impl BrowserFastLaneBackend {
     fn verify_live_target_origin(
         conn: &mut CdpConnection,
         target_id: &str,
+        expected_origin: Option<&str>,
         browser_cfg: &BrowserFastLaneConfig,
     ) -> Result<CdpTargetInfo, RpcError> {
         let targets = conn.get_targets()?;
@@ -177,7 +177,7 @@ impl BrowserFastLaneBackend {
             .into_iter()
             .find(|t| t.target_id == target_id && t.target_type == "page")
         else {
-            conn.invalidate_session(target_id);
+            conn.detach_target(target_id);
             return Err(RpcError::with_next(
                 ErrorCode::StaleRef,
                 "browser tab closed or detached",
@@ -185,9 +185,21 @@ impl BrowserFastLaneBackend {
             ));
         };
         match evaluate_target_url(&target.url, browser_cfg) {
-            OriginDecision::Allow { .. } => Ok(target),
+            OriginDecision::Allow { canonical_origin } => {
+                if let Some(expected) = expected_origin
+                    && expected != canonical_origin
+                {
+                    conn.detach_target(target_id);
+                    return Err(RpcError::with_next(
+                        ErrorCode::StaleRef,
+                        format!("browser tab navigated from {expected} to {canonical_origin}"),
+                        "Take a fresh snapshot or find for the new origin.",
+                    ));
+                }
+                Ok(target)
+            }
             OriginDecision::Deny { reason } => {
-                conn.invalidate_session(target_id);
+                conn.detach_target(target_id);
                 Err(RpcError::with_next(
                     ErrorCode::PolicyDenied,
                     format!("browser tab navigated to a disallowed origin: {reason}"),
@@ -197,40 +209,60 @@ impl BrowserFastLaneBackend {
         }
     }
 
+    fn is_app_denied(policy: &PolicyConfig, app: &AppInfo) -> bool {
+        policy
+            .deny_apps
+            .iter()
+            .any(|rule| app.matches_policy_rule(rule))
+    }
+
     fn try_cdp_snapshot(
         &self,
         params: &SnapshotParams,
         redact_passwords: bool,
         ephemeral: bool,
-    ) -> Option<Snapshot> {
+    ) -> Result<Option<Snapshot>, RpcError> {
+        let explicit_browser_root = params.root_ref.as_deref().is_some_and(is_browser_ref);
         // Explicit `@eN` root_ref drills into OS AX chrome (e.g. toolbar/omnibox).
-        if let Some(root_ref) = params.root_ref.as_deref()
-            && !is_browser_ref(root_ref)
-        {
-            return None;
+        if params.root_ref.is_some() && !explicit_browser_root {
+            return Ok(None);
         }
 
         let policy = self.load_policy_best_effort();
         if !policy.browser.enabled {
-            return None;
+            if explicit_browser_root {
+                return Err(RpcError::with_next(
+                    ErrorCode::PolicyDenied,
+                    "browser fast lane disabled while resolving browser root_ref",
+                    "Take a fresh OS Accessibility snapshot or re-enable [browser].enabled in policy.toml.",
+                ));
+            }
+            return Ok(None);
         }
         let effective_redact = redact_passwords || policy.browser.redact_secrets;
 
         let root_entry = if let Some(root_ref) = params.root_ref.as_deref() {
-            let mut lru = self.refs.lock().unwrap_or_else(|e| e.into_inner());
-            Some(lru.get(root_ref)?.clone())
+            Some(self.lookup_browser_ref(root_ref)?)
         } else {
             None
         };
 
-        let window = if let Some(ref entry) = root_entry {
-            self.resolve_target_window(entry.window_id, Some(&entry.app.name))?
+        let Some(window) = (if let Some(ref entry) = root_entry {
+            self.resolve_target_window(entry.window_id, Some(&entry.app.name))
         } else {
-            self.resolve_target_window(params.window_id, params.app.as_deref())?
+            self.resolve_target_window(params.window_id, params.app.as_deref())
+        }) else {
+            return Ok(None);
         };
-        let browser = match_supported_browser(&window.app, &policy.browser)?;
-        let endpoint = if let Some(ref entry) = root_entry {
-            entry.endpoint.clone()
+        // Never touch DevToolsActivePort or open a WebSocket for an app in policy.deny_apps.
+        if Self::is_app_denied(&policy, &window.app) {
+            return Ok(None);
+        }
+        let Some(browser) = match_supported_browser(&window.app, &policy.browser) else {
+            return Ok(None);
+        };
+        let Some(endpoint) = (if let Some(ref entry) = root_entry {
+            Some(entry.endpoint.clone())
         } else {
             discover_cdp_endpoint(
                 &window.app,
@@ -238,24 +270,21 @@ impl BrowserFastLaneBackend {
                 &policy.browser,
                 self.home_dir.as_deref(),
                 self.inner.is_macos(),
-            )?
+            )
+        }) else {
+            return Ok(None);
         };
 
         let snapshot_id = self.next_snapshot_id();
         let root_ax_id = root_entry.as_ref().map(|e| e.ax_node_id.clone());
         let root_target_id = root_entry.as_ref().map(|e| e.target_id.clone());
+        let root_origin = root_entry.as_ref().map(|e| e.origin.clone());
 
         let result = self.with_connection(&endpoint, |conn| {
-            let targets = conn.get_targets()?;
             let matched = if let Some(ref tid) = root_target_id {
-                targets
-                    .iter()
-                    .find(|t| t.target_id == *tid && t.target_type == "page")
-                    .cloned()
-                    .ok_or_else(|| {
-                        RpcError::new(ErrorCode::StaleRef, "root_ref browser tab closed")
-                    })?
+                Self::verify_live_target_origin(conn, tid, root_origin.as_deref(), &policy.browser)?
             } else {
+                let targets = conn.get_targets()?;
                 match_page_target(&window.title, browser, &targets)
                     .cloned()
                     .ok_or_else(|| {
@@ -302,15 +331,18 @@ impl BrowserFastLaneBackend {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(snap.snapshot_id.clone(), ref_map);
                 }
-                Some(snap)
+                Ok(Some(snap))
             }
             Err(err) => {
+                if explicit_browser_root {
+                    return Err(err);
+                }
                 tracing::debug!(
                     app = %window.app.name,
                     %err,
                     "CDP fast lane snapshot fell back to OS AX"
                 );
-                None
+                Ok(None)
             }
         }
     }
@@ -469,7 +501,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
         params: &SnapshotParams,
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError> {
-        if let Some(snap) = self.try_cdp_snapshot(params, redact_passwords, false) {
+        if let Some(snap) = self.try_cdp_snapshot(params, redact_passwords, false)? {
             return Ok(snap);
         }
         self.inner.snapshot(params, redact_passwords)
@@ -480,7 +512,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
         params: &SnapshotParams,
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError> {
-        if let Some(snap) = self.try_cdp_snapshot(params, redact_passwords, true) {
+        if let Some(snap) = self.try_cdp_snapshot(params, redact_passwords, true)? {
             return Ok(snap);
         }
         self.inner.snapshot_ephemeral(params, redact_passwords)
@@ -510,6 +542,9 @@ impl PlatformBackend for BrowserFastLaneBackend {
         else {
             return self.inner.find_elements(params, redact_passwords);
         };
+        if Self::is_app_denied(&policy, &window.app) {
+            return self.inner.find_elements(params, redact_passwords);
+        }
         let Some(browser) = match_supported_browser(&window.app, &policy.browser) else {
             return self.inner.find_elements(params, redact_passwords);
         };
@@ -621,18 +656,21 @@ impl PlatformBackend for BrowserFastLaneBackend {
         }
         let entry = self.lookup_browser_ref(ref_id)?;
         let live_bounds = self.with_connection(&entry.endpoint, |conn| {
-            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            Self::verify_live_target_origin(
+                conn,
+                &entry.target_id,
+                Some(&entry.origin),
+                &policy.browser,
+            )?;
             let Some(dom_id) = entry.backend_dom_node_id else {
                 return Ok(entry.bounds);
             };
             let session_id = conn.attach_target(&entry.target_id)?;
-            match conn.node_viewport_rect(&session_id, dom_id) {
-                Ok(vp) => Ok(entry
-                    .window_bounds
-                    .map(|wb| viewport_to_global_rect(vp, wb, entry.viewport_inset))
-                    .or(Some(vp))),
-                Err(_) => Ok(entry.bounds),
-            }
+            let vp = conn.node_viewport_rect(&session_id, dom_id)?;
+            Ok(entry
+                .window_bounds
+                .map(|wb| viewport_to_global_rect(vp, wb, entry.viewport_inset))
+                .or(Some(vp)))
         })?;
         Ok(ResolvedRef {
             ref_id: ref_id.to_string(),
@@ -731,7 +769,12 @@ impl PlatformBackend for BrowserFastLaneBackend {
             )
         })?;
         let center = self.with_connection(&entry.endpoint, |conn| {
-            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            Self::verify_live_target_origin(
+                conn,
+                &entry.target_id,
+                Some(&entry.origin),
+                &policy.browser,
+            )?;
             let session_id = conn.attach_target(&entry.target_id)?;
             conn.click_node(&session_id, dom_id, button, count, mods, click_mode)
         })?;
@@ -805,7 +848,12 @@ impl PlatformBackend for BrowserFastLaneBackend {
             )
         })?;
         self.with_connection(&entry.endpoint, |conn| {
-            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            Self::verify_live_target_origin(
+                conn,
+                &entry.target_id,
+                Some(&entry.origin),
+                &policy.browser,
+            )?;
             let session_id = conn.attach_target(&entry.target_id)?;
             conn.scroll_node(&session_id, dom_id, direction, amount)
         })?;
@@ -847,7 +895,12 @@ impl PlatformBackend for BrowserFastLaneBackend {
             )
         })?;
         self.with_connection(&entry.endpoint, |conn| {
-            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            Self::verify_live_target_origin(
+                conn,
+                &entry.target_id,
+                Some(&entry.origin),
+                &policy.browser,
+            )?;
             let session_id = conn.attach_target(&entry.target_id)?;
             conn.set_text_node(&session_id, dom_id, text, replace, submit)
         })?;
@@ -905,7 +958,12 @@ impl PlatformBackend for BrowserFastLaneBackend {
             )
         })?;
         let (dom_secret, raw_text) = self.with_connection(&entry.endpoint, |conn| {
-            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            Self::verify_live_target_origin(
+                conn,
+                &entry.target_id,
+                Some(&entry.origin),
+                &policy.browser,
+            )?;
             let session_id = conn.attach_target(&entry.target_id)?;
             conn.read_text_node(&session_id, dom_id, mode, effective_redact)
         })?;
@@ -949,8 +1007,16 @@ mod tests {
         tab_title: String,
         input_value: String,
         password_value: String,
+        otp_value: String,
+        sensitive_value: String,
+        scroll_offset_y: f64,
+        detached_node_ids: Vec<i64>,
+        omit_ax_node_ids: Vec<String>,
         clicked_coords: Vec<(f64, f64)>,
+        key_events: Vec<(String, String, Option<String>)>,
+        ax_tree_params: Vec<Value>,
         methods_called: Vec<String>,
+        connections_accepted: usize,
     }
 
     struct MockCdpServer {
@@ -970,8 +1036,16 @@ mod tests {
                 tab_title: initial_title.to_string(),
                 input_value: "initial".to_string(),
                 password_value: "super-secret-pw".to_string(),
+                otp_value: "654321".to_string(),
+                sensitive_value: "sk-live-secret".to_string(),
+                scroll_offset_y: 0.0,
+                detached_node_ids: Vec::new(),
+                omit_ax_node_ids: Vec::new(),
                 clicked_coords: Vec::new(),
+                key_events: Vec::new(),
+                ax_tree_params: Vec::new(),
                 methods_called: Vec::new(),
+                connections_accepted: 0,
             }));
             let shutdown = Arc::new(AtomicBool::new(false));
             let state_bg = Arc::clone(&state);
@@ -1087,6 +1161,7 @@ mod tests {
         if reader.get_mut().write_all(resp.as_bytes()).is_err() {
             return;
         }
+        state.lock().unwrap().connections_accepted += 1;
 
         while !shutdown.load(Ordering::Acquire) {
             let raw = match read_ws_client_text(&mut reader) {
@@ -1115,153 +1190,239 @@ mod tests {
             let mut st = state.lock().unwrap();
             st.methods_called.push(method.clone());
 
-            let result = match method.as_str() {
-                "Target.getTargets" => json!({
-                    "targetInfos": [{
-                        "targetId": "page-1",
-                        "type": "page",
-                        "title": st.tab_title,
-                        "url": st.tab_url,
-                        "attached": false
-                    }]
-                }),
-                "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
-                "Runtime.evaluate" => json!({
-                    "result": {
-                        "value": {
-                            "outerWidth": 1200,
-                            "outerHeight": 800,
-                            "innerWidth": 1200,
-                            "innerHeight": 720
-                        }
+            let reply = if method == "DOM.getContentQuads"
+                && params
+                    .get("backendNodeId")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|nid| st.detached_node_ids.contains(&nid))
+            {
+                json!({
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": "Could not find node with given id"
                     }
-                }),
-                "DOMSnapshot.captureSnapshot" => json!({
-                    "documents": [{
-                        "nodes": { "backendNodeId": [101, 102, 103] },
-                        "layout": {
-                            "nodeIndex": [0, 1, 2],
-                            "bounds": [
-                                [20.0, 40.0, 200.0, 32.0],
-                                [20.0, 90.0, 200.0, 32.0],
-                                [20.0, 140.0, 120.0, 36.0]
-                            ]
-                        }
-                    }]
-                }),
-                "Accessibility.getFullAXTree" => json!({
-                    "nodes": [
-                        {
-                            "nodeId": "ax-root",
-                            "ignored": false,
-                            "role": { "type": "role", "value": "RootWebArea" },
-                            "name": { "type": "computedString", "value": st.tab_title },
-                            "childIds": ["ax-input", "ax-pw", "ax-btn"]
-                        },
-                        {
-                            "nodeId": "ax-input",
-                            "ignored": false,
-                            "role": { "type": "role", "value": "textbox" },
-                            "name": { "type": "computedString", "value": "Search Repo" },
-                            "value": { "type": "string", "value": st.input_value },
-                            "backendDOMNodeId": 101,
-                            "properties": [
-                                { "name": "editable", "value": { "type": "string", "value": "plaintext" } }
-                            ],
-                            "childIds": []
-                        },
-                        {
-                            "nodeId": "ax-pw",
-                            "ignored": false,
-                            "role": { "type": "role", "value": "textbox" },
-                            "name": { "type": "computedString", "value": "API Token" },
-                            "value": { "type": "string", "value": st.password_value },
-                            "backendDOMNodeId": 102,
-                            "properties": [
-                                { "name": "isPassword", "value": { "type": "boolean", "value": true } },
-                                { "name": "autocomplete", "value": { "type": "string", "value": "current-password" } }
-                            ],
-                            "childIds": []
-                        },
-                        {
-                            "nodeId": "ax-btn",
-                            "ignored": false,
-                            "role": { "type": "role", "value": "button" },
-                            "name": { "type": "computedString", "value": "Submit" },
-                            "backendDOMNodeId": 103,
-                            "childIds": []
-                        }
-                    ]
-                }),
-                "DOM.scrollIntoViewIfNeeded" | "DOM.focus" => json!({}),
-                "DOM.getContentQuads" => {
-                    let node_id = params
-                        .get("backendNodeId")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let (x, y, w, h) = match node_id {
-                        101 => (20.0, 40.0, 200.0, 32.0),
-                        102 => (20.0, 90.0, 200.0, 32.0),
-                        _ => (20.0, 140.0, 120.0, 36.0),
-                    };
-                    json!({
-                        "quads": [[x, y, x + w, y, x + w, y + h, x, y + h]]
-                    })
-                }
-                "DOM.resolveNode" => {
-                    let node_id = params
-                        .get("backendNodeId")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    json!({ "object": { "objectId": format!("obj-{node_id}") } })
-                }
-                "Runtime.callFunctionOn" => {
-                    let obj_id = params.get("objectId").and_then(Value::as_str).unwrap_or("");
-                    let decl = params
-                        .get("functionDeclaration")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if decl.contains("selectAllChildren") {
-                        if obj_id == "obj-101" {
-                            st.input_value.clear();
-                        }
-                        json!({ "result": { "value": true } })
-                    } else {
-                        let redact = params
-                            .pointer("/arguments/1/value")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        if obj_id == "obj-102" {
-                            if redact {
-                                json!({ "result": { "value": { "secret": true, "text": "" } } })
-                            } else {
-                                json!({ "result": { "value": { "secret": false, "text": st.password_value } } })
+                })
+                .to_string()
+            } else {
+                let result = match method.as_str() {
+                    "Target.getTargets" => json!({
+                        "targetInfos": [{
+                            "targetId": "page-1",
+                            "type": "page",
+                            "title": st.tab_title,
+                            "url": st.tab_url,
+                            "attached": false
+                        }]
+                    }),
+                    "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                    "Target.detachFromTarget" => json!({}),
+                    "Runtime.evaluate" => json!({
+                        "result": {
+                            "value": {
+                                "outerWidth": 1200,
+                                "outerHeight": 800,
+                                "innerWidth": 1200,
+                                "innerHeight": 720
                             }
+                        }
+                    }),
+                    "DOMSnapshot.captureSnapshot" => json!({
+                        "strings": [
+                            "type",
+                            "password",
+                            "autocomplete",
+                            "one-time-code",
+                            "data-sensitive",
+                            ""
+                        ],
+                        "documents": [{
+                            "scrollOffsetX": 0.0,
+                            "scrollOffsetY": st.scroll_offset_y,
+                            "nodes": {
+                                "backendNodeId": [101, 102, 103, 104, 105],
+                                "attributes": [
+                                    [],
+                                    [0, 1],
+                                    [],
+                                    [2, 3],
+                                    [4, 5]
+                                ]
+                            },
+                            "layout": {
+                                "nodeIndex": [0, 1, 2, 3, 4],
+                                "bounds": [
+                                    [20.0, 40.0 + st.scroll_offset_y, 200.0, 32.0],
+                                    [20.0, 90.0 + st.scroll_offset_y, 200.0, 32.0],
+                                    [20.0, 140.0 + st.scroll_offset_y, 120.0, 36.0],
+                                    [20.0, 190.0 + st.scroll_offset_y, 200.0, 32.0],
+                                    [20.0, 240.0 + st.scroll_offset_y, 200.0, 32.0]
+                                ]
+                            }
+                        }]
+                    }),
+                    "Accessibility.getFullAXTree" => {
+                        st.ax_tree_params.push(params.clone());
+                        let all_nodes = vec![
+                            json!({
+                                "nodeId": "ax-root",
+                                "ignored": false,
+                                "role": { "type": "role", "value": "RootWebArea" },
+                                "name": { "type": "computedString", "value": st.tab_title },
+                                "childIds": ["ax-input", "ax-pw", "ax-btn", "ax-otp", "ax-sens"]
+                            }),
+                            json!({
+                                "nodeId": "ax-input",
+                                "ignored": false,
+                                "role": { "type": "role", "value": "textbox" },
+                                "name": { "type": "computedString", "value": "Search Repo" },
+                                "value": { "type": "string", "value": st.input_value },
+                                "backendDOMNodeId": 101,
+                                "properties": [
+                                    { "name": "editable", "value": { "type": "string", "value": "plaintext" } }
+                                ],
+                                "childIds": []
+                            }),
+                            json!({
+                                "nodeId": "ax-pw",
+                                "ignored": false,
+                                "role": { "type": "role", "value": "textbox" },
+                                "name": { "type": "computedString", "value": "API Token" },
+                                "value": { "type": "string", "value": st.password_value },
+                                "backendDOMNodeId": 102,
+                                "properties": [],
+                                "childIds": []
+                            }),
+                            json!({
+                                "nodeId": "ax-btn",
+                                "ignored": false,
+                                "role": { "type": "role", "value": "button" },
+                                "name": { "type": "computedString", "value": "Submit" },
+                                "backendDOMNodeId": 103,
+                                "childIds": []
+                            }),
+                            // Real Chromium omits autocomplete="one-time-code" and data-sensitive
+                            // from Accessibility.getFullAXTree; DOMSnapshot attributes must redact them.
+                            json!({
+                                "nodeId": "ax-otp",
+                                "ignored": false,
+                                "role": { "type": "role", "value": "textbox" },
+                                "name": { "type": "computedString", "value": "Verification Code" },
+                                "value": { "type": "string", "value": st.otp_value },
+                                "backendDOMNodeId": 104,
+                                "properties": [],
+                                "childIds": []
+                            }),
+                            json!({
+                                "nodeId": "ax-sens",
+                                "ignored": false,
+                                "role": { "type": "role", "value": "textbox" },
+                                "name": { "type": "computedString", "value": "Secret Key" },
+                                "value": { "type": "string", "value": st.sensitive_value },
+                                "backendDOMNodeId": 105,
+                                "properties": [],
+                                "childIds": []
+                            }),
+                        ];
+                        let filtered: Vec<Value> = all_nodes
+                            .into_iter()
+                            .filter(|n| {
+                                n.get("nodeId")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|nid| !st.omit_ax_node_ids.iter().any(|o| o == nid))
+                            })
+                            .collect();
+                        json!({ "nodes": filtered })
+                    }
+                    "DOM.scrollIntoViewIfNeeded" | "DOM.focus" => json!({}),
+                    "DOM.getContentQuads" => {
+                        let node_id = params
+                            .get("backendNodeId")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let (x, y, w, h) = match node_id {
+                            101 => (20.0, 40.0, 200.0, 32.0),
+                            102 => (20.0, 90.0, 200.0, 32.0),
+                            104 => (20.0, 190.0, 200.0, 32.0),
+                            105 => (20.0, 240.0, 200.0, 32.0),
+                            _ => (20.0, 140.0, 120.0, 36.0),
+                        };
+                        json!({
+                            "quads": [[x, y, x + w, y, x + w, y + h, x, y + h]]
+                        })
+                    }
+                    "DOM.resolveNode" => {
+                        let node_id = params
+                            .get("backendNodeId")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        json!({ "object": { "objectId": format!("obj-{node_id}") } })
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let obj_id = params.get("objectId").and_then(Value::as_str).unwrap_or("");
+                        let decl = params
+                            .get("functionDeclaration")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if decl.contains("selectAllChildren") {
+                            if obj_id == "obj-101" {
+                                st.input_value.clear();
+                            }
+                            json!({ "result": { "value": true } })
                         } else {
-                            json!({ "result": { "value": { "secret": false, "text": st.input_value } } })
+                            let redact = params
+                                .pointer("/arguments/1/value")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            if obj_id == "obj-102" {
+                                if redact {
+                                    json!({ "result": { "value": { "secret": true, "text": "" } } })
+                                } else {
+                                    json!({ "result": { "value": { "secret": false, "text": st.password_value } } })
+                                }
+                            } else {
+                                json!({ "result": { "value": { "secret": false, "text": st.input_value } } })
+                            }
                         }
                     }
-                }
-                "Input.insertText" => {
-                    if let Some(txt) = params.get("text").and_then(Value::as_str) {
-                        st.input_value.push_str(txt);
+                    "Input.insertText" => {
+                        if let Some(txt) = params.get("text").and_then(Value::as_str) {
+                            st.input_value.push_str(txt);
+                        }
+                        json!({})
                     }
-                    json!({})
-                }
-                "Input.dispatchKeyEvent" => json!({}),
-                "Input.dispatchMouseEvent" => {
-                    if params.get("type").and_then(Value::as_str) == Some("mousePressed") {
-                        let x = params.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-                        let y = params.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-                        st.clicked_coords.push((x, y));
+                    "Input.dispatchKeyEvent" => {
+                        let ev_type = params
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let key = params
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let text = params
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        st.key_events.push((ev_type, key, text));
+                        json!({})
                     }
-                    json!({})
-                }
-                _ => json!({}),
+                    "Input.dispatchMouseEvent" => {
+                        if params.get("type").and_then(Value::as_str) == Some("mousePressed") {
+                            let x = params.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                            let y = params.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                            st.clicked_coords.push((x, y));
+                        }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                json!({ "id": id, "result": result }).to_string()
             };
             drop(st);
 
-            let reply = json!({ "id": id, "result": result }).to_string();
             if write_ws_text(reader.get_mut(), &reply).is_err() {
                 break;
             }
@@ -1395,6 +1556,14 @@ mod tests {
         assert!(
             !compact.contains("super-secret-pw"),
             "raw password must never appear in CDP snapshot:\n{compact}"
+        );
+        assert!(
+            !compact.contains("654321"),
+            "HTML autocomplete=one-time-code must be redacted via DOMSnapshot attributes:\n{compact}"
+        );
+        assert!(
+            !compact.contains("sk-live-secret"),
+            "HTML data-sensitive must be redacted via DOMSnapshot attributes:\n{compact}"
         );
 
         // 2. Find locates the textbox, password input, and Submit button via CDP.
@@ -1553,6 +1722,16 @@ mod tests {
             server.state.lock().unwrap().clicked_coords.len(),
             1,
             "denied navigation click must never dispatch CDP mouse events"
+        );
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .methods_called
+                .iter()
+                .any(|m| m == "Target.detachFromTarget"),
+            "origin denial must detach Chromium's CDP session via Target.detachFromTarget"
         );
 
         // Fresh snapshot on the denied banking origin transparently falls back to OS AX (@eN).
@@ -1721,5 +1900,299 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
+    }
+
+    #[test]
+    fn cdp_security_and_correctness_regressions() {
+        // 1. policy.deny_apps must block CDP BEFORE opening any WebSocket or reading DevToolsActivePort.
+        {
+            let home = TempDir::new().unwrap();
+            let server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+            let mut cfg = PolicyConfig::default();
+            cfg.browser.enabled = true;
+            cfg.deny_apps = vec!["Helium".into()];
+            let (engine, _mock) = setup_helium_mock(&home, server.port, cfg);
+
+            let err = engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("test"),
+                    RpcMethod::Snapshot(SnapshotParams {
+                        app: Some("Helium".into()),
+                        ..SnapshotParams::default()
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::PolicyDenied);
+            assert_eq!(
+                server.state.lock().unwrap().connections_accepted,
+                0,
+                "deny_apps must prevent CDP from connecting to the browser"
+            );
+        }
+
+        // 2. Scroll offset subtraction, Enter `char` event on submit: true, detached-node StaleRef
+        //    without dropping the persistent WebSocket, root_ref subtree & StaleRef, and
+        //    cross-origin navigation rejection + Target.detachFromTarget.
+        let home = TempDir::new().unwrap();
+        let server = MockCdpServer::start("https://site-a.example.com/app", "Project Board");
+        server.state.lock().unwrap().scroll_offset_y = 800.0;
+        let mut cfg = PolicyConfig::default();
+        cfg.browser.enabled = true;
+        let (engine, _mock) = setup_helium_mock(&home, server.port, cfg);
+
+        let RpcResult::Snapshot(snap) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot");
+        };
+        let submit = find_in_snapshot(&snap, "Submit", Some("button"), 5);
+        assert_eq!(submit.len(), 1);
+        let submit_ref = submit[0].ref_id.clone();
+        // Even with scrollOffsetY = 800, viewport rect is (20, 140) => global (120, 270).
+        assert_eq!(
+            submit[0].bounds,
+            Some(Rect {
+                x: 120.0,
+                y: 270.0,
+                width: 120.0,
+                height: 36.0,
+            })
+        );
+
+        let search = find_in_snapshot(&snap, "Search Repo", Some("textfield"), 5);
+        assert_eq!(search.len(), 1);
+        let search_ref = search[0].ref_id.clone();
+
+        // set_text(..., submit: true) must emit rawKeyDown, char("\r"), and keyUp for Enter.
+        let RpcResult::Act(submit_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::SetText {
+                        ref_id: Some(search_ref.clone()),
+                        query: None,
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None,
+                        text: "hello".into(),
+                        replace: false,
+                        submit: true,
+                        method: TextMethod::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(submit_act.completed, 1);
+        {
+            let st = server.state.lock().unwrap();
+            let enter_events: Vec<_> = st
+                .key_events
+                .iter()
+                .filter(|(_, k, _)| k == "Enter")
+                .cloned()
+                .collect();
+            assert_eq!(
+                enter_events,
+                vec![
+                    ("rawKeyDown".into(), "Enter".into(), None),
+                    ("char".into(), "Enter".into(), Some("\r".into())),
+                    ("keyUp".into(), "Enter".into(), None),
+                ]
+            );
+        }
+
+        // Detach node 103 (Submit): both click_ref and resolve_ref (dry_run) must return StaleRef
+        // WITHOUT tearing down the persistent WebSocket (connections_accepted stays 1).
+        server.state.lock().unwrap().detached_node_ids.push(103);
+        let RpcResult::Act(detached_click) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: submit_ref.clone(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(
+            detached_click.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::StaleRef)
+        );
+        // Hover resolves bounds via resolve_ref: must also fail with StaleRef, not return stale bounds.
+        let RpcResult::Act(detached_hover) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Hover {
+                        target: Target::Ref {
+                            ref_id: submit_ref.clone(),
+                        },
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(
+            detached_hover.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::StaleRef)
+        );
+        // Immediate follow-up CDP call on another live ref still reuses the SAME single WebSocket.
+        let RpcResult::Snapshot(sub_snap) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    root_ref: Some(search_ref.clone()),
+                    max_depth: Some(4),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected subtree Snapshot");
+        };
+        assert_eq!(sub_snap.root.title.as_deref(), Some("Search Repo"));
+        assert_eq!(
+            server.state.lock().unwrap().connections_accepted,
+            1,
+            "detached node errors must not drop the persistent WebSocket"
+        );
+        // root_ref snapshot must omit `depth` from Accessibility.getFullAXTree.
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .ax_tree_params
+                .last()
+                .is_some_and(|p| p.get("depth").is_none())
+        );
+
+        // Missing root_ref node in AX tree must return StaleRef, not silently snapshot the whole page.
+        server
+            .state
+            .lock()
+            .unwrap()
+            .omit_ax_node_ids
+            .push("ax-input".into());
+        let missing_root_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    root_ref: Some(search_ref.clone()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(missing_root_err.code, ErrorCode::StaleRef);
+        server.state.lock().unwrap().omit_ax_node_ids.clear();
+
+        // Cross-origin navigation to another allowed origin must reject the old @bN ref with
+        // StaleRef and call Target.detachFromTarget.
+        server.state.lock().unwrap().tab_url = "https://site-b.example.com/other".into();
+        let RpcResult::Act(cross_origin_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref { ref_id: search_ref },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(
+            cross_origin_act.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::StaleRef)
+        );
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .methods_called
+                .iter()
+                .any(|m| m == "Target.detachFromTarget")
+        );
+
+        // Cross-prefix diff transition (@eN <-> @bN) must never emit cross-prefix aliases.
+        let mut ax_snap = snap.clone();
+        ax_snap.snapshot_id = "s1".into();
+        ax_snap.root.ref_id = "@e1".into();
+        let (_diff, aliases) =
+            crate::tree::compute_snapshot_diff_with_aliases(Some(&ax_snap), &snap);
+        assert!(
+            aliases.is_empty(),
+            "OS AX (@e) -> CDP (@b) transition must not produce cross-prefix aliases: {aliases:?}"
+        );
     }
 }

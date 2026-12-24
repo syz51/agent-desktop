@@ -573,7 +573,8 @@ pub fn match_page_target<'a>(
         return None;
     }
 
-    // 2. Unique prefix match for OS-truncated long window titles (>= 8 chars).
+    // 2. Unique prefix match for OS-truncated long window titles (>= 8 chars on BOTH sides so
+    //    short unrelated tab titles like "X" never hijack a longer window title).
     if norm_win.chars().count() >= 8 {
         let win_lc = norm_win.to_lowercase();
         let prefix: Vec<&CdpTargetInfo> = pages
@@ -581,7 +582,8 @@ pub fn match_page_target<'a>(
             .copied()
             .filter(|t| {
                 let t_lc = t.title.trim().to_lowercase();
-                !t_lc.is_empty() && (t_lc.starts_with(&win_lc) || win_lc.starts_with(&t_lc))
+                t_lc.chars().count() >= 8
+                    && (t_lc.starts_with(&win_lc) || win_lc.starts_with(&t_lc))
             })
             .collect();
         if prefix.len() == 1 {
@@ -846,6 +848,23 @@ mod tests {
         assert!(match_page_target("Duplicate - Helium", helium, &targets).is_none());
         // Unknown title falls back (None).
         assert!(match_page_target("Settings - Helium", helium, &targets).is_none());
+
+        // Short unrelated tab title ("X") must never match a longer unrelated window title.
+        let short_targets = vec![CdpTargetInfo {
+            target_id: "t-short".into(),
+            target_type: "page".into(),
+            title: "X".into(),
+            url: "https://x.example.com".into(),
+            attached: false,
+        }];
+        assert!(
+            match_page_target(
+                "X - Notifications - Audio playing - Helium",
+                helium,
+                &short_targets
+            )
+            .is_none()
+        );
     }
 
     #[test]

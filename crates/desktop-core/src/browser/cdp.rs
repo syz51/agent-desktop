@@ -8,7 +8,8 @@ use desktop_proto::{
 use serde_json::{Value, json};
 
 use crate::browser::security::{
-    CdpEndpoint, CdpTargetInfo, SECRET_REDACTED_VALUE, is_secret_ax_node, parse_cdp_endpoint,
+    CdpEndpoint, CdpTargetInfo, SECRET_REDACTED_VALUE, is_secret_autocomplete, is_secret_ax_node,
+    parse_cdp_endpoint,
 };
 use crate::browser::ws::{LoopbackWsClient, resolve_http_version_ws_url};
 use crate::tree::{AxNodeData, RecordOutcome, SnapshotWalkBuilder, WalkBudget};
@@ -119,6 +120,19 @@ pub struct CdpConnection {
     ws: LoopbackWsClient,
     next_id: u64,
     sessions: HashMap<String, String>,
+    /// Set to `true` only on transport/socket/timeout failure (never on valid CDP JSON-RPC
+    /// protocol errors such as detached DOM nodes), so callers know whether to recycle the socket.
+    transport_broken: bool,
+}
+
+/// Layout rects (converted from document coordinates to viewport coordinates via `scrollOffsetX`/
+/// `scrollOffsetY`) and HTML-attribute-derived secret `backendDOMNodeId`s captured in one
+/// `DOMSnapshot.captureSnapshot` RPC.
+#[derive(Debug, Default)]
+pub struct DomSnapshotInfo {
+    pub viewport_bounds: HashMap<i64, Rect>,
+    pub secret_node_ids: HashSet<i64>,
+    pub password_node_ids: HashSet<i64>,
 }
 
 impl CdpConnection {
@@ -148,7 +162,13 @@ impl CdpConnection {
             ws,
             next_id: 1,
             sessions: HashMap::new(),
+            transport_broken: false,
         })
+    }
+
+    #[must_use]
+    pub fn is_transport_broken(&self) -> bool {
+        self.transport_broken
     }
 
     /// Execute an allowlisted CDP JSON-RPC command on the browser root or an attached target
@@ -179,13 +199,17 @@ impl CdpConnection {
         let encoded = serde_json::to_string(&req).map_err(|e| {
             RpcError::new(ErrorCode::Internal, format!("serialize CDP request: {e}"))
         })?;
-        self.ws.send_text(&encoded)?;
+        if let Err(err) = self.ws.send_text(&encoded) {
+            self.transport_broken = true;
+            return Err(err);
+        }
 
         // Read frames until the matching JSON-RPC response arrives (ignoring async CDP events).
         let deadline = Instant::now() + IO_TIMEOUT;
         loop {
             let now = Instant::now();
             if now >= deadline {
+                self.transport_broken = true;
                 return Err(RpcError::new(
                     ErrorCode::Timeout,
                     format!("CDP command {method} timed out"),
@@ -193,10 +217,23 @@ impl CdpConnection {
             }
             self.ws
                 .set_io_timeout(deadline.saturating_duration_since(now));
-            let text = self.ws.recv_text()?;
-            let msg: Value = serde_json::from_str(&text).map_err(|e| {
-                RpcError::new(ErrorCode::BackendError, format!("invalid CDP JSON: {e}"))
-            })?;
+            let text = match self.ws.recv_text() {
+                Ok(t) => t,
+                Err(err) => {
+                    self.transport_broken = true;
+                    return Err(err);
+                }
+            };
+            let msg: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.transport_broken = true;
+                    return Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("invalid CDP JSON: {e}"),
+                    ));
+                }
+            };
             let Some(msg_id) = msg.get("id").and_then(Value::as_u64) else {
                 // Async CDP event; discard cleanly.
                 continue;
@@ -210,6 +247,8 @@ impl CdpConnection {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown CDP error");
+                // Valid CDP JSON-RPC protocol error: keep transport_broken = false so the
+                // persistent WebSocket stays healthy for subsequent calls.
                 return Err(RpcError::new(
                     ErrorCode::BackendError,
                     format!("CDP {method} failed ({code}): {message}"),
@@ -287,8 +326,13 @@ impl CdpConnection {
         Ok(sid)
     }
 
-    pub fn invalidate_session(&mut self, target_id: &str) {
-        self.sessions.remove(target_id);
+    /// Detach Chromium's CDP session for `target_id` (best-effort `Target.detachFromTarget`) and
+    /// remove it from the local session cache (e.g. when a tab navigates to a disallowed or
+    /// different origin).
+    pub fn detach_target(&mut self, target_id: &str) {
+        if let Some(sid) = self.sessions.remove(target_id) {
+            let _ = self.call(None, "Target.detachFromTarget", json!({ "sessionId": sid }));
+        }
     }
 
     /// Best-effort fetch of `(inset_x, inset_y)` between OS window bounds and the web viewport.
@@ -333,66 +377,122 @@ impl CdpConnection {
         }
     }
 
-    /// Best-effort single-RPC capture of viewport bounding rects keyed by `backendDOMNodeId`.
-    pub fn capture_layout_bounds(&mut self, session_id: &str) -> HashMap<i64, Rect> {
+    /// Best-effort single-RPC capture of viewport-relative bounding rects (converting document
+    /// coordinates via `scrollOffsetX`/`scrollOffsetY`) and HTML-attribute-derived secret
+    /// `backendDOMNodeId`s (`type="password"`, secret `autocomplete`, `data-sensitive`,
+    /// `data-secret`) so `snapshot`/`find` redact real Chromium pages even when
+    /// `Accessibility.getFullAXTree` omits those DOM attributes.
+    pub fn capture_dom_snapshot_info(&mut self, session_id: &str) -> DomSnapshotInfo {
         let Ok(res) = self.call(
             Some(session_id),
             "DOMSnapshot.captureSnapshot",
             json!({ "computedStyles": [] }),
         ) else {
-            return HashMap::new();
+            return DomSnapshotInfo::default();
         };
-        let mut map = HashMap::new();
+        let mut info = DomSnapshotInfo::default();
+        let strings: Vec<&str> = res
+            .get("strings")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| v.as_str().unwrap_or_default()).collect())
+            .unwrap_or_default();
         let Some(docs) = res.get("documents").and_then(Value::as_array) else {
-            return map;
+            return info;
         };
         let Some(doc) = docs.first() else {
-            return map;
+            return info;
         };
+        let scroll_x = doc
+            .get("scrollOffsetX")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let scroll_y = doc
+            .get("scrollOffsetY")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+
         let Some(backend_ids) = doc
             .pointer("/nodes/backendNodeId")
             .and_then(Value::as_array)
         else {
-            return map;
+            return info;
         };
-        let Some(node_indices) = doc.pointer("/layout/nodeIndex").and_then(Value::as_array) else {
-            return map;
-        };
-        let Some(bounds_arr) = doc.pointer("/layout/bounds").and_then(Value::as_array) else {
-            return map;
-        };
-        for (idx_val, rect_val) in node_indices.iter().zip(bounds_arr.iter()) {
-            let Some(node_idx) = idx_val.as_u64().map(|v| v as usize) else {
-                continue;
-            };
-            let Some(backend_id) = backend_ids.get(node_idx).and_then(Value::as_i64) else {
-                continue;
-            };
-            let Some(nums) = rect_val.as_array() else {
-                continue;
-            };
-            if nums.len() < 4 {
-                continue;
-            }
-            let (Some(x), Some(y), Some(w), Some(h)) = (
-                nums[0].as_f64(),
-                nums[1].as_f64(),
-                nums[2].as_f64(),
-                nums[3].as_f64(),
-            ) else {
-                continue;
-            };
-            let rect = Rect {
-                x,
-                y,
-                width: w,
-                height: h,
-            };
-            if !rect.is_empty() {
-                map.insert(backend_id, rect);
+
+        // 1. Parse HTML attributes per node to identify secret/password DOM inputs.
+        if let Some(attrs_list) = doc.pointer("/nodes/attributes").and_then(Value::as_array) {
+            for (node_idx, attr_arr) in attrs_list.iter().enumerate() {
+                let Some(backend_id) = backend_ids.get(node_idx).and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(indices) = attr_arr.as_array() else {
+                    continue;
+                };
+                for [name_idx_val, val_idx_val] in indices.as_chunks::<2>().0 {
+                    let Some(name) = name_idx_val
+                        .as_u64()
+                        .and_then(|i| strings.get(i as usize).copied())
+                    else {
+                        continue;
+                    };
+                    let val = val_idx_val
+                        .as_u64()
+                        .and_then(|i| strings.get(i as usize).copied())
+                        .unwrap_or_default();
+                    if name.eq_ignore_ascii_case("type") && val.eq_ignore_ascii_case("password") {
+                        info.password_node_ids.insert(backend_id);
+                        info.secret_node_ids.insert(backend_id);
+                    } else if (name.eq_ignore_ascii_case("autocomplete")
+                        && is_secret_autocomplete(val))
+                        || ((name.eq_ignore_ascii_case("data-sensitive")
+                            || name.eq_ignore_ascii_case("data-secret"))
+                            && !val.eq_ignore_ascii_case("false"))
+                    {
+                        info.secret_node_ids.insert(backend_id);
+                    }
+                }
             }
         }
-        map
+
+        // 2. Parse layout rects, converting document-space bounds to viewport-relative bounds.
+        if let (Some(node_indices), Some(bounds_arr)) = (
+            doc.pointer("/layout/nodeIndex").and_then(Value::as_array),
+            doc.pointer("/layout/bounds").and_then(Value::as_array),
+        ) {
+            for (idx_val, rect_val) in node_indices.iter().zip(bounds_arr.iter()) {
+                let Some(node_idx) = idx_val.as_u64().map(|v| v as usize) else {
+                    continue;
+                };
+                let Some(backend_id) = backend_ids.get(node_idx).and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(nums) = rect_val.as_array() else {
+                    continue;
+                };
+                if nums.len() < 4 {
+                    continue;
+                }
+                let (Some(x), Some(y), Some(w), Some(h)) = (
+                    nums[0].as_f64(),
+                    nums[1].as_f64(),
+                    nums[2].as_f64(),
+                    nums[3].as_f64(),
+                ) else {
+                    continue;
+                };
+                let rect = Rect {
+                    x: x - scroll_x,
+                    y: y - scroll_y,
+                    width: w,
+                    height: h,
+                };
+                if !rect.is_empty() {
+                    info.viewport_bounds.insert(backend_id, rect);
+                }
+            }
+        }
+        info
     }
 
     /// Fetch the live viewport rect of a `backendDOMNodeId` via `DOM.getContentQuads`.
@@ -401,11 +501,23 @@ impl CdpConnection {
         session_id: &str,
         backend_dom_node_id: i64,
     ) -> Result<Rect, RpcError> {
-        let res = self.call(
+        let res = match self.call(
             Some(session_id),
             "DOM.getContentQuads",
             json!({ "backendNodeId": backend_dom_node_id }),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if !self.is_transport_broken() && err.code == ErrorCode::BackendError {
+                    return Err(RpcError::with_next(
+                        ErrorCode::StaleRef,
+                        format!("CDP element is detached or not laid out: {}", err.message),
+                        "Take a fresh snapshot or find — the element may have scrolled away or detached.",
+                    ));
+                }
+                return Err(err);
+            }
+        };
         let quads = res.get("quads").and_then(Value::as_array).ok_or_else(|| {
             RpcError::with_next(
                 ErrorCode::StaleRef,
@@ -586,7 +698,7 @@ impl CdpConnection {
                     }),
                 );
             }
-            self.dispatch_named_key(session_id, "Backspace", "Backspace", 8)?;
+            self.dispatch_named_key(session_id, "Backspace", "Backspace", 8, None)?;
         }
 
         if !text.is_empty() {
@@ -598,7 +710,9 @@ impl CdpConnection {
         }
 
         if submit {
-            self.dispatch_named_key(session_id, "Enter", "Enter", 13)?;
+            // Blink requires a `char` ("\r") event between `rawKeyDown` and `keyUp` to trigger
+            // implicit HTML form submission and keypress handlers.
+            self.dispatch_named_key(session_id, "Enter", "Enter", 13, Some("\r"))?;
         }
         Ok(())
     }
@@ -609,6 +723,7 @@ impl CdpConnection {
         key: &str,
         code: &str,
         vk: u32,
+        char_text: Option<&str>,
     ) -> Result<(), RpcError> {
         self.call(
             Some(session_id),
@@ -621,6 +736,21 @@ impl CdpConnection {
                 "nativeVirtualKeyCode": vk,
             }),
         )?;
+        if let Some(ch) = char_text {
+            self.call(
+                Some(session_id),
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "char",
+                    "key": key,
+                    "code": code,
+                    "text": ch,
+                    "unmodifiedText": ch,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                }),
+            )?;
+        }
         self.call(
             Some(session_id),
             "Input.dispatchKeyEvent",
@@ -717,12 +847,16 @@ impl CdpConnection {
         let start = Instant::now();
         let max_depth = params.max_depth.unwrap_or(12);
         let max_nodes = params.max_nodes.unwrap_or(250);
-        let depth_cap = max_depth.saturating_add(4).min(48);
-        let ax_res = self.call(
-            Some(session_id),
-            "Accessibility.getFullAXTree",
-            json!({ "depth": depth_cap }),
-        )?;
+        // When drilling into a specific `root_ref` subtree, omit `depth` from `getFullAXTree` so
+        // nodes deeper than `max_depth + 4` from the document root are still reachable; `WalkBudget`
+        // bounds the subtree walk cleanly from `root_ax_node_id`.
+        let ax_params = if root_ax_node_id.is_some() {
+            json!({})
+        } else {
+            let depth_cap = max_depth.saturating_add(4).min(48);
+            json!({ "depth": depth_cap })
+        };
+        let ax_res = self.call(Some(session_id), "Accessibility.getFullAXTree", ax_params)?;
         let raw_nodes = ax_res
             .get("nodes")
             .and_then(Value::as_array)
@@ -740,7 +874,7 @@ impl CdpConnection {
         }
 
         let inset = self.viewport_inset(session_id);
-        let layout_bounds = self.capture_layout_bounds(session_id);
+        let dom_info = self.capture_dom_snapshot_info(session_id);
 
         let mut parsed_nodes: HashMap<String, ParsedCdpAxNode> =
             HashMap::with_capacity(raw_nodes.len());
@@ -754,16 +888,24 @@ impl CdpConnection {
             }
         }
 
-        let start_id = root_ax_node_id
-            .filter(|id| parsed_nodes.contains_key(*id))
-            .map(str::to_string)
-            .or(first_id)
-            .ok_or_else(|| {
+        let start_id = if let Some(requested_root) = root_ax_node_id {
+            if parsed_nodes.contains_key(requested_root) {
+                requested_root.to_string()
+            } else {
+                return Err(RpcError::with_next(
+                    ErrorCode::StaleRef,
+                    "requested browser root_ref is no longer in the accessibility tree",
+                    "Take a fresh snapshot without root_ref to get current @bN refs.",
+                ));
+            }
+        } else {
+            first_id.ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::BackendError,
                     "CDP Accessibility.getFullAXTree contained no parseable nodes",
                 )
-            })?;
+            })?
+        };
 
         let budget = WalkBudget::new(max_depth, max_nodes);
         let mut builder: SnapshotWalkBuilder<String, CdpRefEntry> =
@@ -779,7 +921,7 @@ impl CdpConnection {
                 continue;
             };
             let (data, is_secret) =
-                to_ax_node_data(node, window.bounds, inset, &layout_bounds, redact_secrets);
+                to_ax_node_data(node, window.bounds, inset, &dom_info, redact_secrets);
             let stored = CdpRefEntry {
                 endpoint: endpoint.clone(),
                 target_id: target.target_id.clone(),
@@ -1031,11 +1173,25 @@ fn to_ax_node_data(
     node: &ParsedCdpAxNode,
     window_bounds: Rect,
     inset: Point,
-    layout_bounds: &HashMap<i64, Rect>,
+    dom_info: &DomSnapshotInfo,
     redact_secrets: bool,
 ) -> (AxNodeData, bool) {
-    let role = map_cdp_role(node).to_string();
-    let is_secret = is_secret_ax_node(&role, node.is_password, node.autocomplete.as_deref());
+    let dom_is_password = node
+        .backend_dom_node_id
+        .is_some_and(|id| dom_info.password_node_ids.contains(&id));
+    let dom_is_secret = node
+        .backend_dom_node_id
+        .is_some_and(|id| dom_info.secret_node_ids.contains(&id));
+    let mut role = map_cdp_role(node).to_string();
+    if dom_is_password && role == "textfield" {
+        role = "textfield:secure".to_string();
+    }
+    let is_secret = dom_is_secret
+        || is_secret_ax_node(
+            &role,
+            node.is_password || dom_is_password,
+            node.autocomplete.as_deref(),
+        );
 
     let value = if is_secret && redact_secrets {
         node.value
@@ -1074,7 +1230,7 @@ fn to_ax_node_data(
 
     let bounds = node
         .backend_dom_node_id
-        .and_then(|id| layout_bounds.get(&id).copied())
+        .and_then(|id| dom_info.viewport_bounds.get(&id).copied())
         .map(|vp| viewport_to_global_rect(vp, window_bounds, inset));
 
     let data = AxNodeData {

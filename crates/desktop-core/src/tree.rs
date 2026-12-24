@@ -1167,6 +1167,14 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
 /// also returning `(prev_ref_id, next_ref_id)` pairs for every unchanged node so the engine can
 /// carry forward unchanged `@eN` ref IDs into the new snapshot's `SnapshotRefLru` slot.
 #[must_use]
+fn ref_namespace(ref_id: &str) -> &str {
+    let bare = ref_id.split_once(':').map_or(ref_id, |(_, s)| s);
+    let end = bare
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(bare.len());
+    &bare[..end]
+}
+
 pub fn compute_snapshot_diff_with_aliases(
     prev: Option<&Snapshot>,
     next: &Snapshot,
@@ -1174,6 +1182,7 @@ pub fn compute_snapshot_diff_with_aliases(
     let same_target = prev.is_some_and(|p| {
         p.app.canonical_key() == next.app.canonical_key()
             && (p.window_id.is_none() || next.window_id.is_none() || p.window_id == next.window_id)
+            && ref_namespace(&p.root.ref_id) == ref_namespace(&next.root.ref_id)
     });
     let base = prev.filter(|_| same_target);
 
