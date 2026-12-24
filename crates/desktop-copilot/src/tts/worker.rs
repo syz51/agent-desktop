@@ -757,6 +757,7 @@ impl TtsWorkerProcess {
         generation: u64,
         cfg: &TtsConfig,
         current_generation: &AtomicU64,
+        should_abort: &dyn Fn() -> bool,
         on_chunk: &mut dyn FnMut(SynthChunkResult) -> Result<(), CopilotError>,
     ) -> Result<(String, usize, u64), CopilotError> {
         let req_id = self.next_req_id;
@@ -813,9 +814,10 @@ impl TtsWorkerProcess {
                             encoding,
                             pcm_b64,
                         } if id == req_id => {
-                            // Generation fence: drop stale audio immediately on barge-in.
+                            // Generation/silence fence: drop stale audio immediately on barge-in or silence_current.
                             if current_generation.load(Ordering::Acquire) != generation
                                 || msg_gen != generation
+                                || should_abort()
                             {
                                 continue;
                             }
@@ -860,7 +862,7 @@ impl TtsWorkerProcess {
                     )));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if current_generation.load(Ordering::Acquire) != generation {
+                    if current_generation.load(Ordering::Acquire) != generation || should_abort() {
                         return Ok((route_seen, samples_seen, 0));
                     }
                     if !self.is_alive() {
@@ -980,6 +982,10 @@ enum ControllerMsg {
         superseded_seqs: Vec<u64>,
     },
     CancelPending,
+    CancelPendingBefore {
+        min_seq: u64,
+    },
+    PlaybackPausedChanged,
     UpdateConfig(TtsConfig),
     UnloadWorker,
     Shutdown(oneshot::Sender<()>),
@@ -1072,13 +1078,21 @@ impl EphemeralSeqOverrides {
 
 struct PruneSeqOnDrop<'a> {
     seq: u64,
+    armed: bool,
     has_overrides: &'a AtomicBool,
     overrides: &'a Mutex<EphemeralSeqOverrides>,
 }
 
+impl PruneSeqOnDrop<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
 impl Drop for PruneSeqOnDrop<'_> {
     fn drop(&mut self) {
-        if self.has_overrides.load(Ordering::Acquire)
+        if self.armed
+            && self.has_overrides.load(Ordering::Acquire)
             && let Ok(mut guard) = self.overrides.lock()
             && guard.prune_seq(self.seq)
         {
@@ -1439,6 +1453,8 @@ pub struct TtsController {
     config: RwLock<TtsConfig>,
     enabled: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    min_playable_seq: Arc<AtomicU64>,
+    playback_paused: Arc<AtomicBool>,
     ack_epoch: Arc<AtomicU64>,
     next_clause_seq: AtomicU64,
     has_ephemeral_overrides: Arc<AtomicBool>,
@@ -1459,6 +1475,10 @@ impl std::fmt::Debug for TtsController {
         f.debug_struct("TtsController")
             .field("enabled", &self.enabled.load(Ordering::Relaxed))
             .field("generation", &self.generation.load(Ordering::Relaxed))
+            .field(
+                "playback_paused",
+                &self.playback_paused.load(Ordering::Relaxed),
+            )
             .field("worker_loaded", &self.worker_loaded.load(Ordering::Relaxed))
             .field("loading", &status.loading)
             .field("synthesizing", &status.synthesizing)
@@ -1492,6 +1512,8 @@ impl TtsController {
     ) -> Arc<Self> {
         let enabled = Arc::new(AtomicBool::new(config.enabled));
         let generation = Arc::new(AtomicU64::new(1));
+        let min_playable_seq = Arc::new(AtomicU64::new(0));
+        let playback_paused = Arc::new(AtomicBool::new(false));
         let ack_epoch = Arc::new(AtomicU64::new(1));
         let has_ephemeral_overrides = Arc::new(AtomicBool::new(false));
         let ephemeral_overrides = Arc::new(Mutex::new(EphemeralSeqOverrides::default()));
@@ -1514,6 +1536,8 @@ impl TtsController {
             config: RwLock::new(config.clone()),
             enabled: Arc::clone(&enabled),
             generation: Arc::clone(&generation),
+            min_playable_seq: Arc::clone(&min_playable_seq),
+            playback_paused: Arc::clone(&playback_paused),
             ack_epoch: Arc::clone(&ack_epoch),
             next_clause_seq: AtomicU64::new(1),
             has_ephemeral_overrides: Arc::clone(&has_ephemeral_overrides),
@@ -1536,6 +1560,8 @@ impl TtsController {
                 cmd_rx,
                 enabled,
                 generation,
+                min_playable_seq,
+                playback_paused,
                 ack_epoch,
                 has_ephemeral_overrides,
                 ephemeral_overrides,
@@ -1705,11 +1731,14 @@ impl TtsController {
     }
 
     /// Instant barge-in (`< 20 ms`, typically `< 1 ms`):
-    /// 1. Advances the generation fence so any in-flight worker audio chunk is discarded.
+    /// 1. Advances the generation fence so any in-flight worker audio chunk and future
+    ///    clauses from earlier turns are discarded.
     /// 2. Immediately flushes the CoreAudio / playback ring and resets [`TtsEchoGuard`].
     /// 3. Clears all queued clauses in the background coordinator.
     pub fn barge_in(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let cutoff = self.next_clause_seq.load(Ordering::Acquire);
+        self.min_playable_seq.fetch_max(cutoff, Ordering::SeqCst);
         self.ack_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.ephemeral_overrides.lock() {
             guard.clear();
@@ -1727,6 +1756,63 @@ impl TtsController {
             }
         });
         let _ = self.cmd_tx.send(ControllerMsg::CancelPending);
+    }
+
+    /// Immediately silence currently playing and already-queued TTS audio (`< 1 ms`)
+    /// **without** advancing `generation`.
+    ///
+    /// Unlike [`Self::barge_in`], an in-flight Copilot turn's [`TtsTurnStream`] remains valid
+    /// so its subsequent `<spoken>` reply clauses are accepted (and deferred while playback is
+    /// paused, e.g. during standalone dictation or a cancelled voice input).
+    pub fn silence_current(&self) {
+        let cutoff = self.next_clause_seq.load(Ordering::Acquire);
+        self.min_playable_seq.fetch_max(cutoff, Ordering::SeqCst);
+        self.ack_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.ephemeral_overrides.lock() {
+            guard.clear();
+            self.has_ephemeral_overrides.store(false, Ordering::Release);
+        }
+        self.audio_sink.flush_immediately();
+        self.status_tx.send_if_modified(|s| {
+            if s.synthesizing {
+                s.synthesizing = false;
+                true
+            } else {
+                false
+            }
+        });
+        let _ = self
+            .cmd_tx
+            .send(ControllerMsg::CancelPendingBefore { min_seq: cutoff });
+    }
+
+    /// Pause or resume TTS synthesis/playback deferral (e.g. while local STT / standalone
+    /// dictation holds the microphone open).
+    ///
+    /// While paused, incoming `Final` clauses remain queued without touching [`AudioOutputSink`]
+    /// or [`TtsEchoGuard`], so microphone capture is never muted; unpausing immediately drains
+    /// and plays any deferred clauses. Background [`Self::prewarm`] still proceeds while paused.
+    pub fn set_playback_paused(&self, paused: bool) {
+        let prev = self.playback_paused.swap(paused, Ordering::SeqCst);
+        if prev != paused {
+            if paused {
+                self.status_tx.send_if_modified(|s| {
+                    if s.synthesizing {
+                        s.synthesizing = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            let _ = self.cmd_tx.send(ControllerMsg::PlaybackPausedChanged);
+        }
+    }
+
+    /// True while TTS playback is currently paused/deferred (e.g. during active dictation).
+    #[must_use]
+    pub fn is_playback_paused(&self) -> bool {
+        self.playback_paused.load(Ordering::Acquire)
     }
 
     /// Request immediate unload of the OmniVoice MLX worker (reclaiming RSS to 0 MB) and abort
@@ -1767,12 +1853,13 @@ impl TtsController {
             return None;
         }
         let mut accepted = false;
+        let paused = self.playback_paused.load(Ordering::Acquire);
         self.status_tx.send_if_modified(|s| {
             if !self.is_enabled() || self.generation.load(Ordering::SeqCst) != generation {
                 return false;
             }
             accepted = true;
-            if !s.synthesizing {
+            if !paused && !s.synthesizing {
                 s.synthesizing = true;
                 true
             } else {
@@ -1782,7 +1869,7 @@ impl TtsController {
         if !accepted {
             return None;
         }
-        let seq = self.next_clause_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.next_clause_seq.fetch_add(1, Ordering::SeqCst);
         let _ = self.cmd_tx.send(ControllerMsg::SpeakClause(QueuedClause {
             seq,
             clause,
@@ -1831,6 +1918,8 @@ async fn run_tts_coordinator(
     mut cmd_rx: mpsc::UnboundedReceiver<ControllerMsg>,
     enabled: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    min_playable_seq: Arc<AtomicU64>,
+    playback_paused: Arc<AtomicBool>,
     ack_epoch: Arc<AtomicU64>,
     has_ephemeral_overrides: Arc<AtomicBool>,
     ephemeral_overrides: Arc<Mutex<EphemeralSeqOverrides>>,
@@ -1846,6 +1935,7 @@ async fn run_tts_coordinator(
     let mut prewarm_requested = false;
 
     loop {
+        let paused = playback_paused.load(Ordering::Acquire);
         // Compute remaining idle unload sleep if a worker is currently loaded and queue is empty.
         let idle_sleep = if worker.is_some() && pending_clauses.is_empty() && !prewarm_requested {
             let elapsed = last_used.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
@@ -1855,7 +1945,7 @@ async fn run_tts_coordinator(
             None
         };
 
-        if pending_clauses.is_empty() && !prewarm_requested {
+        if (pending_clauses.is_empty() || paused) && !prewarm_requested {
             if cmd_rx.is_empty() {
                 status_tx.send_if_modified(|s| {
                     if s.synthesizing {
@@ -1941,10 +2031,11 @@ async fn run_tts_coordinator(
             }
         }
 
-        if pending_clauses.is_empty() && prewarm_requested {
+        let paused_after_drain = playback_paused.load(Ordering::Acquire);
+        if (pending_clauses.is_empty() || paused_after_drain) && prewarm_requested {
             prewarm_requested = false;
-            // No clauses are queued or synthesizing during a cold prewarm; ensure
-            // `synthesizing` is cleared so UI displays `"Loading…"` instead of `"■ Stop"`.
+            // No clauses are actively synthesizing during a cold prewarm (or while paused);
+            // ensure `synthesizing` is cleared so UI displays `"Loading…"` instead of `"■ Stop"`.
             status_tx.send_if_modified(|s| {
                 if s.synthesizing {
                     s.synthesizing = false;
@@ -1983,6 +2074,9 @@ async fn run_tts_coordinator(
             continue;
         }
         prewarm_requested = false;
+        if paused_after_drain {
+            continue;
+        }
 
         let Some(queued) = pending_clauses.pop_front() else {
             continue;
@@ -1993,14 +2087,18 @@ async fn run_tts_coordinator(
             generation: clause_gen,
             kind: clause_kind,
         } = queued;
-        let _prune_seq = PruneSeqOnDrop {
+        let mut prune_seq = PruneSeqOnDrop {
             seq: clause_seq,
+            armed: true,
             has_overrides: &has_ephemeral_overrides,
             overrides: &ephemeral_overrides,
         };
 
-        // Drop stale clauses immediately if barge-in or ephemeral superseding fired while queued.
-        if generation.load(Ordering::Acquire) != clause_gen {
+        // Drop stale clauses immediately if barge-in, silence_current, or ephemeral superseding
+        // fired while queued.
+        if generation.load(Ordering::Acquire) != clause_gen
+            || clause_seq < min_playable_seq.load(Ordering::Acquire)
+        {
             continue;
         }
         let mut is_ephemeral_effective = matches!(clause_kind, ClauseKind::Ephemeral { .. });
@@ -2061,7 +2159,32 @@ async fn run_tts_coordinator(
             }
         }
 
-        // Re-check superseding/expiry after any cold-spawn delay.
+        // If playback was paused while the worker cold-started, re-queue this final clause
+        // at the front without pruning its overrides so it plays as soon as unpaused.
+        if playback_paused.load(Ordering::Acquire) {
+            if !is_ephemeral_effective
+                && generation.load(Ordering::Acquire) == clause_gen
+                && clause_seq >= min_playable_seq.load(Ordering::Acquire)
+            {
+                prune_seq.disarm();
+                pending_clauses.push_front(QueuedClause {
+                    seq: clause_seq,
+                    clause,
+                    generation: clause_gen,
+                    kind: clause_kind,
+                });
+            }
+            last_used = Some(Instant::now());
+            continue;
+        }
+
+        // Re-check superseding/expiry/silence after any cold-spawn delay.
+        if generation.load(Ordering::Acquire) != clause_gen
+            || clause_seq < min_playable_seq.load(Ordering::Acquire)
+        {
+            last_used = Some(Instant::now());
+            continue;
+        }
         if has_ephemeral_overrides.load(Ordering::Acquire)
             && let Ok(guard) = ephemeral_overrides.lock()
             && guard.should_drop(
@@ -2084,12 +2207,19 @@ async fn run_tts_coordinator(
             continue;
         }
 
-        // Atomically verify `clause_gen` under `status_tx`'s lock so a concurrent
-        // `barge_in()` can never be overwritten by `synthesizing = true` or launch
-        // synthesis for a cancelled generation.
+        // Atomically verify `clause_gen`, `min_playable_seq`, and `playback_paused` under
+        // `status_tx`'s lock so a concurrent `barge_in()` / `silence_current()` / pause
+        // can never be overwritten by `synthesizing = true`.
         let mut gen_valid = false;
+        let mut paused_now = false;
         status_tx.send_if_modified(|s| {
-            if generation.load(Ordering::SeqCst) != clause_gen {
+            if generation.load(Ordering::SeqCst) != clause_gen
+                || clause_seq < min_playable_seq.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            if playback_paused.load(Ordering::SeqCst) {
+                paused_now = true;
                 return false;
             }
             gen_valid = true;
@@ -2100,6 +2230,19 @@ async fn run_tts_coordinator(
                 false
             }
         });
+        if paused_now {
+            if !is_ephemeral_effective {
+                prune_seq.disarm();
+                pending_clauses.push_front(QueuedClause {
+                    seq: clause_seq,
+                    clause,
+                    generation: clause_gen,
+                    kind: clause_kind,
+                });
+            }
+            last_used = Some(Instant::now());
+            continue;
+        }
         if !gen_valid {
             last_used = Some(Instant::now());
             continue;
@@ -2110,21 +2253,42 @@ async fn run_tts_coordinator(
         };
         let synth_cfg = cfg.clone();
         let synth_gen_ref = Arc::clone(&generation);
+        let synth_min_seq_ref = Arc::clone(&min_playable_seq);
+        let synth_paused_ref = Arc::clone(&playback_paused);
         let synth_ack_epoch_ref = Arc::clone(&ack_epoch);
         let synth_has_overrides_ref = Arc::clone(&has_ephemeral_overrides);
         let synth_overrides_ref = Arc::clone(&ephemeral_overrides);
         let sink_ref = Arc::clone(&audio_sink);
         let error_seq_before_synth = status_tx.borrow().error_seq;
+        let clause_for_requeue = (!is_ephemeral_effective).then(|| clause.clone());
+        let clause_lang = clause.language;
+        let clause_chars = clause.text.chars().count();
+        let default_sr = active_worker.ready_info.sample_rate.max(8_000);
 
         let synth_res = tokio::task::spawn_blocking(move || {
             let max_ack_age = synth_cfg.ack_max_age_duration();
+            let synth_started = Instant::now();
+            let mut first_chunk_ms: Option<u64> = None;
+            let mut sample_rate_seen = default_sr;
+            let mut enqueued_any = false;
+            let mut deferred_on_pause = false;
+            let should_abort = || clause_seq < synth_min_seq_ref.load(Ordering::Acquire);
             let res = active_worker.synthesize_clause(
                 &clause,
                 clause_gen,
                 &synth_cfg,
                 &synth_gen_ref,
+                &should_abort,
                 &mut |chunk| {
-                    if synth_gen_ref.load(Ordering::Acquire) != clause_gen {
+                    if synth_gen_ref.load(Ordering::Acquire) != clause_gen
+                        || clause_seq < synth_min_seq_ref.load(Ordering::Acquire)
+                    {
+                        return Ok(());
+                    }
+                    if synth_paused_ref.load(Ordering::Acquire) {
+                        if !enqueued_any && !is_ephemeral_effective {
+                            deferred_on_pause = true;
+                        }
                         return Ok(());
                     }
                     let current_epoch = synth_ack_epoch_ref.load(Ordering::Acquire);
@@ -2142,17 +2306,82 @@ async fn run_tts_coordinator(
                     {
                         return Ok(());
                     }
+                    if first_chunk_ms.is_none() && !chunk.samples.is_empty() {
+                        first_chunk_ms = Some(
+                            u64::try_from(synth_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        );
+                    }
+                    if chunk.sample_rate > 0 {
+                        sample_rate_seen = chunk.sample_rate;
+                    }
+                    enqueued_any = true;
                     sink_ref.enqueue(chunk.samples, chunk.sample_rate)
                 },
             );
-            (active_worker, res)
+            let wall_ms = u64::try_from(synth_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (
+                active_worker,
+                res,
+                first_chunk_ms,
+                sample_rate_seen,
+                wall_ms,
+                enqueued_any,
+                deferred_on_pause,
+            )
         })
         .await;
 
         match synth_res {
-            Ok((returned_worker, Ok((_route, _samples, _ms)))) => {
+            Ok((
+                returned_worker,
+                Ok((route, samples, worker_ms)),
+                first_chunk_ms,
+                sample_rate_seen,
+                wall_ms,
+                enqueued_any,
+                deferred_on_pause,
+            )) => {
                 worker = Some(returned_worker);
                 last_used = Some(Instant::now());
+                if deferred_on_pause
+                    && !enqueued_any
+                    && generation.load(Ordering::Acquire) == clause_gen
+                    && clause_seq >= min_playable_seq.load(Ordering::Acquire)
+                    && let Some(requeue_clause) = clause_for_requeue
+                {
+                    prune_seq.disarm();
+                    pending_clauses.push_front(QueuedClause {
+                        seq: clause_seq,
+                        clause: requeue_clause,
+                        generation: clause_gen,
+                        kind: clause_kind,
+                    });
+                } else if enqueued_any {
+                    let gen_ms = if worker_ms > 0 { worker_ms } else { wall_ms };
+                    let audio_ms = if sample_rate_seen > 0 {
+                        ((samples as u64).saturating_mul(1_000)) / u64::from(sample_rate_seen)
+                    } else {
+                        0
+                    };
+                    let rtf = if audio_ms > 0 {
+                        (gen_ms as f64) / (audio_ms as f64)
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(
+                        clause_seq,
+                        route = %route,
+                        lang = clause_lang.as_code(),
+                        chars = clause_chars,
+                        ephemeral = is_ephemeral_effective,
+                        ttfa_ms = first_chunk_ms.unwrap_or(wall_ms),
+                        gen_ms,
+                        wall_ms,
+                        audio_ms,
+                        rtf = format_args!("{rtf:.3}"),
+                        "OmniVoice clause synthesized"
+                    );
+                }
                 // Only clear a prior error if the audio sink did not report a fresh playback
                 // failure while this clause was enqueued (otherwise watch coalescing could
                 // hide `last_error` before HUD subscribers read the new `error_seq`).
@@ -2164,7 +2393,7 @@ async fn run_tts_coordinator(
                     }
                 });
             }
-            Ok((broken_worker, Err(err))) => {
+            Ok((broken_worker, Err(err), _, _, _, _, _)) => {
                 tracing::warn!(error = %err, "OmniVoice clause synthesis failed; recycling worker");
                 worker_loaded.store(false, Ordering::Release);
                 status_tx.send_modify(|s| {
@@ -2217,7 +2446,13 @@ async fn spawn_worker_with_status(
     });
     let spawn_cfg = cfg.clone();
     let spawn_spec = launch_spec.clone();
+    let launch_mode = if spawn_spec.is_some() {
+        "custom".to_string()
+    } else {
+        inspect_tts_venv(&cfg.effective_venv_dir()).launch_mode
+    };
     let epoch_ref = Arc::clone(spawn_epoch);
+    let spawn_started = Instant::now();
     let spawn_res = tokio::task::spawn_blocking(move || {
         TtsWorkerProcess::spawn(
             &spawn_cfg,
@@ -2227,13 +2462,16 @@ async fn spawn_worker_with_status(
         )
     })
     .await;
+    let wall_load_ms = u64::try_from(spawn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match spawn_res {
         Ok(Ok(w)) => {
             tracing::info!(
                 model = %w.ready_info.model,
                 mode = %w.ready_info.mode,
+                launch_mode = %launch_mode,
                 refs = ?w.ready_info.refs_loaded,
                 load_ms = w.ready_info.load_ms,
+                wall_load_ms,
                 "OmniVoice 4-bit MLX worker ready"
             );
             worker_loaded.store(true, Ordering::Release);
@@ -2356,6 +2594,25 @@ fn handle_control_msg(
             }
             ControlOutcome::Continue
         }
+        ControllerMsg::CancelPendingBefore { min_seq } => {
+            let mut removed_seqs = Vec::new();
+            pending_clauses.retain(|item| {
+                let keep = item.seq >= min_seq;
+                if !keep {
+                    removed_seqs.push(item.seq);
+                }
+                keep
+            });
+            if !removed_seqs.is_empty()
+                && has_ephemeral_overrides.load(Ordering::Acquire)
+                && let Ok(mut guard) = ephemeral_overrides.lock()
+                && guard.prune_seqs(&removed_seqs)
+            {
+                has_ephemeral_overrides.store(false, Ordering::Release);
+            }
+            ControlOutcome::Continue
+        }
+        ControllerMsg::PlaybackPausedChanged => ControlOutcome::Continue,
         ControllerMsg::UpdateConfig(new_cfg) => {
             let needs_worker_recycle = new_cfg.model != cfg.model
                 || new_cfg.voice_dir != cfg.voice_dir
@@ -2686,7 +2943,7 @@ pub fn synthesize_and_test_tts(
         let mut clause_samples = 0usize;
         let mut clause_sr = sample_rate;
         let (route, reported_samples, gen_ms) =
-            worker.synthesize_clause(clause, 1, cfg, &generation, &mut |chunk| {
+            worker.synthesize_clause(clause, 1, cfg, &generation, &|| false, &mut |chunk| {
                 if ttfa_ms.is_none() && !chunk.samples.is_empty() {
                     ttfa_ms =
                         Some(u64::try_from(synth_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -4012,5 +4269,193 @@ exit 1
             TtsWorkerLaunchSpec::from_config(&interrupted_cfg).program,
             interrupted_cfg.uv_bin
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silence_current_flushes_active_audio_without_invalidating_inflight_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("mock.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let launch = TtsWorkerLaunchSpec::custom(script, Vec::new());
+        let ctrl = TtsController::with_sink_and_launcher(
+            cfg,
+            Arc::clone(&echo_guard),
+            sink.clone(),
+            Some(launch),
+        );
+
+        // Start a Copilot turn and speak its first clause (trailing space closes the `.` boundary).
+        let turn = ctrl.begin_turn();
+        let initial_gen = ctrl.current_generation();
+        turn.push_delta("First spoken clause ready. ");
+        let deadline1 = Instant::now() + Duration::from_secs(5);
+        while (sink.chunks().is_empty() || ctrl.is_synthesizing()) && Instant::now() < deadline1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!sink.chunks().is_empty(), "first clause should play");
+        assert!(echo_guard.is_speaking());
+
+        // `silence_current` (used by StartDictation/StartVoiceInput) must immediately flush
+        // active audio and clear echo_guard WITHOUT bumping `generation`.
+        ctrl.silence_current();
+        assert_eq!(
+            ctrl.current_generation(),
+            initial_gen,
+            "silence_current must not invalidate the in-flight turn generation"
+        );
+        assert!(!echo_guard.is_speaking());
+        assert!(sink.chunks().is_empty());
+
+        // A subsequent spoken clause from the SAME in-flight turn must still play!
+        turn.push_delta("Second clause from the same turn.");
+        turn.finish(None);
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while sink.chunks().is_empty() && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !sink.chunks().is_empty(),
+            "in-flight turn must still speak after silence_current"
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn playback_paused_defers_reply_during_dictation_without_tripping_echo_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("mock.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let launch = TtsWorkerLaunchSpec::custom(script, Vec::new());
+        let ctrl = TtsController::with_sink_and_launcher(
+            cfg,
+            Arc::clone(&echo_guard),
+            sink.clone(),
+            Some(launch),
+        );
+
+        // Pre-warm worker so resume latency is immediate and deterministic.
+        ctrl.prewarm();
+        let warm_dl = Instant::now() + Duration::from_secs(5);
+        while !ctrl.is_worker_loaded() && Instant::now() < warm_dl {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ctrl.is_worker_loaded());
+
+        // 1. Copilot turn starts, then user activates standalone dictation (`StartDictation`).
+        let turn = ctrl.begin_turn();
+        ctrl.set_playback_paused(true);
+        ctrl.silence_current();
+        assert!(ctrl.is_playback_paused());
+
+        // 2. Copilot finishes replying while dictation is still active.
+        turn.push_delta("Deferred Copilot answer after dictation.");
+        turn.finish(None);
+
+        // Hold for 250 ms while dictation is active: audio MUST NOT play and echo_guard MUST
+        // stay silent so CpalMicSource never mutes the user's dictation microphone.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            sink.chunks().is_empty(),
+            "TTS must defer playback while dictation is active"
+        );
+        assert!(
+            !echo_guard.is_speaking(),
+            "TtsEchoGuard must remain silent while playback is paused for dictation"
+        );
+        assert!(
+            !ctrl.is_synthesizing(),
+            "synthesizing status must remain false while playback is paused"
+        );
+
+        // 3. Dictation returns to Idle -> unpause playback -> deferred reply plays automatically!
+        ctrl.set_playback_paused(false);
+        let resume_dl = Instant::now() + Duration::from_secs(5);
+        while sink.chunks().is_empty() && Instant::now() < resume_dl {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !sink.chunks().is_empty(),
+            "deferred reply must automatically play once dictation ends"
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prewarm_runs_while_paused_and_barge_in_discards_deferred_clauses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("mock.log");
+        let script = write_mock_worker_script(dir.path(), 0, &log_path);
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let launch = TtsWorkerLaunchSpec::custom(script, Vec::new());
+        let ctrl = TtsController::with_sink_and_launcher(
+            cfg,
+            Arc::clone(&echo_guard),
+            sink.clone(),
+            Some(launch),
+        );
+
+        // Pause playback (simulating StartVoiceInput) and request prewarm while paused.
+        ctrl.set_playback_paused(true);
+        ctrl.prewarm();
+        let warm_dl = Instant::now() + Duration::from_secs(5);
+        while !ctrl.is_worker_loaded() && Instant::now() < warm_dl {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            ctrl.is_worker_loaded(),
+            "background prewarm must complete even while playback is paused"
+        );
+
+        // Queue a deferred clause for turn 1, then trigger barge_in (e.g. AutoSubmit of turn 2).
+        let turn1 = ctrl.begin_turn();
+        turn1.push_delta("Old deferred turn reply.");
+        turn1.finish(None);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(sink.chunks().is_empty());
+
+        ctrl.barge_in();
+        ctrl.set_playback_paused(false);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            sink.chunks().is_empty(),
+            "barge_in must discard deferred clauses from the interrupted turn"
+        );
+
+        // Turn 2 after unpause speaks normally.
+        let turn2 = ctrl.begin_turn();
+        turn2.push_delta("Fresh reply after barge-in.");
+        turn2.finish(None);
+        let play_dl = Instant::now() + Duration::from_secs(5);
+        while sink.chunks().is_empty() && Instant::now() < play_dl {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!sink.chunks().is_empty(), "turn 2 must play normally");
+
+        ctrl.shutdown().await;
     }
 }

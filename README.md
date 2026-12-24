@@ -262,8 +262,10 @@ tap of `⌥` (early-send immediately without waiting for VAD silence), while tap
 second `Option` (`>= 350 ms`) acts as push-to-talk (configurable via
 `[stt]` in `~/.config/agent-desktop/copilot.toml`). The microphone opens
 strictly while recording (`0%` idle CPU), SenseVoice + Silero VAD models load lazily on first use and
-unload after 10 min idle, and starting the mic automatically barges in on active TTS and gates playback
-via `TtsEchoGuard`.
+unload after 10 min idle, and starting the mic pauses and silences active TTS playback without
+discarding an in-flight Copilot turn's upcoming reply (deferred replies resume automatically once
+dictation/capture finishes, while auto-submitting a new prompt triggers full barge-in) alongside
+lock-free `TtsEchoGuard` gating.
 
 **Local TTS & private voice cloning (`~/.local/share/agent-desktop/tts-venv`, `~/.config/agent-desktop/voice/`):**
 Run `desktop copilot voice setup` once to provision the persistent `~/.local/share/agent-desktop/tts-venv`

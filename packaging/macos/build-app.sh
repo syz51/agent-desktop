@@ -165,6 +165,21 @@ if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
     fi
     chmod 644 "$TMP_COPILOT_PLIST"
     mv -f "$TMP_COPILOT_PLIST" "$COPILOT_PLIST_PATH"
+    TTS_VENV_READY=0
+    if PATH="$COPILOT_PATH" "$BIN_DIR/desktop" copilot voice setup --tts-only --check-only --json 2>/dev/null \
+        | grep -Eq '"venv_ready"[[:space:]]*:[[:space:]]*true'; then
+        TTS_VENV_READY=1
+    fi
+    if [[ "$TTS_VENV_READY" -eq 0 ]]; then
+        if PATH="$COPILOT_PATH" command -v uv >/dev/null 2>&1; then
+            echo "Provisioning persistent OmniVoice TTS venv via '$BIN_DIR/desktop copilot voice setup --tts-only'..."
+            if ! PATH="$COPILOT_PATH" "$BIN_DIR/desktop" copilot voice setup --tts-only; then
+                echo "WARNING: Failed provisioning persistent TTS venv (continuing; worker will use uv fallback)." >&2
+            fi
+        else
+            echo "NOTE: 'uv' not found on PATH; skipping persistent TTS venv setup (run '$BIN_DIR/desktop copilot voice setup --tts-only' later)." >&2
+        fi
+    fi
     reload_launch_agent "$UID_NUM" "$COPILOT_LABEL" "$COPILOT_PLIST_PATH"
     echo "Copilot HUD LaunchAgent installed and started ($COPILOT_PLIST_PATH)."
     echo "Press Option+Space (⌥Space) or click ◈ in the Menu Bar to toggle the Copilot HUD; double-tap Option (⌥⌥) for Copilot voice; double-tap Control (⌃⌃) for standalone system-wide dictation."

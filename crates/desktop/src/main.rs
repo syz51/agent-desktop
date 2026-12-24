@@ -1151,15 +1151,41 @@ impl From<CliOverlayStyle> for OverlayStyle {
     }
 }
 
+const DEFAULT_CLI_LOG_FILTER: &str = "warn";
+const DEFAULT_COPILOT_HUD_LOG_FILTER: &str = "warn,desktop=info,desktop_copilot=info";
+
+fn default_log_filter_for_command(command: &Command) -> &'static str {
+    if matches!(
+        command,
+        Command::Copilot {
+            action: CopilotSubcommand::Hud { .. },
+            ..
+        }
+    ) {
+        DEFAULT_COPILOT_HUD_LOG_FILTER
+    } else {
+        DEFAULT_CLI_LOG_FILTER
+    }
+}
+
+fn build_env_filter(rust_log_override: Option<&str>, command: &Command) -> EnvFilter {
+    let default_directive = default_log_filter_for_command(command);
+    match rust_log_override {
+        Some(raw) if !raw.trim().is_empty() => {
+            EnvFilter::try_new(raw).unwrap_or_else(|_| EnvFilter::new(default_directive))
+        }
+        _ => EnvFilter::new(default_directive),
+    }
+}
+
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let env_filter = build_env_filter(std::env::var("RUST_LOG").ok().as_deref(), &cli.command);
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
+        .with_env_filter(env_filter)
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     let fleet = cli.fleet.unwrap_or_else(default_fleet_path);
     let explicit_host = cli.host.clone();
@@ -3761,5 +3787,30 @@ mod tests {
         assert!(
             Cli::try_parse_from(["desktop", "policy", "browser", "--enable", "--disable"]).is_err()
         );
+    }
+
+    #[test]
+    fn default_log_filter_enables_info_for_copilot_hud_and_respects_rust_log_override() {
+        let hud_cli = Cli::try_parse_from(["desktop", "copilot", "hud"]).unwrap();
+        assert_eq!(
+            default_log_filter_for_command(&hud_cli.command),
+            DEFAULT_COPILOT_HUD_LOG_FILTER
+        );
+        let default_hud = build_env_filter(None, &hud_cli.command);
+        assert_eq!(
+            default_hud.to_string(),
+            EnvFilter::new(DEFAULT_COPILOT_HUD_LOG_FILTER).to_string()
+        );
+
+        let override_hud = build_env_filter(Some("debug"), &hud_cli.command);
+        assert_eq!(override_hud.to_string(), "debug");
+
+        let status_cli = Cli::try_parse_from(["desktop", "status"]).unwrap();
+        assert_eq!(
+            default_log_filter_for_command(&status_cli.command),
+            DEFAULT_CLI_LOG_FILTER
+        );
+        let default_status = build_env_filter(None, &status_cli.command);
+        assert_eq!(default_status.to_string(), DEFAULT_CLI_LOG_FILTER);
     }
 }

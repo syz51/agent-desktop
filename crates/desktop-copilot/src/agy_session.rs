@@ -6471,12 +6471,13 @@ impl AgyStreamSession {
                         base_usage.turn_count.saturating_add(1),
                     );
 
-                    tracing::debug!(
+                    tracing::info!(
                         spawn_ms = ?spawn_ms,
                         ttft_ms = ?ttft_ms,
                         total_ms,
                         model = %validated_model,
                         effort = %effort,
+                        voice_mode = opts.voice_mode,
                         tools = tools_used.len(),
                         session_restarted,
                         context_tokens = final_usage.context_tokens,

@@ -151,12 +151,14 @@ pub const MAX_STT_THREADS: u32 = 16;
 /// Default Silero VAD probability threshold expressed as integer percent (`30` => `0.30`).
 pub const DEFAULT_STT_VAD_THRESHOLD_PERCENT: u8 = 30;
 /// Default Silero VAD minimum trailing silence duration (ms) before closing a speech segment
-/// (`1000 ms` keeps natural mid-sentence breaths and clause pauses inside one contiguous segment).
-pub const DEFAULT_STT_MIN_SILENCE_MS: u32 = 1_000;
+/// (`750 ms` keeps natural mid-sentence breaths and clause pauses inside one contiguous segment
+/// while avoiding sluggish endpointing on crisp utterances).
+pub const DEFAULT_STT_MIN_SILENCE_MS: u32 = 750;
 /// Default post-segment continuation grace window (ms) in hands-free toggle mode (`auto_stop_on_pause`)
 /// before auto-finalizing, so users can resume speaking after a thinking pause or `max_speech_ms` split
-/// (`0` finalizes immediately when Silero VAD closes a segment).
-pub const DEFAULT_STT_PAUSE_GRACE_MS: u32 = 600;
+/// (`350 ms` combined with `750 ms` VAD silence yields `1100 ms` total pause tolerance; `0` finalizes
+/// immediately when Silero VAD closes a segment).
+pub const DEFAULT_STT_PAUSE_GRACE_MS: u32 = 350;
 /// Default Silero VAD minimum speech duration (ms) to accept an utterance.
 pub const DEFAULT_STT_MIN_SPEECH_MS: u32 = 200;
 /// Default Silero VAD maximum single-segment speech duration (ms).
