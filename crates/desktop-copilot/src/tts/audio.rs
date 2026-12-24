@@ -367,11 +367,44 @@ enum AudioThreadAction {
 }
 
 #[cfg(target_os = "macos")]
-fn should_reset_stream_on_cpal_error(kind: cpal::ErrorKind) -> bool {
-    !matches!(
-        kind,
-        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpalErrorAction {
+    /// Transient xrun/realtime notice: keep the stream running.
+    Ignore,
+    /// Output device or sample rate changed (e.g. Bluetooth A2DP <-> HFP): rebuild
+    /// the CoreAudio stream cleanly without counting as a fatal error or dropping queued audio.
+    RebuildSilent,
+    /// Fatal stream error: surface error callback, count retries, and rebuild (dropping
+    /// queued audio on `DeviceNotAvailable` or after retry exhaustion).
+    FatalReset { drop_queued: bool },
+}
+
+#[cfg(target_os = "macos")]
+fn classify_cpal_error(kind: cpal::ErrorKind) -> CpalErrorAction {
+    match kind {
+        cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun => CpalErrorAction::Ignore,
+        cpal::ErrorKind::DeviceChanged => CpalErrorAction::RebuildSilent,
+        cpal::ErrorKind::DeviceNotAvailable => CpalErrorAction::FatalReset { drop_queued: true },
+        _ => CpalErrorAction::FatalReset { drop_queued: false },
+    }
+}
+
+/// Apply a non-fatal output device change (`DeviceChanged`) to `state`.
+///
+/// Marks `stream_needs_reset` so the audio thread tears down the stale stream, re-queries
+/// the new default output device/sample rate, and resamples any queued frames on the fly
+/// without surfacing a spurious error toast or incrementing `consecutive_resets`.
+/// Returns `true` when playback is idle (`queue` empty) so callers clear `TtsEchoGuard`.
+#[cfg(target_os = "macos")]
+fn apply_device_changed_state(state: &mut PcmRingState) -> bool {
+    state.stream_needs_reset = true;
+    state.last_activity = Instant::now();
+    if state.queue.is_empty() {
+        state.playing = false;
+        true
+    } else {
+        false
+    }
 }
 
 /// Apply a fatal CoreAudio stream error to `state`.
@@ -740,29 +773,49 @@ fn run_cpal_audio_thread(
         let err_cb_ref = Arc::clone(&error_cb);
         let err_fn = move |err: cpal::Error| {
             let kind = err.kind();
-            if !should_reset_stream_on_cpal_error(kind) {
-                tracing::debug!(
-                    error = %err,
-                    kind = ?kind,
-                    "non-fatal CoreAudio TTS playback stream notice"
-                );
-                return;
-            }
-            report_audio_error(
-                &err_cb_ref,
-                format!("CoreAudio TTS playback stream error ({kind:?}): {err}"),
-            );
-            let drop_queued = matches!(kind, cpal::ErrorKind::DeviceNotAvailable);
-            let (lock, cvar) = &*err_ring;
-            let cleared_playing = if let Ok(mut state) = lock.lock() {
-                let idle = apply_stream_error_state(&mut state, drop_queued);
-                cvar.notify_all();
-                idle
-            } else {
-                true
-            };
-            if cleared_playing {
-                err_echo.set_speaking(false);
+            match classify_cpal_error(kind) {
+                CpalErrorAction::Ignore => {
+                    tracing::debug!(
+                        error = %err,
+                        kind = ?kind,
+                        "non-fatal CoreAudio TTS playback stream notice"
+                    );
+                }
+                CpalErrorAction::RebuildSilent => {
+                    tracing::info!(
+                        error = %err,
+                        kind = ?kind,
+                        "CoreAudio output device changed; rebuilding TTS playback stream"
+                    );
+                    let (lock, cvar) = &*err_ring;
+                    let cleared_playing = if let Ok(mut state) = lock.lock() {
+                        let idle = apply_device_changed_state(&mut state);
+                        cvar.notify_all();
+                        idle
+                    } else {
+                        true
+                    };
+                    if cleared_playing {
+                        err_echo.set_speaking(false);
+                    }
+                }
+                CpalErrorAction::FatalReset { drop_queued } => {
+                    report_audio_error(
+                        &err_cb_ref,
+                        format!("CoreAudio TTS playback stream error ({kind:?}): {err}"),
+                    );
+                    let (lock, cvar) = &*err_ring;
+                    let cleared_playing = if let Ok(mut state) = lock.lock() {
+                        let idle = apply_stream_error_state(&mut state, drop_queued);
+                        cvar.notify_all();
+                        idle
+                    } else {
+                        true
+                    };
+                    if cleared_playing {
+                        err_echo.set_speaking(false);
+                    }
+                }
             }
         };
 
@@ -949,22 +1002,49 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn cpal_stream_error_classification_and_ring_recovery() {
-        assert!(!should_reset_stream_on_cpal_error(
-            cpal::ErrorKind::DeviceChanged
-        ));
-        assert!(!should_reset_stream_on_cpal_error(cpal::ErrorKind::Xrun));
-        assert!(!should_reset_stream_on_cpal_error(
-            cpal::ErrorKind::RealtimeDenied
-        ));
-        assert!(should_reset_stream_on_cpal_error(
-            cpal::ErrorKind::DeviceNotAvailable
-        ));
-        assert!(should_reset_stream_on_cpal_error(
-            cpal::ErrorKind::StreamInvalidated
-        ));
-        assert!(should_reset_stream_on_cpal_error(
-            cpal::ErrorKind::BackendError
-        ));
+        assert_eq!(
+            classify_cpal_error(cpal::ErrorKind::DeviceChanged),
+            CpalErrorAction::RebuildSilent
+        );
+        assert_eq!(
+            classify_cpal_error(cpal::ErrorKind::Xrun),
+            CpalErrorAction::Ignore
+        );
+        assert_eq!(
+            classify_cpal_error(cpal::ErrorKind::RealtimeDenied),
+            CpalErrorAction::Ignore
+        );
+        assert_eq!(
+            classify_cpal_error(cpal::ErrorKind::DeviceNotAvailable),
+            CpalErrorAction::FatalReset { drop_queued: true }
+        );
+        assert_eq!(
+            classify_cpal_error(cpal::ErrorKind::StreamInvalidated),
+            CpalErrorAction::FatalReset { drop_queued: false }
+        );
+        assert_eq!(
+            classify_cpal_error(cpal::ErrorKind::BackendError),
+            CpalErrorAction::FatalReset { drop_queued: false }
+        );
+
+        // DeviceChanged marks stream for silent rebuild, preserves queued audio, and does
+        // not burn fatal consecutive_resets retries.
+        let mut switched_state = PcmRingState::new();
+        switched_state.queue.extend([0.1_f32, 0.2, 0.3]);
+        switched_state.playing = true;
+        assert!(!apply_device_changed_state(&mut switched_state));
+        assert!(switched_state.stream_needs_reset);
+        assert_eq!(switched_state.consecutive_resets, 0);
+        assert_eq!(switched_state.queue.len(), 3);
+        assert!(switched_state.playing);
+
+        // DeviceChanged with an empty queue clears `playing` so echo_guard resets cleanly.
+        let mut switched_idle = PcmRingState::new();
+        switched_idle.playing = true;
+        assert!(apply_device_changed_state(&mut switched_idle));
+        assert!(switched_idle.stream_needs_reset);
+        assert_eq!(switched_idle.consecutive_resets, 0);
+        assert!(!switched_idle.playing);
 
         // StreamInvalidated marks stream for rebuild while preserving queued samples (within retry cap).
         let mut state = PcmRingState::new();

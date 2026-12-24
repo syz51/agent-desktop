@@ -95,6 +95,13 @@ pub struct SttTranscriptEvent {
     pub decode_ms: u64,
     /// Cumulative decoded speech audio duration in milliseconds.
     pub audio_ms: u64,
+    /// Wall-clock milliseconds from capture activation (`Start`) to transcript emission.
+    #[serde(default)]
+    pub capture_ms: u64,
+    /// Wall-clock milliseconds from last VAD segment close (or manual stop) to transcript emission
+    /// (captures `pause_grace_ms` wait + stream teardown + trailing flush/decode).
+    #[serde(default)]
+    pub endpoint_ms: u64,
     /// Snapshot of `stt.auto_submit` at the time the utterance completed (Copilot target only).
     pub auto_submit: bool,
     /// Destination bound when the capture started (`Copilot` vs standalone `Dictation`).
@@ -148,6 +155,10 @@ struct ActiveCapture {
     /// Armed after Silero VAD closes a segment in hands-free toggle mode (`auto_stop_on_pause`)
     /// so natural mid-sentence continuation pauses do not prematurely submit the turn.
     pause_deadline: Option<Instant>,
+    /// Timestamp when capture started (for `capture_ms` telemetry).
+    started_at: Instant,
+    /// Timestamp when the most recent VAD segment closed (for `endpoint_ms` telemetry).
+    last_segment_closed_at: Option<Instant>,
     last_rms_publish: Instant,
 }
 
@@ -370,6 +381,7 @@ async fn run_stt_coordinator(
                             let stop_flag = Arc::new(AtomicBool::new(false));
                             let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(512);
                             let (rms_tx, rms_rx) = watch::channel(0.0_f32);
+                            let capture_started_at = Instant::now();
                             let handle = match audio_source.start(
                                 Arc::clone(&echo_guard),
                                 chunk_tx,
@@ -457,6 +469,8 @@ async fn run_stt_coordinator(
                                 target,
                                 segments: Vec::new(),
                                 pause_deadline: None,
+                                started_at: capture_started_at,
+                                last_segment_closed_at: None,
                                 last_rms_publish: Instant::now(),
                             });
                         }
@@ -665,6 +679,7 @@ async fn run_stt_coordinator(
                         let got_new_segments = !segs.is_empty();
                         if got_new_segments {
                             cap.segments.append(&mut segs);
+                            cap.last_segment_closed_at = Some(Instant::now());
                         }
                         if vad_active {
                             // User resumed speaking (or continued past `max_speech_ms`): cancel
@@ -866,6 +881,7 @@ async fn finalize_active_capture(
     transcript_tx: &mpsc::UnboundedSender<SttTranscriptEvent>,
     auto_submit: bool,
 ) {
+    let finalize_started_at = Instant::now();
     // Stop hardware mic stream immediately so macOS drops the orange dot before decoding!
     cap.stop_flag.store(true, Ordering::Release);
     cap.handle.stop();
@@ -940,11 +956,21 @@ async fn finalize_active_capture(
         if !text.is_empty() {
             let decode_ms = cap.segments.iter().map(|s| s.decode_ms).sum();
             let audio_ms = cap.segments.iter().map(|s| s.audio_ms).sum();
+            let now = Instant::now();
+            let capture_ms =
+                u64::try_from(now.saturating_duration_since(cap.started_at).as_millis())
+                    .unwrap_or(u64::MAX);
+            let endpoint_origin = cap.last_segment_closed_at.unwrap_or(finalize_started_at);
+            let endpoint_ms =
+                u64::try_from(now.saturating_duration_since(endpoint_origin).as_millis())
+                    .unwrap_or(u64::MAX);
             let _ = transcript_tx.send(SttTranscriptEvent {
                 text,
                 segments: cap.segments,
                 decode_ms,
                 audio_ms,
+                capture_ms,
+                endpoint_ms,
                 auto_submit,
                 target,
             });
@@ -1732,6 +1758,16 @@ mod tests {
             .expect("combined transcript");
         assert_eq!(ev.text, "Check PR 78 and summarize CI failures");
         assert_eq!(ev.segments.len(), 2);
+        assert!(
+            ev.capture_ms >= 280,
+            "capture_ms should cover total capture duration (got {}ms)",
+            ev.capture_ms
+        );
+        assert!(
+            ev.endpoint_ms >= 200,
+            "endpoint_ms should reflect pause_grace_ms + finalize wait (got {}ms)",
+            ev.endpoint_ms
+        );
         assert!(!ctrl.is_listening());
 
         drop(pcm_tx);

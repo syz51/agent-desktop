@@ -5389,6 +5389,68 @@ pub fn parse_hud_voice_trigger(raw: &str) -> Result<desktop_macos::hud::HudVoice
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudCommandTtsAction {
+    /// Leave TTS untouched.
+    None,
+    /// Pause playback and silence current/queued audio without advancing `generation`
+    /// (preserves an in-flight Copilot turn's upcoming `<spoken>` reply while mic is open).
+    PauseAndSilenceCurrent,
+    /// Full barge-in advancing `generation` (drops both active audio and future clauses
+    /// from the interrupted/stopped turn).
+    BargeIn,
+}
+
+#[cfg(target_os = "macos")]
+fn classify_mac_hud_command_tts_action(
+    cmd: &desktop_macos::hud::HudCommand,
+    active_model: &str,
+    stt_enabled: bool,
+    dictation_enabled: bool,
+) -> (HudCommandTtsAction, bool) {
+    use desktop_macos::hud::HudCommand as MacHudCommand;
+
+    let triggers_barge_in = matches!(
+        cmd,
+        MacHudCommand::Submit(_)
+            | MacHudCommand::ResetContext
+            | MacHudCommand::StopActiveTurn
+            | MacHudCommand::RestartHud
+            | MacHudCommand::Quit
+            | MacHudCommand::BargeInTts
+            | MacHudCommand::SetTtsEnabled(false)
+    );
+    let triggers_mic_pause_silence = match cmd {
+        MacHudCommand::StartVoiceInput { .. } => stt_enabled,
+        MacHudCommand::StartDictation { .. } => dictation_enabled,
+        _ => false,
+    };
+    let interrupts_turn = match cmd {
+        MacHudCommand::Submit(_)
+        | MacHudCommand::ResetContext
+        | MacHudCommand::StopActiveTurn
+        | MacHudCommand::RestartHud
+        | MacHudCommand::Quit => true,
+        MacHudCommand::SetTtsEnabled(_)
+        | MacHudCommand::BargeInTts
+        | MacHudCommand::StartVoiceInput { .. }
+        | MacHudCommand::StartDictation { .. }
+        | MacHudCommand::SetVoiceAutoStop(_)
+        | MacHudCommand::StopVoiceInput
+        | MacHudCommand::CancelVoiceInput => false,
+        MacHudCommand::SelectModel(slug) => !slug.trim().eq_ignore_ascii_case(active_model),
+    };
+    let tts_action = if triggers_barge_in || interrupts_turn {
+        HudCommandTtsAction::BargeIn
+    } else if triggers_mic_pause_silence {
+        HudCommandTtsAction::PauseAndSilenceCurrent
+    } else {
+        HudCommandTtsAction::None
+    };
+    (tts_action, interrupts_turn)
+}
+
+#[cfg(target_os = "macos")]
 fn to_macos_insert_method(cfg: &DictationConfig) -> desktop_macos::TextInsertMethod {
     match cfg.insert_method {
         DictationInsertMethod::Paste => desktop_macos::TextInsertMethod::Paste {
@@ -5963,12 +6025,18 @@ async fn run_hud_coordinator(
         let mut status_rx = stt.subscribe_status();
         let mut last_error_seq = status_rx.borrow().error_seq;
         let hud_ref = hud.clone();
+        let tts_for_stt = Arc::clone(&tts);
         tokio::spawn(async move {
             loop {
                 if status_rx.changed().await.is_err() {
                     break;
                 }
                 let status = status_rx.borrow_and_update().clone();
+                let stt_active = matches!(
+                    status.phase,
+                    SttPhase::Loading | SttPhase::Listening | SttPhase::Transcribing
+                );
+                tts_for_stt.set_playback_paused(stt_active);
                 let hud_phase = match status.phase {
                     SttPhase::Idle => HudSttPhase::Idle,
                     SttPhase::Loading => HudSttPhase::Loading,
@@ -6035,6 +6103,8 @@ async fn run_hud_coordinator(
         );
     }
     let active_model_shared = Arc::new(Mutex::new(session.model()));
+    let stt_enabled_shared = Arc::new(AtomicBool::new(active_cfg.stt.enabled));
+    let dictation_enabled_shared = Arc::new(AtomicBool::new(active_cfg.dictation.enabled));
     let last_ctx_tokens = Arc::new(AtomicU64::new(0));
     let last_cached_tokens = Arc::new(AtomicU64::new(0));
 
@@ -6092,6 +6162,8 @@ async fn run_hud_coordinator(
     let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let voice_cmd_tx = async_cmd_tx.clone();
     let cmd_active_model = Arc::clone(&active_model_shared);
+    let cmd_stt_enabled = Arc::clone(&stt_enabled_shared);
+    let cmd_dictation_enabled = Arc::clone(&dictation_enabled_shared);
     let cmd_interrupt_epoch = Arc::clone(&interrupt_epoch);
     let cmd_active_stop = Arc::clone(&active_turn_stop_shared);
     let cmd_tts = Arc::clone(&tts);
@@ -6099,38 +6171,26 @@ async fn run_hud_coordinator(
         .name("desktop-copilot-hud-cmd".into())
         .spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
-                let triggers_barge_in = matches!(
-                    cmd,
-                    MacHudCommand::Submit(_)
-                        | MacHudCommand::ResetContext
-                        | MacHudCommand::StopActiveTurn
-                        | MacHudCommand::RestartHud
-                        | MacHudCommand::Quit
-                        | MacHudCommand::BargeInTts
-                        | MacHudCommand::SetTtsEnabled(false)
-                        | MacHudCommand::StartVoiceInput { .. }
-                        | MacHudCommand::StartDictation { .. }
+                let active_model = cmd_active_model
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let (tts_action, interrupts_turn) = classify_mac_hud_command_tts_action(
+                    &cmd,
+                    &active_model,
+                    cmd_stt_enabled.load(Ordering::Acquire),
+                    cmd_dictation_enabled.load(Ordering::Acquire),
                 );
-                let interrupts_turn = match &cmd {
-                    MacHudCommand::Submit(_)
-                    | MacHudCommand::ResetContext
-                    | MacHudCommand::StopActiveTurn
-                    | MacHudCommand::RestartHud
-                    | MacHudCommand::Quit => true,
-                    MacHudCommand::SetTtsEnabled(_)
-                    | MacHudCommand::BargeInTts
-                    | MacHudCommand::StartVoiceInput { .. }
-                    | MacHudCommand::StartDictation { .. }
-                    | MacHudCommand::SetVoiceAutoStop(_)
-                    | MacHudCommand::StopVoiceInput
-                    | MacHudCommand::CancelVoiceInput => false,
-                    MacHudCommand::SelectModel(slug) => cmd_active_model
-                        .lock()
-                        .map(|cur| !slug.trim().eq_ignore_ascii_case(&cur))
-                        .unwrap_or(true),
-                };
-                if triggers_barge_in || interrupts_turn {
-                    cmd_tts.barge_in();
+                match tts_action {
+                    HudCommandTtsAction::BargeIn => cmd_tts.barge_in(),
+                    HudCommandTtsAction::PauseAndSilenceCurrent => {
+                        // Pause + silence active speaker output without bumping `generation`, so
+                        // an in-flight Copilot turn's upcoming `<spoken>` reply is deferred until
+                        // dictation/voice capture finishes rather than permanently dropped.
+                        cmd_tts.set_playback_paused(true);
+                        cmd_tts.silence_current();
+                    }
+                    HudCommandTtsAction::None => {}
                 }
                 if interrupts_turn {
                     cmd_interrupt_epoch.fetch_add(1, Ordering::AcqRel);
@@ -6147,10 +6207,19 @@ async fn run_hud_coordinator(
             }
         });
 
+    #[derive(Debug, Clone, Copy)]
+    struct PendingVoiceTiming {
+        capture_ms: u64,
+        endpoint_ms: u64,
+        decode_ms: u64,
+        audio_ms: u64,
+    }
+
     let mut active_turn_stop: Option<Arc<AtomicBool>> = None;
     let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending_control: Option<PendingControlAction> = None;
     let mut pending_wakeups: VecDeque<WakeupTurn> = VecDeque::new();
+    let mut pending_voice_timing: Option<PendingVoiceTiming> = None;
     let mut restart_requested = false;
     let mut watcher_open = true;
     let mut reminder_open = reminder_events.is_some();
@@ -6484,6 +6553,8 @@ async fn run_hud_coordinator(
             }
             hud.set_tts_runtime_state(active_cfg.tts.enabled, tts.is_loading(), false);
             stt.update_config(active_cfg.stt.clone());
+            stt_enabled_shared.store(active_cfg.stt.enabled, Ordering::Release);
+            dictation_enabled_shared.store(active_cfg.dictation.enabled, Ordering::Release);
             if let Ok(mut guard) = active_model_shared.lock() {
                 *guard = session.model();
             }
@@ -6649,8 +6720,11 @@ async fn run_hud_coordinator(
                         let turn_ack_mode = active_cfg.tts.ack_mode;
                         let turn_ack_fallback_delay_ms = active_cfg.tts.ack_fallback_delay_ms;
                         let turn_is_cjk = desktop_copilot::tts::contains_cjk(&prompt);
+                        let turn_stt_timing = pending_voice_timing.take();
+                        let turn_submit_started = std::time::Instant::now();
 
                         active_turn_task = Some(tokio::spawn(async move {
+                            let context_started = std::time::Instant::now();
                             let needs_identity = session_ref.needs_turn1_preamble();
                             let (focused, runtime_identity) = tokio::join!(
                                 fetch_focused_context_hud(
@@ -6680,6 +6754,10 @@ async fn run_hud_coordinator(
                                     }
                                 }
                             );
+                            let context_ms = u64::try_from(context_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            let first_spoken_ms = Arc::new(AtomicU64::new(u64::MAX));
+                            let cb_first_spoken_ms = Arc::clone(&first_spoken_ms);
 
                             let cb_hud = hud_ref.clone();
                             let cb_tracker = Arc::clone(&tracker);
@@ -6917,6 +6995,15 @@ async fn run_hud_coordinator(
                                         });
                                     }
                                     StreamTurnEvent::SpokenDelta(delta) => {
+                                        let _ = cb_first_spoken_ms.compare_exchange(
+                                            u64::MAX,
+                                            u64::try_from(
+                                                turn_submit_started.elapsed().as_millis(),
+                                            )
+                                            .unwrap_or(u64::MAX),
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
                                         cb_spoke_any.store(true, Ordering::Release);
                                         if let Ok(mut gate) = cb_fallback_gate.lock() {
                                             gate.cancel_timer();
@@ -7006,6 +7093,33 @@ async fn run_hud_coordinator(
                             match res {
                                 Ok(outcome) => {
                                     tts_turn.finish(outcome.spoken_reply.as_deref());
+                                    let turn_total_ms =
+                                        u64::try_from(turn_submit_started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX);
+                                    let first_spoken =
+                                        match first_spoken_ms.load(Ordering::Acquire) {
+                                            u64::MAX => None,
+                                            ms => Some(ms),
+                                        };
+                                    tracing::info!(
+                                        target: "desktop::voice_timing",
+                                        voice_mode = turn_voice_mode,
+                                        stt_capture_ms = ?turn_stt_timing.map(|t| t.capture_ms),
+                                        stt_endpoint_ms = ?turn_stt_timing.map(|t| t.endpoint_ms),
+                                        stt_decode_ms = ?turn_stt_timing.map(|t| t.decode_ms),
+                                        stt_audio_ms = ?turn_stt_timing.map(|t| t.audio_ms),
+                                        context_ms,
+                                        acp_spawn_ms = ?outcome.spawn_ms,
+                                        acp_ttft_ms = ?outcome.ttft_ms,
+                                        acp_total_ms = outcome.total_ms,
+                                        first_spoken_ms = ?first_spoken,
+                                        turn_total_ms,
+                                        model = %outcome.model,
+                                        tools = outcome.tools_used.len(),
+                                        context_tokens = outcome.usage.context_tokens,
+                                        cache_read_tokens = outcome.usage.cache_read_tokens,
+                                        "copilot turn timing summary"
+                                    );
                                     ctx_ref.store(outcome.usage.context_tokens, Ordering::Relaxed);
                                     cached_ref
                                         .store(outcome.usage.cache_read_tokens, Ordering::Relaxed);
@@ -7222,25 +7336,33 @@ async fn run_hud_coordinator(
                         hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                     }
                     MacHudCommand::StartVoiceInput { auto_stop_on_pause } => {
-                        if let Some(ref hh) = hub_handle {
-                            hh.report_presence(
-                                false,
-                                true,
-                                desktop_copilot::Clock::now(clock.as_ref()),
-                            );
+                        if active_cfg.stt.enabled {
+                            if let Some(ref hh) = hub_handle {
+                                hh.report_presence(
+                                    false,
+                                    true,
+                                    desktop_copilot::Clock::now(clock.as_ref()),
+                                );
+                            }
+                            tts.set_playback_paused(true);
+                            tts.silence_current();
+                            if tts.is_enabled() {
+                                tts.prewarm();
+                            }
+                            hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
+                            stt.start_listening_for(auto_stop_on_pause, SttTarget::Copilot);
+                        } else if !stt.is_listening() {
+                            tts.set_playback_paused(false);
                         }
-                        tts.barge_in();
-                        if tts.is_enabled() {
-                            tts.prewarm();
-                        }
-                        hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
-                        stt.start_listening_for(auto_stop_on_pause, SttTarget::Copilot);
                     }
                     MacHudCommand::StartDictation { auto_stop_on_pause } => {
                         if active_cfg.dictation.enabled {
-                            tts.barge_in();
+                            tts.set_playback_paused(true);
+                            tts.silence_current();
                             hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                             stt.start_listening_for(auto_stop_on_pause, SttTarget::Dictation);
+                        } else if !stt.is_listening() {
+                            tts.set_playback_paused(false);
                         }
                     }
                     MacHudCommand::SetVoiceAutoStop(val) => {
@@ -7313,6 +7435,9 @@ async fn run_hud_coordinator(
                     stt_open = false;
                     continue;
                 };
+                if !stt.is_listening() {
+                    tts.set_playback_paused(false);
+                }
                 match ev.target {
                     SttTarget::Dictation => {
                         let Some(insert_text) = format_dictated_text(
@@ -7324,6 +7449,8 @@ async fn run_hud_coordinator(
                         let insert_method = to_macos_insert_method(&active_cfg.dictation);
                         tracing::info!(
                             chars = insert_text.chars().count(),
+                            capture_ms = ev.capture_ms,
+                            endpoint_ms = ev.endpoint_ms,
                             audio_ms = ev.audio_ms,
                             decode_ms = ev.decode_ms,
                             method = ?active_cfg.dictation.insert_method,
@@ -7341,6 +7468,8 @@ async fn run_hud_coordinator(
                             SttTranscriptAction::IgnoreFiller(text) => {
                                 tracing::debug!(
                                     text = %text,
+                                    capture_ms = ev.capture_ms,
+                                    endpoint_ms = ev.endpoint_ms,
                                     audio_ms = ev.audio_ms,
                                     decode_ms = ev.decode_ms,
                                     auto_submit = ev.auto_submit,
@@ -7355,6 +7484,8 @@ async fn run_hud_coordinator(
                             SttTranscriptAction::AutoSubmit(text) => {
                                 tracing::info!(
                                     chars = text.chars().count(),
+                                    capture_ms = ev.capture_ms,
+                                    endpoint_ms = ev.endpoint_ms,
                                     audio_ms = ev.audio_ms,
                                     decode_ms = ev.decode_ms,
                                     auto_submit = true,
@@ -7367,6 +7498,12 @@ async fn run_hud_coordinator(
                                 {
                                     stop_flag.store(true, Ordering::Release);
                                 }
+                                pending_voice_timing = Some(PendingVoiceTiming {
+                                    capture_ms: ev.capture_ms,
+                                    endpoint_ms: ev.endpoint_ms,
+                                    decode_ms: ev.decode_ms,
+                                    audio_ms: ev.audio_ms,
+                                });
                                 // Record user's spoken prompt in HUD transcript silently without stealing
                                 // focus when triggered in the background, then submit straight to the warm session.
                                 hud.begin_background_turn(&text);
@@ -7375,6 +7512,8 @@ async fn run_hud_coordinator(
                             SttTranscriptAction::PopulateComposer(text) => {
                                 tracing::info!(
                                     chars = text.chars().count(),
+                                    capture_ms = ev.capture_ms,
+                                    endpoint_ms = ev.endpoint_ms,
                                     audio_ms = ev.audio_ms,
                                     decode_ms = ev.decode_ms,
                                     auto_submit = false,
@@ -10825,6 +10964,97 @@ trailing_space = true
         assert_eq!(
             ready_payload["tts_venv"]["python_path"].as_str(),
             Some(venv_python.to_string_lossy().as_ref())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hud_command_tts_classification_preserves_inflight_turn_on_dictation_and_voice_start() {
+        use desktop_macos::hud::HudCommand as MacHudCommand;
+
+        // StartDictation / StartVoiceInput pause+silence without barge_in or interrupting the turn.
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::StartDictation {
+                    auto_stop_on_pause: true
+                },
+                "gemini-helium",
+                true,
+                true,
+            ),
+            (HudCommandTtsAction::PauseAndSilenceCurrent, false)
+        );
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::StartVoiceInput {
+                    auto_stop_on_pause: true
+                },
+                "gemini-helium",
+                true,
+                true,
+            ),
+            (HudCommandTtsAction::PauseAndSilenceCurrent, false)
+        );
+        // When dictation/STT is disabled, StartDictation/StartVoiceInput must NOT pause TTS.
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::StartDictation {
+                    auto_stop_on_pause: true
+                },
+                "gemini-helium",
+                true,
+                false,
+            ),
+            (HudCommandTtsAction::None, false)
+        );
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::StartVoiceInput {
+                    auto_stop_on_pause: true
+                },
+                "gemini-helium",
+                false,
+                true,
+            ),
+            (HudCommandTtsAction::None, false)
+        );
+
+        // Turn-replacing / explicit-stop commands still perform full barge_in.
+        for (cmd, expected_interrupt) in [
+            (MacHudCommand::Submit("hi".into()), true),
+            (MacHudCommand::StopActiveTurn, true),
+            (MacHudCommand::ResetContext, true),
+            (MacHudCommand::RestartHud, true),
+            (MacHudCommand::Quit, true),
+            (MacHudCommand::BargeInTts, false),
+            (MacHudCommand::SetTtsEnabled(false), false),
+            (MacHudCommand::SelectModel("gemini-4-neon".into()), true),
+        ] {
+            assert_eq!(
+                classify_mac_hud_command_tts_action(&cmd, "gemini-helium", true, true),
+                (HudCommandTtsAction::BargeIn, expected_interrupt),
+                "unexpected TTS classification for {cmd:?}"
+            );
+        }
+
+        // Selecting the already-active model or enabling TTS does not barge in.
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::SelectModel("gemini-helium".into()),
+                "gemini-helium",
+                true,
+                true,
+            ),
+            (HudCommandTtsAction::None, false)
+        );
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::SetTtsEnabled(true),
+                "gemini-helium",
+                true,
+                true,
+            ),
+            (HudCommandTtsAction::None, false)
         );
     }
 }

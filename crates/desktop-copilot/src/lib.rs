@@ -164,9 +164,9 @@ mod tests {
         assert_eq!(DEFAULT_STT_HOTKEY, "double_option");
         assert!(cfg.stt.filter_filler_utterances);
         assert_eq!(cfg.stt.min_silence_ms, DEFAULT_STT_MIN_SILENCE_MS);
-        assert_eq!(DEFAULT_STT_MIN_SILENCE_MS, 1_000);
+        assert_eq!(DEFAULT_STT_MIN_SILENCE_MS, 750);
         assert_eq!(cfg.stt.pause_grace_ms, DEFAULT_STT_PAUSE_GRACE_MS);
-        assert_eq!(DEFAULT_STT_PAUSE_GRACE_MS, 600);
+        assert_eq!(DEFAULT_STT_PAUSE_GRACE_MS, 350);
         let mut bad_grace = cfg.stt.clone();
         bad_grace.pause_grace_ms = 5_001;
         assert!(bad_grace.validate().is_err());
