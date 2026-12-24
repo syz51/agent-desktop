@@ -40,9 +40,21 @@ use crate::ref_store::SnapshotRefLru;
 use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
 use crate::tree::find_in_snapshot;
 
-/// Backoff after a failed or dismissed CDP connection so Chromium M144+'s native
-/// "Allow remote debugging?" dialog is never spammed by rapid retry storms.
+/// Short backoff after a transient transport error (e.g. browser not running or port closed).
 const CONNECT_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+/// Long backoff (5 minutes) after Chromium M144+ rejects or times out a WebSocket consent
+/// handshake ("Allow remote debugging?" dismissed/denied), so `desktopd` never spams popups.
+const CONSENT_REJECTION_BACKOFF: Duration = Duration::from_secs(300);
+
+fn backoff_for_connect_error(err: &RpcError) -> Duration {
+    if err.message.starts_with("CDP WebSocket upgrade rejected:")
+        || (err.code == ErrorCode::Timeout && err.message.starts_with("CDP WebSocket handshake"))
+    {
+        CONSENT_REJECTION_BACKOFF
+    } else {
+        CONNECT_FAILURE_BACKOFF
+    }
+}
 
 struct PoolEntry {
     conn: Option<CdpConnection>,
@@ -145,7 +157,7 @@ impl BrowserFastLaneBackend {
                     entry.backoff_until = None;
                 }
                 Err(err) => {
-                    entry.backoff_until = Some(Instant::now() + CONNECT_FAILURE_BACKOFF);
+                    entry.backoff_until = Some(Instant::now() + backoff_for_connect_error(&err));
                     return Err(err);
                 }
             }
@@ -1046,7 +1058,7 @@ fn select_browser_window<'a>(
             not_minimized: !w.minimized,
             has_title: !w.title.trim().is_empty(),
             substantial: is_substantial,
-            focused: app_query.is_some() && w.focused,
+            focused: w.focused,
         };
         // Strict `>` preserves original z-order on equal scores.
         if best.is_none_or(|(best_score, _)| score > best_score) {
@@ -2381,6 +2393,32 @@ mod tests {
             Some(45346)
         );
 
+        // 2b. Implicit focus (None) with multiple real titled substantial windows in the frontmost
+        //     browser must still pick the focused window even when an unfocused window appears first.
+        let mut two_real = vec![
+            WindowInfo {
+                id: 45345,
+                title: "Background Tab - Google Chrome".into(),
+                focused: false,
+                ..windows[2].clone()
+            },
+            WindowInfo {
+                id: 45346,
+                title: "Focused Tab - Google Chrome".into(),
+                focused: true,
+                ..windows[2].clone()
+            },
+        ];
+        assert_eq!(
+            select_browser_window(&two_real, None).map(|w| w.id),
+            Some(45346)
+        );
+        two_real[1].focused = false;
+        assert_eq!(
+            select_browser_window(&two_real, None).map(|w| w.id),
+            Some(45345)
+        );
+
         // 3. Implicit focus (None) when Notes is frontmost must stay on Notes (never hijack to a
         //    larger background browser window).
         assert_eq!(
@@ -2441,5 +2479,52 @@ mod tests {
             select_browser_window(&multi_chrome, Some("Google Chrome")).map(|w| w.id),
             Some(50004)
         );
+    }
+
+    #[test]
+    fn consent_rejection_and_handshake_timeout_use_long_anti_popup_backoff() {
+        let rejected = RpcError::new(
+            ErrorCode::BackendError,
+            "CDP WebSocket upgrade rejected: HTTP/1.1 403 Forbidden",
+        );
+        assert_eq!(
+            backoff_for_connect_error(&rejected),
+            CONSENT_REJECTION_BACKOFF
+        );
+        let ws_timed_out = RpcError::new(
+            ErrorCode::Timeout,
+            "CDP WebSocket handshake status timed out",
+        );
+        assert_eq!(
+            backoff_for_connect_error(&ws_timed_out),
+            CONSENT_REJECTION_BACKOFF
+        );
+        let ws_hdr_timed_out = RpcError::new(
+            ErrorCode::Timeout,
+            "CDP WebSocket handshake header: Resource temporarily unavailable",
+        );
+        assert_eq!(
+            backoff_for_connect_error(&ws_hdr_timed_out),
+            CONSENT_REJECTION_BACKOFF
+        );
+        let discovery_timed_out =
+            RpcError::new(ErrorCode::Timeout, "CDP /json/version discovery timed out");
+        assert_eq!(
+            backoff_for_connect_error(&discovery_timed_out),
+            CONNECT_FAILURE_BACKOFF
+        );
+        let port_403_closed = RpcError::new(
+            ErrorCode::BackendError,
+            "CDP connect 127.0.0.1:54032: Connection refused",
+        );
+        assert_eq!(
+            backoff_for_connect_error(&port_403_closed),
+            CONNECT_FAILURE_BACKOFF
+        );
+        let closed = RpcError::new(
+            ErrorCode::BackendError,
+            "CDP connect 127.0.0.1:9222: Connection refused",
+        );
+        assert_eq!(backoff_for_connect_error(&closed), CONNECT_FAILURE_BACKOFF);
     }
 }

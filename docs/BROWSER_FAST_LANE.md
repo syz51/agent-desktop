@@ -107,7 +107,7 @@ Attaching to a logged-in browser via CDP expands the trust boundary compared to 
 
 ### 4.6 Single-Flight Connection & Anti-Popup Discipline
 
-- `BrowserFastLaneBackend` maintains **one** persistent browser-level WebSocket per endpoint behind a mutex with a bounded failure backoff (`5 s`).
+- `BrowserFastLaneBackend` maintains **one** persistent browser-level WebSocket per endpoint behind a per-endpoint mutex with tiered failure backoff: `5 s` after transient transport or `/json/version` discovery failures, and `300 s` (5 minutes) after Chromium M144+ rejects (`403` / non-`101`) or times out (`15 s` handshake window) a WebSocket consent handshake.
 - If Chromium M144+ is displaying its `"Allow remote debugging?"` consent dialog or the user dismissed it, `desktopd` will not spawn parallel reconnect storms or stack duplicate prompts — subsequent calls during backoff fall back cleanly to OS AX.
 - Every CDP call checks the shared `stop_flag` (`Double-Esc` / `Stop` kill-switch) before dispatching input.
 
@@ -124,7 +124,8 @@ Attaching to a logged-in browser via CDP expands the trust boundary compared to 
 | Active tab URL is an internal scheme (`chrome://`, etc.) or denied by `deny_origins` / `allow_origins` | Transparent fallback to OS AX on `snapshot`/`find`; `PolicyDenied` if an existing `@bN` ref's tab navigated to a denied origin |
 | `snapshot(root_ref: "@eN")` (OS AX ref, e.g. browser toolbar/omnibox) | Direct OS AX backend |
 | `click_ref("@eN")` / `set_text(Some("@eN"))` / `read_text(Some("@eN"))` | Direct OS AX backend |
-| CDP connection drops or times out during `snapshot` / `find` | Closes broken socket, starts 5 s backoff, transparently falls back to OS AX |
+| CDP connection drops or `/json/version` discovery fails during `snapshot` / `find` | Closes broken socket, starts `5 s` backoff, transparently falls back to OS AX |
+| Chromium M144+ `"Allow remote debugging?"` handshake rejected or times out (`15 s`) | Starts `300 s` (5-minute) anti-popup backoff and transparently falls back to OS AX |
 | `@bN` element detached or tab closed before `click_ref` / `set_text` | Returns `ErrorCode::StaleRef` with actionable `next` hint |
 
 ---

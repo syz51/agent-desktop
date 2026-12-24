@@ -124,12 +124,12 @@ fn connect_loopback(host: &str, port: u16, timeout: Duration) -> Result<TcpStrea
     ))
 }
 
-fn remaining_deadline(deadline: Instant) -> Result<Duration, RpcError> {
+fn remaining_deadline(deadline: Instant, op: &str) -> Result<Duration, RpcError> {
     let now = Instant::now();
     if now >= deadline {
         return Err(RpcError::new(
             ErrorCode::Timeout,
-            "CDP /json/version discovery timed out",
+            format!("CDP {op} timed out"),
         ));
     }
     Ok(deadline.saturating_duration_since(now))
@@ -141,7 +141,7 @@ fn read_bounded_line(
     deadline: Instant,
     label: &str,
 ) -> Result<String, RpcError> {
-    let rem = remaining_deadline(deadline)?;
+    let rem = remaining_deadline(deadline, label)?;
     let _ = reader.get_ref().set_read_timeout(Some(rem));
     let mut buf = Vec::new();
     let n = reader
@@ -180,7 +180,7 @@ fn read_exact_bounded(
     let mut buf = vec![0u8; len];
     let mut filled = 0usize;
     while filled < len {
-        let rem = remaining_deadline(deadline)?;
+        let rem = remaining_deadline(deadline, "/json/version body")?;
         let _ = reader.get_ref().set_read_timeout(Some(rem));
         let n = reader.read(&mut buf[filled..]).map_err(|e| {
             RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
@@ -258,10 +258,17 @@ pub fn resolve_http_version_ws_url(
     timeout: Duration,
 ) -> Result<String, RpcError> {
     let deadline = Instant::now() + timeout;
-    let mut stream = connect_loopback(host, port, remaining_deadline(deadline)?)?;
+    let mut stream = connect_loopback(
+        host,
+        port,
+        remaining_deadline(deadline, "/json/version discovery")?,
+    )?;
     let req =
         format!("GET /json/version HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
-    let _ = stream.set_write_timeout(Some(remaining_deadline(deadline)?));
+    let _ = stream.set_write_timeout(Some(remaining_deadline(
+        deadline,
+        "/json/version discovery",
+    )?));
     stream
         .write_all(req.as_bytes())
         .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("CDP discovery write: {e}")))?;
@@ -360,7 +367,7 @@ pub fn resolve_http_version_ws_url(
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            let rem = remaining_deadline(deadline)?;
+            let rem = remaining_deadline(deadline, "/json/version body")?;
             let _ = reader.get_ref().set_read_timeout(Some(rem));
             let n = reader.read(&mut chunk).map_err(|e| {
                 RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
@@ -421,7 +428,8 @@ impl LoopbackWsClient {
     ) -> Result<Self, RpcError> {
         let mut stream = connect_loopback(host, port, connect_timeout)?;
         let deadline = Instant::now() + handshake_timeout;
-        let _ = stream.set_write_timeout(Some(remaining_deadline(deadline)?));
+        let _ =
+            stream.set_write_timeout(Some(remaining_deadline(deadline, "WebSocket handshake")?));
 
         let key = BASE64.encode(Uuid::new_v4().as_bytes());
         let expected_accept = compute_ws_accept(&key);
@@ -441,8 +449,12 @@ impl LoopbackWsClient {
         })?;
 
         let mut reader = BufReader::new(stream);
-        let status_line =
-            read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES, deadline, "WS status")?;
+        let status_line = read_bounded_line(
+            &mut reader,
+            MAX_HTTP_HEADER_BYTES,
+            deadline,
+            "WebSocket handshake status",
+        )?;
         if status_line.is_empty() {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -470,7 +482,12 @@ impl LoopbackWsClient {
                     "CDP WebSocket handshake headers exceeded limit",
                 ));
             }
-            let line = read_bounded_line(&mut reader, remaining_hdr, deadline, "WS header")?;
+            let line = read_bounded_line(
+                &mut reader,
+                remaining_hdr,
+                deadline,
+                "WebSocket handshake header",
+            )?;
             if line.is_empty() {
                 return Err(RpcError::new(
                     ErrorCode::BackendError,
@@ -939,6 +956,71 @@ mod tests {
                 ErrorCode::BackendError
             );
         }
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_handshake_timeout_reports_websocket_handshake_label() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // 1. Stall before sending status line (simulates M144+ consent modal held open).
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s1.read(&mut req);
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(s1);
+
+            // 2. Send 101 status line, then stall before finishing headers.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut req);
+            let _ = s2.write_all(b"HTTP/1.1 101 Switching Protocols\r\n");
+            let _ = s2.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(s2);
+        });
+
+        let status_err = LoopbackWsClient::connect(
+            "127.0.0.1",
+            port,
+            "/devtools/browser/test",
+            Duration::from_millis(400),
+            Duration::from_millis(60),
+        )
+        .err()
+        .expect("stalled status line must time out");
+        assert_eq!(status_err.code, ErrorCode::Timeout);
+        assert!(
+            status_err
+                .message
+                .starts_with("CDP WebSocket handshake status"),
+            "unexpected status timeout message: {}",
+            status_err.message
+        );
+        assert!(!status_err.message.contains("/json/version"));
+        let _ = done_tx.send(());
+
+        let header_err = LoopbackWsClient::connect(
+            "127.0.0.1",
+            port,
+            "/devtools/browser/test",
+            Duration::from_millis(400),
+            Duration::from_millis(60),
+        )
+        .err()
+        .expect("stalled header must time out");
+        assert_eq!(header_err.code, ErrorCode::Timeout);
+        assert!(
+            header_err
+                .message
+                .starts_with("CDP WebSocket handshake header"),
+            "unexpected header timeout message: {}",
+            header_err.message
+        );
+        assert!(!header_err.message.contains("/json/version"));
+        let _ = done_tx.send(());
 
         server.join().unwrap();
     }
