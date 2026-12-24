@@ -2,24 +2,28 @@
 //! `desktop-copilot`'s warm `agy acp --stdio` sessions via ACP `session/new`
 //! `mcpServers`.
 //!
-//! Exposes 4 lean, auto-allowed Copilot-native tools without adding schema
-//! bloat to the general-purpose 14-tool `desktop mcp` server:
+//! Exposes 6 lean Copilot-native tools without adding schema bloat to the
+//! general-purpose 14-tool `desktop mcp` server:
 //! - `notify`: non-blocking native OS notification + HUD unread badge/toast
 //! - `reminder`: daemon-backed non-blocking timers/reminders (`add`/`list`/`cancel`)
 //! - `history_search`: fast SQLite FTS5 `bm25` recall over `history.db` episodes & events
 //! - `threads`: inspect, watch (settle notify / Copilot wakeup), pin/unpin, archive, and prune tracked T3 threads
+//! - `fleet_status`: read-only Fleet Hub reachability, `hub_seq`, peer presence, sandbox mode, and Tailscale peer resolution
+//! - `allowlist`: list (`auto-allowed`) or add/remove (explicit HUD Allow/Deny approval required) host-local sandbox allowlist rules & extra directories
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use desktop_copilot::{
     Clock, CopilotConfig, DEFAULT_REMINDER_TARGET_HOST, EpisodicRecord, HubNotifyRequest, HubRole,
     HubSyncClient, MemoryStore, NotificationRequest, ReminderInput, SanitizedNotification,
-    SystemClock, sanitize_notification, send_os_notification, validate_target_host,
+    SystemClock, load_layered_copilot_config, sanitize_notification, send_os_notification,
+    validate_target_host,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -31,18 +35,23 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::copilot::{
-    HudControlAction, HudControlRequest, default_hud_control_socket_path, send_hud_control_request,
+    AllowlistMutationOp, AllowlistMutationTarget, HudControlAction, HudControlRequest,
+    default_hud_control_socket_path, persist_sandbox_allowlist_mutation, send_hud_control_request,
 };
 
 const MAX_REMINDER_DELAY_SECS: i64 = 365 * 24 * 3600;
 const DEFAULT_HISTORY_LIMIT: usize = 10;
 const MAX_HISTORY_LIMIT: usize = 50;
+const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MACOS_TAILSCALE_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
 const INSTRUCTIONS: &str = "Copilot-native helpers (zero focus steal, non-blocking). \
 Use `notify` to ping the user via macOS notification + HUD badge/toast; \
 `reminder` for daemon-backed delayed reminders or follow-up wakeup turns (never use blocking `schedule`); \
 `history_search` for fast SQLite FTS5 recall over past Copilot episodes and background events; \
-`threads` to watch (notify/wake on settle), pin/unpin, archive, or prune tracked T3 threads.";
+`threads` to watch (notify/wake on settle), pin/unpin, archive, or prune tracked T3 threads; \
+`fleet_status` for read-only Fleet Hub reachability, peer presence, and Tailscale IP/alias mapping; \
+`allowlist` to inspect (`list`) or request explicit user permission (`add`/`remove`) to manage host-local sandbox allowlist rules or extra directories.";
 
 #[must_use]
 pub fn instructions() -> &'static str {
@@ -95,6 +104,8 @@ impl CopilotMcp {
             "reminder" => self.handle_reminder(args).await,
             "history_search" => self.handle_history_search(args),
             "threads" => self.handle_threads(args).await,
+            "fleet_status" => self.handle_fleet_status(args).await,
+            "allowlist" => self.handle_allowlist(args).await,
             other => Err(format!("unknown copilot tool {other:?}; call tools/list")),
         }
     }
@@ -636,6 +647,419 @@ impl CopilotMcp {
             )),
         }
     }
+
+    fn effective_live_config(&self) -> CopilotConfig {
+        load_layered_copilot_config(Some(&self.config.memory_dir))
+            .ok()
+            .flatten()
+            .map(|l| l.config)
+            .unwrap_or_else(|| self.config.clone())
+    }
+
+    async fn handle_fleet_status(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: FleetStatusToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for fleet_status: {e}"))?;
+        let cfg = self.effective_live_config();
+        let last_hub_seq = self.memory.last_hub_seq().unwrap_or(0);
+        let queued_outbox = self.memory.count_unsynced_outbox().unwrap_or(0);
+
+        let hub_future = async {
+            if cfg.hub.role != HubRole::Spoke {
+                return (None, None, Vec::new());
+            }
+            match HubSyncClient::from_config(&cfg) {
+                Ok(client) => match client.health().await {
+                    Ok(health) => {
+                        let presence = client
+                            .delta(health.hub_seq)
+                            .await
+                            .map(|d| d.presence)
+                            .unwrap_or_default();
+                        (Some(health), None, presence)
+                    }
+                    Err(err) => (None, Some(err.to_string()), Vec::new()),
+                },
+                Err(err) => (None, Some(err.to_string()), Vec::new()),
+            }
+        };
+
+        let tailscale_future = async {
+            if req.include_tailscale {
+                Some(query_tailscale_peers_async().await)
+            } else {
+                None
+            }
+        };
+
+        let ((hub_health, hub_error, hub_peers), ts_result) =
+            tokio::join!(hub_future, tailscale_future);
+
+        let ts_peers = ts_result.as_ref().and_then(|r| r.as_ref().ok());
+        let hub_url = cfg.hub.normalized_url();
+        let matched_hub_peer = hub_url
+            .as_deref()
+            .zip(ts_peers)
+            .and_then(|(url, peers)| match_tailscale_peer_for_url(url, peers));
+
+        let alias = cfg.canonical_host_alias().unwrap_or("local");
+        let mut out = format!(
+            "fleet_status: role={} · host_alias={} · sandbox_mode={} · last_hub_seq={} · queued_outbox={}",
+            cfg.hub.role,
+            alias,
+            cfg.effective_sandbox_mode(),
+            last_hub_seq,
+            queued_outbox,
+        );
+
+        if let Some(url) = hub_url.as_deref() {
+            if let Some(peer) = matched_hub_peer {
+                let _ = write!(
+                    out,
+                    "\nhub_url: {url} (tailscale peer: {}, {})",
+                    peer.hostname,
+                    if peer.online { "online" } else { "offline" }
+                );
+            } else {
+                let _ = write!(out, "\nhub_url: {url}");
+            }
+        }
+
+        if cfg.hub.role == HubRole::Spoke {
+            if let Some(h) = hub_health {
+                let connected = if h.connected_hosts.is_empty() {
+                    "none".to_string()
+                } else {
+                    h.connected_hosts.join(", ")
+                };
+                let _ = write!(
+                    out,
+                    "\nhub: online (v{}, hub_seq={}, pending_reminders={}, connected=[{}])",
+                    h.version, h.hub_seq, h.pending_reminders, connected
+                );
+            } else if let Some(err) = hub_error {
+                let _ = write!(out, "\nhub: unreachable ({err})");
+            }
+        }
+
+        if !hub_peers.is_empty() {
+            let _ = write!(out, "\nhub_peers ({}):", hub_peers.len());
+            for p in &hub_peers {
+                let state = if !p.online {
+                    "offline"
+                } else if p.screen_locked {
+                    "online, locked"
+                } else {
+                    "online, unlocked"
+                };
+                let _ = write!(
+                    out,
+                    "\n- {} [{state}] last_activity={}",
+                    p.host_alias,
+                    p.last_activity_at.to_rfc3339()
+                );
+            }
+        }
+
+        if let Some(ts_res) = &ts_result {
+            match ts_res {
+                Ok(peers) if !peers.is_empty() => {
+                    let _ = write!(out, "\ntailscale_peers ({}):", peers.len());
+                    for p in peers {
+                        let mut tags: Vec<&str> = Vec::new();
+                        if p.is_self {
+                            tags.push("self");
+                        }
+                        if matched_hub_peer.is_some_and(|m| m.hostname == p.hostname) {
+                            tags.push("hub");
+                        }
+                        tags.push(if p.online { "online" } else { "offline" });
+                        let ip = p.tailscale_ip.as_deref().unwrap_or("-");
+                        let os = p.os.as_deref().unwrap_or("-");
+                        let _ = write!(
+                            out,
+                            "\n- {} [{}] ip={ip} ({os})",
+                            p.hostname,
+                            tags.join(", ")
+                        );
+                    }
+                }
+                Ok(_) => {
+                    out.push_str("\ntailscale_peers: none");
+                }
+                Err(err) => {
+                    let _ = write!(out, "\ntailscale: unavailable ({err})");
+                }
+            }
+        }
+
+        Ok(vec![ContentBlock::text(out)])
+    }
+
+    async fn handle_allowlist(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: AllowlistToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for allowlist: {e}"))?;
+        let action = req.action.trim().to_ascii_lowercase();
+
+        match action.as_str() {
+            "list" => {
+                let cfg = self.effective_live_config();
+                let mut out = format!(
+                    "allowlist: sandbox_mode={} · isolated_gemini_dir={}",
+                    cfg.effective_sandbox_mode(),
+                    cfg.isolated_gemini_dir
+                );
+                if cfg.sandbox_allow.is_empty() {
+                    out.push_str("\nsandbox_allow: (none)");
+                } else {
+                    let _ = write!(out, "\nsandbox_allow ({}):", cfg.sandbox_allow.len());
+                    for rule in &cfg.sandbox_allow {
+                        let _ = write!(out, "\n- {rule}");
+                    }
+                }
+                if cfg.extra_add_dirs.is_empty() {
+                    out.push_str("\nextra_add_dirs: (none)");
+                } else {
+                    let _ = write!(out, "\nextra_add_dirs ({}):", cfg.extra_add_dirs.len());
+                    for dir in &cfg.extra_add_dirs {
+                        let _ = write!(out, "\n- {}", dir.display());
+                    }
+                }
+                Ok(vec![ContentBlock::text(out)])
+            }
+            "add" | "remove" => {
+                let op = if action == "add" {
+                    AllowlistMutationOp::Add
+                } else {
+                    AllowlistMutationOp::Remove
+                };
+                let rule = req.rule.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let dir = req.dir.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let target = match (rule, dir) {
+                    (Some(_), Some(_)) => {
+                        return Err("pass either `rule` or `dir`, not both".to_string());
+                    }
+                    (None, None) => {
+                        return Err(format!(
+                            "allowlist {action} requires either `rule` (command/read_file/write_file/read_url) or `dir` (extra_add_dirs)"
+                        ));
+                    }
+                    (Some(r), None) => AllowlistMutationTarget::Rule(r.to_string()),
+                    (None, Some(d)) => AllowlistMutationTarget::Dir(d.to_string()),
+                };
+
+                let report = persist_sandbox_allowlist_mutation(
+                    Some(&self.config.memory_dir),
+                    op,
+                    target,
+                    true,
+                )
+                .map_err(|e| e.to_string())?;
+                tracing::info!(
+                    action = %action,
+                    field = report.field,
+                    entry = %report.entry,
+                    changed = report.changed,
+                    reason = ?req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    "processed copilot allowlist mutation"
+                );
+
+                let reload_note = if report.changed {
+                    match self
+                        .ping_hud(HudControlRequest::simple(HudControlAction::Reload))
+                        .await
+                    {
+                        Some(msg) => format!("; {msg}"),
+                        None => "; reload Copilot session to apply".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+
+                let verb = match (op, report.changed) {
+                    (AllowlistMutationOp::Add, true) => "added",
+                    (AllowlistMutationOp::Add, false) => "already present",
+                    (AllowlistMutationOp::Remove, true) => "removed",
+                    (AllowlistMutationOp::Remove, false) => "not found",
+                };
+
+                Ok(vec![ContentBlock::text(format!(
+                    "allowlist: {verb} `{}` in {} ({} total; saved to {}{reload_note})",
+                    report.entry,
+                    report.field,
+                    report.total_entries,
+                    report.config_path.display(),
+                ))])
+            }
+            other => Err(format!(
+                "unknown allowlist action {other:?}; expected \"list\", \"add\", or \"remove\""
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TailscalePeerSummary {
+    pub hostname: String,
+    pub dns_name: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub os: Option<String>,
+    pub online: bool,
+    pub is_self: bool,
+}
+
+pub(crate) fn parse_tailscale_status_json(raw: &str) -> Result<Vec<TailscalePeerSummary>, String> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("failed parsing tailscale status JSON: {err}"))?;
+    let mut peers = Vec::new();
+    if let Some(self_node) = val.get("Self")
+        && let Some(summary) = parse_tailscale_node(self_node, true)
+    {
+        peers.push(summary);
+    }
+    if let Some(peer_map) = val.get("Peer").and_then(Value::as_object) {
+        let mut remote: Vec<TailscalePeerSummary> = peer_map
+            .values()
+            .filter_map(|node| parse_tailscale_node(node, false))
+            .collect();
+        remote.sort_by(|a, b| {
+            a.hostname
+                .to_ascii_lowercase()
+                .cmp(&b.hostname.to_ascii_lowercase())
+        });
+        peers.extend(remote);
+    }
+    Ok(peers)
+}
+
+fn parse_tailscale_node(node: &Value, is_self: bool) -> Option<TailscalePeerSummary> {
+    let obj = node.as_object()?;
+    let dns_name = obj
+        .get("DNSName")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+    let hostname = obj
+        .get("HostName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            dns_name
+                .as_deref()
+                .and_then(|d| d.split('.').next())
+                .map(ToString::to_string)
+        })?;
+    let tailscale_ip = obj
+        .get("TailscaleIPs")
+        .and_then(Value::as_array)
+        .and_then(|ips| {
+            ips.iter()
+                .filter_map(Value::as_str)
+                .find(|ip| ip.contains('.'))
+                .or_else(|| ips.first().and_then(Value::as_str))
+                .map(ToString::to_string)
+        });
+    let os = obj
+        .get("OS")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let online = obj
+        .get("Online")
+        .and_then(Value::as_bool)
+        .unwrap_or(is_self);
+    Some(TailscalePeerSummary {
+        hostname,
+        dns_name,
+        tailscale_ip,
+        os,
+        online,
+        is_self,
+    })
+}
+
+pub(crate) fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().filter(|s| !s.is_empty())
+    } else {
+        host_port.split(':').next().filter(|s| !s.is_empty())
+    }
+}
+
+pub(crate) fn match_tailscale_peer_for_url<'a>(
+    url: &str,
+    peers: &'a [TailscalePeerSummary],
+) -> Option<&'a TailscalePeerSummary> {
+    let host = extract_url_host(url)?.trim().trim_end_matches('.');
+    peers.iter().find(|p| {
+        p.tailscale_ip
+            .as_deref()
+            .is_some_and(|ip| ip.eq_ignore_ascii_case(host))
+            || p.hostname.eq_ignore_ascii_case(host)
+            || p.dns_name
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(host))
+    })
+}
+
+fn resolve_tailscale_cli_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("tailscale")];
+    #[cfg(target_os = "macos")]
+    {
+        let app_bin = PathBuf::from(MACOS_TAILSCALE_APP_BIN);
+        if app_bin.is_file() {
+            candidates.push(app_bin);
+        }
+    }
+    candidates
+}
+
+async fn query_tailscale_peers_async() -> Result<Vec<TailscalePeerSummary>, String> {
+    let task = tokio::task::spawn_blocking(|| {
+        let mut last_err = "tailscale CLI not found".to_string();
+        for bin in resolve_tailscale_cli_candidates() {
+            match std::process::Command::new(&bin)
+                .args(["status", "--json"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    return parse_tailscale_status_json(&stdout);
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    last_err = if stderr.is_empty() {
+                        format!("{} exited with status {}", bin.display(), out.status)
+                    } else {
+                        stderr
+                    };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    last_err = format!("failed running {}: {err}", bin.display());
+                }
+            }
+        }
+        Err(last_err)
+    });
+
+    match tokio::time::timeout(TAILSCALE_STATUS_TIMEOUT, task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => Err(format!("tailscale probe join error: {err}")),
+        Err(_) => Err(format!(
+            "tailscale status timed out after {}ms",
+            TAILSCALE_STATUS_TIMEOUT.as_millis()
+        )),
+    }
 }
 
 fn append_episode_lines(out: &mut String, episodes: impl IntoIterator<Item = EpisodicRecord>) {
@@ -775,6 +1199,25 @@ struct ThreadsToolArgs {
     include_archived: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetStatusToolArgs {
+    #[serde(default = "default_true")]
+    include_tailscale: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowlistToolArgs {
+    action: String,
+    #[serde(default)]
+    rule: Option<String>,
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -869,6 +1312,32 @@ pub fn tools() -> Vec<Tool> {
                 "additionalProperties": false
             }),
         ),
+        make_tool(
+            "fleet_status",
+            "Read-only Fleet Copilot Hub health, hub_seq, local outbox depth, sandbox_mode, peer presence, and Tailscale IP/alias mapping (runs outside the terminal sandbox).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "include_tailscale": { "type": "boolean", "default": true, "description": "Query local Tailscale CLI (`tailscale status --json`, including macOS Tailscale.app fallback) to map Hub IP to peer alias" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "allowlist",
+            "Inspect (`list`, auto-allowed) or request explicit user HUD approval (`add`/`remove`) to manage host-local Copilot sandbox allowlist rules (`command(...)`, `read_file(...)`, `write_file(...)`, `read_url(...)`) or `extra_add_dirs` in copilot.local.toml.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "add", "remove"] },
+                    "rule": { "type": "string", "description": "Validated Antigravity permission rule: command(<prefix>), read_file(<abs-path>), write_file(<abs-path>), or read_url(<domain>)" },
+                    "dir": { "type": "string", "description": "Absolute directory path to add/remove in extra_add_dirs" },
+                    "reason": { "type": "string", "description": "Short explanation shown to the user in the HUD Allow/Deny prompt" }
+                },
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -934,7 +1403,7 @@ mod tests {
         let clock = Arc::new(MockClock::new(sample_time()));
         let mcp = CopilotMcp::with_clock(cfg.clone(), clock.clone(), None);
 
-        assert_eq!(tools().len(), 4);
+        assert_eq!(tools().len(), 6);
 
         // 1. Reminders: add, list, cancel.
         let added = mcp
@@ -1535,6 +2004,234 @@ mod tests {
 
         handle_b.request_shutdown();
         handle_c.request_shutdown();
+        let _ = shutdown_tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn tailscale_status_json_parser_and_hub_url_matcher() {
+        let sample = r#"{
+            "Self": {
+                "HostName": "mac-a",
+                "DNSName": "mac-a.example.ts.net.",
+                "TailscaleIPs": ["100.64.0.10", "fd7a::10"],
+                "OS": "macOS",
+                "Online": true
+            },
+            "Peer": {
+                "node-1": {
+                    "HostName": "hub-vps",
+                    "DNSName": "hub-vps.example.ts.net.",
+                    "TailscaleIPs": ["100.64.0.2", "fd7a::2"],
+                    "OS": "linux",
+                    "Online": true
+                },
+                "node-2": {
+                    "HostName": "mac-b",
+                    "DNSName": "mac-b.example.ts.net.",
+                    "TailscaleIPs": ["100.64.0.11"],
+                    "OS": "macOS",
+                    "Online": false
+                }
+            }
+        }"#;
+        let peers = parse_tailscale_status_json(sample).expect("parse tailscale json");
+        assert_eq!(peers.len(), 3);
+        assert!(peers[0].is_self);
+        assert_eq!(peers[0].hostname, "mac-a");
+        assert_eq!(peers[0].tailscale_ip.as_deref(), Some("100.64.0.10"));
+
+        let matched =
+            match_tailscale_peer_for_url("http://100.64.0.2:9488", &peers).expect("match hub IP");
+        assert_eq!(matched.hostname, "hub-vps");
+        assert!(matched.online);
+
+        let matched_dns = match_tailscale_peer_for_url("https://mac-b.example.ts.net:9487", &peers)
+            .expect("match DNSName");
+        assert_eq!(matched_dns.hostname, "mac-b");
+        assert!(!matched_dns.online);
+    }
+
+    #[tokio::test]
+    async fn copilot_mcp_fleet_status_and_allowlist_crud_roundtrip() {
+        use desktop_copilot::{
+            HubConfig, HubRole, HubStore, LOCAL_CONFIG_FILENAME, SHARED_CONFIG_FILENAME,
+            bind_hub_http, serve_hub_http,
+        };
+        use tokio::sync::watch;
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("fleet-status-test-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, router, shutdown_rx).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("agent-desktop").join("copilot");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let shared_path = tmp
+            .path()
+            .join("agent-desktop")
+            .join(SHARED_CONFIG_FILENAME);
+        std::fs::write(&shared_path, "model = \"gemini-4-neon\"\n").unwrap();
+        let local_path = tmp.path().join("agent-desktop").join(LOCAL_CONFIG_FILENAME);
+        std::fs::write(
+            &local_path,
+            format!(
+                "[hub]\nrole = \"spoke\"\nhost_alias = \"mac-a\"\nurl = \"http://{addr}\"\ntoken = \"fleet-status-test-token\"\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        cfg.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(format!("http://{addr}")),
+            token: Some("fleet-status-test-token".into()),
+            ..HubConfig::default()
+        };
+        let mcp = CopilotMcp::with_clock(cfg, clock, None);
+
+        // 1. fleet_status queries live Hub health without Tailscale subprocess.
+        let status = mcp
+            .dispatch("fleet_status", json!({ "include_tailscale": false }))
+            .await
+            .expect("fleet_status");
+        let status_txt = status[0].as_text().unwrap().text.as_str();
+        assert!(status_txt.contains("role=spoke"));
+        assert!(status_txt.contains("host_alias=mac-a"));
+        assert!(status_txt.contains("sandbox_mode=auto"));
+        assert!(status_txt.contains("hub: online"));
+
+        // 2. allowlist list starts empty.
+        let list0 = mcp
+            .dispatch("allowlist", json!({ "action": "list" }))
+            .await
+            .expect("allowlist list");
+        assert!(
+            list0[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("sandbox_allow: (none)")
+        );
+
+        // 3. allowlist add rule persists to copilot.local.toml (never touching shared config).
+        let added = mcp
+            .dispatch(
+                "allowlist",
+                json!({
+                    "action": "add",
+                    "rule": "command(gh pr view)",
+                    "reason": "Inspect pull request status"
+                }),
+            )
+            .await
+            .expect("allowlist add rule");
+        let added_txt = added[0].as_text().unwrap().text.as_str();
+        assert!(added_txt.contains("added `command(gh pr view)` in sandbox_allow"));
+
+        // Duplicate add is idempotent.
+        let dup = mcp
+            .dispatch(
+                "allowlist",
+                json!({ "action": "add", "rule": "command(  gh   pr view )" }),
+            )
+            .await
+            .expect("allowlist duplicate add");
+        assert!(
+            dup[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("already present `command(gh pr view)`")
+        );
+
+        // Dangerous rule is rejected cleanly.
+        assert!(
+            mcp.dispatch(
+                "allowlist",
+                json!({ "action": "add", "rule": "command(sudo)" }),
+            )
+            .await
+            .is_err()
+        );
+
+        // Add directory to extra_add_dirs.
+        let extra_dir = tmp.path().join("workspace-repo");
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        let added_dir = mcp
+            .dispatch(
+                "allowlist",
+                json!({
+                    "action": "add",
+                    "dir": extra_dir.to_str().unwrap(),
+                    "reason": "Read project files"
+                }),
+            )
+            .await
+            .expect("allowlist add dir");
+        assert!(
+            added_dir[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("in extra_add_dirs")
+        );
+
+        // Verify list reflects both entries and shared config was untouched.
+        let list1 = mcp
+            .dispatch("allowlist", json!({ "action": "list" }))
+            .await
+            .expect("allowlist list after add");
+        let list1_txt = list1[0].as_text().unwrap().text.as_str();
+        assert!(list1_txt.contains("command(gh pr view)"));
+        assert!(list1_txt.contains("workspace-repo"));
+        assert_eq!(
+            std::fs::read_to_string(&shared_path).unwrap(),
+            "model = \"gemini-4-neon\"\n"
+        );
+        assert!(local_path.is_file());
+
+        // Remove both entries cleanly.
+        let removed_rule = mcp
+            .dispatch(
+                "allowlist",
+                json!({ "action": "remove", "rule": "command(gh pr view)" }),
+            )
+            .await
+            .expect("allowlist remove rule");
+        assert!(
+            removed_rule[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("removed `command(gh pr view)`")
+        );
+        let removed_dir = mcp
+            .dispatch(
+                "allowlist",
+                json!({ "action": "remove", "dir": extra_dir.to_str().unwrap() }),
+            )
+            .await
+            .expect("allowlist remove dir");
+        assert!(removed_dir[0].as_text().unwrap().text.contains("removed `"));
+
         let _ = shutdown_tx.send(true);
         hub_handle.shutdown().await;
         let _ = server_task.await;

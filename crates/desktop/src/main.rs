@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand, ValueEnum};
 use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
-use desktop_copilot::{LlmEffort, StreamTurnOptions};
+use desktop_copilot::{LlmEffort, SandboxMode, StreamTurnOptions};
 use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
     FindParams, FocusMode, ImageFormat, ListWindowsParams, MAX_SCREENSHOT_MAX_WIDTH,
@@ -337,6 +337,23 @@ impl From<CliDictationMethod> for desktop_copilot::DictationInsertMethod {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSandboxMode {
+    Auto,
+    Review,
+    Bypass,
+}
+
+impl From<CliSandboxMode> for SandboxMode {
+    fn from(value: CliSandboxMode) -> Self {
+        match value {
+            CliSandboxMode::Auto => Self::Auto,
+            CliSandboxMode::Review => Self::Review,
+            CliSandboxMode::Bypass => Self::Bypass,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum CopilotSubcommand {
     /// Run a single Copilot turn through the official `agy acp --stdio` session.
@@ -355,8 +372,11 @@ enum CopilotSubcommand {
         /// Override working directory for the `agy` session.
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Opt-in flag passing `--dangerously-skip-permissions` to `agy` (disables the OS
-        /// terminal sandbox; use only in sandboxed environments and never with `GEMINI_API_KEY`/BYOK).
+        /// Host-local sandbox policy (`auto`, `review`, or `bypass`).
+        #[arg(long, value_enum)]
+        sandbox_mode: Option<CliSandboxMode>,
+        /// Legacy alias for `--sandbox-mode bypass` (passes `--dangerously-skip-permissions` to
+        /// `agy`, disabling the OS terminal sandbox; never use with `GEMINI_API_KEY`/BYOK).
         #[arg(long)]
         unsafe_skip_permissions: bool,
         /// Per-turn timeout in milliseconds (default: 300000).
@@ -383,8 +403,11 @@ enum CopilotSubcommand {
         /// Override working directory for the warm `agy` session.
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Opt-in flag passing `--dangerously-skip-permissions` to `agy` (disables the OS
-        /// terminal sandbox; use only in sandboxed environments and never with `GEMINI_API_KEY`/BYOK).
+        /// Host-local sandbox policy (`auto`, `review`, or `bypass`).
+        #[arg(long, value_enum)]
+        sandbox_mode: Option<CliSandboxMode>,
+        /// Legacy alias for `--sandbox-mode bypass` (passes `--dangerously-skip-permissions` to
+        /// `agy`, disabling the OS terminal sandbox; never use with `GEMINI_API_KEY`/BYOK).
         #[arg(long)]
         unsafe_skip_permissions: bool,
     },
@@ -405,8 +428,8 @@ enum CopilotSubcommand {
         #[arg(long)]
         restart: bool,
     },
-    /// Run the built-in stdio MCP server (`notify`, `reminder`, `history_search`, `threads`)
-    /// injected into Copilot's warm `agy acp` session.
+    /// Run the built-in stdio MCP server (`notify`, `reminder`, `history_search`, `threads`,
+    /// `fleet_status`, `allowlist`) injected into Copilot's warm `agy acp` session.
     Mcp {
         /// Optional override for the running HUD's local control socket.
         #[arg(long)]
@@ -1079,6 +1102,7 @@ fn main() -> Result<()> {
                 effort,
                 agy_bin,
                 cwd,
+                sandbox_mode,
                 unsafe_skip_permissions,
             },
     } = cli.command
@@ -1088,6 +1112,7 @@ fn main() -> Result<()> {
             model,
             effort: effort.map(Into::into),
             agy_bin,
+            sandbox_mode: sandbox_mode.map(Into::into),
             unsafe_skip_permissions,
         };
         let cfg = desktop::copilot::build_copilot_config(overrides.clone())?;
@@ -1814,6 +1839,7 @@ async fn run_cli_command(
                 effort,
                 agy_bin,
                 cwd,
+                sandbox_mode,
                 unsafe_skip_permissions,
                 timeout_ms,
                 no_visual,
@@ -1824,6 +1850,7 @@ async fn run_cli_command(
                         model,
                         effort: effort.map(Into::into),
                         agy_bin,
+                        sandbox_mode: sandbox_mode.map(Into::into),
                         unsafe_skip_permissions,
                     },
                 )?;
@@ -2851,6 +2878,7 @@ mod tests {
                         effort,
                         agy_bin,
                         cwd,
+                        sandbox_mode,
                         unsafe_skip_permissions,
                         timeout_ms,
                         no_visual,
@@ -2862,6 +2890,7 @@ mod tests {
                 assert_eq!(effort.map(LlmEffort::from), Some(LlmEffort::High));
                 assert_eq!(agy_bin, Some(PathBuf::from("/opt/homebrew/bin/agy")));
                 assert_eq!(cwd, Some(PathBuf::from("/tmp/workspace")));
+                assert!(sandbox_mode.is_none());
                 assert!(unsafe_skip_permissions);
                 assert_eq!(timeout_ms, Some(45_000));
                 assert!(no_visual);
@@ -2897,6 +2926,7 @@ mod tests {
                         effort,
                         agy_bin,
                         cwd,
+                        sandbox_mode,
                         unsafe_skip_permissions,
                     },
                 ..
@@ -2906,10 +2936,45 @@ mod tests {
                 assert_eq!(effort.map(LlmEffort::from), Some(LlmEffort::Medium));
                 assert_eq!(agy_bin, Some(PathBuf::from("/usr/local/bin/agy")));
                 assert_eq!(cwd, Some(PathBuf::from("/tmp/hud-cwd")));
+                assert!(sandbox_mode.is_none());
                 assert!(!unsafe_skip_permissions);
             }
             other => panic!("expected Copilot Hud, got {other:?}"),
         }
+
+        let hud_review =
+            Cli::try_parse_from(["desktop", "copilot", "hud", "--sandbox-mode", "review"]).unwrap();
+        assert!(matches!(
+            hud_review.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Hud {
+                    sandbox_mode: Some(CliSandboxMode::Review),
+                    unsafe_skip_permissions: false,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let ask_bypass = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "ask",
+            "--sandbox-mode",
+            "bypass",
+            "hi",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ask_bypass.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Ask {
+                    sandbox_mode: Some(CliSandboxMode::Bypass),
+                    ..
+                },
+                ..
+            }
+        ));
 
         let start = Cli::try_parse_from(["desktop", "copilot", "start", "--json"]).unwrap();
         assert!(start.json);

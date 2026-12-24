@@ -12,15 +12,16 @@ use anyhow::{Context as _, Result};
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DEFAULT_HUB_PORT, DesktopCallFuture, DesktopTransport,
     DictationInsertMethod, FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient,
-    HubSyncWorker, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
-    ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
-    TtsSetupOptions, display_model_name, format_dictated_text, format_tool_activity_line,
-    inspect_stt_models, inspect_tts_venv, inspect_voice_refs, is_local_stt_compiled,
-    load_layered_copilot_config, merge_toml_tables, resolve_copilot_config_paths,
-    resolve_local_config_write_path, resolve_shared_config_path, sanitize_notification,
-    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts_with_options,
-    split_legacy_copilot_toml, supervise_hub_http, synthesize_and_test_tts, transcribe_live_mic,
-    transcribe_wav_file, validate_target_host,
+    HubSyncWorker, LlmEffort, MAX_EXTRA_ADD_DIRS, MAX_SANDBOX_ALLOW_RULES, McpEnvVar,
+    McpServerSpec, MemoryStore, NotificationRequest, ReminderInput, RuntimeIdentity, SandboxMode,
+    StreamTurnEvent, StreamTurnOptions, SystemClock, TtsSetupOptions, display_model_name,
+    format_dictated_text, format_tool_activity_line, inspect_stt_models, inspect_tts_venv,
+    inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config, merge_toml_tables,
+    resolve_copilot_config_paths, resolve_local_config_write_path, resolve_shared_config_path,
+    sanitize_notification, send_os_notification, setup_and_verify_stt_models,
+    setup_and_verify_tts_with_options, split_legacy_copilot_toml, supervise_hub_http,
+    sync_isolated_copilot_settings, synthesize_and_test_tts, transcribe_live_mic,
+    transcribe_wav_file, validate_allowlist_dir, validate_sandbox_allow_rule, validate_target_host,
 };
 #[cfg(target_os = "macos")]
 use desktop_copilot::{DictationConfig, HubDeliveryEvent, TtsAckMode};
@@ -80,6 +81,7 @@ pub struct CopilotConfigOverrides {
     pub model: Option<String>,
     pub effort: Option<LlmEffort>,
     pub agy_bin: Option<PathBuf>,
+    pub sandbox_mode: Option<SandboxMode>,
     pub unsafe_skip_permissions: bool,
 }
 
@@ -157,6 +159,183 @@ pub fn persist_tts_enabled(memory_dir: Option<&Path>, enabled: bool) -> Result<P
         format!("failed updating {}", path.display())
     })?;
     Ok(path)
+}
+
+/// Operation for mutating Copilot's host-local sandbox allowlist (`copilot.local.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowlistMutationOp {
+    Add,
+    Remove,
+}
+
+/// Target entry for mutating Copilot's host-local sandbox allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistMutationTarget {
+    /// Antigravity `permissions.allow` rule (`sandbox_allow` in `copilot.local.toml`).
+    Rule(String),
+    /// Extra `--add-dir` directory (`extra_add_dirs` in `copilot.local.toml`).
+    Dir(String),
+}
+
+/// Outcome of persisting a host-local allowlist change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowlistMutationReport {
+    pub config_path: PathBuf,
+    pub field: &'static str,
+    pub entry: String,
+    pub changed: bool,
+    pub total_entries: usize,
+    pub isolated_settings_synced: bool,
+}
+
+static LOCAL_TOML_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically add or remove a validated `sandbox_allow` rule or `extra_add_dirs` directory in
+/// host-local `copilot.local.toml` (`0600`) without touching `copilot.shared.toml`, and
+/// optionally refresh Copilot's isolated `antigravity-cli/settings.json`.
+pub fn persist_sandbox_allowlist_mutation(
+    memory_dir: Option<&Path>,
+    op: AllowlistMutationOp,
+    target: AllowlistMutationTarget,
+    sync_isolated: bool,
+) -> Result<AllowlistMutationReport> {
+    let (field, normalized, max_len) = match target {
+        AllowlistMutationTarget::Rule(raw) => {
+            let norm = validate_sandbox_allow_rule(&raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+            ("sandbox_allow", norm, MAX_SANDBOX_ALLOW_RULES)
+        }
+        AllowlistMutationTarget::Dir(raw) => {
+            let dir_path = validate_allowlist_dir(&raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if op == AllowlistMutationOp::Add && !dir_path.is_dir() {
+                anyhow::bail!(
+                    "directory {} does not exist or is not a directory",
+                    dir_path.display()
+                );
+            }
+            let canonical = std::fs::canonicalize(&dir_path).unwrap_or(dir_path);
+            let dir_str = canonical.to_str().ok_or_else(|| {
+                anyhow::anyhow!("directory path {} is not valid UTF-8", canonical.display())
+            })?;
+            ("extra_add_dirs", dir_str.to_string(), MAX_EXTRA_ADD_DIRS)
+        }
+    };
+
+    let path = resolve_copilot_toml_write_path(memory_dir);
+    let mut table: toml::Table = if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?
+    } else {
+        toml::Table::new()
+    };
+
+    let mut entries: Vec<String> = match table.get(field) {
+        Some(toml::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect(),
+        Some(_) => {
+            anyhow::bail!("{field} in {} is not a TOML array", path.display());
+        }
+        None => Vec::new(),
+    };
+
+    let matches_entry = |existing: &str| -> bool {
+        if existing == normalized {
+            return true;
+        }
+        if field == "sandbox_allow" {
+            validate_sandbox_allow_rule(existing)
+                .ok()
+                .is_some_and(|n| n == normalized)
+        } else {
+            let p = PathBuf::from(existing);
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            canon.to_str().is_some_and(|s| s == normalized)
+        }
+    };
+
+    let changed = match op {
+        AllowlistMutationOp::Add => {
+            if entries.iter().any(|e| matches_entry(e)) {
+                false
+            } else {
+                if entries.len() >= max_len {
+                    anyhow::bail!("{field} has reached its maximum limit of {max_len} entries");
+                }
+                entries.push(normalized.clone());
+                true
+            }
+        }
+        AllowlistMutationOp::Remove => {
+            let before = entries.len();
+            entries.retain(|e| !matches_entry(e));
+            entries.len() != before
+        }
+    };
+
+    let total_entries = entries.len();
+    if changed {
+        if entries.is_empty() {
+            table.remove(field);
+        } else {
+            table.insert(
+                field.to_string(),
+                toml::Value::Array(entries.into_iter().map(toml::Value::String).collect()),
+            );
+        }
+
+        let serialized =
+            toml::to_string_pretty(&table).context("failed serializing copilot.local.toml")?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating config dir {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let seq = LOCAL_TOML_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
+        std::fs::write(&tmp_path, serialized)
+            .with_context(|| format!("failed writing {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, &path).with_context(|| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed updating {}", path.display())
+        })?;
+    }
+
+    let isolated_settings_synced = if sync_isolated && changed {
+        let updated_cfg = load_layered_copilot_config(memory_dir)
+            .ok()
+            .flatten()
+            .map(|l| l.config)
+            .unwrap_or_else(|| match memory_dir {
+                Some(dir) => CopilotConfig::with_memory_dir(dir),
+                None => CopilotConfig::default(),
+            });
+        sync_isolated_copilot_settings(&updated_cfg)
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        false
+    };
+
+    Ok(AllowlistMutationReport {
+        config_path: path,
+        field,
+        entry: normalized,
+        changed,
+        total_entries,
+        isolated_settings_synced,
+    })
 }
 
 /// Handler for `desktop copilot voice setup`: provisions and verifies local
@@ -731,7 +910,16 @@ pub fn build_copilot_config(overrides: CopilotConfigOverrides) -> Result<Copilot
     if let Some(agy_bin) = overrides.agy_bin {
         cfg.agy_bin = agy_bin;
     }
-    if overrides.unsafe_skip_permissions {
+    if let Some(mode) = overrides.sandbox_mode {
+        if overrides.unsafe_skip_permissions && !mode.is_bypass() {
+            anyhow::bail!(
+                "cannot combine `--sandbox-mode {mode}` with `--unsafe-skip-permissions`"
+            );
+        }
+        cfg.sandbox_mode = mode;
+        cfg.unsafe_skip_permissions = mode.is_bypass();
+    } else if overrides.unsafe_skip_permissions {
+        cfg.sandbox_mode = SandboxMode::Bypass;
         cfg.unsafe_skip_permissions = true;
     }
     cfg.validate()?;
@@ -2010,7 +2198,10 @@ struct CopilotStateView {
     model: String,
     smart_model: String,
     effort: LlmEffort,
+    sandbox_mode: SandboxMode,
     unsafe_skip_permissions: bool,
+    sandbox_allow: Vec<String>,
+    extra_add_dirs: Vec<PathBuf>,
     agy_bin: PathBuf,
     t3_bin: PathBuf,
     board_bin: PathBuf,
@@ -2047,7 +2238,10 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
             model: effective_model,
             smart_model: cfg.smart_model.clone(),
             effort: cfg.default_effort,
-            unsafe_skip_permissions: cfg.unsafe_skip_permissions,
+            sandbox_mode: cfg.effective_sandbox_mode(),
+            unsafe_skip_permissions: cfg.effective_sandbox_mode().is_bypass(),
+            sandbox_allow: cfg.sandbox_allow.clone(),
+            extra_add_dirs: cfg.extra_add_dirs.clone(),
             agy_bin: cfg.agy_bin.clone(),
             t3_bin: cfg.t3_bin.clone(),
             board_bin: cfg.board_bin.clone(),
@@ -2073,6 +2267,12 @@ pub fn run_state(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
         display_model_name(&effective_model),
         cfg.default_effort,
         model_source_note,
+    );
+    println!(
+        "sandbox:    mode={} · allowlist={} rule(s) · extra_add_dirs={}",
+        cfg.effective_sandbox_mode(),
+        cfg.sandbox_allow.len(),
+        cfg.extra_add_dirs.len(),
     );
     println!(
         "binaries:   agy={} t3={} board={}",
@@ -5260,6 +5460,7 @@ pub fn run_hud(
         dictation_enabled: cfg.dictation.enabled,
         ready_hint,
         tts_enabled: cfg.tts.enabled,
+        sandbox_bypass: cfg.effective_sandbox_mode().is_bypass(),
         ..HudConfig::default()
     };
 
@@ -5317,7 +5518,8 @@ fn reload_copilot_config_from_disk(
             tracing::info!(
                 model = %loaded.model,
                 effort = %loaded.default_effort,
-                unsafe_skip_permissions = loaded.unsafe_skip_permissions,
+                sandbox_mode = %loaded.effective_sandbox_mode(),
+                sandbox_allow_count = loaded.sandbox_allow.len(),
                 "reloaded copilot configuration"
             );
             loaded
@@ -6212,6 +6414,7 @@ async fn run_hud_coordinator(
             }
             session = next_session;
             active_cfg = next_cfg;
+            hud.set_sandbox_bypass(active_cfg.effective_sandbox_mode().is_bypass());
             tts.barge_in();
             tts.update_config(active_cfg.tts.clone());
             if active_cfg.tts.enabled {
@@ -8545,6 +8748,7 @@ done
             model: Some("gemini-helium".into()),
             effort: Some(LlmEffort::Low),
             agy_bin: Some(PathBuf::from("/custom/bin/agy")),
+            sandbox_mode: None,
             unsafe_skip_permissions: false,
         };
         let cli_cfg = build_copilot_config(cli_overrides.clone()).expect("cli overrides");
@@ -8577,6 +8781,15 @@ done
         std::fs::write(&toml_path, "model = [invalid toml").expect("corrupt toml");
         let fallback = reload_copilot_config_from_disk(&reloaded, &base_overrides);
         assert_eq!(fallback, reloaded);
+
+        // Conflicting --sandbox-mode review + --unsafe-skip-permissions is rejected cleanly.
+        let conflict = build_copilot_config(CopilotConfigOverrides {
+            memory_dir: Some(mem_dir),
+            sandbox_mode: Some(SandboxMode::Review),
+            unsafe_skip_permissions: true,
+            ..Default::default()
+        });
+        assert!(conflict.is_err());
     }
 
     #[test]

@@ -669,6 +669,9 @@ pub struct HudConfig {
     pub start_visible: bool,
     /// Initial Speak / Mute TTS state displayed by the HUD bar toggle (default: `false`).
     pub tts_enabled: bool,
+    /// Whether Copilot is running in unsandboxed `sandbox_mode = "bypass"` (shows a subtle
+    /// warning badge in the HUD footer & menu bar status line; default: `false`).
+    pub sandbox_bypass: bool,
 }
 
 impl Default for HudConfig {
@@ -687,6 +690,7 @@ impl Default for HudConfig {
             ready_hint: "Air/Pro ready".to_string(),
             start_visible: false,
             tts_enabled: false,
+            sandbox_bypass: false,
         }
     }
 }
@@ -913,6 +917,20 @@ impl HudHandle {
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 set_tts_state_on_main(mtm, enabled, loading, speaking);
+            }
+        });
+    }
+
+    /// Update whether the HUD displays the unsandboxed `Sandbox bypass` warning badge in the
+    /// footer and menu-bar status line (for example after a soft reload switches `sandbox_mode`).
+    /// Safe to call from any thread.
+    pub fn set_sandbox_bypass(&self, bypass: bool) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_sandbox_bypass_on_main(mtm, bypass);
             }
         });
     }
@@ -2836,6 +2854,7 @@ pub(crate) struct HudViewModel {
     pub tts_enabled: bool,
     pub tts_loading: bool,
     pub tts_speaking: bool,
+    pub sandbox_bypass: bool,
     pub stt_phase: HudSttPhase,
     pub stt_target: HudSttTarget,
     /// Quantized normalized mic RMS amplitude (`0..=100` -> `0.0..=1.0`).
@@ -2866,6 +2885,7 @@ impl Default for HudViewModel {
             tts_enabled: false,
             tts_loading: false,
             tts_speaking: false,
+            sandbox_bypass: false,
             stt_phase: HudSttPhase::Idle,
             stt_target: HudSttTarget::Copilot,
             stt_rms_pct: 0,
@@ -3196,6 +3216,9 @@ pub(crate) fn format_footer_status(vm: &HudViewModel) -> String {
         out.push_str(" · ");
         out.push_str(&badge);
     }
+    if vm.sandbox_bypass {
+        out.push_str(" · ⚠ Bypass");
+    }
     out
 }
 
@@ -3208,6 +3231,9 @@ pub(crate) fn format_menu_status_from_model(vm: &HudViewModel) -> String {
     if let Some(badge) = format_tracked_threads_badge(vm.tracked_threads) {
         out.push_str(" · ");
         out.push_str(&badge);
+    }
+    if vm.sandbox_bypass {
+        out.push_str(" · ⚠ Bypass");
     }
     out
 }
@@ -6559,6 +6585,7 @@ pub fn install_hud_on_main(
 
     let initial_vm = HudViewModel {
         tts_enabled: config.tts_enabled,
+        sandbox_bypass: config.sandbox_bypass,
         ..HudViewModel::default()
     };
 
@@ -8621,6 +8648,19 @@ fn set_turn_step_count_on_main(_mtm: MainThreadMarker, step_count: usize) {
             update_status_labels(st);
         } else {
             st.step_count_preset = true;
+        }
+    });
+}
+
+fn set_sandbox_bypass_on_main(_mtm: MainThreadMarker, bypass: bool) {
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.vm.sandbox_bypass != bypass {
+            st.vm.sandbox_bypass = bypass;
+            update_status_labels(st);
         }
     });
 }
@@ -11451,6 +11491,18 @@ mod tests {
         assert_eq!(
             format_footer_status(&vm),
             "Waiting for approval · 17.7k ctx · 1 thread"
+        );
+
+        // When sandbox_bypass is enabled, both footer and menu status append a clear warning badge.
+        vm.pending_permission = None;
+        vm.sandbox_bypass = true;
+        assert_eq!(
+            format_footer_status(&vm),
+            "Idle · 17.7k ctx · 0 tok/s · 1 thread · ⚠ Bypass"
+        );
+        assert_eq!(
+            format_menu_status_from_model(&vm),
+            "Idle · 17.7k ctx · Hydrogen · 1 thread · ⚠ Bypass"
         );
     }
 
