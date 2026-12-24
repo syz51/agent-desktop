@@ -34,6 +34,7 @@ const MAX_HUB_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const STREAM_BROADCAST_CAPACITY: usize = 256;
 const STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const REMINDER_MAX_SLEEP_SLICE: Duration = Duration::from_secs(60);
+const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 struct HubState {
     store: Arc<HubStore>,
@@ -318,6 +319,10 @@ fn spawn_hub_reminder_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut wal_checkpoint_interval = tokio::time::interval(WAL_CHECKPOINT_INTERVAL);
+        wal_checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        wal_checkpoint_interval.tick().await;
+
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -388,6 +393,9 @@ fn spawn_hub_reminder_loop(
                 None => {
                     tokio::select! {
                         () = state.reminder_notify.notified() => {}
+                        _ = wal_checkpoint_interval.tick() => {
+                            run_passive_wal_checkpoint(&state.store).await;
+                        }
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 break;
@@ -406,6 +414,9 @@ fn spawn_hub_reminder_loop(
                     tokio::select! {
                         () = &mut timer => {}
                         () = state.reminder_notify.notified() => {}
+                        _ = wal_checkpoint_interval.tick() => {
+                            run_passive_wal_checkpoint(&state.store).await;
+                        }
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 break;
@@ -416,6 +427,19 @@ fn spawn_hub_reminder_loop(
             }
         }
     })
+}
+
+async fn run_passive_wal_checkpoint(store: &Arc<HubStore>) {
+    let cp_store = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || cp_store.checkpoint_wal_passive()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "periodic hub WAL passive checkpoint failed");
+        }
+        Err(err) => {
+            tracing::warn!(%err, "periodic hub WAL checkpoint worker join failed");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +616,13 @@ async fn handle_push_batch(
     verify_auth(&state, peer, &headers).await?;
     let origin = batch.origin_host.clone();
     let had_reminders = !batch.reminders.is_empty();
-    let presence_update = batch.presence.clone();
+    let presence_update = batch.presence.clone().map(|mut p| {
+        if p.host_alias.trim().is_empty() {
+            p.host_alias = origin.clone();
+        }
+        p.updated_at = state.clock.now();
+        p
+    });
     let store = Arc::clone(&state.store);
     let ack = tokio::task::spawn_blocking(move || store.apply_push_batch(batch))
         .await
@@ -607,7 +637,9 @@ async fn handle_push_batch(
     if had_reminders {
         state.reminder_notify.notify_one();
     }
-    if let Some(pres) = presence_update {
+    if ack.presence_changed
+        && let Some(pres) = presence_update
+    {
         let _ = state.events_tx.send(HubStreamEvent::PresenceUpdated {
             presence: pres.clone(),
         });
