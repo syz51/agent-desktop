@@ -137,36 +137,92 @@ pub fn resolve_http_version_ws_url(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("CDP discovery write: {e}")))?;
-    let mut raw = Vec::new();
-    stream
-        .take((MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("CDP discovery read: {e}")))?;
 
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                "CDP /json/version returned malformed HTTP response",
-            )
-        })?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| {
+    // Chromium's DevTools HTTP server ignores `Connection: close` and keeps HTTP/1.1 keep-alive
+    // sockets open after writing the response body. Parse headers and honor `Content-Length`
+    // directly so discovery finishes in <1 ms instead of waiting for read timeout.
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let mut total_hdr = reader.read_line(&mut status_line).map_err(|e| {
         RpcError::new(
             ErrorCode::BackendError,
-            "CDP /json/version headers were not UTF-8",
+            format!("CDP discovery status: {e}"),
         )
     })?;
-    let status_line = head.lines().next().unwrap_or("");
+    if total_hdr == 0 {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            "CDP /json/version closed before sending headers",
+        ));
+    }
     if !status_line.contains(" 200 ") {
         return Err(RpcError::new(
             ErrorCode::BackendError,
-            format!("CDP /json/version returned {status_line:?}"),
+            format!("CDP /json/version returned {:?}", status_line.trim()),
         ));
     }
-    let body = &raw[split + 4..];
-    let parsed: Value = serde_json::from_slice(body).map_err(|e| {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("CDP discovery header: {e}"),
+            )
+        })?;
+        if n == 0 {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version returned incomplete HTTP headers",
+            ));
+        }
+        total_hdr += n;
+        if total_hdr > MAX_HTTP_HEADER_BYTES {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version headers exceeded limit",
+            ));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let len: usize = val.trim().parse().map_err(|_| {
+                RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("CDP /json/version invalid Content-Length {:?}", val.trim()),
+                )
+            })?;
+            if len > MAX_HTTP_BODY_BYTES {
+                return Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("CDP /json/version body length {len} exceeds safety limit"),
+                ));
+            }
+            content_length = Some(len);
+        }
+    }
+
+    let body = if let Some(len) = content_length {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(|e| {
+            RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
+        })?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .take(MAX_HTTP_BODY_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
+            })?;
+        buf
+    };
+
+    let parsed: Value = serde_json::from_slice(&body).map_err(|e| {
         RpcError::new(
             ErrorCode::BackendError,
             format!("CDP /json/version JSON parse error: {e}"),
@@ -615,6 +671,42 @@ mod tests {
         let err =
             resolve_http_version_ws_url("127.0.0.1", port, Duration::from_secs(2)).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_version_discovery_honors_content_length_on_keep_alive_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let body = format!(
+                r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/ka"}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.flush().unwrap();
+            // Deliberately hold socket open (like Chromium's DevTools HTTP server) until client finishes.
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        });
+
+        let start = std::time::Instant::now();
+        let ok =
+            resolve_http_version_ws_url("127.0.0.1", port, Duration::from_millis(500)).unwrap();
+        assert_eq!(ok, format!("ws://127.0.0.1:{port}/devtools/browser/ka"));
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "keep-alive /json/version must return immediately via Content-Length, took {:?}",
+            start.elapsed()
+        );
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 }
