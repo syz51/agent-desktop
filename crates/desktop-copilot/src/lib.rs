@@ -21,10 +21,13 @@ pub mod watcher;
 pub use agy_session::{
     AgyStreamSession, DEFAULT_AGY_PERMISSIONS_SETTINGS, DEFAULT_HTTP_MCP_SETTLE_MS,
     DEFAULT_STREAM_TURN_TIMEOUT_MS, PermissionDecision, PermissionPromptHandler, PermissionRequest,
-    SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions, StreamTurnOutcome,
-    build_agy_acp_args, build_agy_acp_args_with_extra_dirs, build_agy_stream_args,
-    build_fleet_delta_header, build_fleet_handoff_block, format_tool_activity_line,
-    has_enabled_http_mcp_servers, infer_agent_desktop_config_dir, is_auto_allowed_permission,
+    SessionRecycleReason, SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions,
+    StreamTurnOutcome, build_agy_acp_args, build_agy_acp_args_with_extra_dirs,
+    build_agy_acp_args_with_options, build_agy_stream_args, build_fleet_delta_header,
+    build_fleet_handoff_block, default_isolated_gemini_dir, effective_idle_reset_secs,
+    filter_mcp_config_json, format_tool_activity_line, has_enabled_http_mcp_servers,
+    infer_agent_desktop_config_dir, is_auto_allowed_permission, materialize_isolated_gemini_dir,
+    resolve_isolated_gemini_dir,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
@@ -81,33 +84,33 @@ pub use tts::{
 };
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
-    CopilotConfigPaths, CopilotError, CopilotWatcherConfig, DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
-    DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL,
-    DEFAULT_DICTATION_HOTKEY, DEFAULT_DICTATION_PASTE_SETTLE_MS, DEFAULT_HOST, DEFAULT_HOTKEY,
-    DEFAULT_HUB_CONNECT_TIMEOUT_MS, DEFAULT_HUB_PORT, DEFAULT_HUB_SYNC_INTERVAL_SECS,
-    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_REMINDER_TARGET_HOST,
-    DEFAULT_SMART_COPILOT_MODEL, DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS,
-    DEFAULT_STT_MAX_SPEECH_MS, DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS,
-    DEFAULT_STT_PAUSE_GRACE_MS, DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME,
-    DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS, DEFAULT_STT_VAD_THRESHOLD_PERCENT,
-    DEFAULT_TTS_ACK_FALLBACK_DELAY_MS, DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS,
-    DEFAULT_TTS_MAX_ACK_CHARS, DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS,
-    DEFAULT_TTS_MODEL, DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION,
-    DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT,
-    DESKTOP_COPILOT_MODELS_DIR_ENV, DeskState, DesktopCallFuture, DesktopTransport,
-    DictationConfig, DictationInsertMethod, DoubleTapModifier, EpisodicRecord, ExecutionRung,
-    FleetHostMeta, FleetPeerSummary, HubConfig, HubRole, LEGACY_CONFIG_FILENAME,
-    LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
-    MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS, MAX_FLEET_DELTA_CHARS,
-    MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS, MAX_HUB_CONNECT_TIMEOUT_MS,
-    MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_STT_THREADS,
-    MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS,
-    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS,
-    MIN_HUB_SYNC_INTERVAL_SECS, MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS,
-    MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
-    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity,
-    SHARED_CONFIG_FILENAME, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
+    CopilotConfigPaths, CopilotError, CopilotWatcherConfig, DEFAULT_ALLOWED_MCP_SERVERS,
+    DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS,
+    DEFAULT_COPILOT_MODEL, DEFAULT_DICTATION_HOTKEY, DEFAULT_DICTATION_PASTE_SETTLE_MS,
+    DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_HUB_CONNECT_TIMEOUT_MS, DEFAULT_HUB_PORT,
+    DEFAULT_HUB_SYNC_INTERVAL_SECS, DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG,
+    DEFAULT_REMINDER_TARGET_HOST, DEFAULT_SMART_COPILOT_MODEL, DEFAULT_STT_HOTKEY,
+    DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS, DEFAULT_STT_MIN_SILENCE_MS,
+    DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS, DEFAULT_STT_PREROLL_MS,
+    DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS,
+    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
+    DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MAX_ACK_CHARS,
+    DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE,
+    DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV,
+    DeskState, DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod,
+    DoubleTapModifier, EpisodicRecord, ExecutionRung, FleetHostMeta, FleetPeerSummary, HubConfig,
+    HubRole, LEGACY_CONFIG_FILENAME, LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort,
+    LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_PASTE_SETTLE_MS,
+    MAX_EXTRA_ADD_DIRS, MAX_FLEET_DELTA_CHARS, MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS,
+    MAX_HUB_CONNECT_TIMEOUT_MS, MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_T3_PROJECTS,
+    MAX_RECENT_FILES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS,
+    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS,
+    MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_DICTATION_PASTE_SETTLE_MS,
+    MIN_HUB_CONNECT_TIMEOUT_MS, MIN_HUB_SYNC_INTERVAL_SECS, MIN_TTS_ACK_FALLBACK_DELAY_MS,
+    MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle,
+    MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus,
+    RuntimeIdentity, SHARED_CONFIG_FILENAME, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
     TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
     WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir, default_tts_venv_dir,
     display_model_name, format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
@@ -145,7 +148,11 @@ mod tests {
     #[test]
     fn config_defaults_and_validation() {
         let cfg = CopilotConfig::default();
-        assert_eq!(cfg.idle_reset_secs, 600);
+        assert_eq!(cfg.idle_reset_secs, 1_800);
+        assert_eq!(DEFAULT_IDLE_RESET_SECS, 1_800);
+        assert_eq!(DEFAULT_AUTO_RESET_CONTEXT_TOKENS, 64_000);
+        assert!(cfg.isolated_gemini_dir);
+        assert_eq!(cfg.allowed_mcp_servers, vec!["desktop", "board", "t3-code"]);
         assert_eq!(cfg.max_action_log, 10);
         assert_eq!(cfg.default_effort, LlmEffort::Low);
         assert_eq!(cfg.default_host, "local");
@@ -229,7 +236,7 @@ mod tests {
             cfg.board_bin.file_name(),
             Some(std::ffi::OsStr::new("board"))
         );
-        assert_eq!(cfg.idle_reset_duration(), Duration::from_secs(600));
+        assert_eq!(cfg.idle_reset_duration(), Duration::from_secs(1_800));
         assert_eq!(cfg.cli_timeout(), Duration::from_secs(30));
         cfg.validate().expect("default config must be valid");
 
@@ -379,6 +386,26 @@ mod tests {
         let mut bad = cfg.clone();
         bad.extra_add_dirs = vec![PathBuf::from("/tmp/ok"), PathBuf::from("   ")];
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+
+        // allowed_mcp_servers validation: empty, whitespace, slash, and > MAX_ALLOWED_MCP_SERVERS rejected.
+        for invalid in [
+            vec![String::new()],
+            vec!["  ".to_string()],
+            vec!["bad server".to_string()],
+            vec!["../evil".to_string()],
+            (0..=MAX_ALLOWED_MCP_SERVERS)
+                .map(|i| format!("srv-{i}"))
+                .collect(),
+        ] {
+            let mut bad = cfg.clone();
+            bad.allowed_mcp_servers = invalid;
+            assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+        }
+        let mut empty_allowed = cfg.clone();
+        empty_allowed.allowed_mcp_servers = Vec::new();
+        empty_allowed
+            .validate()
+            .expect("empty allowed_mcp_servers is valid");
 
         let mut bad = cfg;
         bad.extra_add_dirs = (0..=MAX_EXTRA_ADD_DIRS)
@@ -1036,6 +1063,8 @@ cli_timeout_secs = 45
 cli_max_output_bytes = 32768
 notify_on_thread_events = false
 extra_add_dirs = ["/tmp/repo-a"]
+isolated_gemini_dir = false
+allowed_mcp_servers = ["desktop", "board"]
 custom_unknown_top = "keep-me"
 
 [watcher]
@@ -1116,6 +1145,8 @@ t3_environment_id = "env-a"
         for k in [
             "hotkey",
             "extra_add_dirs",
+            "isolated_gemini_dir",
+            "allowed_mcp_servers",
             "memory_dir",
             "agy_bin",
             "t3_bin",

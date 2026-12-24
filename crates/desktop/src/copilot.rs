@@ -2457,6 +2457,61 @@ fn spawn_background_prewarm(
     })
 }
 
+/// Spawn a best-effort zero-token background recycle + pre-warm task when the
+/// parked warm `agy acp` session has exceeded its context or idle threshold.
+///
+/// Updates the HUD token counters quietly to `0` once recycled ONLY when no
+/// active turn has started in the meantime, preventing any race with a newly
+/// submitted turn's spinner/working state.
+#[cfg(target_os = "macos")]
+fn spawn_background_recycle_prewarm(
+    session: &Arc<AgyStreamSession>,
+    cwd: Option<PathBuf>,
+    stop: &Arc<AtomicBool>,
+    hud: desktop_macos::hud::HudHandle,
+    active_turn_stop_shared: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
+    last_ctx_tokens: Arc<std::sync::atomic::AtomicU64>,
+    last_cached_tokens: Arc<std::sync::atomic::AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    let session = Arc::clone(session);
+    let stop = Arc::clone(stop);
+    tokio::spawn(async move {
+        match session.recycle_and_prewarm_if_needed(cwd, &stop).await {
+            Ok(Some(reason)) => {
+                tracing::info!(
+                    ?reason,
+                    pid = ?session.child_pid(),
+                    "proactively recycled and pre-warmed agy acp session in background"
+                );
+                let turn_active = active_turn_stop_shared
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(true);
+                if !stop.load(Ordering::Acquire) && !turn_active && session.needs_turn1_preamble() {
+                    last_ctx_tokens.store(0, Ordering::Relaxed);
+                    last_cached_tokens.store(0, Ordering::Relaxed);
+                    hud.push_live_update(desktop_macos::hud::HudLiveUpdate {
+                        working: false,
+                        context_tokens: Some(0),
+                        cached_tokens: Some(0),
+                        ..desktop_macos::hud::HudLiveUpdate::default()
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(desktop_copilot::CopilotError::Cancelled(_)) => {
+                tracing::debug!("background agy acp recycle pre-warm cancelled");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "best-effort background agy acp recycle pre-warm failed"
+                );
+            }
+        }
+    })
+}
+
 /// Signal `prewarm_stop` and await (or abort + briefly await) any in-flight
 /// background pre-warm task so no orphan `agy acp` child process survives
 /// Reset or Quit.
@@ -4023,6 +4078,43 @@ pub struct CopilotFleetInitReport {
     pub backup_paths: Vec<PathBuf>,
     pub shared_toml: String,
     pub local_toml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_pointer_hint: Option<String>,
+}
+
+/// Return `true` when a `profile.md` body contains a `## Key Pointers` section
+/// or lines mentioning host-scoped pointers such as `projectId` or `SSH alias`.
+#[must_use]
+pub fn profile_has_host_specific_pointers(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with('#') && lower.contains("key pointers") {
+            return true;
+        }
+        lower.contains("projectid")
+            || lower.contains("project_id")
+            || lower.contains("ssh alias")
+            || lower.contains("ssh_alias")
+    })
+}
+
+/// Inspect `profile_path` when enrolling a Fleet Copilot spoke and return a
+/// concise non-blocking reminder if it contains sections or lines that may hold
+/// unlabeled host-specific pointers.
+#[must_use]
+pub fn detect_profile_host_pointer_hint(profile_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(profile_path).ok()?;
+    if !profile_has_host_specific_pointers(&raw) {
+        return None;
+    }
+    Some(format!(
+        "{} appears to contain a `## Key Pointers` section or `projectId`/`SSH alias` entries; because `profile.md` is synced across your fleet, keep host-specific pointers explicitly host-labeled (e.g. `HostA -> HostB SSH: ...`) or let `[fleet_meta]` and automatic `known_t3_projects_by_host` manage them.",
+        profile_path.display()
+    ))
 }
 
 fn validate_fleet_hub_url(raw: &str) -> Result<String> {
@@ -4390,6 +4482,12 @@ pub fn plan_and_apply_fleet_init(opts: &CopilotFleetInitOptions) -> Result<Copil
             .map_err(|e| anyhow::anyhow!("post-init config validation failed: {e}"))?;
     }
 
+    let profile_pointer_hint = if role == HubRole::Spoke {
+        detect_profile_host_pointer_hint(&preview_cfg.profile_path)
+    } else {
+        None
+    };
+
     Ok(CopilotFleetInitReport {
         role,
         dry_run: opts.dry_run,
@@ -4399,6 +4497,7 @@ pub fn plan_and_apply_fleet_init(opts: &CopilotFleetInitOptions) -> Result<Copil
         backup_paths,
         shared_toml,
         local_toml,
+        profile_pointer_hint,
     })
 }
 
@@ -4433,6 +4532,9 @@ pub fn run_copilot_fleet_init(opts: &CopilotFleetInitOptions, json_out: bool) ->
                 dst.display()
             );
         }
+        if let Some(ref hint) = report.profile_pointer_hint {
+            println!("Hint: {hint}");
+        }
         return Ok(());
     }
 
@@ -4448,6 +4550,9 @@ pub fn run_copilot_fleet_init(opts: &CopilotFleetInitOptions, json_out: bool) ->
         .zip(report.backup_paths.iter())
     {
         println!("  backup: {} -> {}", src.display(), dst.display());
+    }
+    if let Some(ref hint) = report.profile_pointer_hint {
+        println!("Hint: {hint}");
     }
     Ok(())
 }
@@ -7214,6 +7319,19 @@ async fn run_hud_coordinator(
                 }
                 if let Some(next_wakeup) = pending_wakeups.pop_front() {
                     start_wakeup_turn!(next_wakeup);
+                } else if session.needs_proactive_recycle().is_some()
+                    && prewarm_task.as_ref().is_none_or(|t| t.is_finished())
+                {
+                    prewarm_stop = Arc::new(AtomicBool::new(false));
+                    prewarm_task = Some(spawn_background_recycle_prewarm(
+                        &session,
+                        cwd_override.clone(),
+                        &prewarm_stop,
+                        hud.clone(),
+                        Arc::clone(&active_turn_stop_shared),
+                        Arc::clone(&last_ctx_tokens),
+                        Arc::clone(&last_cached_tokens),
+                    ));
                 }
             }
             maybe_rem = async {
@@ -7263,7 +7381,7 @@ async fn run_hud_coordinator(
                     }
                 }
             }
-            _ = lock_poll_interval.tick(), if hub_handle.is_some() => {
+            _ = lock_poll_interval.tick() => {
                 if let Some(ref hh) = hub_handle
                     && let Ok(Ok(RpcResult::Status(st))) = tokio::time::timeout(
                         std::time::Duration::from_millis(500),
@@ -7281,6 +7399,21 @@ async fn run_hud_coordinator(
                             desktop_copilot::Clock::now(clock.as_ref()),
                         );
                     }
+                }
+                if active_turn_task.is_none()
+                    && prewarm_task.as_ref().is_none_or(|t| t.is_finished())
+                    && session.needs_proactive_recycle().is_some()
+                {
+                    prewarm_stop = Arc::new(AtomicBool::new(false));
+                    prewarm_task = Some(spawn_background_recycle_prewarm(
+                        &session,
+                        cwd_override.clone(),
+                        &prewarm_stop,
+                        hud.clone(),
+                        Arc::clone(&active_turn_stop_shared),
+                        Arc::clone(&last_ctx_tokens),
+                        Arc::clone(&last_cached_tokens),
+                    ));
                 }
             }
             maybe_hub = async {
@@ -10307,6 +10440,71 @@ trailing_space = true
         assert!(!reloaded.hub.require_tailscale);
         assert_eq!(reloaded.hotkey.as_deref(), Some("cmd+shift+space"));
         assert!(reloaded.tts.enabled);
+    }
+
+    #[test]
+    fn fleet_init_profile_pointer_hint_detects_host_pointers_for_spokes_only() {
+        assert!(!profile_has_host_specific_pointers(
+            "# Profile\n- Keep answers short.\n- Prefer concise summaries.\n"
+        ));
+        assert!(profile_has_host_specific_pointers(
+            "# Profile\n\n## Key Pointers\n- repo: example\n"
+        ));
+        assert!(profile_has_host_specific_pointers(
+            "- Default projectId: proj-12345\n"
+        ));
+        assert!(profile_has_host_specific_pointers(
+            "- Use SSH alias `workstation` for builds\n"
+        ));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mem_dir = tmp.path().join("agent-desktop").join("copilot");
+        std::fs::create_dir_all(&mem_dir).expect("mkdir");
+        let profile_path = mem_dir.join("profile.md");
+
+        // Host-agnostic profile produces no hint even for a spoke.
+        std::fs::write(&profile_path, "# Profile\n- Keep replies concise.\n").unwrap();
+        let clean_spoke = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: Some(HubRole::Spoke),
+            hub_url: Some("http://100.64.0.10:9488".into()),
+            host_alias: Some("mac-a".into()),
+            dry_run: true,
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("clean spoke dry run");
+        assert_eq!(clean_spoke.profile_pointer_hint, None);
+
+        // Profile with `## Key Pointers` produces a non-blocking hint for spoke enrollment...
+        std::fs::write(
+            &profile_path,
+            "# Profile\n\n## Key Pointers\n- repo projectId: proj-abc\n",
+        )
+        .unwrap();
+        let spoke_report = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: Some(HubRole::Spoke),
+            hub_url: Some("http://100.64.0.10:9488".into()),
+            host_alias: Some("mac-a".into()),
+            dry_run: true,
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("spoke with pointers dry run");
+        let hint = spoke_report
+            .profile_pointer_hint
+            .expect("spoke enrollment must surface profile pointer hint");
+        assert!(hint.contains("host-labeled"));
+        assert!(hint.contains("known_t3_projects_by_host"));
+
+        // ...and does not fire for standalone or hub roles.
+        let standalone_report = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: Some(HubRole::Standalone),
+            dry_run: true,
+            memory_dir: Some(mem_dir),
+            ..Default::default()
+        })
+        .expect("standalone dry run");
+        assert_eq!(standalone_report.profile_pointer_hint, None);
     }
 
     #[test]
