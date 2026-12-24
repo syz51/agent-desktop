@@ -44,6 +44,7 @@ const MAX_REMINDER_DELAY_SECS: i64 = 365 * 24 * 3600;
 const DEFAULT_HISTORY_LIMIT: usize = 10;
 const MAX_HISTORY_LIMIT: usize = 50;
 const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_millis(2_500);
+#[cfg(target_os = "macos")]
 const MACOS_TAILSCALE_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
 const INSTRUCTIONS: &str = "Copilot-native helpers (zero focus steal, non-blocking). \
@@ -1032,15 +1033,19 @@ pub(crate) fn match_tailscale_peer_for_url<'a>(
 }
 
 fn resolve_tailscale_cli_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![PathBuf::from("tailscale")];
     #[cfg(target_os = "macos")]
     {
+        let mut candidates = vec![PathBuf::from("tailscale")];
         let app_bin = PathBuf::from(MACOS_TAILSCALE_APP_BIN);
         if app_bin.is_file() {
             candidates.push(app_bin);
         }
+        candidates
     }
-    candidates
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![PathBuf::from("tailscale")]
+    }
 }
 
 async fn query_tailscale_peers_async() -> Result<Vec<TailscalePeerSummary>, String> {
