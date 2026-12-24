@@ -575,7 +575,8 @@ pub struct HubConfig {
     /// Connect timeout (ms) for spoke-to-hub HTTP calls (default `750`).
     #[serde(default = "default_hub_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
-    /// Periodic fallback reconciliation interval (seconds) alongside live NDJSON push (default `30`).
+    /// Periodic fallback reconciliation interval (seconds) when the NDJSON stream is disconnected
+    /// (default `30`); relaxed to `(sync_interval_secs * 10).clamp(300, 3600)` while connected.
     #[serde(default = "default_hub_sync_interval_secs")]
     pub sync_interval_secs: u64,
 }

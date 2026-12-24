@@ -32,6 +32,20 @@ use crate::types::{
 
 const DEFAULT_SNAPSHOT_EPISODE_LIMIT: usize = 200;
 const DEFAULT_SNAPSHOT_EVENT_LIMIT: usize = 200;
+/// Window (seconds) during which an unchanged spoke presence push skips SQLite writes
+/// to avoid idle WAL write amplification.
+pub const PRESENCE_WRITE_COALESCE_SECS: i64 = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresenceWriteDecision {
+    /// Identical presence fields and previous write is within `PRESENCE_WRITE_COALESCE_SECS`.
+    Skip,
+    /// Identical presence fields, but `PRESENCE_WRITE_COALESCE_SECS` elapsed (keepalive refresh).
+    RefreshTimestampOnly,
+    /// New host or material field change (`online`, `screen_locked`, `hud_open`, `last_activity_at`,
+    /// `hostname`, `platform`, or `meta_json`).
+    MaterialChange,
+}
 
 /// Canonical SQLite WAL store backing `desktop copilot hub`.
 pub struct HubStore {
@@ -258,11 +272,42 @@ impl HubStore {
 
         let now = self.clock.now();
         let now_str = format_utc(now);
+        let presence = batch.presence.map(|mut pres| {
+            if pres.host_alias.trim().is_empty() {
+                pres.host_alias = origin.to_string();
+            }
+            pres.updated_at = now;
+            pres
+        });
 
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| CopilotError::Hub("hub db lock poisoned".into()))?;
+
+        // Fast read-only path: if the batch carries no canonical records and presence is
+        // absent or coalesced, skip opening an IMMEDIATE write transaction entirely so
+        // idle spokes generate zero WAL frames.
+        let has_non_presence_items = !batch.episodes.is_empty()
+            || !batch.events.is_empty()
+            || !batch.reminders.is_empty()
+            || !batch.threads.is_empty()
+            || batch.fleet_context.is_some();
+        if !has_non_presence_items {
+            let decision = match presence.as_ref() {
+                None => PresenceWriteDecision::Skip,
+                Some(pres) => classify_presence_write(&conn, pres, now)?,
+            };
+            if decision == PresenceWriteDecision::Skip {
+                return Ok(HubPushAck {
+                    hub_seq: read_hub_seq(&conn)?,
+                    mutated: false,
+                    presence_changed: false,
+                    ..HubPushAck::default()
+                });
+            }
+        }
+
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut ack = HubPushAck::default();
@@ -541,33 +586,75 @@ impl HubStore {
             }
         }
 
-        if let Some(mut pres) = batch.presence {
-            if pres.host_alias.trim().is_empty() {
-                pres.host_alias = origin.to_string();
+        let mut presence_written = false;
+        let mut presence_changed = false;
+        if let Some(pres) = presence {
+            match classify_presence_write(&tx, &pres, now)? {
+                PresenceWriteDecision::Skip => {}
+                PresenceWriteDecision::RefreshTimestampOnly => {
+                    upsert_presence_tx(&tx, &pres)?;
+                    presence_written = true;
+                }
+                PresenceWriteDecision::MaterialChange => {
+                    upsert_presence_tx(&tx, &pres)?;
+                    presence_written = true;
+                    presence_changed = true;
+                }
             }
-            pres.updated_at = now;
-            upsert_presence_tx(&tx, &pres)?;
         }
 
         ack.hub_seq = read_hub_seq(&tx)?;
         ack.mutated = mutated;
-        tx.commit()?;
+        ack.presence_changed = presence_changed;
+        if mutated || presence_written {
+            tx.commit()?;
+        } else {
+            tx.rollback()?;
+        }
         if mutated {
             tighten_db_permissions(&self.db_path);
         }
         Ok(ack)
     }
 
-    /// Upsert a spoke's live presence record (online/locked/active).
+    /// Upsert a spoke's live presence record (online/locked/active), coalescing unchanged
+    /// writes within [`PRESENCE_WRITE_COALESCE_SECS`].
     pub fn upsert_presence(&self, mut pres: HostPresence) -> Result<(), CopilotError> {
-        pres.updated_at = self.clock.now();
+        let now = self.clock.now();
+        pres.updated_at = now;
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| CopilotError::Hub("hub db lock poisoned".into()))?;
+        if classify_presence_write(&conn, &pres, now)? == PresenceWriteDecision::Skip {
+            return Ok(());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upsert_presence_tx(&tx, &pres)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Run a non-blocking passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
+    /// so `hub.db-wal` stays small on always-on Hub hosts without stalling readers or writers.
+    pub fn checkpoint_wal_passive(&self) -> Result<(), CopilotError> {
+        if self.db_path == Path::new(":memory:") {
+            return Ok(());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CopilotError::Hub("hub db lock poisoned".into()))?;
+        let (busy, log, checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        tracing::debug!(
+            busy,
+            wal_frames = log,
+            checkpointed,
+            "completed passive hub WAL checkpoint"
+        );
         Ok(())
     }
 
@@ -579,7 +666,7 @@ impl HubStore {
             .lock()
             .map_err(|_| CopilotError::Hub("hub db lock poisoned".into()))?;
         conn.execute(
-            "UPDATE hub_presence SET online = 0, updated_at = ?2 WHERE host_alias = ?1",
+            "UPDATE hub_presence SET online = 0, updated_at = ?2 WHERE host_alias = ?1 AND online != 0",
             params![host_alias, now_str],
         )?;
         Ok(())
@@ -622,6 +709,14 @@ impl HubStore {
             .conn
             .lock()
             .map_err(|_| CopilotError::Hub("hub db lock poisoned".into()))?;
+        let has_due: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_reminders WHERE status = 'pending' AND fire_at <= ?1)",
+            params![&now_str],
+            |r| r.get(0),
+        )?;
+        if !has_due {
+            return Ok(Vec::new());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let due = {
@@ -716,6 +811,28 @@ impl HubStore {
             .conn
             .lock()
             .map_err(|_| CopilotError::Hub("hub db lock poisoned".into()))?;
+        let has_pending: bool = if is_unlocked {
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM hub_pending_deliveries
+                     WHERE LOWER(target_host) = LOWER(?1) OR target_host = 'active'
+                 )",
+                params![host_alias],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM hub_pending_deliveries
+                     WHERE LOWER(target_host) = LOWER(?1)
+                 )",
+                params![host_alias],
+                |r| r.get(0),
+            )?
+        };
+        if !has_pending {
+            return Ok(Vec::new());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows: Vec<(i64, String, String, String)> = {
             let mut stmt = if is_unlocked {
@@ -1445,6 +1562,66 @@ fn save_fleet_context_tx(
     Ok(())
 }
 
+fn classify_presence_write(
+    conn: &Connection,
+    pres: &HostPresence,
+    now: DateTime<Utc>,
+) -> Result<PresenceWriteDecision, CopilotError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT hostname, platform, online, screen_locked, hud_open,
+                last_activity_at, updated_at, meta_json
+         FROM hub_presence
+         WHERE host_alias = ?1",
+    )?;
+    let mut rows = stmt.query(params![&pres.host_alias])?;
+    let Some(row) = rows.next()? else {
+        return Ok(PresenceWriteDecision::MaterialChange);
+    };
+    let existing_hostname: Option<String> = row.get(0)?;
+    let existing_platform: Option<String> = row.get(1)?;
+    let existing_online = row.get::<_, i64>(2)? != 0;
+    let existing_locked = row.get::<_, i64>(3)? != 0;
+    let existing_hud_open = row.get::<_, i64>(4)? != 0;
+    let existing_last_act_raw: String = row.get(5)?;
+    let existing_updated_raw: String = row.get(6)?;
+    let existing_meta_json: Option<String> = row.get(7)?;
+
+    let existing_last_activity =
+        parse_rfc3339(&existing_last_act_raw, "hub_presence.last_activity_at")?;
+    let existing_updated_at = parse_rfc3339(&existing_updated_raw, "hub_presence.updated_at")?;
+
+    let incoming_meta_json = pres
+        .meta
+        .as_ref()
+        .and_then(|m| serde_json::to_string(m).ok());
+    let effective_hostname = pres.hostname.as_deref().or(existing_hostname.as_deref());
+    let effective_platform = pres.platform.as_deref().or(existing_platform.as_deref());
+    let effective_meta_json = incoming_meta_json
+        .as_deref()
+        .or(existing_meta_json.as_deref());
+
+    let state_identical = existing_online == pres.online
+        && existing_locked == pres.screen_locked
+        && existing_hud_open == pres.hud_open
+        && existing_last_activity == pres.last_activity_at
+        && existing_hostname.as_deref() == effective_hostname
+        && existing_platform.as_deref() == effective_platform
+        && existing_meta_json.as_deref() == effective_meta_json;
+
+    if !state_identical {
+        return Ok(PresenceWriteDecision::MaterialChange);
+    }
+
+    let age = now.signed_duration_since(existing_updated_at);
+    if age >= chrono::Duration::zero()
+        && age < chrono::Duration::seconds(PRESENCE_WRITE_COALESCE_SECS)
+    {
+        Ok(PresenceWriteDecision::Skip)
+    } else {
+        Ok(PresenceWriteDecision::RefreshTimestampOnly)
+    }
+}
+
 fn upsert_presence_tx(tx: &Transaction<'_>, pres: &HostPresence) -> Result<(), CopilotError> {
     let meta_json = pres
         .meta
@@ -1864,5 +2041,112 @@ mod tests {
             .find(|r| r.uid.as_deref() == Some("local-target-uid"))
             .unwrap();
         assert_eq!(resolved.target_host.as_deref(), Some("mac-a"));
+    }
+
+    #[test]
+    fn hub_store_coalesces_unchanged_presence_writes_and_checkpoints_wal() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("hub.db");
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let clock = Arc::new(MockClock::new(t0()));
+        let store = HubStore::open(&db_path, clock.clone()).expect("open file-backed WAL hub");
+
+        let base_pres = HostPresence {
+            host_alias: "mac-a".into(),
+            hostname: Some("mac-a.local".into()),
+            platform: Some("macos".into()),
+            online: true,
+            screen_locked: true,
+            hud_open: false,
+            last_activity_at: t0(),
+            updated_at: t0(),
+            meta: None,
+        };
+
+        // 1. First presence write inserts the row and signals a material presence change.
+        let ack1 = store
+            .apply_push_batch(HubPushBatch {
+                origin_host: "mac-a".into(),
+                presence: Some(base_pres.clone()),
+                ..HubPushBatch::default()
+            })
+            .expect("initial presence push");
+        assert!(!ack1.mutated);
+        assert!(ack1.presence_changed);
+        assert_eq!(store.list_presence().unwrap()[0].updated_at, t0());
+
+        // Passive WAL checkpoint succeeds cleanly on a WAL-mode database.
+        store
+            .checkpoint_wal_passive()
+            .expect("passive checkpoint after initial write");
+        let wal_len_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+        // 2. Repeated identical presence pushes within PRESENCE_WRITE_COALESCE_SECS skip
+        //    SQLite writes completely (updated_at unchanged, WAL file does not grow).
+        clock.advance(ChronoDuration::seconds(60));
+        for _ in 0..5 {
+            let ack = store
+                .apply_push_batch(HubPushBatch {
+                    origin_host: "mac-a".into(),
+                    presence: Some(base_pres.clone()),
+                    ..HubPushBatch::default()
+                })
+                .expect("coalesced presence push");
+            assert!(!ack.mutated);
+            assert!(!ack.presence_changed);
+        }
+        store
+            .upsert_presence(base_pres.clone())
+            .expect("coalesced direct upsert_presence");
+        assert_eq!(
+            store.list_presence().unwrap()[0].updated_at,
+            t0(),
+            "unchanged presence within coalesce window must not rewrite hub_presence.updated_at"
+        );
+        let wal_len_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, wal_len_before,
+            "coalesced idle presence pushes must not grow hub.db-wal"
+        );
+
+        // 3. Past PRESENCE_WRITE_COALESCE_SECS, identical presence refreshes updated_at
+        //    without flagging a material presence_changed broadcast.
+        clock.advance(ChronoDuration::seconds(PRESENCE_WRITE_COALESCE_SECS));
+        let keepalive_ts = clock.now();
+        let ack_keepalive = store
+            .apply_push_batch(HubPushBatch {
+                origin_host: "mac-a".into(),
+                presence: Some(base_pres.clone()),
+                ..HubPushBatch::default()
+            })
+            .expect("keepalive presence refresh");
+        assert!(!ack_keepalive.mutated);
+        assert!(!ack_keepalive.presence_changed);
+        assert_eq!(store.list_presence().unwrap()[0].updated_at, keepalive_ts);
+
+        // 4. Material state change (screen_locked: true -> false) writes immediately even
+        //    1 second after the previous write.
+        clock.advance(ChronoDuration::seconds(1));
+        let unlock_ts = clock.now();
+        let mut unlocked_pres = base_pres;
+        unlocked_pres.screen_locked = false;
+        let ack_unlock = store
+            .apply_push_batch(HubPushBatch {
+                origin_host: "mac-a".into(),
+                presence: Some(unlocked_pres),
+                ..HubPushBatch::default()
+            })
+            .expect("unlock presence push");
+        assert!(!ack_unlock.mutated);
+        assert!(ack_unlock.presence_changed);
+        let stored = &store.list_presence().unwrap()[0];
+        assert!(!stored.screen_locked);
+        assert_eq!(stored.updated_at, unlock_ts);
+
+        // 5. Passive WAL checkpoint succeeds cleanly after writes and preserves data.
+        store
+            .checkpoint_wal_passive()
+            .expect("passive checkpoint after updates");
+        assert_eq!(store.list_presence().unwrap().len(), 1);
     }
 }
