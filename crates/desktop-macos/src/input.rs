@@ -503,34 +503,55 @@ fn find_single_clickable_child(container: &crate::ax::AxElement) -> Option<crate
     find_single_clickable_child_with(
         container,
         |el| el.string_attr("AXRole").unwrap_or_default(),
+        |el| {
+            el.string_attr("AXTitle")
+                .is_some_and(|s| !s.trim().is_empty())
+                || el
+                    .string_attr("AXDescription")
+                    .is_some_and(|s| !s.trim().is_empty())
+        },
+        |el| el.bool_attr("AXEnabled").unwrap_or(true),
         |el| el.element_array_attr("AXChildren"),
     )
 }
 
-fn find_single_clickable_child_with<N, R, C>(
+/// Only delegate a wrapper container's `AXPress` when it wraps a single **unlabeled, enabled**
+/// clickable control (e.g., `<div aria-label="Copy ..."><button><svg/></button></div>`).
+/// Never hijack clicks on rows/cards whose child has its own distinct label (such as a `"Delete"`
+/// or `"Close"` button inside a selectable list item) or when the child is disabled.
+fn find_single_clickable_child_with<N, R, L, E, C>(
     container: &N,
     mut role_of: R,
+    mut has_own_label: L,
+    mut is_enabled: E,
     mut children_of: C,
 ) -> Option<N>
 where
     R: FnMut(&N) -> String,
+    L: FnMut(&N) -> bool,
+    E: FnMut(&N) -> bool,
     C: FnMut(&N) -> Vec<N>,
 {
     let mut found: Option<N> = None;
     for child in children_of(container) {
         let raw_role = role_of(&child);
         if is_delegatable_clickable_ax_role(&raw_role) {
-            if found.is_some() {
-                // Ambiguous: container holds multiple interactive controls; do not guess.
+            // Any labeled or disabled interactive child means the container is NOT a pure
+            // label-forwarding wrapper around a single unlabeled icon button.
+            if has_own_label(&child) || !is_enabled(&child) || found.is_some() {
                 return None;
             }
             found = Some(child);
         } else if raw_role == "AXGroup" {
-            // Unwrap at most one intermediate wrapper group (e.g. `<div aria-label="Copy"><span><button/></span></div>`).
+            // Unwrap at most one intermediate anonymous wrapper group
+            // (e.g. `<div aria-label="Copy"><span><button/></span></div>`).
+            if has_own_label(&child) {
+                continue;
+            }
             for grandchild in children_of(&child) {
                 let grand_role = role_of(&grandchild);
                 if is_delegatable_clickable_ax_role(&grand_role) {
-                    if found.is_some() {
+                    if has_own_label(&grandchild) || !is_enabled(&grandchild) || found.is_some() {
                         return None;
                     }
                     found = Some(grandchild);
@@ -1994,71 +2015,159 @@ mod tests {
         struct FakeEl {
             id: &'static str,
             role: &'static str,
+            labeled: bool,
+            enabled: bool,
             children: Vec<FakeEl>,
         }
 
-        // Single direct button inside wrapper group -> delegated.
+        // Single direct unlabeled enabled button inside wrapper group -> delegated.
         let single = FakeEl {
             id: "wrapper",
             role: "AXGroup",
+            labeled: true,
+            enabled: true,
             children: vec![
                 FakeEl {
                     id: "icon",
                     role: "AXImage",
+                    labeled: false,
+                    enabled: true,
                     children: vec![],
                 },
                 FakeEl {
                     id: "btn",
                     role: "AXButton",
+                    labeled: false,
+                    enabled: true,
                     children: vec![],
                 },
             ],
         };
         assert_eq!(
-            find_single_clickable_child_with(&single, |n| n.role.into(), |n| n.children.clone())
-                .map(|n| n.id),
+            find_single_clickable_child_with(
+                &single,
+                |n| n.role.into(),
+                |n| n.labeled,
+                |n| n.enabled,
+                |n| n.children.clone()
+            )
+            .map(|n| n.id),
             Some("btn")
         );
 
-        // Single button nested inside one decorative AXGroup -> delegated.
+        // Single unlabeled button nested inside one anonymous decorative AXGroup -> delegated.
         let nested = FakeEl {
             id: "wrapper",
             role: "AXGroup",
+            labeled: true,
+            enabled: true,
             children: vec![FakeEl {
                 id: "span",
                 role: "AXGroup",
+                labeled: false,
+                enabled: true,
                 children: vec![FakeEl {
                     id: "btn-nested",
                     role: "AXButton",
+                    labeled: false,
+                    enabled: true,
                     children: vec![],
                 }],
             }],
         };
         assert_eq!(
-            find_single_clickable_child_with(&nested, |n| n.role.into(), |n| n.children.clone())
-                .map(|n| n.id),
+            find_single_clickable_child_with(
+                &nested,
+                |n| n.role.into(),
+                |n| n.labeled,
+                |n| n.enabled,
+                |n| n.children.clone()
+            )
+            .map(|n| n.id),
             Some("btn-nested")
+        );
+
+        // List item containing a single DISTINCTLY LABELED child (e.g. button "Delete") -> MUST NOT delegate!
+        let row_with_delete = FakeEl {
+            id: "listitem",
+            role: "AXRow",
+            labeled: true,
+            enabled: true,
+            children: vec![FakeEl {
+                id: "delete-btn",
+                role: "AXButton",
+                labeled: true,
+                enabled: true,
+                children: vec![],
+            }],
+        };
+        assert_eq!(
+            find_single_clickable_child_with(
+                &row_with_delete,
+                |n| n.role.into(),
+                |n| n.labeled,
+                |n| n.enabled,
+                |n| n.children.clone()
+            ),
+            None
+        );
+
+        // Disabled unlabeled button -> MUST NOT delegate!
+        let disabled_btn = FakeEl {
+            id: "wrapper",
+            role: "AXGroup",
+            labeled: true,
+            enabled: true,
+            children: vec![FakeEl {
+                id: "btn-disabled",
+                role: "AXButton",
+                labeled: false,
+                enabled: false,
+                children: vec![],
+            }],
+        };
+        assert_eq!(
+            find_single_clickable_child_with(
+                &disabled_btn,
+                |n| n.role.into(),
+                |n| n.labeled,
+                |n| n.enabled,
+                |n| n.children.clone()
+            ),
+            None
         );
 
         // Multiple clickable controls inside container -> ambiguous, returns None.
         let multi = FakeEl {
             id: "row",
             role: "AXRow",
+            labeled: true,
+            enabled: true,
             children: vec![
                 FakeEl {
                     id: "b1",
                     role: "AXButton",
+                    labeled: false,
+                    enabled: true,
                     children: vec![],
                 },
                 FakeEl {
                     id: "b2",
                     role: "AXLink",
+                    labeled: false,
+                    enabled: true,
                     children: vec![],
                 },
             ],
         };
         assert_eq!(
-            find_single_clickable_child_with(&multi, |n| n.role.into(), |n| n.children.clone()),
+            find_single_clickable_child_with(
+                &multi,
+                |n| n.role.into(),
+                |n| n.labeled,
+                |n| n.enabled,
+                |n| n.children.clone()
+            ),
             None
         );
     }

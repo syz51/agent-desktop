@@ -815,7 +815,7 @@ enum WaitAction {
     AnyOf {
         /// JSON array of WaitCondition objects.
         #[arg(value_parser = parse_wait_conditions_json)]
-        conditions: Vec<WaitCondition>,
+        conditions: WaitConditionsArg,
     },
     /// Wait until a display, window, app, or screen region visually changes.
     VisualChange {
@@ -952,8 +952,12 @@ fn parse_point_arg(raw: &str) -> std::result::Result<(f64, f64), String> {
     Ok((x, y))
 }
 
-fn parse_wait_conditions_json(raw: &str) -> std::result::Result<Vec<WaitCondition>, String> {
+#[derive(Debug, Clone)]
+struct WaitConditionsArg(Vec<WaitCondition>);
+
+fn parse_wait_conditions_json(raw: &str) -> std::result::Result<WaitConditionsArg, String> {
     serde_json::from_str::<Vec<WaitCondition>>(raw)
+        .map(WaitConditionsArg)
         .map_err(|err| format!("invalid wait conditions JSON array: {err}"))
 }
 
@@ -982,7 +986,9 @@ impl From<WaitAction> for WaitCondition {
                 app,
                 window_id,
             },
-            WaitAction::AnyOf { conditions } => Self::AnyOf { conditions },
+            WaitAction::AnyOf { conditions } => Self::AnyOf {
+                conditions: conditions.0,
+            },
             WaitAction::VisualChange {
                 display,
                 window,
@@ -3635,5 +3641,29 @@ mod tests {
                 ..
             }
         ));
+
+        // Pillar 1 wait subcommands (including JSON array `any-of`) and `--after diff` parse without panicking.
+        let wait_any = Cli::try_parse_from([
+            "desktop",
+            "wait",
+            "--after",
+            "diff",
+            "any-of",
+            r#"[{"kind":"settled","quiet_ms":200},{"kind":"title_changed","app":"Notes"}]"#,
+        ])
+        .unwrap();
+        match wait_any.command {
+            Command::Wait {
+                after, condition, ..
+            } => {
+                assert_eq!(PostAction::from(after), PostAction::Diff);
+                let cond = WaitCondition::from(condition);
+                assert!(matches!(
+                    cond,
+                    WaitCondition::AnyOf { ref conditions } if conditions.len() == 2
+                ));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
     }
 }

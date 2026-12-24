@@ -1100,6 +1100,27 @@ pub fn take_snapshot(
     redact_passwords: bool,
     stop: &AtomicBool,
 ) -> Result<Snapshot, RpcError> {
+    take_snapshot_inner(store, params, redact_passwords, stop, true)
+}
+
+/// Take an ephemeral Accessibility tree snapshot without inserting refs into `store`,
+/// so internal settle polling never evicts caller-held `@eN` refs from the LRU cache.
+pub fn take_snapshot_ephemeral(
+    store: &AxRefStore,
+    params: &SnapshotParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+) -> Result<Snapshot, RpcError> {
+    take_snapshot_inner(store, params, redact_passwords, stop, false)
+}
+
+fn take_snapshot_inner(
+    store: &AxRefStore,
+    params: &SnapshotParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+    store_refs: bool,
+) -> Result<Snapshot, RpcError> {
     require_accessibility()?;
     let start = Instant::now();
 
@@ -1116,6 +1137,7 @@ pub fn take_snapshot(
             params,
             redact_passwords,
             start,
+            store_refs,
         );
     }
 
@@ -1137,6 +1159,7 @@ pub fn take_snapshot(
         params,
         redact_passwords,
         start,
+        store_refs,
     )
     .map(|mut s| {
         if s.window_bounds.is_none() {
@@ -1442,7 +1465,11 @@ pub fn find_elements(
     }
 
     let snapshot_id = store.next_snapshot_id();
-    store.insert_snapshot(snapshot_id.clone(), refs);
+    // Never insert empty find results into SnapshotRefLru, so polling `Target::Query` or
+    // `wait(exists)` with 0 matches cannot evict active `@eN` refs held by the caller.
+    if !refs.is_empty() {
+        store.insert_snapshot(snapshot_id.clone(), refs);
+    }
 
     Ok(FastFindResult {
         snapshot_id,
@@ -1925,6 +1952,7 @@ fn build_snapshot_from_root(
     params: &SnapshotParams,
     redact_passwords: bool,
     start: Instant,
+    store_refs: bool,
 ) -> Result<Snapshot, RpcError> {
     let max_depth = params.max_depth.unwrap_or(DEFAULT_MAX_DEPTH);
     let max_nodes = params.max_nodes.unwrap_or(DEFAULT_MAX_NODES);
@@ -2058,9 +2086,18 @@ fn build_snapshot_from_root(
         }
     }
 
-    let output = builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count));
-    let snapshot_id = store.next_snapshot_id();
-    store.insert_snapshot(snapshot_id.clone(), output.refs);
+    let output = if store_refs {
+        builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count))
+    } else {
+        builder.finish_with_seq(fallback_root, |_| 1)
+    };
+    let snapshot_id = if store_refs {
+        let id = store.next_snapshot_id();
+        store.insert_snapshot(id.clone(), output.refs);
+        id
+    } else {
+        "ephemeral".into()
+    };
 
     Ok(Snapshot {
         snapshot_id,

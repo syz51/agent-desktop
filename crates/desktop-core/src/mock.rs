@@ -101,6 +101,7 @@ pub struct MockState {
     pub invalidate_caches_count: usize,
     pub woke_count: usize,
     pub confirm_result: bool,
+    pub confirm_dialog_calls: usize,
     pub confirm_step_calls: Vec<RecordedConfirmStep>,
     pub scripted_confirm_outcomes: std::collections::VecDeque<MockConfirmOutcome>,
     pub actions_log: Vec<String>,
@@ -601,7 +602,9 @@ impl PlatformBackend for MockBackend {
     }
 
     fn confirm_dialog(&self, _title: &str, _message: &str) -> Result<bool, RpcError> {
-        Ok(self.state.lock().unwrap().confirm_result)
+        let mut st = self.state.lock().unwrap();
+        st.confirm_dialog_calls += 1;
+        Ok(st.confirm_result)
     }
 
     fn confirm_step_nonblocking(
