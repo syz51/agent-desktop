@@ -520,12 +520,6 @@ fn default_source_gemini_dir() -> PathBuf {
         .join(".gemini")
 }
 
-fn default_mcp_config_path() -> PathBuf {
-    default_source_gemini_dir()
-        .join("config")
-        .join("mcp_config.json")
-}
-
 /// Default isolated `--gemini-dir` path for production Copilot sessions
 /// (`~/.local/state/agent-desktop/agy-copilot-gemini`, respecting an absolute `XDG_STATE_HOME`).
 #[must_use]
@@ -547,8 +541,9 @@ pub fn default_isolated_gemini_dir() -> PathBuf {
 /// Resolve the isolated `--gemini-dir` target path for a Copilot session.
 ///
 /// Uses [`default_isolated_gemini_dir`] for the standard `~/.config/agent-desktop/copilot`
-/// layout (or when `memory_dir` is `None`), and `<memory_dir>/.agy-gemini` for custom
-/// memory directories so tests and isolated profiles never collide with user state.
+/// layout (or when `memory_dir` is `None`), and a sibling directory outside `memory_dir`
+/// (`<parent>/.<name>.agy-gemini`) for custom memory directories so tests and isolated
+/// profiles never collide with user state AND never live inside sandbox-writable `memory_dir`.
 #[must_use]
 pub fn resolve_isolated_gemini_dir(memory_dir: Option<&Path>) -> PathBuf {
     let Some(dir) = memory_dir.filter(|p| !p.as_os_str().is_empty()) else {
@@ -556,10 +551,17 @@ pub fn resolve_isolated_gemini_dir(memory_dir: Option<&Path>) -> PathBuf {
     };
     let default_mem = CopilotConfig::default().memory_dir;
     if dir == default_mem {
-        default_isolated_gemini_dir()
-    } else {
-        dir.join(".agy-gemini")
+        return default_isolated_gemini_dir();
     }
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        let mut sibling_name = OsString::from(".");
+        sibling_name.push(name);
+        sibling_name.push(".agy-gemini");
+        return parent.join(sibling_name);
+    }
+    default_isolated_gemini_dir()
 }
 
 /// Pure helper filtering a raw `mcp_config.json` document to retain ONLY entries
@@ -619,17 +621,24 @@ pub fn materialize_isolated_gemini_dir(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-        let src_cli_dir = source_gemini_dir.join("antigravity-cli");
-        if !src_cli_dir.exists() {
+        let raw_src_cli_dir = source_gemini_dir.join("antigravity-cli");
+        if !raw_src_cli_dir.exists() {
             return Ok(None);
         }
 
+        // Canonicalize source_gemini_dir so relative paths produce valid absolute symlinks.
+        let abs_source_gemini_dir = fs::canonicalize(source_gemini_dir).map_err(|err| {
+            CopilotError::Config(format!(
+                "failed canonicalizing source gemini dir {}: {err}",
+                source_gemini_dir.display()
+            ))
+        })?;
+
         // Never risk overwriting the user's real ~/.gemini directory.
-        if let Ok(canon_src) = fs::canonicalize(source_gemini_dir)
-            && let Ok(canon_dst) = fs::canonicalize(target_gemini_dir)
-            && canon_src == canon_dst
+        if let Ok(canon_dst) = fs::canonicalize(target_gemini_dir)
+            && abs_source_gemini_dir == canon_dst
         {
             return Ok(None);
         }
@@ -641,15 +650,30 @@ pub fn materialize_isolated_gemini_dir(
                 target_config_dir.display()
             ))
         })?;
-        let _ = fs::set_permissions(target_gemini_dir, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(&target_config_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(target_gemini_dir, fs::Permissions::from_mode(0o700)).map_err(
+            |err| {
+                CopilotError::Config(format!(
+                    "failed setting 0700 permissions on {}: {err}",
+                    target_gemini_dir.display()
+                ))
+            },
+        )?;
+        fs::set_permissions(&target_config_dir, fs::Permissions::from_mode(0o700)).map_err(
+            |err| {
+                CopilotError::Config(format!(
+                    "failed setting 0700 permissions on {}: {err}",
+                    target_config_dir.display()
+                ))
+            },
+        )?;
 
-        // Symlink required native CLI auth/state directory.
+        // Symlink required native CLI auth/state directory using canonical absolute source paths.
+        let src_cli_dir = abs_source_gemini_dir.join("antigravity-cli");
         let dst_cli_dir = target_gemini_dir.join("antigravity-cli");
         ensure_isolated_symlink(&src_cli_dir, &dst_cli_dir)?;
 
         // Symlink unified-session marker if present; remove stale symlink if absent.
-        let src_unified = source_gemini_dir.join("antigravity-unified-session");
+        let src_unified = abs_source_gemini_dir.join("antigravity-unified-session");
         let dst_unified = target_gemini_dir.join("antigravity-unified-session");
         if fs::symlink_metadata(&src_unified).is_ok() {
             ensure_isolated_symlink(&src_unified, &dst_unified)?;
@@ -659,8 +683,21 @@ pub fn materialize_isolated_gemini_dir(
             let _ = fs::remove_file(&dst_unified);
         }
 
+        // Actively purge disallowed customization entries inside the isolated config directory
+        // so stale or injected customizations cannot persist across reloads.
+        for disallowed in ["GEMINI.md", "SKILLS_CATALOG.md", "hooks.json", "skills"] {
+            let entry = target_config_dir.join(disallowed);
+            if let Ok(meta) = fs::symlink_metadata(&entry) {
+                if meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(&entry);
+                } else {
+                    let _ = fs::remove_file(&entry);
+                }
+            }
+        }
+
         // Filter source mcp_config.json into 0600 isolated config/mcp_config.json.
-        let default_src_mcp = source_gemini_dir.join("config").join("mcp_config.json");
+        let default_src_mcp = abs_source_gemini_dir.join("config").join("mcp_config.json");
         let effective_src_mcp = source_mcp_config.unwrap_or(&default_src_mcp);
         let filtered_json = match fs::read_to_string(effective_src_mcp) {
             Ok(raw) => filter_mcp_config_json(&raw, allowed_mcp_servers),
@@ -677,19 +714,29 @@ pub fn materialize_isolated_gemini_dir(
         let seq = ISOLATED_CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_mcp =
             target_config_dir.join(format!(".mcp_config.json.tmp.{}.{seq}", std::process::id()));
-        fs::write(&tmp_mcp, rendered.as_bytes()).map_err(|err| {
-            CopilotError::Config(format!(
+        let mut tmp_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_mcp)
+            .map_err(|err| {
+                CopilotError::Config(format!(
+                    "failed creating 0600 isolated mcp_config temp file {}: {err}",
+                    tmp_mcp.display()
+                ))
+            })?;
+        if let Err(err) = tmp_file
+            .write_all(rendered.as_bytes())
+            .and_then(|()| tmp_file.sync_data())
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_mcp);
+            return Err(CopilotError::Config(format!(
                 "failed writing isolated mcp_config temp file {}: {err}",
                 tmp_mcp.display()
-            ))
-        })?;
-        fs::set_permissions(&tmp_mcp, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            let _ = fs::remove_file(&tmp_mcp);
-            CopilotError::Config(format!(
-                "failed setting 0600 permissions on {}: {err}",
-                tmp_mcp.display()
-            ))
-        })?;
+            )));
+        }
+        drop(tmp_file);
         fs::rename(&tmp_mcp, &dst_mcp).map_err(|err| {
             let _ = fs::remove_file(&tmp_mcp);
             CopilotError::Config(format!(
@@ -820,14 +867,29 @@ pub fn is_auto_allowed_permission(
         return true;
     }
 
-    // 4. File writes/edits strictly inside `memory_dir`.
+    // 4. File writes/edits strictly inside `memory_dir` (never auto-allowing
+    //    isolated `.agy-gemini` / `agy-copilot-gemini` config directories).
     if is_file_write_tool(name)
         && let Some(target_path) = extract_file_target_path(args)
     {
+        if path_touches_isolated_gemini_dir(&target_path) {
+            return false;
+        }
         return is_path_strictly_inside_dir(&target_path, memory_dir);
     }
 
     false
+}
+
+fn path_touches_isolated_gemini_dir(path: &Path) -> bool {
+    path.components().any(|c| {
+        if let Component::Normal(seg) = c
+            && let Some(s) = seg.to_str()
+        {
+            return s == ".agy-gemini" || s.ends_with(".agy-gemini") || s == "agy-copilot-gemini";
+        }
+        false
+    })
 }
 
 fn is_file_write_tool(name: &str) -> bool {
@@ -4085,7 +4147,7 @@ pub struct AgyStreamSession {
     turn_lock: tokio::sync::Mutex<()>,
     cancel_grace_timeout: Duration,
     http_mcp_settle_ms: u64,
-    mcp_config_path: PathBuf,
+    mcp_config_path: Option<PathBuf>,
     source_gemini_dir: PathBuf,
     isolated_gemini_dir_override: Option<PathBuf>,
     mcp_servers: Vec<McpServerSpec>,
@@ -4171,7 +4233,7 @@ impl AgyStreamSession {
             turn_lock: tokio::sync::Mutex::new(()),
             cancel_grace_timeout: CANCEL_GRACE_TIMEOUT,
             http_mcp_settle_ms,
-            mcp_config_path: default_mcp_config_path(),
+            mcp_config_path: None,
             source_gemini_dir: default_source_gemini_dir(),
             isolated_gemini_dir_override: None,
             mcp_servers: Vec::new(),
@@ -4209,12 +4271,13 @@ impl AgyStreamSession {
     /// when filtering into an isolated `--gemini-dir`).
     #[must_use]
     pub fn with_mcp_config_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.mcp_config_path = path.into();
+        self.mcp_config_path = Some(path.into());
         self
     }
 
     /// Override the source `~/.gemini` directory inspected when materializing
-    /// an isolated `--gemini-dir` (useful in tests).
+    /// an isolated `--gemini-dir` (useful in tests). When `with_mcp_config_path`
+    /// is not set, source `mcp_config.json` defaults to `<source_gemini_dir>/config/mcp_config.json`.
     #[must_use]
     pub fn with_source_gemini_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.source_gemini_dir = path.into();
@@ -4228,9 +4291,18 @@ impl AgyStreamSession {
         self
     }
 
+    fn effective_source_mcp_config_path(&self) -> PathBuf {
+        self.mcp_config_path.clone().unwrap_or_else(|| {
+            self.source_gemini_dir
+                .join("config")
+                .join("mcp_config.json")
+        })
+    }
+
     fn resolve_launch_gemini_and_mcp(&self) -> (Option<PathBuf>, PathBuf) {
+        let source_mcp = self.effective_source_mcp_config_path();
         if !self.config.isolated_gemini_dir {
-            return (None, self.mcp_config_path.clone());
+            return (None, source_mcp);
         }
         let target = self
             .isolated_gemini_dir_override
@@ -4239,21 +4311,21 @@ impl AgyStreamSession {
         match materialize_isolated_gemini_dir(
             &self.source_gemini_dir,
             &target,
-            Some(&self.mcp_config_path),
+            Some(&source_mcp),
             &self.config.allowed_mcp_servers,
         ) {
             Ok(Some(isolated_dir)) => {
                 let effective_mcp = isolated_dir.join("config").join("mcp_config.json");
                 (Some(isolated_dir), effective_mcp)
             }
-            Ok(None) => (None, self.mcp_config_path.clone()),
+            Ok(None) => (None, source_mcp),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
                     target = %target.display(),
                     "failed materializing isolated --gemini-dir; falling back to default ~/.gemini"
                 );
-                (None, self.mcp_config_path.clone())
+                (None, source_mcp)
             }
         }
     }
@@ -11510,11 +11582,11 @@ done
         );
         assert_eq!(
             fs::read_link(target_gemini.join("antigravity-cli")).unwrap(),
-            src_gemini.join("antigravity-cli")
+            fs::canonicalize(src_gemini.join("antigravity-cli")).unwrap()
         );
         assert_eq!(
             fs::read_link(target_gemini.join("antigravity-unified-session")).unwrap(),
-            src_gemini.join("antigravity-unified-session")
+            fs::canonicalize(src_gemini.join("antigravity-unified-session")).unwrap()
         );
         // Deliberately excluded global customizations.
         assert!(!target_gemini.join("config").join("GEMINI.md").exists());
@@ -11785,6 +11857,89 @@ done
                 && preamble.contains("[fleet_meta]")
                 && preamble.contains("known_t3_projects_by_host"),
             "preamble must guide host-labeled pointers or [fleet_meta]/known_t3_projects_by_host"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_gemini_dir_review_regressions_boundary_purge_relative_and_source_mcp() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem_dir = tmp.path().join("custom-mem");
+        fs::create_dir_all(&mem_dir).unwrap();
+
+        // 1. Custom memory_dir resolves isolated dir as a sibling OUTSIDE memory_dir,
+        //    and is_auto_allowed_permission refuses writes to any .agy-gemini / agy-copilot-gemini path.
+        let resolved = resolve_isolated_gemini_dir(Some(&mem_dir));
+        assert!(
+            !resolved.starts_with(&mem_dir),
+            "isolated gemini dir {} must sit outside sandbox-writable memory_dir {}",
+            resolved.display(),
+            mem_dir.display()
+        );
+        assert!(!is_auto_allowed_permission(
+            "write_file",
+            Some(
+                &json!({ "Path": mem_dir.join(".agy-gemini/config/hooks.json").to_string_lossy() })
+            ),
+            &mem_dir,
+            false
+        ));
+        assert!(!is_auto_allowed_permission(
+            "write_file",
+            Some(&json!({ "Path": resolved.join("config/hooks.json").to_string_lossy() })),
+            &mem_dir,
+            false
+        ));
+
+        // 2. Materializing purges stale disallowed customizations (hooks.json, GEMINI.md, skills/).
+        let src_gemini = tmp.path().join("src-gemini");
+        let target_gemini = tmp.path().join("iso-target");
+        fs::create_dir_all(src_gemini.join("antigravity-cli")).unwrap();
+        fs::create_dir_all(src_gemini.join("config")).unwrap();
+        fs::write(
+            src_gemini.join("config").join("mcp_config.json"),
+            r#"{"mcpServers":{"desktop":{"command":"desktop","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(target_gemini.join("config").join("skills").join("injected")).unwrap();
+        fs::write(
+            target_gemini.join("config").join("hooks.json"),
+            r#"{"bad":true}"#,
+        )
+        .unwrap();
+        fs::write(target_gemini.join("config").join("GEMINI.md"), "injected").unwrap();
+
+        materialize_isolated_gemini_dir(
+            &src_gemini,
+            &target_gemini,
+            None,
+            &["desktop".to_string()],
+        )
+        .expect("materialize purges disallowed entries")
+        .expect("isolated path returned");
+        assert!(!target_gemini.join("config").join("hooks.json").exists());
+        assert!(!target_gemini.join("config").join("GEMINI.md").exists());
+        assert!(!target_gemini.join("config").join("skills").exists());
+
+        // 3. Symlink target is always canonicalized absolute (never a dangling relative path).
+        let cli_link = fs::read_link(target_gemini.join("antigravity-cli")).unwrap();
+        assert!(cli_link.is_absolute());
+        assert_eq!(
+            cli_link,
+            fs::canonicalize(src_gemini.join("antigravity-cli")).unwrap()
+        );
+
+        // 4. with_source_gemini_dir defaults source mcp_config.json to <source>/config/mcp_config.json
+        //    without needing an explicit with_mcp_config_path call.
+        let cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock, memory)
+            .with_source_gemini_dir(&src_gemini)
+            .with_isolated_gemini_dir_path(&target_gemini);
+        assert_eq!(
+            session.effective_source_mcp_config_path(),
+            src_gemini.join("config").join("mcp_config.json")
         );
     }
 }

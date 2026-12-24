@@ -2402,14 +2402,16 @@ fn spawn_background_prewarm(
 /// Spawn a best-effort zero-token background recycle + pre-warm task when the
 /// parked warm `agy acp` session has exceeded its context or idle threshold.
 ///
-/// Updates the HUD token counters quietly to `0` once recycled without wiping
-/// the visible reply or marking the HUD as working.
+/// Updates the HUD token counters quietly to `0` once recycled ONLY when no
+/// active turn has started in the meantime, preventing any race with a newly
+/// submitted turn's spinner/working state.
 #[cfg(target_os = "macos")]
 fn spawn_background_recycle_prewarm(
     session: &Arc<AgyStreamSession>,
     cwd: Option<PathBuf>,
     stop: &Arc<AtomicBool>,
     hud: desktop_macos::hud::HudHandle,
+    active_turn_stop_shared: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
     last_ctx_tokens: Arc<std::sync::atomic::AtomicU64>,
     last_cached_tokens: Arc<std::sync::atomic::AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
@@ -2423,14 +2425,20 @@ fn spawn_background_recycle_prewarm(
                     pid = ?session.child_pid(),
                     "proactively recycled and pre-warmed agy acp session in background"
                 );
-                last_ctx_tokens.store(0, Ordering::Relaxed);
-                last_cached_tokens.store(0, Ordering::Relaxed);
-                hud.push_live_update(desktop_macos::hud::HudLiveUpdate {
-                    working: false,
-                    context_tokens: Some(0),
-                    cached_tokens: Some(0),
-                    ..desktop_macos::hud::HudLiveUpdate::default()
-                });
+                let turn_active = active_turn_stop_shared
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(true);
+                if !stop.load(Ordering::Acquire) && !turn_active && session.needs_turn1_preamble() {
+                    last_ctx_tokens.store(0, Ordering::Relaxed);
+                    last_cached_tokens.store(0, Ordering::Relaxed);
+                    hud.push_live_update(desktop_macos::hud::HudLiveUpdate {
+                        working: false,
+                        context_tokens: Some(0),
+                        cached_tokens: Some(0),
+                        ..desktop_macos::hud::HudLiveUpdate::default()
+                    });
+                }
             }
             Ok(None) => {}
             Err(desktop_copilot::CopilotError::Cancelled(_)) => {
@@ -7262,6 +7270,7 @@ async fn run_hud_coordinator(
                         cwd_override.clone(),
                         &prewarm_stop,
                         hud.clone(),
+                        Arc::clone(&active_turn_stop_shared),
                         Arc::clone(&last_ctx_tokens),
                         Arc::clone(&last_cached_tokens),
                     ));
@@ -7343,6 +7352,7 @@ async fn run_hud_coordinator(
                         cwd_override.clone(),
                         &prewarm_stop,
                         hud.clone(),
+                        Arc::clone(&active_turn_stop_shared),
                         Arc::clone(&last_ctx_tokens),
                         Arc::clone(&last_cached_tokens),
                     ));
