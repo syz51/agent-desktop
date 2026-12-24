@@ -1483,6 +1483,191 @@ impl CopilotConfig {
     }
 }
 
+/// Validate a reminder or notification `target_host` boundary parameter.
+///
+/// Accepts:
+/// - `"active"` (case-insensitive, normalized to lowercase `"active"`) for follow-me routing
+/// - A valid host alias: trimmed length `1..=64`, starting with an ASCII alphanumeric character,
+///   containing only ASCII alphanumeric characters, `-`, `_`, or `.` (no whitespace, slashes,
+///   or control characters).
+pub fn validate_target_host(raw: &str) -> Result<String, CopilotError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CopilotError::InvalidInput(
+            "target_host must not be empty; use \"active\" or a host alias".into(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case(DEFAULT_REMINDER_TARGET_HOST) {
+        return Ok(DEFAULT_REMINDER_TARGET_HOST.to_string());
+    }
+    if trimmed.len() > 64 {
+        return Err(CopilotError::InvalidInput(format!(
+            "target_host {trimmed:?} exceeds maximum length of 64 characters"
+        )));
+    }
+    if !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(CopilotError::InvalidInput(format!(
+            "target_host {trimmed:?} must start with an ASCII alphanumeric character"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(CopilotError::InvalidInput(format!(
+            "target_host {trimmed:?} may only contain ASCII alphanumeric characters, '-', '_', or '.'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolved layered Copilot TOML config file paths for a given optional `memory_dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopilotConfigPaths {
+    pub config_root: PathBuf,
+    pub legacy_path: PathBuf,
+    pub legacy_in_memory_dir: Option<PathBuf>,
+    pub shared_path: PathBuf,
+    pub local_path: PathBuf,
+}
+
+/// Resolve the config root and all layered Copilot TOML paths (`copilot.toml`,
+/// `copilot.shared.toml`, `copilot.local.toml`) consistently across config loading,
+/// local persistence, and `desktop copilot fleet init`.
+#[must_use]
+pub fn resolve_copilot_config_paths(memory_dir_override: Option<&Path>) -> CopilotConfigPaths {
+    let default_mem = CopilotConfig::default().memory_dir;
+    let config_root = resolve_config_root(memory_dir_override, &default_mem);
+    let legacy_path = config_root.join(LEGACY_CONFIG_FILENAME);
+    let legacy_in_memory_dir = match memory_dir_override {
+        Some(dir) => (dir != config_root)
+            .then(|| dir.join(LEGACY_CONFIG_FILENAME))
+            .filter(|p| p != &legacy_path),
+        None => Some(default_mem.join(LEGACY_CONFIG_FILENAME)).filter(|p| p != &legacy_path),
+    };
+    CopilotConfigPaths {
+        shared_path: config_root.join(SHARED_CONFIG_FILENAME),
+        local_path: config_root.join(LOCAL_CONFIG_FILENAME),
+        legacy_path,
+        legacy_in_memory_dir,
+        config_root,
+    }
+}
+
+const SHARED_TOP_LEVEL_KEYS: &[&str] = &[
+    "idle_reset_secs",
+    "max_action_log",
+    "default_effort",
+    "model",
+    "smart_model",
+    "auto_reset_context_tokens",
+    "http_mcp_settle_ms",
+    "cli_timeout_secs",
+    "cli_max_output_bytes",
+    "notify_on_thread_events",
+];
+
+const SHARED_WATCHER_KEYS: &[&str] = &["notify_on_settle_default"];
+
+const SHARED_TTS_KEYS: &[&str] = &[
+    "spoken_mode",
+    "max_fallback_chars",
+    "normalize_digits",
+    "ack_mode",
+    "ack_fallback_delay_ms",
+    "ack_max_age_ms",
+    "progress_cooldown_secs",
+    "voice_design_instruct",
+    "min_clause_chars",
+];
+
+const SHARED_STT_KEYS: &[&str] = &[
+    "mode",
+    "auto_submit",
+    "filter_filler_utterances",
+    "vad_threshold_percent",
+    "min_silence_ms",
+    "pause_grace_ms",
+    "min_speech_ms",
+    "max_speech_ms",
+    "preroll_ms",
+];
+
+const SHARED_DICTATION_KEYS: &[&str] = &[
+    "mode",
+    "insert_method",
+    "restore_clipboard",
+    "paste_settle_ms",
+    "trailing_space",
+];
+
+/// Split a legacy monolithic `copilot.toml` table into `(shared, local)` tables
+/// corresponding to `copilot.shared.toml` (fleet-synced portable preferences) and
+/// `copilot.local.toml` (host-local paths, hotkeys, hardware tuning, `[hub]`, `[fleet_meta]`).
+///
+/// Any unknown top-level or sub-table keys are preserved in `local` so nothing is ever
+/// silently dropped. Merging `local` over `shared` reproduces the original `legacy` table.
+#[must_use]
+pub fn split_legacy_copilot_toml(legacy: &toml::Table) -> (toml::Table, toml::Table) {
+    let mut shared = toml::Table::new();
+    let mut local = toml::Table::new();
+
+    for (key, value) in legacy {
+        match (key.as_str(), value) {
+            ("watcher", toml::Value::Table(tbl)) => {
+                split_subtable("watcher", tbl, SHARED_WATCHER_KEYS, &mut shared, &mut local);
+            }
+            ("tts", toml::Value::Table(tbl)) => {
+                split_subtable("tts", tbl, SHARED_TTS_KEYS, &mut shared, &mut local);
+            }
+            ("stt", toml::Value::Table(tbl)) => {
+                split_subtable("stt", tbl, SHARED_STT_KEYS, &mut shared, &mut local);
+            }
+            ("dictation", toml::Value::Table(tbl)) => {
+                split_subtable(
+                    "dictation",
+                    tbl,
+                    SHARED_DICTATION_KEYS,
+                    &mut shared,
+                    &mut local,
+                );
+            }
+            (k, v) if SHARED_TOP_LEVEL_KEYS.contains(&k) => {
+                shared.insert(k.to_string(), v.clone());
+            }
+            (k, v) => {
+                local.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+
+    (shared, local)
+}
+
+fn split_subtable(
+    section: &str,
+    tbl: &toml::Table,
+    shared_keys: &[&str],
+    shared: &mut toml::Table,
+    local: &mut toml::Table,
+) {
+    let mut shared_sub = toml::Table::new();
+    let mut local_sub = toml::Table::new();
+    for (k, v) in tbl {
+        if shared_keys.contains(&k.as_str()) {
+            shared_sub.insert(k.clone(), v.clone());
+        } else {
+            local_sub.insert(k.clone(), v.clone());
+        }
+    }
+    if !shared_sub.is_empty() {
+        shared.insert(section.to_string(), toml::Value::Table(shared_sub));
+    }
+    if !local_sub.is_empty() {
+        local.insert(section.to_string(), toml::Value::Table(local_sub));
+    }
+}
+
 /// Deep-merge `overlay` into `base` (nested TOML tables merge key-by-key; scalar/array
 /// values in `overlay` replace `base`).
 pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
@@ -1520,34 +1705,15 @@ pub struct LayeredConfigLoad {
 pub fn load_layered_copilot_config(
     memory_dir_override: Option<&Path>,
 ) -> Result<Option<LayeredConfigLoad>, CopilotError> {
-    let default_mem = CopilotConfig::default().memory_dir;
-    let config_root = match memory_dir_override {
-        Some(dir) => crate::agy_session::infer_agent_desktop_config_dir(dir)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| dir.to_path_buf()),
-        None => default_mem
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_mem.clone()),
-    };
-
-    let legacy_in_mem = match memory_dir_override {
-        Some(dir) => (dir != config_root).then(|| dir.join(LEGACY_CONFIG_FILENAME)),
-        None => Some(default_mem.join(LEGACY_CONFIG_FILENAME)),
-    };
-    let legacy_path = config_root.join(LEGACY_CONFIG_FILENAME);
-    let shared_path = config_root.join(SHARED_CONFIG_FILENAME);
-    let local_path = config_root.join(LOCAL_CONFIG_FILENAME);
+    let paths = resolve_copilot_config_paths(memory_dir_override);
 
     let mut candidate_layers: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Some(p) = legacy_in_mem
-        && p != legacy_path
-    {
+    if let Some(p) = paths.legacy_in_memory_dir {
         candidate_layers.push(p);
     }
-    candidate_layers.push(legacy_path);
-    candidate_layers.push(shared_path.clone());
-    candidate_layers.push(local_path.clone());
+    candidate_layers.push(paths.legacy_path);
+    candidate_layers.push(paths.shared_path.clone());
+    candidate_layers.push(paths.local_path.clone());
 
     let mut merged = toml::Table::new();
     let mut loaded_paths = Vec::new();
@@ -1589,8 +1755,8 @@ pub fn load_layered_copilot_config(
     Ok(Some(LayeredConfigLoad {
         config,
         loaded_paths,
-        shared_path,
-        local_path,
+        shared_path: paths.shared_path,
+        local_path: paths.local_path,
     }))
 }
 

@@ -1876,11 +1876,10 @@ impl MemoryStore {
         };
         let wake_prompt = input.wake_prompt.as_deref().and_then(non_empty_trimmed);
         let origin_host = self.config.normalize_host(&self.config.default_host);
-        let target_host = input
-            .target_host
-            .as_deref()
-            .and_then(non_empty_trimmed)
-            .unwrap_or_else(|| crate::types::DEFAULT_REMINDER_TARGET_HOST.to_string());
+        let target_host = match input.target_host.as_deref() {
+            Some(raw) => crate::types::validate_target_host(raw)?,
+            None => crate::types::DEFAULT_REMINDER_TARGET_HOST.to_string(),
+        };
         let uid = uuid::Uuid::new_v4().to_string();
         let created_at = self.clock.now();
         let created_str = format_utc_sortable(created_at);
@@ -5191,6 +5190,29 @@ mod tests {
         assert_eq!(store.next_pending_reminder_at().unwrap(), None);
         assert_eq!(store.list_reminders(false, 10).unwrap().len(), 0);
         assert_eq!(store.list_reminders(true, 10).unwrap().len(), 2);
+
+        // Boundary validation on reminder target_host.
+        let bad_err = store
+            .add_reminder(ReminderInput {
+                title: "Invalid".into(),
+                message: "Should reject".into(),
+                fire_at: base + Duration::seconds(60),
+                wake_prompt: None,
+                target_host: Some("../bad".into()),
+            })
+            .expect_err("MemoryStore::add_reminder must reject invalid target_host");
+        assert!(matches!(bad_err, CopilotError::InvalidInput(_)));
+
+        let normalized = store
+            .add_reminder(ReminderInput {
+                title: "Normalized".into(),
+                message: "Active target".into(),
+                fire_at: base + Duration::seconds(60),
+                wake_prompt: None,
+                target_host: Some("  ACTIVE ".into()),
+            })
+            .expect("MemoryStore::add_reminder normalizes ACTIVE");
+        assert_eq!(normalized.target_host.as_deref(), Some("active"));
     }
 
     #[test]

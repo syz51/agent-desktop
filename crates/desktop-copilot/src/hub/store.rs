@@ -391,12 +391,10 @@ impl HubStore {
                         .map(str::trim)
                         .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"))
                         .unwrap_or(origin);
-                    let target_host = rem
-                        .target_host
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|h| !h.is_empty())
-                        .unwrap_or(DEFAULT_REMINDER_TARGET_HOST);
+                    let target_host = match rem.target_host.as_deref() {
+                        Some(raw) => crate::types::validate_target_host(raw)?,
+                        None => DEFAULT_REMINDER_TARGET_HOST.to_string(),
+                    };
                     tx.execute(
                         "INSERT INTO hub_reminders (
                              uid, created_at, fire_at, title, message, wake_prompt, status, fired_at,
@@ -1776,5 +1774,59 @@ mod tests {
             snap.fleet_context.known_t3_projects_by_host["mac-b"]["agent-desktop"],
             "proj-b9"
         );
+    }
+
+    #[test]
+    fn hub_store_validates_reminder_target_host_at_boundary() {
+        let clock = Arc::new(MockClock::new(t0()));
+        let store = HubStore::open_in_memory(clock).unwrap();
+
+        let bad_rem = ReminderRecord {
+            id: 1,
+            uid: Some("bad-target-uid".into()),
+            created_at: t0(),
+            fire_at: t0() + ChronoDuration::seconds(60),
+            title: "Bad".into(),
+            message: "Invalid target".into(),
+            wake_prompt: None,
+            status: ReminderStatus::Pending,
+            fired_at: None,
+            origin_host: Some("mac-a".into()),
+            target_host: Some("../escape".into()),
+            hub_seq: None,
+        };
+        let err = store
+            .apply_push_batch(HubPushBatch {
+                origin_host: "mac-a".into(),
+                reminders: vec![bad_rem],
+                ..HubPushBatch::default()
+            })
+            .expect_err("invalid reminder target_host must be rejected by HubStore");
+        assert!(matches!(err, CopilotError::InvalidInput(_)));
+
+        let good_rem = ReminderRecord {
+            id: 2,
+            uid: Some("good-target-uid".into()),
+            created_at: t0(),
+            fire_at: t0() + ChronoDuration::seconds(60),
+            title: "Good".into(),
+            message: "Normalized active".into(),
+            wake_prompt: None,
+            status: ReminderStatus::Pending,
+            fired_at: None,
+            origin_host: Some("mac-a".into()),
+            target_host: Some("  ACTIVE ".into()),
+            hub_seq: None,
+        };
+        store
+            .apply_push_batch(HubPushBatch {
+                origin_host: "mac-a".into(),
+                reminders: vec![good_rem],
+                ..HubPushBatch::default()
+            })
+            .expect("valid target_host accepted");
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.reminders.len(), 1);
+        assert_eq!(snap.reminders[0].target_host.as_deref(), Some("active"));
     }
 }

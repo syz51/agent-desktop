@@ -17,8 +17,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use desktop_copilot::{
-    Clock, CopilotConfig, EpisodicRecord, MemoryStore, NotificationRequest, ReminderInput,
-    SystemClock, sanitize_notification, send_os_notification,
+    Clock, CopilotConfig, DEFAULT_REMINDER_TARGET_HOST, EpisodicRecord, HubNotifyRequest, HubRole,
+    HubSyncClient, MemoryStore, NotificationRequest, ReminderInput, SanitizedNotification,
+    SystemClock, sanitize_notification, send_os_notification, validate_target_host,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -49,6 +50,7 @@ pub fn instructions() -> &'static str {
 }
 
 pub struct CopilotMcp {
+    config: CopilotConfig,
     memory: Arc<MemoryStore>,
     clock: Arc<dyn Clock>,
     control_sock: Option<PathBuf>,
@@ -60,8 +62,9 @@ impl CopilotMcp {
     pub fn new(cfg: CopilotConfig, control_sock: Option<PathBuf>) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let notify_on_settle_default = cfg.watcher.notify_on_settle_default;
-        let memory = Arc::new(MemoryStore::new(cfg, Arc::clone(&clock)));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), Arc::clone(&clock)));
         Self {
+            config: cfg,
             memory,
             clock,
             control_sock,
@@ -76,8 +79,9 @@ impl CopilotMcp {
         control_sock: Option<PathBuf>,
     ) -> Self {
         let notify_on_settle_default = cfg.watcher.notify_on_settle_default;
-        let memory = Arc::new(MemoryStore::new(cfg, Arc::clone(&clock)));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), Arc::clone(&clock)));
         Self {
+            config: cfg,
             memory,
             clock,
             control_sock,
@@ -118,6 +122,50 @@ impl CopilotMcp {
         }
     }
 
+    async fn deliver_local_notification(
+        &self,
+        notif: NotificationRequest,
+        clean: &SanitizedNotification,
+        route_note: Option<&str>,
+    ) -> Result<Vec<ContentBlock>, String> {
+        if let Some(msg) = self
+            .ping_hud(HudControlRequest::notify(notif.clone()))
+            .await
+        {
+            let text = match route_note {
+                Some(note) => format!("{msg} ({note})"),
+                None => msg,
+            };
+            return Ok(vec![ContentBlock::text(text)]);
+        }
+
+        // HUD daemon is not running (e.g. CLI `desktop copilot ask` mode): deliver OS notification directly.
+        let os_res = tokio::task::spawn_blocking(move || send_os_notification(&notif))
+            .await
+            .map_err(|e| format!("notification task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+
+        let extra = match route_note {
+            Some(note) => format!("; {note}"),
+            None => String::new(),
+        };
+        let summary = if os_res.delivered {
+            format!(
+                "notify: delivered via {} (HUD daemon not connected{extra}) — {}: {}",
+                os_res.backend, clean.title, clean.body
+            )
+        } else {
+            format!(
+                "notify: {} failed ({}{extra}) — {}: {}",
+                os_res.backend,
+                os_res.warning.as_deref().unwrap_or("unknown error"),
+                clean.title,
+                clean.body
+            )
+        };
+        Ok(vec![ContentBlock::text(summary)])
+    }
+
     async fn handle_notify(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
         let req: NotifyToolArgs = serde_json::from_value(args)
             .map_err(|e| format!("invalid arguments for notify: {e}"))?;
@@ -131,34 +179,89 @@ impl CopilotMcp {
         };
         let clean = sanitize_notification(&notif).map_err(|e| e.to_string())?;
 
-        if let Some(msg) = self
-            .ping_hud(HudControlRequest::notify(notif.clone()))
-            .await
-        {
-            return Ok(vec![ContentBlock::text(msg)]);
+        let Some(raw_target) = req.target_host.as_deref() else {
+            return self.deliver_local_notification(notif, &clean, None).await;
+        };
+
+        let target = validate_target_host(raw_target).map_err(|e| e.to_string())?;
+        let local_alias = self.config.normalize_host(&self.config.default_host);
+        let is_local_target = target.eq_ignore_ascii_case(&local_alias)
+            || (self.config.canonical_host_alias().is_none()
+                && target.eq_ignore_ascii_case("local"));
+
+        if self.config.hub.role == HubRole::Spoke && self.config.hub.normalized_url().is_some() {
+            if is_local_target {
+                let note = format!("target_host={local_alias} local delivery");
+                return self
+                    .deliver_local_notification(notif, &clean, Some(&note))
+                    .await;
+            }
+            let hub_req = HubNotifyRequest {
+                origin_host: local_alias.clone(),
+                target_host: target.clone(),
+                notification: notif.clone(),
+            };
+            match HubSyncClient::from_config(&self.config) {
+                Ok(client) => match client.send_notification(&hub_req).await {
+                    Ok(resp) if resp.delivered => {
+                        let resolved = resp.resolved_target.as_deref().unwrap_or(&target);
+                        return Ok(vec![ContentBlock::text(format!(
+                            "notify: delivered to {resolved} via hub — {}: {}",
+                            clean.title, clean.body
+                        ))]);
+                    }
+                    Ok(resp) if resp.queued => {
+                        return Ok(vec![ContentBlock::text(format!(
+                            "notify: queued on hub for {target} — {}: {}",
+                            clean.title, clean.body
+                        ))]);
+                    }
+                    Ok(_) => {
+                        return Ok(vec![ContentBlock::text(format!(
+                            "notify: accepted by hub for {target} — {}: {}",
+                            clean.title, clean.body
+                        ))]);
+                    }
+                    Err(err) => {
+                        if target == DEFAULT_REMINDER_TARGET_HOST {
+                            let note = format!(
+                                "hub unreachable ({err}); fell back to local delivery on {local_alias}"
+                            );
+                            return self
+                                .deliver_local_notification(notif, &clean, Some(&note))
+                                .await;
+                        }
+                        return Err(format!(
+                            "notify: failed routing notification to remote host {target:?} via hub ({err}); verify Fleet Hub reachability"
+                        ));
+                    }
+                },
+                Err(err) => {
+                    if target == DEFAULT_REMINDER_TARGET_HOST {
+                        let note = format!(
+                            "hub client unavailable ({err}); fell back to local delivery on {local_alias}"
+                        );
+                        return self
+                            .deliver_local_notification(notif, &clean, Some(&note))
+                            .await;
+                    }
+                    return Err(format!(
+                        "notify: cannot route notification to remote host {target:?} ({err})"
+                    ));
+                }
+            }
         }
 
-        // HUD daemon is not running (e.g. CLI `desktop copilot ask` mode): deliver OS notification directly.
-        let os_res = tokio::task::spawn_blocking(move || send_os_notification(&notif))
-            .await
-            .map_err(|e| format!("notification task failed: {e}"))?
-            .map_err(|e| e.to_string())?;
+        if target == DEFAULT_REMINDER_TARGET_HOST || is_local_target {
+            let note = format!("standalone local delivery for target_host={target}");
+            return self
+                .deliver_local_notification(notif, &clean, Some(&note))
+                .await;
+        }
 
-        let summary = if os_res.delivered {
-            format!(
-                "notify: delivered via {} (HUD daemon not connected) — {}: {}",
-                os_res.backend, clean.title, clean.body
-            )
-        } else {
-            format!(
-                "notify: {} failed ({}) — {}: {}",
-                os_res.backend,
-                os_res.warning.as_deref().unwrap_or("unknown error"),
-                clean.title,
-                clean.body
-            )
-        };
-        Ok(vec![ContentBlock::text(summary)])
+        Err(format!(
+            "notify: cannot route to remote host {target:?} because Fleet Hub spoke mode is not configured (run `desktop copilot fleet init --role spoke --hub-url <URL>`)"
+        ))
     }
 
     async fn handle_reminder(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
@@ -169,6 +272,10 @@ impl CopilotMcp {
             "add" => {
                 let fire_at =
                     resolve_reminder_fire_at(self.clock.now(), req.in_seconds, req.at.as_deref())?;
+                let target_host = match req.target_host.as_deref() {
+                    Some(raw) => Some(validate_target_host(raw).map_err(|e| e.to_string())?),
+                    None => None,
+                };
                 let title = req
                     .title
                     .as_deref()
@@ -190,7 +297,7 @@ impl CopilotMcp {
                         message,
                         fire_at,
                         wake_prompt: req.wake_prompt,
-                        target_host: None,
+                        target_host,
                     })
                     .map_err(|e| e.to_string())?;
 
@@ -206,13 +313,17 @@ impl CopilotMcp {
                 } else {
                     "notify"
                 };
+                let effective_target = rec
+                    .target_host
+                    .as_deref()
+                    .unwrap_or(DEFAULT_REMINDER_TARGET_HOST);
                 let daemon_note = if hud_acked {
                     "HUD daemon scheduled"
                 } else {
                     "saved in history.db (start `desktop copilot hud` to fire automatically)"
                 };
                 Ok(vec![ContentBlock::text(format!(
-                    "reminder #{} scheduled for {} ({mode}; {daemon_note}): {} — {}",
+                    "reminder #{} scheduled for {} ({mode}; target={effective_target}; {daemon_note}): {} — {}",
                     rec.id,
                     rec.fire_at.to_rfc3339(),
                     rec.title,
@@ -235,9 +346,13 @@ impl CopilotMcp {
                     } else {
                         ""
                     };
+                    let target = r
+                        .target_host
+                        .as_deref()
+                        .unwrap_or(DEFAULT_REMINDER_TARGET_HOST);
                     let _ = write!(
                         out,
-                        "\n- #{} [{}]{wake_tag} at {} · {}: {}",
+                        "\n- #{} [{}]{wake_tag} [target={target}] at {} · {}: {}",
                         r.id,
                         r.status,
                         r.fire_at.to_rfc3339(),
@@ -584,6 +699,8 @@ struct NotifyToolArgs {
     toast: bool,
     #[serde(default = "default_true")]
     badge: bool,
+    #[serde(default)]
+    target_host: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -602,6 +719,8 @@ struct ReminderToolArgs {
     at: Option<String>,
     #[serde(default)]
     wake_prompt: Option<String>,
+    #[serde(default)]
+    target_host: Option<String>,
     #[serde(default)]
     include_completed: bool,
     #[serde(default)]
@@ -671,7 +790,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         make_tool(
             "notify",
-            "Send a non-blocking macOS/OS notification and update the HUD unread badge/optional toast without stealing focus.",
+            "Send a non-blocking macOS/OS notification and update the HUD unread badge/optional toast without stealing focus (optionally routed via Fleet Hub using target_host).",
             json!({
                 "type": "object",
                 "required": ["title", "body"],
@@ -681,14 +800,15 @@ pub fn tools() -> Vec<Tool> {
                     "subtitle": { "type": "string" },
                     "sound": { "type": "boolean", "default": false },
                     "toast": { "type": "boolean", "default": false },
-                    "badge": { "type": "boolean", "default": true }
+                    "badge": { "type": "boolean", "default": true },
+                    "target_host": { "type": "string", "description": "Optional delivery target host: \"active\" (most recently active unlocked fleet host) or an explicit host alias" }
                 },
                 "additionalProperties": false
             }),
         ),
         make_tool(
             "reminder",
-            "Schedule, list, or cancel daemon-backed non-blocking timers/reminders (optionally waking Copilot with wake_prompt).",
+            "Schedule, list, or cancel daemon-backed non-blocking timers/reminders (optionally waking Copilot with wake_prompt and targeting \"active\" or an explicit fleet host alias).",
             json!({
                 "type": "object",
                 "required": ["action"],
@@ -700,6 +820,7 @@ pub fn tools() -> Vec<Tool> {
                     "in_seconds": { "type": "integer", "minimum": 1, "maximum": 31536000 },
                     "at": { "type": "string", "description": "RFC3339 timestamp" },
                     "wake_prompt": { "type": "string", "description": "Optional follow-up prompt run automatically by Copilot when due" },
+                    "target_host": { "type": "string", "description": "Optional delivery target host for action=\"add\": \"active\" (default, follow-me) or an explicit host alias" },
                     "include_completed": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 },
@@ -1117,5 +1238,280 @@ mod tests {
                 .text
                 .contains("notify=false")
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_reminder_and_notify_target_host_validation_and_hub_routing() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        use desktop_copilot::{
+            HubConfig, HubDeliveryEvent, HubRole, HubStore, HubSyncClient, HubSyncWorker,
+            SHARED_CONFIG_FILENAME, bind_hub_http, serve_hub_http,
+        };
+        use tokio::sync::watch;
+
+        // Verify schema advertises target_host on both notify and reminder.
+        let tool_list = tools();
+        for name in ["notify", "reminder"] {
+            let t = tool_list
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let props = t
+                .input_schema
+                .get("properties")
+                .unwrap()
+                .as_object()
+                .unwrap();
+            assert!(
+                props.contains_key("target_host"),
+                "tool {name} schema must include target_host"
+            );
+        }
+
+        // Start a loopback Hub server.
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("mcp-target-host-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, router, shutdown_rx).await;
+        });
+        let hub_url = format!("http://{addr}");
+
+        // Configure Spoke A (`mac-a`) MCP handler.
+        let dir_a = TempDir::new().unwrap();
+        let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
+        cfg_a.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(hub_url.clone()),
+            token: Some("mcp-target-host-token".into()),
+            ..HubConfig::default()
+        };
+        let mcp_a = CopilotMcp::with_clock(cfg_a.clone(), clock.clone(), None);
+
+        // 1. Reminder target_host boundary validation rejects invalid values.
+        for bad in ["", "   ", "mac/b", "-bad", "mac b"] {
+            let err = mcp_a
+                .dispatch(
+                    "reminder",
+                    json!({
+                        "action": "add",
+                        "title": "Bad target",
+                        "in_seconds": 60,
+                        "target_host": bad
+                    }),
+                )
+                .await
+                .expect_err("invalid reminder target_host must fail");
+            assert!(err.contains("target_host"));
+        }
+
+        // Valid explicit target_host persists into MemoryStore and forwards to HubStore!
+        let add_explicit = mcp_a
+            .dispatch(
+                "reminder",
+                json!({
+                    "action": "add",
+                    "title": "Deploy check",
+                    "message": "Check Air status",
+                    "in_seconds": 120,
+                    "target_host": "mac-b"
+                }),
+            )
+            .await
+            .expect("add reminder with explicit target_host");
+        let add_txt = add_explicit[0].as_text().unwrap().text.as_str();
+        assert!(add_txt.contains("target=mac-b"));
+
+        let list_txt = mcp_a
+            .dispatch("reminder", json!({ "action": "list" }))
+            .await
+            .expect("list reminders")[0]
+            .as_text()
+            .unwrap()
+            .text
+            .clone();
+        assert!(list_txt.contains("[target=mac-b]"));
+
+        // Sync Spoke A -> HubStore receives exact target_host = "mac-b".
+        let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
+        let worker_a = HubSyncWorker::new(
+            cfg_a.clone(),
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            mem_a,
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_a).unwrap(),
+        );
+        worker_a.sync_once().await.expect("sync spoke A to hub");
+        let snap = hub_store.snapshot().unwrap();
+        assert_eq!(snap.reminders.len(), 1);
+        assert_eq!(snap.reminders[0].target_host.as_deref(), Some("mac-b"));
+
+        // 2. Notify target_host boundary validation rejects invalid values.
+        let bad_notify = mcp_a
+            .dispatch(
+                "notify",
+                json!({
+                    "title": "Ping",
+                    "body": "Bad target",
+                    "target_host": "bad/host"
+                }),
+            )
+            .await
+            .expect_err("invalid notify target_host must fail");
+        assert!(bad_notify.contains("target_host"));
+
+        // 3. Standalone mode rejects remote target_host with actionable message.
+        let dir_standalone = TempDir::new().unwrap();
+        let cfg_standalone = CopilotConfig::with_memory_dir(dir_standalone.path());
+        let mcp_standalone = CopilotMcp::with_clock(cfg_standalone, clock.clone(), None);
+        let standalone_err = mcp_standalone
+            .dispatch(
+                "notify",
+                json!({
+                    "title": "Ping",
+                    "body": "Remote attempt",
+                    "target_host": "mac-b"
+                }),
+            )
+            .await
+            .expect_err("standalone remote notify must error");
+        assert!(standalone_err.contains("fleet init --role spoke"));
+
+        // 4. Connect Spoke B (`mac-b`) to Hub stream -> MCP notify(target_host: "mac-b") delivers live!
+        let dir_b = TempDir::new().unwrap();
+        let mut cfg_b = CopilotConfig::with_memory_dir(dir_b.path());
+        cfg_b.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-b".into()),
+            url: Some(hub_url.clone()),
+            token: Some("mcp-target-host-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
+        let worker_b = HubSyncWorker::new(
+            cfg_b.clone(),
+            dir_b.path().join(SHARED_CONFIG_FILENAME),
+            mem_b,
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_b).unwrap(),
+        );
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let live_res = mcp_a
+            .dispatch(
+                "notify",
+                json!({
+                    "title": "Build Ready",
+                    "body": "Tests green on mac-a",
+                    "toast": true,
+                    "target_host": "mac-b"
+                }),
+            )
+            .await
+            .expect("live notify to mac-b");
+        assert!(
+            live_res[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("notify: delivered to mac-b via hub")
+        );
+
+        let recv_b = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx_b.recv().await {
+                    Some(HubDeliveryEvent::Notification {
+                        notification,
+                        origin_host,
+                    }) => break (notification, origin_host),
+                    Some(_) => continue,
+                    None => panic!("spoke B delivery channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("spoke B should receive MCP-routed notification");
+        assert_eq!(recv_b.0.title, "Build Ready");
+        assert_eq!(recv_b.1, "mac-a");
+
+        // 5. Offline host (`mac-c`) queues on Hub and drains when `mac-c` connects later!
+        let queued_res = mcp_a
+            .dispatch(
+                "notify",
+                json!({
+                    "title": "Offline Ping",
+                    "body": "Waiting for mac-c",
+                    "target_host": "mac-c"
+                }),
+            )
+            .await
+            .expect("queued notify to offline mac-c");
+        assert!(
+            queued_res[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("notify: queued on hub for mac-c")
+        );
+
+        let dir_c = TempDir::new().unwrap();
+        let mut cfg_c = CopilotConfig::with_memory_dir(dir_c.path());
+        cfg_c.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-c".into()),
+            url: Some(hub_url),
+            token: Some("mcp-target-host-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_c = Arc::new(MemoryStore::new(cfg_c.clone(), clock.clone()));
+        let worker_c = HubSyncWorker::new(
+            cfg_c.clone(),
+            dir_c.path().join(SHARED_CONFIG_FILENAME),
+            mem_c,
+            clock,
+            HubSyncClient::from_config(&cfg_c).unwrap(),
+        );
+        let stop_c = Arc::new(AtomicBool::new(false));
+        let (handle_c, mut rx_c) = worker_c.spawn(stop_c);
+
+        let recv_c = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx_c.recv().await {
+                    Some(HubDeliveryEvent::Notification {
+                        notification,
+                        origin_host,
+                    }) => break (notification, origin_host),
+                    Some(_) => continue,
+                    None => panic!("spoke C delivery channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("spoke C should receive queued MCP notification on reconnect");
+        assert_eq!(recv_c.0.title, "Offline Ping");
+        assert_eq!(recv_c.1, "mac-a");
+
+        handle_b.request_shutdown();
+        handle_c.request_shutdown();
+        let _ = shutdown_tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
     }
 }

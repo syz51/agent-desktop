@@ -474,11 +474,28 @@ enum CopilotSubcommand {
         #[arg(long)]
         no_require_tailscale: bool,
     },
-    /// Inspect or manually trigger Fleet Copilot Hub synchronization (`status` / `sync`).
+    /// Inspect, initialize, or manually trigger Fleet Copilot Hub synchronization (`status` / `sync` / `init`).
     Fleet {
         #[command(subcommand)]
         action: CopilotFleetSubcommand,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CopilotHubRoleArg {
+    Hub,
+    Spoke,
+    Standalone,
+}
+
+impl From<CopilotHubRoleArg> for desktop_copilot::HubRole {
+    fn from(value: CopilotHubRoleArg) -> Self {
+        match value {
+            CopilotHubRoleArg::Hub => Self::Hub,
+            CopilotHubRoleArg::Spoke => Self::Spoke,
+            CopilotHubRoleArg::Standalone => Self::Standalone,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -487,6 +504,37 @@ enum CopilotFleetSubcommand {
     Status,
     /// Run a single deterministic spoke-to-hub push/pull sync pass now.
     Sync,
+    /// Initialize Fleet Copilot config and safely split any legacy `copilot.toml` into
+    /// `copilot.shared.toml` + `copilot.local.toml`.
+    Init {
+        /// Fleet participation role (`hub`, `spoke`, or `standalone`; defaults to `spoke` when `--hub-url` is provided).
+        #[arg(long, value_enum)]
+        role: Option<CopilotHubRoleArg>,
+        /// Hub base URL (`http://...` or `https://...`) for `--role spoke`.
+        #[arg(long)]
+        hub_url: Option<String>,
+        /// Canonical fleet host alias for this machine (cannot be `"active"` or `"local"`).
+        #[arg(long)]
+        host_alias: Option<String>,
+        /// Path to a `0600` bearer token file.
+        #[arg(long)]
+        token_file: Option<String>,
+        /// Bind address for `--role hub` (`"tailscale"` or an IP address).
+        #[arg(long)]
+        bind: Option<String>,
+        /// TCP port for `--role hub` (default: 9488).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Disable `tailscale whois` peer check in `[hub]` (keeps bearer token auth; useful for local testing).
+        #[arg(long)]
+        no_require_tailscale: bool,
+        /// Print planned `copilot.shared.toml` and `copilot.local.toml` without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow overwriting conflicting existing `[hub]` settings or re-splitting an existing config.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2080,32 +2128,59 @@ async fn run_cli_command(
                 )
                 .await?;
             }
-            CopilotSubcommand::Fleet { action } => {
-                let cfg = desktop::copilot::build_copilot_config(
-                    desktop::copilot::CopilotConfigOverrides {
-                        memory_dir: memory_dir.clone(),
-                        ..Default::default()
-                    },
-                )?;
-                match action {
-                    CopilotFleetSubcommand::Status => {
-                        desktop::copilot::run_copilot_fleet_status(
-                            &cfg,
-                            memory_dir.as_deref(),
-                            json_out,
-                        )
-                        .await?;
-                    }
-                    CopilotFleetSubcommand::Sync => {
-                        desktop::copilot::run_copilot_fleet_sync(
-                            &cfg,
-                            memory_dir.as_deref(),
-                            json_out,
-                        )
-                        .await?;
-                    }
+            CopilotSubcommand::Fleet { action } => match action {
+                CopilotFleetSubcommand::Status => {
+                    let cfg = desktop::copilot::build_copilot_config(
+                        desktop::copilot::CopilotConfigOverrides {
+                            memory_dir: memory_dir.clone(),
+                            ..Default::default()
+                        },
+                    )?;
+                    desktop::copilot::run_copilot_fleet_status(
+                        &cfg,
+                        memory_dir.as_deref(),
+                        json_out,
+                    )
+                    .await?;
                 }
-            }
+                CopilotFleetSubcommand::Sync => {
+                    let cfg = desktop::copilot::build_copilot_config(
+                        desktop::copilot::CopilotConfigOverrides {
+                            memory_dir: memory_dir.clone(),
+                            ..Default::default()
+                        },
+                    )?;
+                    desktop::copilot::run_copilot_fleet_sync(&cfg, memory_dir.as_deref(), json_out)
+                        .await?;
+                }
+                CopilotFleetSubcommand::Init {
+                    role,
+                    hub_url,
+                    host_alias,
+                    token_file,
+                    bind,
+                    port,
+                    no_require_tailscale,
+                    dry_run,
+                    force,
+                } => {
+                    desktop::copilot::run_copilot_fleet_init(
+                        &desktop::copilot::CopilotFleetInitOptions {
+                            role: role.map(Into::into),
+                            hub_url,
+                            host_alias,
+                            token_file,
+                            bind,
+                            port,
+                            no_require_tailscale,
+                            dry_run,
+                            force,
+                            memory_dir,
+                        },
+                        json_out,
+                    )?;
+                }
+            },
         },
         Command::Dictate {
             status,
