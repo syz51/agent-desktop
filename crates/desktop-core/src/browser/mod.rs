@@ -21,8 +21,7 @@ use desktop_proto::{
     AppInfo, BrowserFastLaneConfig, ClickMode, DisplayInfo, ErrorCode, FindParams, FocusMode,
     ImageFormat, KeyCombo, MAX_READ_TEXT_CHARS, Modifiers, MouseButton, PermissionsStatus, Point,
     PolicyConfig, ReadTextMode, ReadTextResult, RpcError, ScreenState, ScreenshotTarget,
-    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo, best_matching_window,
-    truncate_read_text,
+    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo, truncate_read_text,
 };
 
 use crate::backend::{
@@ -59,7 +58,9 @@ pub struct BrowserFastLaneBackend {
     home_dir: Option<PathBuf>,
     refs: Mutex<SnapshotRefLru<CdpRefEntry>>,
     next_snapshot_seq: AtomicU64,
-    pool: Mutex<HashMap<String, PoolEntry>>,
+    /// Per-endpoint mutexes so dialing one browser (e.g. waiting for a human to click Allow on
+    /// Chromium M144+'s consent dialog) never stalls policy teardown or other browser endpoints.
+    pool: Mutex<HashMap<String, Arc<Mutex<PoolEntry>>>>,
 }
 
 impl BrowserFastLaneBackend {
@@ -111,14 +112,7 @@ impl BrowserFastLaneBackend {
         if let Some(wid) = window_id {
             return windows.into_iter().find(|w| w.id == wid);
         }
-        if let Some(app_query) = app {
-            return best_matching_window(&windows, app_query).cloned();
-        }
-        windows
-            .iter()
-            .find(|w| w.focused)
-            .or_else(|| windows.first())
-            .cloned()
+        select_browser_window(&windows, app).cloned()
     }
 
     fn with_connection<T, F>(&self, endpoint: &CdpEndpoint, f: F) -> Result<T, RpcError>
@@ -126,22 +120,24 @@ impl BrowserFastLaneBackend {
         F: FnOnce(&mut CdpConnection) -> Result<T, RpcError>,
     {
         let key = endpoint.pool_key();
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let entry_lock = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(pool.entry(key).or_insert_with(|| {
+                Arc::new(Mutex::new(PoolEntry {
+                    conn: None,
+                    backoff_until: None,
+                }))
+            }))
+        };
+        let mut entry = entry_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if let Some(entry) = pool.get(&key)
-            && entry.conn.is_none()
-            && entry.backoff_until.is_some_and(|until| now < until)
-        {
+        if entry.conn.is_none() && entry.backoff_until.is_some_and(|until| now < until) {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
                 "CDP endpoint in temporary reconnect backoff",
             ));
         }
 
-        let entry = pool.entry(key).or_insert(PoolEntry {
-            conn: None,
-            backoff_until: None,
-        });
         if entry.conn.is_none() {
             match CdpConnection::connect(endpoint) {
                 Ok(conn) => {
@@ -337,9 +333,12 @@ impl BrowserFastLaneBackend {
                 if explicit_browser_root {
                     return Err(err);
                 }
+                // Keep fallback logging at debug level without printing visited tab origins at
+                // default info verbosity so denied/sensitive URLs are never written to daemon logs.
                 tracing::debug!(
                     app = %window.app.name,
-                    %err,
+                    window_id = window.id,
+                    code = ?err.code,
                     "CDP fast lane snapshot fell back to OS AX"
                 );
                 Ok(None)
@@ -982,6 +981,79 @@ impl PlatformBackend for BrowserFastLaneBackend {
     fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
         self.inner.set_clipboard(text)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BrowserWindowScore {
+    rank: Option<desktop_proto::AppMatchRank>,
+    normal_layer: bool,
+    not_minimized: bool,
+    has_title: bool,
+    substantial: bool,
+    focused: bool,
+}
+
+fn same_app_instance(a: &AppInfo, b: &AppInfo) -> bool {
+    match (a.pid, b.pid) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => a.canonical_key() == b.canonical_key(),
+    }
+}
+
+/// Select the real browser window when targeting by `--app` or implicit focus, skipping tiny
+/// untitled `layer == 0` helper windows (such as Chrome's hover-URL status bubble or tooltips)
+/// that often appear ahead of the main browser window in z-order while preserving z-order on ties
+/// (never picking a larger background window ahead of the frontmost real window).
+fn select_browser_window<'a>(
+    windows: &'a [WindowInfo],
+    app_query: Option<&str>,
+) -> Option<&'a WindowInfo> {
+    // For implicit focus (`app_query == None`), stay strictly within the frontmost application so
+    // a background browser never steals focus from a foreground native app (e.g. Terminal/Notes),
+    // while still skipping an untitled focused helper bubble belonging to a frontmost browser.
+    let front_app = if app_query.is_none() {
+        Some(
+            &windows
+                .iter()
+                .find(|w| w.focused)
+                .or_else(|| windows.first())?
+                .app,
+        )
+    } else {
+        None
+    };
+
+    let mut best: Option<(BrowserWindowScore, &'a WindowInfo)> = None;
+    for w in windows {
+        let rank = if let Some(q) = app_query {
+            let Some(r) = w.app.match_rank(q) else {
+                continue;
+            };
+            Some(r)
+        } else if let Some(fa) = front_app {
+            if !same_app_instance(&w.app, fa) {
+                continue;
+            }
+            None
+        } else {
+            None
+        };
+        let is_substantial =
+            w.bounds.is_finite() && w.bounds.width >= 200.0 && w.bounds.height >= 120.0;
+        let score = BrowserWindowScore {
+            rank,
+            normal_layer: w.layer == 0,
+            not_minimized: !w.minimized,
+            has_title: !w.title.trim().is_empty(),
+            substantial: is_substantial,
+            focused: app_query.is_some() && w.focused,
+        };
+        // Strict `>` preserves original z-order on equal scores.
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, w));
+        }
+    }
+    best.map(|(_, w)| w)
 }
 
 #[cfg(test)]
@@ -2223,6 +2295,151 @@ mod tests {
         assert!(
             aliases.is_empty(),
             "OS AX (@e) -> CDP (@b) transition must not produce cross-prefix aliases: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn select_browser_window_skips_chrome_untitled_helper_bubble() {
+        let chrome = AppInfo {
+            name: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            pid: Some(61712),
+            path: Some("/Applications/Google Chrome.app".into()),
+            running: true,
+        };
+        let windows = vec![
+            // Unrelated app appearing first in z-order must be skipped cleanly.
+            WindowInfo {
+                id: 100,
+                title: "Notes".into(),
+                app: AppInfo {
+                    name: "Notes".into(),
+                    bundle_id: Some("com.apple.Notes".into()),
+                    pid: Some(42),
+                    path: None,
+                    running: true,
+                },
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1200.0,
+                    height: 900.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: true,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            },
+            // Tiny untitled layer=0 hover-URL status bubble appearing first in z-order.
+            WindowInfo {
+                id: 46056,
+                title: String::new(),
+                app: chrome.clone(),
+                bounds: Rect {
+                    x: 55.0,
+                    y: 1330.0,
+                    width: 247.0,
+                    height: 22.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: false,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            },
+            // Real main browser window behind the status bubble.
+            WindowInfo {
+                id: 45346,
+                title: "Dashboard - Google Chrome".into(),
+                app: chrome,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 30.0,
+                    width: 2560.0,
+                    height: 1321.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: false,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            },
+        ];
+        let picked = select_browser_window(&windows, Some("Google Chrome")).unwrap();
+        assert_eq!(picked.id, 45346);
+
+        // 2. Implicit focus (None) when Chrome is frontmost and its untitled helper bubble gets
+        //    `focused = true` on macOS must still pick the real titled Chrome window.
+        let mut chrome_front = windows[1..].to_vec();
+        chrome_front[0].focused = true; // untitled 247x22 bubble got focused=true on macOS
+        assert_eq!(
+            select_browser_window(&chrome_front, None).map(|w| w.id),
+            Some(45346)
+        );
+
+        // 3. Implicit focus (None) when Notes is frontmost must stay on Notes (never hijack to a
+        //    larger background browser window).
+        assert_eq!(
+            select_browser_window(&windows, None).map(|w| w.id),
+            Some(100)
+        );
+
+        // 4. Two real titled unfocused Chrome windows preserve z-order (frontmost 1280x900 beats
+        //    larger background 2560x1440 window) and skip NaN-bounds/minimized/non-zero-layer windows.
+        let mut multi_chrome = vec![
+            WindowInfo {
+                id: 50001,
+                title: "Minimized".into(),
+                minimized: true,
+                ..windows[2].clone()
+            },
+            WindowInfo {
+                id: 50002,
+                title: "NaN Bounds".into(),
+                bounds: Rect {
+                    x: f64::NAN,
+                    y: 0.0,
+                    width: 1200.0,
+                    height: 800.0,
+                },
+                ..windows[2].clone()
+            },
+            WindowInfo {
+                id: 50003,
+                title: "Frontmost Real Window".into(),
+                bounds: Rect {
+                    x: 0.0,
+                    y: 30.0,
+                    width: 1280.0,
+                    height: 900.0,
+                },
+                ..windows[2].clone()
+            },
+            WindowInfo {
+                id: 50004,
+                title: "Larger Background Window".into(),
+                bounds: Rect {
+                    x: 0.0,
+                    y: 30.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                },
+                ..windows[2].clone()
+            },
+        ];
+        assert_eq!(
+            select_browser_window(&multi_chrome, Some("Google Chrome")).map(|w| w.id),
+            Some(50003)
+        );
+        // Non-zero layer window is deprioritized below normal layer=0 window.
+        multi_chrome[2].layer = 3;
+        assert_eq!(
+            select_browser_window(&multi_chrome, Some("Google Chrome")).map(|w| w.id),
+            Some(50004)
         );
     }
 }

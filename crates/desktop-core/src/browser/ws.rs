@@ -148,21 +148,26 @@ fn read_bounded_line(
         .take((max_bytes + 1) as u64)
         .read_until(b'\n', &mut buf)
         .map_err(|e| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("CDP discovery {label}: {e}"),
-            )
+            let code = if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                ErrorCode::Timeout
+            } else {
+                ErrorCode::BackendError
+            };
+            RpcError::new(code, format!("CDP {label}: {e}"))
         })?;
     if n > max_bytes {
         return Err(RpcError::new(
             ErrorCode::BackendError,
-            format!("CDP /json/version {label} exceeded byte limit"),
+            format!("CDP {label} exceeded byte limit"),
         ));
     }
     String::from_utf8(buf).map_err(|_| {
         RpcError::new(
             ErrorCode::BackendError,
-            format!("CDP /json/version {label} was not valid UTF-8"),
+            format!("CDP {label} was not valid UTF-8"),
         )
     })
 }
@@ -405,17 +410,18 @@ pub struct LoopbackWsClient {
 }
 
 impl LoopbackWsClient {
-    /// Open a loopback RFC 6455 WebSocket connection to `ws://<host>:<port><path>`.
+    /// Open a loopback RFC 6455 WebSocket connection to `ws://<host>:<port><path>` enforcing a
+    /// single overall wall-clock `handshake_timeout` across the entire HTTP 101 upgrade exchange.
     pub fn connect(
         host: &str,
         port: u16,
         path: &str,
         connect_timeout: Duration,
-        io_timeout: Duration,
+        handshake_timeout: Duration,
     ) -> Result<Self, RpcError> {
         let mut stream = connect_loopback(host, port, connect_timeout)?;
-        let _ = stream.set_read_timeout(Some(io_timeout));
-        let _ = stream.set_write_timeout(Some(io_timeout));
+        let deadline = Instant::now() + handshake_timeout;
+        let _ = stream.set_write_timeout(Some(remaining_deadline(deadline)?));
 
         let key = BASE64.encode(Uuid::new_v4().as_bytes());
         let expected_accept = compute_ws_accept(&key);
@@ -435,43 +441,43 @@ impl LoopbackWsClient {
         })?;
 
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        let n = reader.read_line(&mut status_line).map_err(|e| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("CDP WebSocket handshake read: {e}"),
-            )
-        })?;
-        if n == 0 || !status_line.contains(" 101 ") {
+        let status_line =
+            read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES, deadline, "WS status")?;
+        if status_line.is_empty() {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
-                format!("CDP WebSocket upgrade rejected: {}", status_line.trim()),
+                "CDP WebSocket closed before handshake status",
+            ));
+        }
+        let mut parts = status_line.split_ascii_whitespace();
+        let http_ver = parts.next().unwrap_or("");
+        let status_code = parts.next().unwrap_or("");
+        if !http_ver.starts_with("HTTP/") || status_code != "101" {
+            let preview: String = status_line.trim().chars().take(120).collect();
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("CDP WebSocket upgrade rejected: {preview}"),
             ));
         }
 
-        let mut total_hdr = n;
+        let mut total_hdr = status_line.len();
         let mut accept_ok = false;
         loop {
-            let mut line = String::new();
-            let read = reader.read_line(&mut line).map_err(|e| {
-                RpcError::new(
-                    ErrorCode::BackendError,
-                    format!("CDP WebSocket header read: {e}"),
-                )
-            })?;
-            if read == 0 {
-                return Err(RpcError::new(
-                    ErrorCode::BackendError,
-                    "CDP WebSocket closed before handshake completed",
-                ));
-            }
-            total_hdr += read;
-            if total_hdr > MAX_HTTP_HEADER_BYTES {
+            let remaining_hdr = MAX_HTTP_HEADER_BYTES.saturating_sub(total_hdr);
+            if remaining_hdr == 0 {
                 return Err(RpcError::new(
                     ErrorCode::BackendError,
                     "CDP WebSocket handshake headers exceeded limit",
                 ));
             }
+            let line = read_bounded_line(&mut reader, remaining_hdr, deadline, "WS header")?;
+            if line.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "CDP WebSocket closed before handshake completed",
+                ));
+            }
+            total_hdr = total_hdr.saturating_add(line.len());
             if line == "\r\n" || line == "\n" {
                 break;
             }
