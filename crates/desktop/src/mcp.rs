@@ -20,11 +20,11 @@ use serde_json::{Value, json};
 
 use crate::client::DesktopClient;
 
-const INSTRUCTIONS: &str = "Fast desktop control (`host`, default \"local\"). \
-On dense web/Electron apps (Chrome, T3 Code), prefer `find(query)` over `snapshot`, `@eN` over `screenshot` (JPEG 1280px; `max_width`:0=native). \
-Chain `act`: `open_app`/`open_url`/`open_file`/`focus_window`/`set_clipboard`+`wait` (`after:\"snapshot\"`), `click`+`read_text`+`menu` (`release_after:true` or `session_end`). \
-`focus_mode`: \"auto\"|\"background\"|\"foreground\". \
-`overlay`: `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?(15s),sticky?}]` or `clear:true`.";
+const INSTRUCTIONS: &str = "Desktop control (`host`, def \"local\"). \
+Web/Electron: prefer `find(query)`/`{query}` targets over `snapshot`, `@eN` over `screenshot` (`max_width`:0=full). \
+Chain `act`: `open_app`/`open_url`/`open_file`/`focus_window`/`set_clipboard`+`wait(settled|any_of|title_changed)`(no `sleep`)+`click`+`read_text`+`menu` (`after:\"diff\"|\"snapshot\"`,`release_after:true`). \
+`focus_mode`:auto|background|foreground. \
+`overlay`: `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?,sticky?}]`|`clear:true`.";
 
 #[must_use]
 pub fn instructions() -> &'static str {
@@ -318,6 +318,10 @@ pub fn render_result_with_options(
                     detail
                 );
             }
+            if let Some(diff) = &act.diff {
+                summary.push_str("\n\n");
+                summary.push_str(&diff.render_compact());
+            }
             if let Some(snap) = &act.snapshot {
                 summary.push_str("\n\n");
                 summary.push_str(&snap.render_compact());
@@ -342,10 +346,15 @@ pub fn render_result_with_options(
             elapsed_ms,
             detail,
             snapshot,
+            diff,
             screenshot,
         } => {
             let state = if matched { "matched" } else { "timed out" };
             let mut summary = format!("wait: {state} in {elapsed_ms}ms ({detail})");
+            if let Some(diff) = &diff {
+                summary.push_str("\n\n");
+                summary.push_str(&diff.render_compact());
+            }
             if let Some(snap) = &snapshot {
                 summary.push_str("\n\n");
                 summary.push_str(&snap.render_compact());
@@ -553,7 +562,7 @@ pub fn tools() -> Vec<Tool> {
     let screenshot_target_schema = json!({
         "type": "object",
         "required": ["kind"],
-        "description": "display{index?}|window{window_id}|app{app}|region{x,y,width,height,display?}",
+        "description": "display|window|app|region",
         "properties": {
             "kind": { "type": "string", "enum": ["display", "window", "app", "region"] },
             "index": { "type": "integer" },
@@ -570,15 +579,31 @@ pub fn tools() -> Vec<Tool> {
     let wait_condition_schema = json!({
         "type": "object",
         "required": ["kind"],
-        "description": "exists{query,role?,app?}|gone{ref?,query?,app?}|focused_app{app}|window_title_contains{text,app?}|visual_change{target?}",
+        "description": "exists|gone|focused_app|window_title_contains|title_changed|settled|visual_change|any_of",
         "properties": {
-            "kind": { "type": "string", "enum": ["exists", "gone", "focused_app", "window_title_contains", "visual_change"] },
+            "kind": {
+                "type": "string",
+                "enum": [
+                    "exists",
+                    "gone",
+                    "focused_app",
+                    "window_title_contains",
+                    "title_changed",
+                    "settled",
+                    "visual_change",
+                    "any_of"
+                ]
+            },
             "query": { "type": "string" },
             "role": { "type": "string" },
             "ref": { "type": "string" },
             "app": { "type": "string" },
+            "window_id": { "type": "integer" },
             "text": { "type": "string" },
-            "target": { "type": "object", "description": "display|window|app|region (see screenshot.target)" }
+            "from": { "type": "string" },
+            "quiet_ms": { "type": "integer" },
+            "target": { "type": "object", "description": "see screenshot.target" },
+            "conditions": { "type": "array", "items": { "type": "object" } }
         },
         "additionalProperties": false
     });
@@ -586,10 +611,8 @@ pub fn tools() -> Vec<Tool> {
         "type": "object",
         "required": ["op"],
         "description": concat!(
-            "T=ref|x,y(last-shot|display px);",
-            "click|hover|scroll{T};drag{from,to};set_text|set_clipboard{text};",
-            "key{combo};open_app|open_url|open_file;focus_window;menu;read_text;",
-            "wait{until};sleep{ms<=5000};overlay;session_end;confirm?"
+            "T=ref|query|x,y(last-shot|display px);",
+            "click|hover|scroll|drag|set_text|set_clipboard|key|open_app|open_url|open_file|focus_window|menu|read_text|wait|sleep{ms<=5000}|overlay|session_end"
         ),
         "properties": {
             "op": {
@@ -615,6 +638,8 @@ pub fn tools() -> Vec<Tool> {
                 ]
             },
             "ref": { "type": "string" },
+            "query": { "type": "string" },
+            "role": { "type": "string" },
             "x": { "type": "number" },
             "y": { "type": "number" },
             "display": { "type": "integer" },
@@ -625,15 +650,15 @@ pub fn tools() -> Vec<Tool> {
                 "type": "string",
                 "enum": ["auto", "semantic", "pointer", "value", "selection", "clipboard"]
             },
-            "from": { "type": "object", "description": "ref|x,y,display" },
-            "to": { "type": "object", "description": "ref|x,y,display" },
+            "from": { "type": "object", "description": "ref|query|x,y,display" },
+            "to": { "type": "object", "description": "ref|query|x,y,display" },
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
             "amount": { "type": "integer" },
             "text": { "type": "string" },
             "replace": { "type": "boolean" },
             "submit": { "type": "boolean" },
             "method": { "type": "string", "enum": ["auto", "ax", "paste", "type"] },
-            "combo": { "type": "string", "description": "Return|mod+s" },
+            "combo": { "type": "string" },
             "repeat": { "type": "integer" },
             "app": { "type": "string" },
             "url": { "type": "string" },
@@ -643,7 +668,7 @@ pub fn tools() -> Vec<Tool> {
             "reveal": { "type": "boolean" },
             "until": {
                 "type": "object",
-                "description": "exists|gone|focused_app|window_title_contains|visual_change (wait.condition)"
+                "description": "exists|gone|focused_app|window_title_contains|title_changed|settled|visual_change|any_of(wait.condition)"
             },
             "timeout_ms": { "type": "integer" },
             "ms": { "type": "integer" },
@@ -657,17 +682,17 @@ pub fn tools() -> Vec<Tool> {
     vec![
         make_tool(
             "list_hosts",
-            "List hosts with status, permissions, lease.",
+            "List hosts and status.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
         make_tool(
             "status",
-            "Daemon health, permissions, lock, policy, lease.",
+            "Daemon health, permissions, lease.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "session_start",
-            "Acquire control lease (optional in open mode).",
+            "Acquire control lease.",
             json!({
                 "type": "object",
                 "properties": {
@@ -681,17 +706,17 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "session_end",
-            "Release active control lease.",
+            "Release control lease.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "resume",
-            "Resume yield-paused control session.",
+            "Resume paused session.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "list_windows",
-            "List displays and visible windows.",
+            "List displays/windows.",
             json!({
                 "type": "object",
                 "properties": {
@@ -704,7 +729,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "snapshot",
-            "Capture compact AX tree with @eN refs (bg-capable).",
+            "Compact AX tree with @eN refs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -722,7 +747,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "find",
-            "Search AX tree by text/role for @eN refs (prefer before large snapshots).",
+            "Search AX tree by query/role for @eN refs.",
             json!({
                 "type": "object",
                 "required": ["query"],
@@ -739,7 +764,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "screenshot",
-            "Capture display/window/app/region (@eN SoM).",
+            "Capture screen/window/region.",
             json!({
                 "type": "object",
                 "properties": {
@@ -747,7 +772,7 @@ pub fn tools() -> Vec<Tool> {
                     "target": screenshot_target_schema,
                     "annotate": { "type": "boolean" },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
-                    "max_width": { "type": "integer", "description": "px cap(0=full)" },
+                    "max_width": { "type": "integer", "description": "px(0=full)" },
                     "if_changed_since": { "type": "string" },
                     "focus_mode": focus_prop
                 },
@@ -756,7 +781,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 steps (dry_run; confirm).",
+            "Run 1..25 steps.",
             json!({
                 "type": "object",
                 "required": ["steps"],
@@ -766,7 +791,7 @@ pub fn tools() -> Vec<Tool> {
                         "type": "array",
                         "items": action_step_schema
                     },
-                    "after": { "type": "string", "enum": ["none", "snapshot", "screenshot", "annotated"] },
+                    "after": { "type": "string", "enum": ["none", "snapshot", "diff", "screenshot", "annotated"] },
                     "expect_snapshot": { "type": "string" },
                     "focus_mode": focus_prop,
                     "release_after": { "type": "boolean" },
@@ -777,7 +802,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "read_text",
-            "Read @eN element value, selection, or clipboard.",
+            "Read @eN value/selection/clipboard.",
             json!({
                 "type": "object",
                 "properties": {
@@ -791,7 +816,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "menu",
-            "Invoke native menu-bar item via AX.",
+            "Invoke menu-bar item.",
             json!({
                 "type": "object",
                 "required": ["app", "path"],
@@ -805,7 +830,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "wait",
-            "Wait for a UI condition up to timeout_ms.",
+            "Wait for UI condition.",
             json!({
                 "type": "object",
                 "required": ["condition"],
@@ -813,14 +838,14 @@ pub fn tools() -> Vec<Tool> {
                     "host": host_prop,
                     "condition": wait_condition_schema,
                     "timeout_ms": { "type": "integer", "default": 5000 },
-                    "after": { "type": "string", "enum": ["none", "snapshot", "screenshot", "annotated"] }
+                    "after": { "type": "string", "enum": ["none", "snapshot", "diff", "screenshot", "annotated"] }
                 },
                 "additionalProperties": false
             }),
         ),
         make_tool(
             "overlay",
-            "Show/clear click-through overlays (excluded from screenshots).",
+            "Show/clear click-through overlays.",
             json!({
                 "type": "object",
                 "properties": {
@@ -837,7 +862,7 @@ pub fn tools() -> Vec<Tool> {
                                 "style": { "type": "string", "enum": ["box", "circle", "arrow", "pointer", "callout"] },
                                 "label": { "type": "string" },
                                 "color": { "type": "string" },
-                                "ttl_ms": { "type": "integer", "description": "ms (def 15000)" },
+                                "ttl_ms": { "type": "integer" },
                                 "sticky": { "type": "boolean" },
                                 "dismissible": { "type": "boolean" }
                             },
@@ -1151,6 +1176,48 @@ mod tests {
             3,
             "wait(after=screenshot) should return wait text + image + screenshot metadata"
         );
+
+        // Pillar 1: query-targeted act steps + after:"diff" + wait(settled|any_of).
+        let _ = mcp.dispatch("snapshot", json!({})).await.unwrap();
+        let query_diff_act = mcp
+            .dispatch(
+                "act",
+                json!({
+                    "steps": [
+                        { "op": "set_text", "query": "Secret", "role": "textfield", "text": "updated" },
+                        { "op": "click", "query": "Save", "role": "button" }
+                    ],
+                    "after": "diff"
+                }),
+            )
+            .await
+            .unwrap();
+        let query_diff_txt = query_diff_act[0].as_text().unwrap().text.as_str();
+        assert!(query_diff_txt.contains("2/2 steps succeeded"));
+        assert!(query_diff_txt.contains("(diff vs "));
+
+        let wait_any = mcp
+            .dispatch(
+                "wait",
+                json!({
+                    "condition": {
+                        "kind": "any_of",
+                        "conditions": [
+                            { "kind": "exists", "query": "Nonexistent" },
+                            { "kind": "focused_app", "app": "Notes" }
+                        ]
+                    },
+                    "timeout_ms": 500,
+                    "after": "diff"
+                }),
+            )
+            .await
+            .unwrap();
+        let wait_any_txt = wait_any[0].as_text().unwrap().text.as_str();
+        assert!(wait_any_txt.contains("wait: matched"));
+        assert!(wait_any_txt.contains("any_of[1]"));
+        assert!(wait_any_txt.contains("(diff vs "));
+
         let _ = mcp.dispatch("session_end", json!({})).await.unwrap();
 
         // Resume works over MCP cleanly when idle and renders concise paused act summaries.
@@ -1173,6 +1240,7 @@ mod tests {
             duration_ms: 25,
             steps: vec![],
             snapshot: None,
+            diff: None,
             screenshot: None,
             released: false,
         })));
@@ -1270,6 +1338,8 @@ mod tests {
         for expected_field in [
             "op",
             "ref",
+            "query",
+            "role",
             "x",
             "y",
             "display",
@@ -1338,7 +1408,7 @@ mod tests {
         let wait_schema = Value::Object((*wait.input_schema).clone());
         assert_eq!(
             wait_schema["properties"]["after"]["enum"],
-            json!(["none", "snapshot", "screenshot", "annotated"])
+            json!(["none", "snapshot", "diff", "screenshot", "annotated"])
         );
         let cond_schema = &wait_schema["properties"]["condition"];
         let kinds: Vec<&str> = cond_schema["properties"]["kind"]["enum"]
@@ -1359,7 +1429,10 @@ mod tests {
             "gone",
             "focused_app",
             "window_title_contains",
+            "title_changed",
+            "settled",
             "visual_change",
+            "any_of",
         ] {
             assert!(
                 kinds.contains(&expected_kind),
@@ -1371,7 +1444,19 @@ mod tests {
             );
         }
         let cond_props = cond_schema["properties"].as_object().unwrap();
-        for field in ["kind", "query", "role", "ref", "app", "text", "target"] {
+        for field in [
+            "kind",
+            "query",
+            "role",
+            "ref",
+            "app",
+            "window_id",
+            "text",
+            "from",
+            "quiet_ms",
+            "target",
+            "conditions",
+        ] {
             assert!(
                 cond_props.contains_key(field),
                 "missing WaitCondition field {field}"

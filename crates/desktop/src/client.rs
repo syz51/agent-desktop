@@ -1194,6 +1194,7 @@ mod tests {
             duration_ms: 1,
             steps: vec![],
             snapshot: None,
+            diff: None,
             screenshot: None,
             released: true,
         }));
@@ -1216,6 +1217,7 @@ mod tests {
             duration_ms: 1,
             steps: vec![],
             snapshot: None,
+            diff: None,
             screenshot: None,
             released: false,
         }));

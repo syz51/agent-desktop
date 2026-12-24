@@ -990,6 +990,19 @@ pub enum Target {
         #[serde(default)]
         display: Option<u32>,
     },
+    /// Dynamic accessibility selector resolved live during `act` execution (in-batch wait + find),
+    /// allowing multi-step dropdown, modal, and wizard interactions in a single RPC round-trip.
+    Query {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1035,6 +1048,16 @@ pub enum ActionStep {
     SetText {
         #[serde(default, rename = "ref")]
         ref_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
         text: String,
         #[serde(default)]
         replace: bool,
@@ -1183,6 +1206,9 @@ fn default_three_u32() -> u32 {
 fn default_wait_ms() -> u64 {
     5000
 }
+fn default_settled_quiet_ms() -> u64 {
+    300
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1210,6 +1236,28 @@ pub enum WaitCondition {
         #[serde(default)]
         app: Option<String>,
     },
+    /// Wait until the target window's title changes from `from` (or from its title when wait starts).
+    TitleChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+    },
+    /// Wait until the target window's UI stops changing for `quiet_ms` milliseconds.
+    Settled {
+        #[serde(default = "default_settled_quiet_ms")]
+        quiet_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+    },
+    /// Wait until any of the nested conditions matches (e.g. OAuth screen OR target editor).
+    AnyOf {
+        conditions: Vec<WaitCondition>,
+    },
     VisualChange {
         #[serde(default)]
         target: ScreenshotTarget,
@@ -1222,8 +1270,156 @@ pub enum PostAction {
     #[default]
     None,
     Snapshot,
+    Diff,
     Screenshot,
     Annotated,
+}
+
+/// One added or changed element in a compact [`SnapshotDiff`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotDiffNode {
+    pub ref_id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ElementAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Compact structural delta between two Accessibility snapshots (`after: "diff"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotDiff {
+    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot_id: Option<String>,
+    pub app: AppInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub title_changed: bool,
+    pub truncated: bool,
+    pub total_nodes: usize,
+    pub emitted_nodes: usize,
+    pub unchanged_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<SnapshotDiffNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<SnapshotDiffNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+impl SnapshotDiff {
+    /// Render a compact, token-efficient structural delta for MCP/CLI consumers.
+    #[must_use]
+    pub fn render_compact(&self) -> String {
+        let mut out = String::new();
+        let _ = write!(out, "snapshot_id: {} (diff", self.snapshot_id);
+        if let Some(base) = &self.base_snapshot_id {
+            let _ = write!(out, " vs {base}");
+        }
+        let _ = write!(out, ") · app: {}", self.app.name);
+        if let Some(wid) = self.window_id {
+            let _ = write!(out, " · w{wid}");
+        }
+        if let Some(title) = &self.window_title {
+            let safe = sanitize_text(title, 80);
+            if !safe.is_empty() {
+                let _ = write!(
+                    out,
+                    " {safe:?}{}",
+                    if self.title_changed { " (changed)" } else { "" }
+                );
+            }
+        }
+        let _ = write!(
+            out,
+            " · +{} ~{} -{} ({} unchanged)",
+            self.added.len(),
+            self.changed.len(),
+            self.removed.len(),
+            self.unchanged_count
+        );
+        if self.truncated {
+            out.push_str(" · truncated");
+        }
+        for (prefix, list) in [('+', &self.added), ('~', &self.changed)] {
+            for n in list {
+                let _ = write!(out, "\n{prefix} {} {}", n.ref_id, n.role);
+                if let Some(sub) = &n.subrole
+                    && !sub.is_empty()
+                {
+                    let _ = write!(out, ":{sub}");
+                }
+                let display_name = rendered_display_name(n.title.as_deref(), n.label.as_deref());
+                let sanitized_val = n
+                    .value
+                    .as_deref()
+                    .map(|s| sanitize_text(s, 120))
+                    .filter(|s| !s.is_empty());
+                let folded_text_value = display_name.is_none()
+                    && matches!(n.role.as_str(), "text" | "heading")
+                    && sanitized_val.is_some();
+                if let Some(name) = &display_name {
+                    let _ = write!(out, " {name:?}");
+                } else if folded_text_value && let Some(val) = &sanitized_val {
+                    let _ = write!(out, " {val:?}");
+                }
+                if !n.enabled {
+                    out.push_str(" disabled");
+                }
+                if n.focused {
+                    out.push_str(" focused");
+                }
+                if n.selected {
+                    out.push_str(" selected");
+                }
+                if !folded_text_value && let Some(val) = &sanitized_val {
+                    let duplicates_name = !is_input_value_role(&n.role)
+                        && display_name.as_deref().is_some_and(|dn| dn == val.as_str());
+                    if !duplicates_name {
+                        let _ = write!(out, " value={val:?}");
+                    }
+                }
+                write_visible_actions(&mut out, &n.role, &n.actions);
+                if !n.path.is_empty() {
+                    let keep = n.path.len().saturating_sub(2);
+                    let p = n.path[keep..]
+                        .iter()
+                        .map(|s| sanitize_text(s, 36))
+                        .collect::<Vec<_>>()
+                        .join(" > ");
+                    if !p.is_empty() {
+                        let _ = write!(out, " · in {p}");
+                    }
+                }
+            }
+        }
+        for rem in &self.removed {
+            let _ = write!(out, "\n- {rem}");
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1268,6 +1464,8 @@ pub struct ActResult {
     pub steps: Vec<StepOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<SnapshotDiff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<ScreenshotResult>,
     #[serde(default, skip_serializing_if = "is_false")]

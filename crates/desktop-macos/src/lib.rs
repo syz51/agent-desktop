@@ -322,6 +322,14 @@ mod macos_backend {
             ax::take_snapshot(&self.refs, params, redact_passwords, &self.stop_flag)
         }
 
+        fn snapshot_ephemeral(
+            &self,
+            params: &SnapshotParams,
+            redact_passwords: bool,
+        ) -> Result<Snapshot, RpcError> {
+            ax::take_snapshot_ephemeral(&self.refs, params, redact_passwords, &self.stop_flag)
+        }
+
         fn find_elements(
             &self,
             params: &FindParams,

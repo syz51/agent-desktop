@@ -301,6 +301,17 @@ pub trait PlatformBackend: Send + Sync {
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError>;
 
+    /// Take an internal snapshot (e.g. for `WaitCondition::Settled` structural fingerprinting)
+    /// without inserting refs into the backend's `SnapshotRefLru`, so polling never evicts
+    /// caller-held `@eN` refs. Backends that do not override this fall back to [`Self::snapshot`].
+    fn snapshot_ephemeral(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+    ) -> Result<Snapshot, RpcError> {
+        self.snapshot(params, redact_passwords)
+    }
+
     /// Optional backend-accelerated early-exit element search for `find`.
     ///
     /// Returning `Ok(None)` falls back cleanly to `snapshot` + `find_in_snapshot`.

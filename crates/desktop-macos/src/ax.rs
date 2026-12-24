@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use desktop_core::tree::{
     AxNodeData, DEFAULT_PRIMARY_FANOUT, RecordOutcome, SnapshotWalkBuilder, WalkBudget,
-    is_clipped_sliver, is_decorative_container,
+    is_clipped_sliver, is_decorative_container, is_label_inheriting_wrapper_role,
+    is_primary_interactive_role,
 };
 use desktop_core::{FastFindResult, ResolvedRef, SnapshotRefLru};
 use desktop_proto::{
     AppInfo, ElementAction, ErrorCode, FindMatch, FindParams, FocusMode, ReadTextMode,
     ReadTextResult, Rect, RpcError, Snapshot, SnapshotParams, UiNode, WindowInfo,
+    rendered_display_name,
 };
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
@@ -792,6 +794,7 @@ pub fn wait_for_ui_event(pid: Option<u32>, timeout: Duration, stop: &AtomicBool)
 #[derive(Clone)]
 pub struct LiveRef {
     pub element: AxElement,
+    pub role: String,
     pub app: AppInfo,
     pub window_id: Option<u32>,
     pub actions: Vec<ElementAction>,
@@ -1097,6 +1100,27 @@ pub fn take_snapshot(
     redact_passwords: bool,
     stop: &AtomicBool,
 ) -> Result<Snapshot, RpcError> {
+    take_snapshot_inner(store, params, redact_passwords, stop, true)
+}
+
+/// Take an ephemeral Accessibility tree snapshot without inserting refs into `store`,
+/// so internal settle polling never evicts caller-held `@eN` refs from the LRU cache.
+pub fn take_snapshot_ephemeral(
+    store: &AxRefStore,
+    params: &SnapshotParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+) -> Result<Snapshot, RpcError> {
+    take_snapshot_inner(store, params, redact_passwords, stop, false)
+}
+
+fn take_snapshot_inner(
+    store: &AxRefStore,
+    params: &SnapshotParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+    store_refs: bool,
+) -> Result<Snapshot, RpcError> {
     require_accessibility()?;
     let start = Instant::now();
 
@@ -1113,6 +1137,7 @@ pub fn take_snapshot(
             params,
             redact_passwords,
             start,
+            store_refs,
         );
     }
 
@@ -1134,6 +1159,7 @@ pub fn take_snapshot(
         params,
         redact_passwords,
         start,
+        store_refs,
     )
     .map(|mut s| {
         if s.window_bounds.is_none() {
@@ -1182,6 +1208,7 @@ where
         el: N,
         depth: usize,
         path: Vec<String>,
+        inherited_wrapper_label: Option<String>,
     }
 
     let mut cur_level: VecDeque<VecDeque<PendingFind<N>>> = VecDeque::new();
@@ -1192,6 +1219,7 @@ where
         el: root,
         depth: 0,
         path: Vec::new(),
+        inherited_wrapper_label: None,
     });
     cur_level.push_back(root_bucket);
 
@@ -1275,6 +1303,15 @@ where
             let role_matches = role_q
                 .as_deref()
                 .is_none_or(|rf| role.to_ascii_lowercase().contains(rf));
+            let has_own_text = attrs.title.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || attrs.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || value.as_deref().is_some_and(|s| !s.is_empty());
+            let inherited_match = !has_own_text
+                && is_primary_interactive_role(&role)
+                && item
+                    .inherited_wrapper_label
+                    .as_deref()
+                    .is_some_and(|lbl| lbl.contains(&q));
             let text_matches = q.is_empty()
                 || attrs
                     .title
@@ -1287,7 +1324,8 @@ where
                 || value
                     .as_deref()
                     .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
-                || role.to_ascii_lowercase().contains(&q);
+                || role.to_ascii_lowercase().contains(&q)
+                || inherited_match;
 
             if role_matches && text_matches {
                 let actions = if should_query_action_names(
@@ -1322,16 +1360,23 @@ where
 
         if item.depth < FIND_MAX_DEPTH && !attrs.children.is_empty() {
             let mut child_path = item.path;
-            if !decorative {
-                let seg = attrs
-                    .title
+            let next_inherited = if decorative {
+                // Transparently pass an immediate wrapper label through anonymous decorative divs.
+                item.inherited_wrapper_label
+            } else {
+                let own_display =
+                    rendered_display_name(attrs.title.as_deref(), attrs.label.as_deref());
+                let seg = own_display
                     .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| attrs.label.as_deref().filter(|s| !s.is_empty()))
                     .map(|s| format!("{role}:{s}"))
-                    .unwrap_or(role);
+                    .unwrap_or_else(|| role.clone());
                 child_path.push(seg);
-            }
+                if is_label_inheriting_wrapper_role(&role) {
+                    own_display.map(|s| s.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            };
             let mut primary = VecDeque::new();
             let mut overflow = VecDeque::new();
             for (offset, child) in attrs.children.into_iter().enumerate() {
@@ -1339,6 +1384,7 @@ where
                     el: child,
                     depth: item.depth + 1,
                     path: child_path.clone(),
+                    inherited_wrapper_label: next_inherited.clone(),
                 };
                 if offset < DEFAULT_PRIMARY_FANOUT {
                     primary.push_back(pending);
@@ -1409,6 +1455,7 @@ pub fn find_elements(
         m.ref_id = ref_id.clone();
         let live = LiveRef {
             element: el,
+            role: m.role.clone(),
             app: target.app.clone(),
             window_id: target.window_id,
             actions: m.actions.clone(),
@@ -1418,7 +1465,11 @@ pub fn find_elements(
     }
 
     let snapshot_id = store.next_snapshot_id();
-    store.insert_snapshot(snapshot_id.clone(), refs);
+    // Never insert empty find results into SnapshotRefLru, so polling `Target::Query` or
+    // `wait(exists)` with 0 matches cannot evict active `@eN` refs held by the caller.
+    if !refs.is_empty() {
+        store.insert_snapshot(snapshot_id.clone(), refs);
+    }
 
     Ok(FastFindResult {
         snapshot_id,
@@ -1901,6 +1952,7 @@ fn build_snapshot_from_root(
     params: &SnapshotParams,
     redact_passwords: bool,
     start: Instant,
+    store_refs: bool,
 ) -> Result<Snapshot, RpcError> {
     let max_depth = params.max_depth.unwrap_or(DEFAULT_MAX_DEPTH);
     let max_nodes = params.max_nodes.unwrap_or(DEFAULT_MAX_NODES);
@@ -2000,6 +2052,7 @@ fn build_snapshot_from_root(
             };
             let live = LiveRef {
                 element: el.clone(),
+                role: role.clone(),
                 app: app.clone(),
                 window_id,
                 actions: actions.clone(),
@@ -2033,9 +2086,18 @@ fn build_snapshot_from_root(
         }
     }
 
-    let output = builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count));
-    let snapshot_id = store.next_snapshot_id();
-    store.insert_snapshot(snapshot_id.clone(), output.refs);
+    let output = if store_refs {
+        builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count))
+    } else {
+        builder.finish_with_seq(fallback_root, |_| 1)
+    };
+    let snapshot_id = if store_refs {
+        let id = store.next_snapshot_id();
+        store.insert_snapshot(id.clone(), output.refs);
+        id
+    } else {
+        "ephemeral".into()
+    };
 
     Ok(Snapshot {
         snapshot_id,
@@ -2870,6 +2932,7 @@ mod tests {
     fn make_live_ref(app_name: &str, window_id: u32) -> LiveRef {
         LiveRef {
             element: AxElement::application(std::process::id() as i32),
+            role: "button".into(),
             app: AppInfo {
                 name: app_name.into(),
                 bundle_id: Some(format!("com.example.{}", app_name.to_ascii_lowercase())),
@@ -3859,5 +3922,97 @@ mod tests {
         );
         assert_eq!(got, None);
         assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn find_elements_with_inherits_labeled_wrapper_through_decorative_div() {
+        #[derive(Clone)]
+        struct FakeAx {
+            id: &'static str,
+            role: &'static str,
+            title: Option<&'static str>,
+            label: Option<&'static str>,
+            children: Vec<FakeAx>,
+        }
+
+        // `<div role="group" aria-label="Copy thread ID"><div><button/></div><button title="Delete"/></div>`
+        let root = FakeAx {
+            id: "win",
+            role: "AXWindow",
+            title: Some("T3 Code"),
+            label: None,
+            children: vec![FakeAx {
+                id: "wrapper",
+                role: "AXGroup",
+                title: None,
+                label: Some("Copy thread ID"),
+                children: vec![
+                    FakeAx {
+                        id: "anon-div",
+                        role: "AXGroup",
+                        title: None,
+                        label: None,
+                        children: vec![FakeAx {
+                            id: "copy-btn",
+                            role: "AXButton",
+                            title: None,
+                            label: None,
+                            children: vec![],
+                        }],
+                    },
+                    FakeAx {
+                        id: "delete-btn",
+                        role: "AXButton",
+                        title: Some("Delete"),
+                        label: None,
+                        children: vec![],
+                    },
+                ],
+            }],
+        };
+
+        let (matches, truncated, _) = find_elements_with(
+            root,
+            "Copy thread ID",
+            Some("button"),
+            5,
+            false,
+            |node, include_children| FindNodeAttrs {
+                raw_role: node.role.into(),
+                raw_subrole: None,
+                title: node.title.map(str::to_string),
+                label: node.label.map(str::to_string),
+                value: None,
+                focused: false,
+                selected: false,
+                children: if include_children {
+                    node.children.clone()
+                } else {
+                    vec![]
+                },
+            },
+            |_node, role| {
+                if role == "button" {
+                    vec![ElementAction::Press]
+                } else {
+                    vec![]
+                }
+            },
+            || false,
+        );
+
+        assert!(!truncated);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].1.id, "copy-btn");
+        assert_eq!(matches[0].0.role, "button");
+        assert!(
+            matches[0]
+                .0
+                .path
+                .iter()
+                .any(|seg| seg.contains("Copy thread ID")),
+            "path should preserve wrapper label: {:?}",
+            matches[0].0.path
+        );
     }
 }

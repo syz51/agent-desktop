@@ -169,16 +169,16 @@ sequenceDiagram
 
 | Step `op` | Target | Fastest execution strategy |
 | --- | --- | --- |
-| `click` | `ref` (`@e12`) **or** `{x, y}` | Default for plain left click on `ref`: **`AXPress`** (<5 ms, no cursor warp, works unfocused on native apps) → falls back to physical pointer click at live element center if unsupported or `mode: "pointer"` / right-click / modifiers / multi-click. |
-| `hover` / `mouse_move` | `ref` or `{x, y}` | Moves pointer directly to live element center or pixel point. |
-| `drag` | `from`, `to` | Smooth interpolated drag with mid-step `AtomicBool` Stop check. |
-| `scroll` | `ref` or `{x, y}`, `direction`, `amount` | Line or pixel-smooth scrolling. |
-| `set_text` | `ref` (optional; defaults to focused), `text`, `replace`, `submit` | **1. `AXSetValue`** (<5 ms, instant, unfocused-capable) when supported and replacing/empty.<br>**2. Tiny ASCII (`<= 16` chars)**: raw `CGEvent` keystrokes (~10 ms, zero clipboard touch).<br>**3. Longer / multiline / Unicode text**: **save `NSPasteboard` → write UTF-8 → `Cmd/Ctrl+V` → restore pasteboard** (~150 ms settle for async Chromium/Electron reads, arbitrarily large text!).<br>Explicit `method: "type"` override available for apps that intercept paste. |
+| `click` | `ref` (`@e12`), `query` (+ optional `role`/`app`/`window_id`/`timeout_ms`), **or** `{x, y}` | Default for plain left click on `ref` / resolved `query`: **`AXPress`** (<5 ms, no cursor warp, works unfocused on native apps) — under `mode: "auto"`, delegates `AXPress` to a single direct clickable child when targeting a labeled wrapper (`group`/`generic`/`row`/`cell`/`listitem`/`panel`), skips no-op semantic `AXPress` on `text`/`heading` leaves, and falls back to physical pointer click at live element center if unsupported or `mode: "pointer"` / right-click / modifiers / multi-click. |
+| `hover` / `mouse_move` | `ref`, `query`, or `{x, y}` | Moves pointer directly to live element center or pixel point. |
+| `drag` | `from`, `to` (`ref`, `query`, or `{x, y}`) | Smooth interpolated drag with mid-step `AtomicBool` Stop check. |
+| `scroll` | `ref`, `query`, or `{x, y}`, `direction`, `amount` | Line or pixel-smooth scrolling. |
+| `set_text` | `ref` or `query` (optional; defaults to focused), `text`, `replace`, `submit` | **1. `AXSetValue`** (<5 ms, instant, unfocused-capable) when supported and replacing/empty.<br>**2. Tiny ASCII (`<= 16` chars)**: raw `CGEvent` keystrokes (~10 ms, zero clipboard touch).<br>**3. Longer / multiline / Unicode text**: **save `NSPasteboard` → write UTF-8 → `Cmd/Ctrl+V` → restore pasteboard** (~150 ms settle for async Chromium/Electron reads, arbitrarily large text!).<br>Explicit `method: "type"` override available for apps that intercept paste. |
 | `key` | `combo`, `repeat` | Portable combos (`mod+c` maps to `cmd+c` on macOS, `ctrl+c` on Linux; explicit `cmd`/`ctrl` also supported). |
 | `open_app` / `focus_window` | `app` or `window_id` | Launches/activates app or raises specific window. |
 | `open_url` | `url` (`http://` or `https://`) | Validates scheme/syntax (strictly `http://`/`https://`), enforces opt-in policy/app scope (resolving the default URL handler via `NSWorkspace` on macOS) and `focus_mode` background guards, and opens the URL natively via `/usr/bin/open` (`-g` when background, `-u <url>`) on macOS or `xdg-open` on Linux without shell invocation. |
 | `menu` | `app`, `path: ["File", "Export", "PDF..."]` | Direct AX menu-bar traversal + `AXPress` (~10 ms, no cascading menu animation). |
-| `wait` | `until`: `exists` / `gone` / `text_contains` / `focused_app` / `window_title` / `visual_change`, `timeout_ms` | Event-driven via `AXObserver` / AT-SPI / fast 50 ms frame-diff poll (max 15 s). |
+| `wait` | `until`: `exists` / `gone` / `focused_app` / `window_title_contains` / `title_changed` / `settled` / `visual_change` / `any_of`, `timeout_ms` | Event-driven via `AXObserver` / AT-SPI / structural fingerprint settle (`quiet_ms`) / fast 50 ms frame-diff poll (max 15 s). |
 | `sleep` | `ms` (max 5000 ms) | Abortable settle delay. |
 
 ### 3.3 Background / Non-Disruptive Execution (`focus_mode`)
@@ -223,12 +223,12 @@ Every tool accepts an optional `host` parameter (default `"local"`).
 4. **`resume`** — `(host?)` — Resumes a yield-paused control session after the user finishes using the mouse/keyboard without re-acquiring the lease.
 5. **`list_windows`** — `(host?, app?, include_displays?)` — Fast window & display inventory.
 6. **`snapshot`** — `(host?, app?, window_id?, root_ref?, max_depth?, max_nodes?, focus_mode?, include_bounds?)` — Compact pruned AX tree with `@eN` refs (element bounds omitted by default; pass `include_bounds: true` when needed).
-7. **`find`** — `(host?, query, role?, app?, window_id?, limit?)` — Fast server-side AX search returning matching `@eN` refs.
+7. **`find`** — `(host?, query, role?, app?, window_id?, limit?)` — Fast server-side AX search returning matching `@eN` refs (direct unlabeled interactive children inherit immediate labeled wrapper ancestors such as `group`/`generic`/`row`/`cell`).
 8. **`screenshot`** — `(host?, target: {display | window_id | app | region}, annotate?, format?, if_changed_since?, focus_mode?, max_width?)` — Fast in-memory capture (`1280` px / Q74 default JPEG, `fit_screenshot` default PNG, `max_width: 0` native or `64..=8192`) with optional `@eN` Set-of-Marks overlay (drawn after resize) & unchanged short-circuit.
-9. **`act`** — `(host?, steps[], after?: "none" | "snapshot" | "screenshot" | "annotated", expect_snapshot?, focus_mode?, release_after?, dry_run?)` — Atomic 1–25 step action batch with optional post-action perception, early lease release, non-mutating `dry_run` numbered live on-screen previews (default 5 s TTL), and per-step `confirm: true` non-blocking target highlight + confirmation pill.
+9. **`act`** — `(host?, steps[], after?: "none" | "snapshot" | "diff" | "screenshot" | "annotated", expect_snapshot?, focus_mode?, release_after?, dry_run?)` — Atomic 1–25 step action batch with inline `{query, role?}` target auto-resolution (waiting up to `timeout_ms` for elements to appear), optional post-action perception (`diff` returns only added/changed/removed nodes vs the prior snapshot), early lease release, non-mutating `dry_run` numbered live on-screen previews (default 5 s TTL), and per-step `confirm: true` non-blocking target highlight + confirmation pill.
 10. **`read_text`** — `(host?, ref? | window_id?, mode?: "value" | "selection" | "clipboard")` — Direct text/clipboard read.
 11. **`menu`** — `(host?, app, path[])` — Direct native menu-bar invocation.
-12. **`wait`** — `(host?, condition, timeout_ms?, after?: "none" | "snapshot" | "screenshot" | "annotated")` — Event-driven wait with optional post-wait observation in the same RPC.
+12. **`wait`** — `(host?, condition, timeout_ms?, after?: "none" | "snapshot" | "diff" | "screenshot" | "annotated")` — Event-driven wait (`exists`, `gone`, `focused_app`, `window_title_contains`, `title_changed`, `settled`, `visual_change`, `any_of`) with optional post-wait observation in the same RPC.
 13. **`status`** — `(host?)` — Permissions, screen lock/display state, active lease, and daemon version.
 14. **`overlay`** — `(host?, items[], clear?)` — Live click-through Guide Mode screen annotations (`box`, `circle`, `arrow`, `pointer`, `callout`) targeting `@eN` refs, rects, or points, with strict schema validation (`deny_unknown_fields`), 15 s default TTL (`sticky: true` opt-in), optional dismiss button, and ScreenCaptureKit self-exclusion.
 
