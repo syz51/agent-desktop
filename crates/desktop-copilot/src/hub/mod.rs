@@ -173,6 +173,10 @@ pub struct HubPushAck {
     /// `true` iff this batch mutated canonical Hub state (bumps `hub_seq` and broadcasts `Delta`).
     #[serde(default)]
     pub mutated: bool,
+    /// `true` iff this batch materially changed the spoke's `hub_presence` state
+    /// (new host or changed `online`/`screen_locked`/`hud_open`/`last_activity_at`/host metadata).
+    #[serde(default)]
+    pub presence_changed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acked_episodes: Vec<(String, i64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

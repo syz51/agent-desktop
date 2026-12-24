@@ -33,6 +33,19 @@ const MAX_OUTBOX_BATCH: usize = 100;
 const MAX_OUTBOX_FLUSH_ROUNDS: usize = 100;
 const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
 const DOC_META_KEY_PREFIX: &str = "hub_doc_state:";
+/// Minimum keepalive interval (seconds) before re-pushing unchanged spoke presence.
+pub const PRESENCE_KEEPALIVE_SECS: i64 = 300;
+/// Minimum fallback periodic sync interval (seconds) while the NDJSON stream is connected.
+pub const CONNECTED_FALLBACK_MIN_SECS: u64 = 300;
+
+/// Compute the relaxed periodic fallback sync interval (seconds) while the NDJSON stream is healthy.
+#[must_use]
+pub fn connected_fallback_interval_secs(sync_interval_secs: u64) -> u64 {
+    sync_interval_secs.saturating_mul(10).clamp(
+        CONNECTED_FALLBACK_MIN_SECS,
+        crate::types::MAX_HUB_SYNC_INTERVAL_SECS,
+    )
+}
 
 /// Live snapshot of spoke-to-hub synchronization health (0 ms lock-free read for CLI/HUD).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +383,16 @@ impl HubSyncHandle {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct SpokePushCache {
+    /// `(screen_locked, hud_open, last_activity_at, pushed_at)` of the last successful presence push.
+    last_pushed_presence: Option<(bool, bool, DateTime<Utc>, DateTime<Utc>)>,
+    /// SHA-256 signature of the last successfully pushed non-empty tracked threads payload.
+    last_pushed_threads_sig: Option<String>,
+    /// SHA-256 signature of the last successfully pushed fleet context payload (ignoring `updated_at`).
+    last_pushed_fleet_context_sig: Option<String>,
+}
+
 /// Background offline-first Fleet Hub synchronization worker for a spoke host.
 pub struct HubSyncWorker {
     config: CopilotConfig,
@@ -380,6 +403,9 @@ pub struct HubSyncWorker {
     notifier: Arc<Notify>,
     status: Arc<Mutex<HubSyncStatus>>,
     presence_state: Arc<Mutex<LocalPresenceState>>,
+    push_cache: Mutex<SpokePushCache>,
+    stream_connected: AtomicBool,
+    bootstrapped: AtomicBool,
 }
 
 impl HubSyncWorker {
@@ -420,6 +446,9 @@ impl HubSyncWorker {
                 hud_open: false,
                 last_activity_at: now,
             })),
+            push_cache: Mutex::new(SpokePushCache::default()),
+            stream_connected: AtomicBool::new(false),
+            bootstrapped: AtomicBool::new(initial_seq > 0),
         }
     }
 
@@ -430,7 +459,13 @@ impl HubSyncWorker {
             .unwrap_or_else(|| self.config.normalize_host(&self.config.default_host))
     }
 
-    fn current_presence(&self) -> HostPresence {
+    fn clear_presence_push_cache(&self) {
+        if let Ok(mut cache) = self.push_cache.lock() {
+            cache.last_pushed_presence = None;
+        }
+    }
+
+    fn current_presence(&self, now: DateTime<Utc>) -> HostPresence {
         let alias = self.host_alias();
         let state = self
             .presence_state
@@ -439,7 +474,7 @@ impl HubSyncWorker {
             .unwrap_or_else(|_| LocalPresenceState {
                 screen_locked: false,
                 hud_open: false,
-                last_activity_at: self.clock.now(),
+                last_activity_at: now,
             });
         let meta = self.config.fleet_meta.get(&alias).cloned();
         HostPresence {
@@ -450,7 +485,7 @@ impl HubSyncWorker {
             screen_locked: state.screen_locked,
             hud_open: state.hud_open,
             last_activity_at: state.last_activity_at,
-            updated_at: self.clock.now(),
+            updated_at: now,
             meta,
         }
     }
@@ -459,15 +494,40 @@ impl HubSyncWorker {
     ///
     /// Safe to call directly from CLI (`desktop copilot fleet sync`) or tests.
     pub async fn sync_once(&self) -> Result<Vec<HubDeliveryEvent>, CopilotError> {
+        self.sync_once_inner(false).await
+    }
+
+    async fn sync_once_inner(
+        &self,
+        force_pull_delta: bool,
+    ) -> Result<Vec<HubDeliveryEvent>, CopilotError> {
+        match self.sync_once_impl(force_pull_delta).await {
+            Ok(deliveries) => Ok(deliveries),
+            Err(err) => {
+                // Force fresh presence announcement once connectivity returns.
+                self.clear_presence_push_cache();
+                Err(err)
+            }
+        }
+    }
+
+    async fn sync_once_impl(
+        &self,
+        force_pull_delta: bool,
+    ) -> Result<Vec<HubDeliveryEvent>, CopilotError> {
         let mut deliveries = Vec::new();
         let alias = self.host_alias();
         let mut cur_seq = self.memory.last_hub_seq()?;
-        let mut latest_presence = Vec::new();
+        let mut latest_presence: Option<Vec<HostPresence>> = None;
 
-        // 0. Initial bootstrap (`cur_seq <= 0`): pull Hub's canonical snapshot BEFORE pushing
-        //    local docs so a newly joining spoke never overwrites Hub's canonical docs with
-        //    `expected_rev = 0`.
-        if cur_seq <= 0 {
+        // 0. Initial bootstrap (`cur_seq <= 0` and not yet bootstrapped): pull Hub's canonical
+        //    snapshot BEFORE pushing local docs so a newly joining spoke never overwrites Hub's
+        //    canonical docs with `expected_rev = 0`.
+        if cur_seq <= 0 && !self.bootstrapped.load(Ordering::Relaxed) {
+            let local_desk_empty = self
+                .build_desk_push_payload(&alias)
+                .map(|p| p.threads.is_empty() && p.fleet_context.is_none())
+                .unwrap_or(false);
             let snap = self.client.snapshot().await?;
             let (applied_docs, bootstrap_conflicts) =
                 self.apply_bootstrap_docs(&alias, &snap.docs)?;
@@ -495,16 +555,21 @@ impl HubSyncWorker {
                 if threads_changed {
                     deliveries.push(HubDeliveryEvent::ThreadsUpdated);
                 }
+                if local_desk_empty {
+                    self.record_synced_desk_signatures(&alias);
+                }
             }
             if snap.hub_seq > cur_seq {
                 self.memory.set_last_hub_seq(snap.hub_seq)?;
                 cur_seq = snap.hub_seq;
             }
-            latest_presence = snap.presence;
+            latest_presence = Some(snap.presence);
+            self.bootstrapped.store(true, Ordering::Relaxed);
         }
 
         // 1. Push any locally edited docs (profile.md, playbooks/*.md, copilot.shared.toml).
-        let (doc_conflicts, pushed_doc_updates) = self.push_local_doc_changes(&alias).await?;
+        let (doc_conflicts, pushed_doc_updates, pushed_any_doc) =
+            self.push_local_doc_changes(&alias).await?;
         if !doc_conflicts.is_empty() || !pushed_doc_updates.is_empty() {
             deliveries.push(HubDeliveryEvent::DocsUpdated {
                 doc_keys: pushed_doc_updates,
@@ -514,8 +579,169 @@ impl HubSyncWorker {
 
         // 2. Drain local outbox in bounded batches (episodes, events, reminders, ALL non-subagent
         //    threads including remotely-launched peer threads, fleet_context, and presence).
+        //    Skip unchanged threads/fleet_context/presence and omit empty `POST /v1/copilot/push`
+        //    calls entirely when idle.
+        let desk_payload = self.build_desk_push_payload(&alias)?;
+        let now = self.clock.now();
+        let presence_now = self.current_presence(now);
+        let cache_snapshot = self
+            .push_cache
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let next_threads_sig = desk_payload.threads_sig;
+        let mut threads_pending = match (&next_threads_sig, &cache_snapshot.last_pushed_threads_sig)
+        {
+            (Some(sig), prev) if prev.as_deref() != Some(sig.as_str()) => {
+                Some(desk_payload.threads)
+            }
+            _ => None,
+        };
+
+        let next_ctx_sig = desk_payload.fleet_context_sig;
+        let mut ctx_pending = match (&next_ctx_sig, &cache_snapshot.last_pushed_fleet_context_sig) {
+            (Some(sig), prev) if prev.as_deref() != Some(sig.as_str()) => {
+                desk_payload.fleet_context
+            }
+            _ => None,
+        };
+
+        let should_push_presence = match cache_snapshot.last_pushed_presence {
+            None => true,
+            Some((prev_locked, prev_hud, prev_activity, pushed_at)) => {
+                prev_locked != presence_now.screen_locked
+                    || prev_hud != presence_now.hud_open
+                    || prev_activity != presence_now.last_activity_at
+                    || now < pushed_at
+                    || now.signed_duration_since(pushed_at)
+                        >= chrono::Duration::seconds(PRESENCE_KEEPALIVE_SECS)
+            }
+        };
+        let next_presence_marker = should_push_presence.then_some((
+            presence_now.screen_locked,
+            presence_now.hud_open,
+            presence_now.last_activity_at,
+            now,
+        ));
+        let mut presence_pending = should_push_presence.then_some(presence_now);
+        let mut pushed_mutated = false;
+
+        for _round in 0..MAX_OUTBOX_FLUSH_ROUNDS {
+            let episodes = self.memory.unsynced_episodes(MAX_OUTBOX_BATCH)?;
+            let events = self.memory.unsynced_events(MAX_OUTBOX_BATCH)?;
+            let reminders = self.memory.unsynced_reminders(MAX_OUTBOX_BATCH)?;
+            let has_outbox = !episodes.is_empty() || !events.is_empty() || !reminders.is_empty();
+            let has_payload = has_outbox
+                || threads_pending.is_some()
+                || ctx_pending.is_some()
+                || presence_pending.is_some();
+            if !has_payload {
+                break;
+            }
+            let sent_threads = threads_pending.is_some();
+            let sent_ctx = ctx_pending.is_some();
+            let sent_presence = presence_pending.is_some();
+            let batch = HubPushBatch {
+                origin_host: alias.clone(),
+                episodes,
+                events,
+                reminders,
+                threads: threads_pending.take().unwrap_or_default(),
+                fleet_context: ctx_pending.take(),
+                presence: presence_pending.take(),
+            };
+            let ack = self.client.push_batch(&batch).await?;
+            if ack.mutated {
+                pushed_mutated = true;
+            }
+            if (sent_threads || sent_ctx || sent_presence)
+                && let Ok(mut cache) = self.push_cache.lock()
+            {
+                if sent_threads {
+                    cache.last_pushed_threads_sig = next_threads_sig.clone();
+                }
+                if sent_ctx {
+                    cache.last_pushed_fleet_context_sig = next_ctx_sig.clone();
+                }
+                if sent_presence {
+                    cache.last_pushed_presence = next_presence_marker;
+                }
+            }
+            let acked_total =
+                ack.acked_episodes.len() + ack.acked_events.len() + ack.acked_reminders.len();
+            self.memory.mark_episodes_synced(&ack.acked_episodes)?;
+            self.memory.mark_events_synced(&ack.acked_events)?;
+            self.memory.mark_reminders_synced(&ack.acked_reminders)?;
+            if !has_outbox || acked_total == 0 {
+                break;
+            }
+        }
+
+        // 3. Pull incremental remote changes since `cur_seq` when requested, after a mutating
+        //    batch/doc push, or while the outbound NDJSON stream is not connected.
+        let should_pull_delta = force_pull_delta
+            || pushed_any_doc
+            || pushed_mutated
+            || !self.stream_connected.load(Ordering::Relaxed);
+        if should_pull_delta {
+            let delta = self.client.delta(cur_seq).await?;
+            let new_seq = delta.hub_seq;
+            let applied_doc_keys = self.apply_remote_docs(&delta.docs)?;
+            if !applied_doc_keys.is_empty() {
+                deliveries.push(HubDeliveryEvent::DocsUpdated {
+                    doc_keys: applied_doc_keys,
+                    conflict_paths: Vec::new(),
+                });
+            }
+            for ep in &delta.episodes {
+                self.memory.upsert_synced_episode(ep)?;
+            }
+            for ev in &delta.events {
+                self.memory.upsert_synced_event(ev)?;
+            }
+            for rem in &delta.reminders {
+                self.memory.upsert_synced_reminder(rem)?;
+            }
+            if !delta.threads.is_empty() || delta.fleet_context.is_some() {
+                let threads_changed = self.memory.merge_remote_desk_state(
+                    &alias,
+                    &delta.threads,
+                    delta.fleet_context.as_ref(),
+                )?;
+                if threads_changed {
+                    deliveries.push(HubDeliveryEvent::ThreadsUpdated);
+                }
+                // Update push signatures after merging remote desk state so we don't echo
+                // remote peers' threads/fleet_context back to the Hub on the next sync.
+                self.record_synced_desk_signatures(&alias);
+            }
+            if new_seq > cur_seq {
+                self.memory.set_last_hub_seq(new_seq)?;
+                cur_seq = new_seq;
+            }
+            if !delta.presence.is_empty() {
+                latest_presence = Some(delta.presence);
+            }
+        }
+
+        let queued = self.memory.count_unsynced_outbox().unwrap_or(0);
+        if let Ok(mut st) = self.status.lock() {
+            st.connected = true;
+            st.last_hub_seq = cur_seq;
+            st.queued_outbox = queued;
+            st.last_sync_at = Some(self.clock.now());
+            st.last_error = None;
+            if let Some(peers) = latest_presence {
+                st.peers_presence = peers;
+            }
+        }
+        Ok(deliveries)
+    }
+
+    fn build_desk_push_payload(&self, alias: &str) -> Result<DeskPushPayload, CopilotError> {
         let desk = self.memory.load_desk_state()?;
-        let all_threads: Vec<_> = desk
+        let threads: Vec<_> = desk
             .active_threads
             .iter()
             .filter(|t| !crate::memory::is_subagent_thread_id(&t.thread_id))
@@ -524,23 +750,30 @@ impl HubSyncWorker {
                 if normalized.host.trim().is_empty()
                     || normalized.host.eq_ignore_ascii_case("local")
                 {
-                    normalized.host = alias.clone();
+                    normalized.host = alias.to_string();
                 }
                 normalized
             })
             .collect();
+        let threads_sig = if threads.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&threads)
+                .ok()
+                .map(|raw| sha256_hex(&raw))
+        };
 
         let mut known_by_host = desk.known_t3_projects_by_host.clone();
         if !desk.known_t3_projects.is_empty() {
             known_by_host
-                .entry(alias.clone())
+                .entry(alias.to_string())
                 .or_default()
                 .extend(desk.known_t3_projects.clone());
         }
         let tagged_files: Vec<String> = desk
             .recent_files
             .iter()
-            .map(|p| tag_file_with_host(&alias, p))
+            .map(|p| tag_file_with_host(alias, p))
             .collect();
         let fleet_context = if desk.last_pr.is_some()
             || desk.last_thread_id.is_some()
@@ -562,124 +795,66 @@ impl HubSyncWorker {
         } else {
             None
         };
+        let fleet_context_sig = fleet_context.as_ref().map(fleet_context_signature);
 
-        let mut threads_pending = Some(all_threads);
-        let mut ctx_pending = fleet_context;
-        let mut presence_pending = Some(self.current_presence());
+        Ok(DeskPushPayload {
+            threads,
+            threads_sig,
+            fleet_context,
+            fleet_context_sig,
+        })
+    }
 
-        for round in 0..MAX_OUTBOX_FLUSH_ROUNDS {
-            let episodes = self.memory.unsynced_episodes(MAX_OUTBOX_BATCH)?;
-            let events = self.memory.unsynced_events(MAX_OUTBOX_BATCH)?;
-            let reminders = self.memory.unsynced_reminders(MAX_OUTBOX_BATCH)?;
-            let has_outbox = !episodes.is_empty() || !events.is_empty() || !reminders.is_empty();
-            if round > 0 && !has_outbox {
-                break;
-            }
-            let batch = HubPushBatch {
-                origin_host: alias.clone(),
-                episodes,
-                events,
-                reminders,
-                threads: threads_pending.take().unwrap_or_default(),
-                fleet_context: ctx_pending.take(),
-                presence: presence_pending.take(),
-            };
-            let ack = self.client.push_batch(&batch).await?;
-            let acked_total =
-                ack.acked_episodes.len() + ack.acked_events.len() + ack.acked_reminders.len();
-            self.memory.mark_episodes_synced(&ack.acked_episodes)?;
-            self.memory.mark_events_synced(&ack.acked_events)?;
-            self.memory.mark_reminders_synced(&ack.acked_reminders)?;
-            if !has_outbox || acked_total == 0 {
-                break;
-            }
+    fn record_synced_desk_signatures(&self, alias: &str) {
+        if let Ok(payload) = self.build_desk_push_payload(alias)
+            && let Ok(mut cache) = self.push_cache.lock()
+        {
+            cache.last_pushed_threads_sig = payload.threads_sig;
+            cache.last_pushed_fleet_context_sig = payload.fleet_context_sig;
         }
-
-        // 3. Pull incremental remote changes since `cur_seq`.
-        let delta = self.client.delta(cur_seq).await?;
-        let new_seq = delta.hub_seq;
-        let applied_doc_keys = self.apply_remote_docs(&delta.docs)?;
-        if !applied_doc_keys.is_empty() {
-            deliveries.push(HubDeliveryEvent::DocsUpdated {
-                doc_keys: applied_doc_keys,
-                conflict_paths: Vec::new(),
-            });
-        }
-        for ep in &delta.episodes {
-            self.memory.upsert_synced_episode(ep)?;
-        }
-        for ev in &delta.events {
-            self.memory.upsert_synced_event(ev)?;
-        }
-        for rem in &delta.reminders {
-            self.memory.upsert_synced_reminder(rem)?;
-        }
-        if !delta.threads.is_empty() || delta.fleet_context.is_some() {
-            let threads_changed = self.memory.merge_remote_desk_state(
-                &alias,
-                &delta.threads,
-                delta.fleet_context.as_ref(),
-            )?;
-            if threads_changed {
-                deliveries.push(HubDeliveryEvent::ThreadsUpdated);
-            }
-        }
-        if new_seq > cur_seq {
-            self.memory.set_last_hub_seq(new_seq)?;
-            cur_seq = new_seq;
-        }
-        if !delta.presence.is_empty() {
-            latest_presence = delta.presence;
-        }
-
-        let queued = self.memory.count_unsynced_outbox().unwrap_or(0);
-        if let Ok(mut st) = self.status.lock() {
-            st.connected = true;
-            st.last_hub_seq = cur_seq;
-            st.queued_outbox = queued;
-            st.last_sync_at = Some(self.clock.now());
-            st.last_error = None;
-            st.peers_presence = latest_presence;
-        }
-        Ok(deliveries)
     }
 
     async fn push_local_doc_changes(
         &self,
         alias: &str,
-    ) -> Result<(Vec<PathBuf>, Vec<String>), CopilotError> {
+    ) -> Result<(Vec<PathBuf>, Vec<String>, bool), CopilotError> {
         let mut conflict_paths = Vec::new();
         let mut merged_keys = Vec::new();
+        let mut pushed_any = false;
 
         // Check `profile.md` if it exists on disk.
         if self.config.profile_path.is_file()
             && let Ok(content) = std::fs::read_to_string(&self.config.profile_path)
             && content.trim() != DEFAULT_PROFILE_TEMPLATE.trim()
+            && self
+                .maybe_push_single_doc(
+                    DOC_KEY_PROFILE,
+                    &self.config.profile_path,
+                    &content,
+                    alias,
+                    &mut merged_keys,
+                    &mut conflict_paths,
+                )
+                .await?
         {
-            self.maybe_push_single_doc(
-                DOC_KEY_PROFILE,
-                &self.config.profile_path,
-                &content,
-                alias,
-                &mut merged_keys,
-                &mut conflict_paths,
-            )
-            .await?;
+            pushed_any = true;
         }
 
         // Check `copilot.shared.toml` if it exists on disk.
         if self.shared_config_path.is_file()
             && let Ok(content) = std::fs::read_to_string(&self.shared_config_path)
+            && self
+                .maybe_push_single_doc(
+                    DOC_KEY_SHARED_CONFIG,
+                    &self.shared_config_path,
+                    &content,
+                    alias,
+                    &mut merged_keys,
+                    &mut conflict_paths,
+                )
+                .await?
         {
-            self.maybe_push_single_doc(
-                DOC_KEY_SHARED_CONFIG,
-                &self.shared_config_path,
-                &content,
-                alias,
-                &mut merged_keys,
-                &mut conflict_paths,
-            )
-            .await?;
+            pushed_any = true;
         }
 
         // Check local playbooks (`playbooks/<slug>.md`).
@@ -687,19 +862,23 @@ impl HubSyncWorker {
             let path = self.config.playbooks_dir.join(format!("{slug}.md"));
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let key = playbook_doc_key(&slug);
-                self.maybe_push_single_doc(
-                    &key,
-                    &path,
-                    &content,
-                    alias,
-                    &mut merged_keys,
-                    &mut conflict_paths,
-                )
-                .await?;
+                if self
+                    .maybe_push_single_doc(
+                        &key,
+                        &path,
+                        &content,
+                        alias,
+                        &mut merged_keys,
+                        &mut conflict_paths,
+                    )
+                    .await?
+                {
+                    pushed_any = true;
+                }
             }
         }
 
-        Ok((conflict_paths, merged_keys))
+        Ok((conflict_paths, merged_keys, pushed_any))
     }
 
     async fn maybe_push_single_doc(
@@ -710,11 +889,11 @@ impl HubSyncWorker {
         alias: &str,
         merged_keys: &mut Vec<String>,
         conflict_paths: &mut Vec<PathBuf>,
-    ) -> Result<(), CopilotError> {
+    ) -> Result<bool, CopilotError> {
         let sha = sha256_hex(content);
         let prev = self.load_synced_doc_meta(doc_key);
         if prev.as_ref().is_some_and(|m| m.sha256 == sha) {
-            return Ok(());
+            return Ok(false);
         }
         let expected_rev = prev.as_ref().map_or(0, |m| m.rev);
         let base_content = prev.map(|m| m.content);
@@ -750,7 +929,7 @@ impl HubSyncWorker {
                 content: resp.doc.content,
             },
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// Reconcile Hub's canonical docs during initial spoke bootstrap (`last_hub_seq == 0`)
@@ -953,18 +1132,21 @@ impl HubSyncWorker {
             shutdown_tx,
         };
 
-        let sync_interval = Duration::from_secs(self.config.hub.sync_interval_secs.max(5));
+        let disconnected_secs = self.config.hub.sync_interval_secs.max(5);
+        let disconnected_interval = Duration::from_secs(disconnected_secs);
+        let connected_interval =
+            Duration::from_secs(connected_fallback_interval_secs(disconnected_secs));
         let alias = self.host_alias();
 
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             let max_backoff = Duration::from_secs(30);
-            let mut periodic = tokio::time::interval(sync_interval);
-            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            periodic.tick().await;
+            let mut disconnected_periodic = tokio::time::interval(disconnected_interval);
+            disconnected_periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            disconnected_periodic.tick().await;
 
             // Initial best-effort sync pass (never blocks caller).
-            self.run_sync_and_forward(&delivery_tx).await;
+            let mut needs_reconnect_sync = !self.run_sync_and_forward(&delivery_tx, true).await;
 
             loop {
                 if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
@@ -975,93 +1157,124 @@ impl HubSyncWorker {
                 match self.client.open_stream(&alias, cur_seq).await {
                     Ok(mut stream) => {
                         backoff = Duration::from_secs(1);
+                        self.stream_connected.store(true, Ordering::Relaxed);
                         if let Ok(mut st) = self.status.lock() {
                             st.connected = true;
                             st.last_error = None;
                         }
-                        loop {
-                            if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
-                                return;
-                            }
-                            tokio::select! {
-                                biased;
-                                changed = shutdown_rx.changed() => {
-                                    if changed.is_err() || *shutdown_rx.borrow() {
-                                        return;
+                        let reconnect_ok = if needs_reconnect_sync {
+                            self.clear_presence_push_cache();
+                            self.run_sync_and_forward(&delivery_tx, true).await
+                        } else {
+                            true
+                        };
+                        if !reconnect_ok {
+                            // Reconnect sync failed transiently: drop the stream and retry via
+                            // backoff instead of stalling in the 300s+ connected fallback loop.
+                            self.stream_connected.store(false, Ordering::Relaxed);
+                            self.clear_presence_push_cache();
+                            needs_reconnect_sync = true;
+                            disconnected_periodic.reset();
+                        } else {
+                            let mut connected_periodic = tokio::time::interval(connected_interval);
+                            connected_periodic
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            connected_periodic.tick().await;
+
+                            loop {
+                                if stop.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
+                                    self.stream_connected.store(false, Ordering::Relaxed);
+                                    return;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    changed = shutdown_rx.changed() => {
+                                        if changed.is_err() || *shutdown_rx.borrow() {
+                                            self.stream_connected.store(false, Ordering::Relaxed);
+                                            return;
+                                        }
                                     }
-                                }
-                                () = self.notifier.notified() => {
-                                    self.run_sync_and_forward(&delivery_tx).await;
-                                }
-                                _ = periodic.tick() => {
-                                    self.run_sync_and_forward(&delivery_tx).await;
-                                }
-                                ev_res = stream.next_event() => {
-                                    match ev_res {
-                                        Ok(Some(HubStreamEvent::Hello { hub_seq, .. })) => {
-                                            if hub_seq > self.memory.last_hub_seq().unwrap_or(0) {
-                                                self.run_sync_and_forward(&delivery_tx).await;
-                                            }
-                                        }
-                                        Ok(Some(HubStreamEvent::Delta { hub_seq, origin_host })) => {
-                                            let local_seq = self.memory.last_hub_seq().unwrap_or(0);
-                                            if hub_seq > local_seq && !origin_host.eq_ignore_ascii_case(&alias) {
-                                                self.run_sync_and_forward(&delivery_tx).await;
-                                            }
-                                        }
-                                        Ok(Some(HubStreamEvent::DocUpdated { origin_host, .. })) => {
-                                            if !origin_host.eq_ignore_ascii_case(&alias) {
-                                                self.run_sync_and_forward(&delivery_tx).await;
-                                            }
-                                        }
-                                        Ok(Some(HubStreamEvent::ReminderFired {
-                                            reminder,
-                                            fired_at,
-                                            resolved_target,
-                                            ..
-                                        })) => {
-                                            let _ = self.memory.upsert_synced_reminder(&reminder);
-                                            if resolved_target.eq_ignore_ascii_case(&alias) {
-                                                let _ = delivery_tx.send(HubDeliveryEvent::ReminderFired {
-                                                    reminder,
-                                                    fired_at,
-                                                });
-                                            }
-                                        }
-                                        Ok(Some(HubStreamEvent::Notification {
-                                            notification,
-                                            origin_host,
-                                            resolved_target,
-                                            ..
-                                        })) => {
-                                            if resolved_target.eq_ignore_ascii_case(&alias) {
-                                                let _ = delivery_tx.send(HubDeliveryEvent::Notification {
-                                                    notification,
-                                                    origin_host,
-                                                });
-                                            }
-                                        }
-                                        Ok(Some(HubStreamEvent::PresenceUpdated { presence })) => {
-                                            if let Ok(mut st) = self.status.lock() {
-                                                if let Some(existing) = st
-                                                    .peers_presence
-                                                    .iter_mut()
-                                                    .find(|p| p.host_alias.eq_ignore_ascii_case(&presence.host_alias))
-                                                {
-                                                    *existing = presence;
-                                                } else {
-                                                    st.peers_presence.push(presence);
+                                    () = self.notifier.notified() => {
+                                        self.run_sync_and_forward(&delivery_tx, false).await;
+                                    }
+                                    _ = connected_periodic.tick() => {
+                                        self.run_sync_and_forward(&delivery_tx, true).await;
+                                    }
+                                    ev_res = stream.next_event() => {
+                                        match ev_res {
+                                            Ok(Some(HubStreamEvent::Hello { hub_seq, .. })) => {
+                                                if hub_seq > self.memory.last_hub_seq().unwrap_or(0) {
+                                                    self.run_sync_and_forward(&delivery_tx, true).await;
                                                 }
                                             }
-                                        }
-                                        Ok(Some(HubStreamEvent::Heartbeat { .. })) => {}
-                                        Ok(None) => {
-                                            tracing::debug!("hub stream closed; reconnecting");
-                                            break;
-                                        }
-                                        Err(err) => {
-                                            self.record_offline_error(&err.to_string());
-                                            break;
+                                            Ok(Some(HubStreamEvent::Delta { hub_seq, origin_host })) => {
+                                                let local_seq = self.memory.last_hub_seq().unwrap_or(0);
+                                                if hub_seq > local_seq && !origin_host.eq_ignore_ascii_case(&alias) {
+                                                    self.run_sync_and_forward(&delivery_tx, true).await;
+                                                }
+                                            }
+                                            Ok(Some(HubStreamEvent::DocUpdated { origin_host, .. })) => {
+                                                if !origin_host.eq_ignore_ascii_case(&alias) {
+                                                    self.run_sync_and_forward(&delivery_tx, true).await;
+                                                }
+                                            }
+                                            Ok(Some(HubStreamEvent::ReminderFired {
+                                                reminder,
+                                                fired_at,
+                                                resolved_target,
+                                                ..
+                                            })) => {
+                                                let _ = self.memory.upsert_synced_reminder(&reminder);
+                                                if resolved_target.eq_ignore_ascii_case(&alias) {
+                                                    let _ = delivery_tx.send(HubDeliveryEvent::ReminderFired {
+                                                        reminder,
+                                                        fired_at,
+                                                    });
+                                                }
+                                            }
+                                            Ok(Some(HubStreamEvent::Notification {
+                                                notification,
+                                                origin_host,
+                                                resolved_target,
+                                                ..
+                                            })) => {
+                                                if resolved_target.eq_ignore_ascii_case(&alias) {
+                                                    let _ = delivery_tx.send(HubDeliveryEvent::Notification {
+                                                        notification,
+                                                        origin_host,
+                                                    });
+                                                }
+                                            }
+                                            Ok(Some(HubStreamEvent::PresenceUpdated { presence })) => {
+                                                if let Ok(mut st) = self.status.lock() {
+                                                    if let Some(existing) = st
+                                                        .peers_presence
+                                                        .iter_mut()
+                                                        .find(|p| p.host_alias.eq_ignore_ascii_case(&presence.host_alias))
+                                                    {
+                                                        *existing = presence;
+                                                    } else {
+                                                        st.peers_presence.push(presence);
+                                                    }
+                                                }
+                                            }
+                                            Ok(Some(HubStreamEvent::Heartbeat { .. })) => {}
+                                            Ok(None) => {
+                                                tracing::debug!("hub stream closed; reconnecting");
+                                                self.stream_connected.store(false, Ordering::Relaxed);
+                                                self.clear_presence_push_cache();
+                                                needs_reconnect_sync = true;
+                                                disconnected_periodic.reset();
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                self.stream_connected.store(false, Ordering::Relaxed);
+                                                self.clear_presence_push_cache();
+                                                needs_reconnect_sync = true;
+                                                disconnected_periodic.reset();
+                                                self.record_offline_error(&err.to_string());
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -1069,11 +1282,15 @@ impl HubSyncWorker {
                         }
                     }
                     Err(err) => {
+                        self.stream_connected.store(false, Ordering::Relaxed);
+                        self.clear_presence_push_cache();
+                        needs_reconnect_sync = true;
                         self.record_offline_error(&err.to_string());
                     }
                 }
 
-                // Offline wait: still flush if woken or periodic ticks, with exponential reconnect.
+                // Offline wait: keep fast `sync_interval_secs` fallback while disconnected,
+                // plus instant wakeups on local changes and exponential stream reconnect.
                 let timer = tokio::time::sleep(backoff);
                 tokio::pin!(timer);
                 tokio::select! {
@@ -1084,8 +1301,11 @@ impl HubSyncWorker {
                         }
                     }
                     () = &mut timer => {}
+                    _ = disconnected_periodic.tick() => {
+                        self.run_sync_and_forward(&delivery_tx, true).await;
+                    }
                     () = self.notifier.notified() => {
-                        self.run_sync_and_forward(&delivery_tx).await;
+                        self.run_sync_and_forward(&delivery_tx, true).await;
                     }
                 }
                 backoff = backoff.saturating_mul(2).min(max_backoff);
@@ -1095,20 +1315,27 @@ impl HubSyncWorker {
         (handle, delivery_rx)
     }
 
-    async fn run_sync_and_forward(&self, delivery_tx: &mpsc::UnboundedSender<HubDeliveryEvent>) {
-        match self.sync_once().await {
+    async fn run_sync_and_forward(
+        &self,
+        delivery_tx: &mpsc::UnboundedSender<HubDeliveryEvent>,
+        force_pull_delta: bool,
+    ) -> bool {
+        match self.sync_once_inner(force_pull_delta).await {
             Ok(events) => {
                 for ev in events {
                     let _ = delivery_tx.send(ev);
                 }
+                true
             }
             Err(err) => {
                 self.record_offline_error(&err.to_string());
+                false
             }
         }
     }
 
     fn record_offline_error(&self, msg: &str) {
+        self.clear_presence_push_cache();
         let queued = self.memory.count_unsynced_outbox().unwrap_or(0);
         if let Ok(mut st) = self.status.lock() {
             st.connected = false;
@@ -1117,6 +1344,22 @@ impl HubSyncWorker {
         }
         tracing::debug!(error = %msg, queued, "hub unreachable; continuing offline-first");
     }
+}
+
+struct DeskPushPayload {
+    threads: Vec<crate::types::TrackedThread>,
+    threads_sig: Option<String>,
+    fleet_context: Option<FleetContextState>,
+    fleet_context_sig: Option<String>,
+}
+
+fn fleet_context_signature(ctx: &FleetContextState) -> String {
+    let normalized = FleetContextState {
+        updated_at: None,
+        hub_seq: 0,
+        ..ctx.clone()
+    };
+    sha256_hex(&serde_json::to_string(&normalized).unwrap_or_default())
 }
 
 fn tag_file_with_host(alias: &str, raw: &str) -> String {
@@ -1871,5 +2114,353 @@ mod tests {
         let _ = shutdown_tx.send(true);
         hub_handle.shutdown().await;
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn connected_fallback_interval_relaxes_when_stream_connected() {
+        assert_eq!(connected_fallback_interval_secs(30), 300);
+        assert_eq!(connected_fallback_interval_secs(5), 300);
+        assert_eq!(connected_fallback_interval_secs(60), 600);
+        assert_eq!(connected_fallback_interval_secs(600), 3_600);
+        assert_eq!(connected_fallback_interval_secs(3_600), 3_600);
+    }
+
+    #[tokio::test]
+    async fn spoke_skips_redundant_presence_and_empty_pushes_when_idle_and_re_pushes_on_change_or_keepalive()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        let clock = Arc::new(MockClock::new(t0()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("idle-wal-test-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+
+        let push_hits = Arc::new(AtomicUsize::new(0));
+        let delta_hits = Arc::new(AtomicUsize::new(0));
+        let push_hits_mw = Arc::clone(&push_hits);
+        let delta_hits_mw = Arc::clone(&delta_hits);
+        let counted_router = router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let push_c = Arc::clone(&push_hits_mw);
+                let delta_c = Arc::clone(&delta_hits_mw);
+                async move {
+                    match req.uri().path() {
+                        "/v1/copilot/push" => {
+                            push_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        "/v1/copilot/delta" => {
+                            delta_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, counted_router, shutdown_rx).await;
+        });
+        let hub_url = format!("http://{addr}");
+
+        let dir_a = TempDir::new().unwrap();
+        let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
+        cfg_a.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(hub_url.clone()),
+            token: Some("idle-wal-test-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
+        mem_a
+            .upsert_tracked_thread(crate::types::TrackedThread {
+                thread_id: "t3-idle-1".into(),
+                host: "mac-a".into(),
+                environment_id: None,
+                project: "agent-desktop".into(),
+                topic: "Idle check".into(),
+                status: "running".into(),
+                updated_at: t0(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+        mem_a
+            .record_working_context(&["/tmp/example.rs".into()], Some("t3-idle-1"))
+            .unwrap();
+        let worker_a = HubSyncWorker::new(
+            cfg_a.clone(),
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            mem_a.clone(),
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_a).unwrap(),
+        );
+
+        // 1. Initial sync pushes threads, fleet_context, and presence once.
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(push_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Repeated idle syncs within PRESENCE_KEEPALIVE_SECS send ZERO POST /v1/copilot/push.
+        clock.advance(ChronoDuration::seconds(30));
+        worker_a.sync_once().await.unwrap();
+        clock.advance(ChronoDuration::seconds(30));
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(
+            push_hits.load(Ordering::Relaxed),
+            1,
+            "idle sync_once must skip empty POST /v1/copilot/push"
+        );
+
+        // 3. Presence change (screen_locked: false -> true) pushes immediately.
+        {
+            let mut st = worker_a.presence_state.lock().unwrap();
+            st.screen_locked = true;
+        }
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(push_hits.load(Ordering::Relaxed), 2);
+        assert!(hub_store.list_presence().unwrap()[0].screen_locked);
+
+        // 4. Still locked and idle -> skipped again.
+        clock.advance(ChronoDuration::seconds(60));
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(push_hits.load(Ordering::Relaxed), 2);
+
+        // 5. Activity / HUD open change pushes immediately.
+        clock.advance(ChronoDuration::seconds(10));
+        {
+            let mut st = worker_a.presence_state.lock().unwrap();
+            st.screen_locked = false;
+            st.hud_open = true;
+            st.last_activity_at = clock.now();
+        }
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(push_hits.load(Ordering::Relaxed), 3);
+        let p = &hub_store.list_presence().unwrap()[0];
+        assert!(!p.screen_locked);
+        assert!(p.hud_open);
+
+        // 6. Advancing past PRESENCE_KEEPALIVE_SECS re-pushes presence keepalive without
+        //    broadcasting a spurious PresenceUpdated event to peer streams.
+        let peer_client = HubSyncClient::new(
+            hub_url.clone(),
+            "idle-wal-test-token".into(),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let mut peer_stream = peer_client.open_stream("mac-peer", 0).await.unwrap();
+        // Consume initial Hello/Delta events.
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            while let Ok(Some(ev)) = peer_stream.next_event().await {
+                if matches!(ev, HubStreamEvent::Hello { .. }) {
+                    break;
+                }
+            }
+        })
+        .await;
+
+        clock.advance(ChronoDuration::seconds(PRESENCE_KEEPALIVE_SECS));
+        let keepalive_now = clock.now();
+        worker_a.sync_once().await.unwrap();
+        assert_eq!(push_hits.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            hub_store.list_presence().unwrap()[0].updated_at,
+            keepalive_now
+        );
+
+        let spurious_presence = tokio::time::timeout(Duration::from_millis(120), async {
+            while let Ok(Some(ev)) = peer_stream.next_event().await {
+                if matches!(ev, HubStreamEvent::PresenceUpdated { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !spurious_presence,
+            "unchanged keepalive presence refresh must not broadcast PresenceUpdated"
+        );
+
+        // 7. When spawned with a live NDJSON stream, local presence updates push immediately
+        //    WITHOUT triggering unnecessary GET /v1/copilot/delta calls, AND peers receive
+        //    PresenceUpdated when state materially changes.
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let (handle_a, _rx_a) = worker_a.spawn(stop_a);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let pushes_before_live = push_hits.load(Ordering::Relaxed);
+        let deltas_before_live = delta_hits.load(Ordering::Relaxed);
+
+        handle_a.report_presence(true, false, clock.now());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            push_hits.load(Ordering::Relaxed),
+            pushes_before_live + 1,
+            "connected stream should push presence change immediately"
+        );
+        assert_eq!(
+            delta_hits.load(Ordering::Relaxed),
+            deltas_before_live,
+            "connected stream should skip redundant GET /v1/copilot/delta on local presence push"
+        );
+
+        let saw_material_presence = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(Some(ev)) = peer_stream.next_event().await {
+                if let HubStreamEvent::PresenceUpdated { presence } = ev
+                    && presence.host_alias == "mac-a"
+                    && presence.screen_locked
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_material_presence,
+            "material screen_locked change must broadcast PresenceUpdated to connected peers"
+        );
+
+        // Identical locked presence report triggers no push.
+        handle_a.report_presence(true, false, clock.now());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            push_hits.load(Ordering::Relaxed),
+            pushes_before_live + 1,
+            "identical presence report must not send redundant push"
+        );
+
+        drop(peer_stream);
+
+        handle_a.request_shutdown();
+        let _ = shutdown_tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn spoke_reconnect_reannounces_online_presence_within_keepalive_window() {
+        let clock = Arc::new(MockClock::new(t0()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("reconnect-presence-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener1, addr, router1, hub_handle1) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (shutdown_tx1, shutdown_rx1) = watch::channel(false);
+        let server_task1 = tokio::spawn(async move {
+            let _ = serve_hub_http(listener1, router1, shutdown_rx1).await;
+        });
+
+        let dir_a = TempDir::new().unwrap();
+        let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
+        cfg_a.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(format!("http://{addr}")),
+            token: Some("reconnect-presence-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
+        let worker_a = HubSyncWorker::new(
+            cfg_a.clone(),
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            mem_a,
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_a).unwrap(),
+        );
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let (handle_a, _rx_a) = worker_a.spawn(stop_a);
+
+        // Wait until Spoke A is registered online on Hub.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if hub_store
+                    .list_presence()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.host_alias == "mac-a" && p.online)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("spoke should announce online on initial connect");
+
+        // Drop Hub #1 -> stream closes and Hub marks mac-a offline (`online = false`).
+        let _ = shutdown_tx1.send(true);
+        hub_handle1.shutdown().await;
+        let _ = server_task1.await;
+
+        assert!(
+            hub_store
+                .list_presence()
+                .unwrap()
+                .iter()
+                .any(|p| p.host_alias == "mac-a" && !p.online),
+            "stream drop must mark mac-a offline on Hub"
+        );
+
+        // Bring Hub #2 back on the exact same address with the same HubStore and ZERO clock
+        // advance (still well inside PRESENCE_KEEPALIVE_SECS).
+        let hub_cfg2 = HubConfig {
+            port: addr.port(),
+            ..hub_cfg
+        };
+        let (listener2, _addr2, router2, hub_handle2) =
+            bind_hub_http(&hub_cfg2, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+        let server_task2 = tokio::spawn(async move {
+            let _ = serve_hub_http(listener2, router2, shutdown_rx2).await;
+        });
+
+        // Spoke A reconnects and must immediately re-announce `online = true`.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if hub_store
+                    .list_presence()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.host_alias == "mac-a" && p.online)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reconnected spoke must re-announce online=true within keepalive window");
+
+        handle_a.request_shutdown();
+        let _ = shutdown_tx2.send(true);
+        hub_handle2.shutdown().await;
+        let _ = server_task2.await;
     }
 }
