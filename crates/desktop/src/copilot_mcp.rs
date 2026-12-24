@@ -1422,7 +1422,22 @@ mod tests {
         );
         let stop_b = Arc::new(AtomicBool::new(false));
         let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let health_client = HubSyncClient::from_config(&cfg_a).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if handle_b.status().connected
+                    && health_client
+                        .health()
+                        .await
+                        .is_ok_and(|h| h.connected_hosts.iter().any(|x| x == "mac-b"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("spoke B should register on hub stream before live notify");
 
         let live_res = mcp_a_remote_default
             .dispatch(
