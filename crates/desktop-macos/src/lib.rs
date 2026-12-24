@@ -30,13 +30,13 @@ mod macos_backend {
     use std::time::Duration;
 
     use desktop_core::{
-        AnnotateBox, EscKillSwitch, LiveFrameSink, LiveStreamHandle, PauseReason, PlatformBackend,
-        RawFrame, RawScreenshot, ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp,
-        VisualSample, VisualSource, YieldPause,
+        AnnotateBox, EscKillSwitch, FastFindResult, LiveFrameSink, LiveStreamHandle, PauseReason,
+        PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayItem, ResolvedRef, StepExecInfo,
+        Timestamp, VisualSample, VisualSource, YieldPause,
     };
     use desktop_proto::{
-        AppInfo, ClickMode, DisplayInfo, FocusMode, ImageFormat, KeyCombo, Modifiers, MouseButton,
-        PermissionsStatus, Point, ReadTextMode, ReadTextResult, RpcError, ScreenState,
+        AppInfo, ClickMode, DisplayInfo, FindParams, FocusMode, ImageFormat, KeyCombo, Modifiers,
+        MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, RpcError, ScreenState,
         ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
     };
     use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
@@ -54,6 +54,7 @@ mod macos_backend {
         refs: ax::AxRefStore,
         awake: power::DisplayAwakeGuard,
         stream: Arc<stream::WarmCaptureStream>,
+        batch_focus: input::BatchFocusHandle,
         ui: Option<UiHandle>,
     }
 
@@ -87,6 +88,7 @@ mod macos_backend {
                 refs: ax::AxRefStore::new(),
                 awake: power::DisplayAwakeGuard::new(),
                 stream,
+                batch_focus: input::new_batch_focus_handle(),
                 ui: Some(ui),
             }
         }
@@ -109,6 +111,7 @@ mod macos_backend {
                 refs: ax::AxRefStore::new(),
                 awake: power::DisplayAwakeGuard::new(),
                 stream: Arc::new(stream::WarmCaptureStream::new()),
+                batch_focus: input::new_batch_focus_handle(),
                 ui: None,
             }
         }
@@ -315,7 +318,24 @@ mod macos_backend {
             params: &SnapshotParams,
             redact_passwords: bool,
         ) -> Result<Snapshot, RpcError> {
-            ax::take_snapshot(&self.refs, params, redact_passwords)
+            ax::take_snapshot(&self.refs, params, redact_passwords, &self.stop_flag)
+        }
+
+        fn find_elements(
+            &self,
+            params: &FindParams,
+            redact_passwords: bool,
+        ) -> Result<Option<FastFindResult>, RpcError> {
+            ax::find_elements(&self.refs, params, redact_passwords, &self.stop_flag).map(Some)
+        }
+
+        fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn Send>> {
+            input::begin_action_batch(
+                &self.batch_focus,
+                focus_mode,
+                Arc::clone(&self.stop_flag),
+                Arc::clone(&self.pause_flag),
+            )
         }
 
         fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
@@ -399,6 +419,7 @@ mod macos_backend {
                 &self.refs,
                 &self.stop_flag,
                 &self.pause_flag,
+                Some(&self.batch_focus),
                 ref_id,
                 button,
                 count,
@@ -419,6 +440,7 @@ mod macos_backend {
             input::click_point(
                 &self.stop_flag,
                 &self.pause_flag,
+                Some(&self.batch_focus),
                 point,
                 button,
                 count,
@@ -445,6 +467,7 @@ mod macos_backend {
             input::drag(
                 &self.stop_flag,
                 &self.pause_flag,
+                Some(&self.batch_focus),
                 from,
                 to,
                 mods,
@@ -462,6 +485,7 @@ mod macos_backend {
             input::scroll(
                 &self.stop_flag,
                 &self.pause_flag,
+                Some(&self.batch_focus),
                 point,
                 direction,
                 amount,
@@ -480,6 +504,7 @@ mod macos_backend {
                 &self.refs,
                 &self.stop_flag,
                 &self.pause_flag,
+                Some(&self.batch_focus),
                 ref_id,
                 direction,
                 amount,
@@ -500,6 +525,7 @@ mod macos_backend {
                 &self.refs,
                 &self.stop_flag,
                 &self.pause_flag,
+                Some(&self.batch_focus),
                 ref_id,
                 text,
                 replace,

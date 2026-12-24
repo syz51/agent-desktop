@@ -517,11 +517,9 @@ impl DesktopClient {
         let peer_futs = fleet.hosts.into_iter().map(|(alias, peer)| async move {
             let start = Instant::now();
             let addr = peer.base_url();
-            let timeout = Duration::from_millis(
-                peer.connect_timeout_ms
-                    .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)
-                    .max(1500),
-            );
+            // Honor configured connect_timeout_ms for fast offline detection while allowing a
+            // small read margin after TCP/TLS connects.
+            let timeout = list_hosts_peer_timeout(peer.connect_timeout_ms);
             match self
                 .call_peer(&alias, &peer, RpcMethod::Status, Some(timeout))
                 .await
@@ -1031,6 +1029,11 @@ fn error_may_have_acquired_lease(method: &RpcMethod, code: ErrorCode) -> bool {
     true
 }
 
+fn list_hosts_peer_timeout(connect_timeout_ms: Option<u64>) -> Duration {
+    let connect_ms = connect_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+    Duration::from_millis(connect_ms.saturating_add(500).min(2_000))
+}
+
 async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, RpcError> {
     let mut payload = serde_json::to_vec(req)
         .map_err(|e| RpcError::new(ErrorCode::Internal, format!("encode request: {e}")))?;
@@ -1220,5 +1223,21 @@ mod tests {
             &RpcMethod::Act(ActParams::default()),
             &held_act
         ));
+    }
+
+    #[test]
+    fn list_hosts_peer_timeout_honors_configured_connect_timeout_without_1500ms_floor() {
+        assert_eq!(
+            list_hosts_peer_timeout(None),
+            Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS + 500)
+        );
+        assert_eq!(
+            list_hosts_peer_timeout(Some(300)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            list_hosts_peer_timeout(Some(5_000)),
+            Duration::from_millis(2_000)
+        );
     }
 }

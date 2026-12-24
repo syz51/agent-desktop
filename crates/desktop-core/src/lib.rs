@@ -18,7 +18,7 @@ pub mod tree;
 pub use annotate::{draw_annotations_bgra, draw_annotations_rgba};
 pub use audit::AuditLog;
 pub use backend::{
-    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayGeometry,
+    AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayGeometry,
     ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 pub use clock::{Clock, SystemClock};

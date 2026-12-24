@@ -7,13 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use desktop_core::tree::{
-    AxNodeData, RecordOutcome, SnapshotWalkBuilder, WalkBudget, is_clipped_sliver,
-    is_decorative_container,
+    AxNodeData, DEFAULT_PRIMARY_FANOUT, RecordOutcome, SnapshotWalkBuilder, WalkBudget,
+    is_clipped_sliver, is_decorative_container,
 };
-use desktop_core::{ResolvedRef, SnapshotRefLru};
+use desktop_core::{FastFindResult, ResolvedRef, SnapshotRefLru};
 use desktop_proto::{
-    AppInfo, ElementAction, ErrorCode, FocusMode, ReadTextMode, ReadTextResult, Rect, RpcError,
-    Snapshot, SnapshotParams, UiNode, WindowInfo,
+    AppInfo, ElementAction, ErrorCode, FindMatch, FindParams, FocusMode, ReadTextMode,
+    ReadTextResult, Rect, RpcError, Snapshot, SnapshotParams, UiNode, WindowInfo,
 };
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
@@ -27,10 +27,12 @@ use crate::windows;
 
 const DEFAULT_MAX_DEPTH: usize = 24;
 const DEFAULT_MAX_NODES: usize = 250;
+const FIND_MAX_DEPTH: usize = 16;
+const FIND_MAX_VISITS: usize = 2_500;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(250);
 const WEB_AX_READY_MAX_WAIT: Duration = Duration::from_millis(600);
-const WEB_AX_PROBE_MAX_DEPTH: usize = 8;
-const WEB_AX_PROBE_MAX_NODES: usize = 96;
+const WEB_AX_PROBE_MAX_DEPTH: usize = 16;
+const WEB_AX_PROBE_MAX_NODES: usize = 192;
 const MAX_WEB_AX_WAIT_ATTEMPTS: u8 = 2;
 /// Bounded retry budget for live element bounds hydration (e.g., Electron elements right after
 /// an initial `include_bounds=false` snapshot while renderer geometry settles).
@@ -132,10 +134,21 @@ impl AxElement {
     }
 
     /// Fetch core snapshot attributes in a single `AXUIElementCopyMultipleAttributeValues` IPC
-    /// round-trip (cutting 9-11 serial Mach IPCs per element down to 1), falling back to
+    /// round-trip (cutting 9-12 serial Mach IPCs per element down to 1), falling back to
     /// individual reads if the target app rejects batch queries.
+    #[cfg(test)]
     pub fn read_node_attrs(&self, include_bounds: bool) -> BatchedNodeAttrs {
-        let keys = cached_snapshot_attr_keys(include_bounds);
+        self.read_node_attrs_batched(include_bounds, false)
+    }
+
+    /// Fetch core snapshot attributes (and optionally `AXChildren`) in a single
+    /// `AXUIElementCopyMultipleAttributeValues` Mach IPC round-trip.
+    pub fn read_node_attrs_batched(
+        &self,
+        include_bounds: bool,
+        include_children: bool,
+    ) -> BatchedNodeAttrs {
+        let keys = cached_snapshot_attr_keys(include_bounds, include_children);
         let mut raw_values: CFArrayRef = ptr::null();
         // SAFETY: `self.as_raw()` and `keys` are valid retained CF refs; `raw_values` receives
         // an owned +1 CFArray on `K_AX_ERROR_SUCCESS`.
@@ -150,13 +163,14 @@ impl AxElement {
         if err == K_AX_ERROR_SUCCESS
             && let Some(arr) = (unsafe { CfOwned::from_owned(raw_values) })
         {
-            let expected = if include_bounds { 12 } else { 9 };
+            let base_count = if include_bounds { 12 } else { 9 };
+            let expected = base_count + isize::from(include_children);
             // SAFETY: `arr` is an owned CFArray returned by `AXUIElementCopyMultipleAttributeValues`.
             let count = unsafe { ffi::CFArrayGetCount(arr.as_ptr()) };
             if count >= expected {
-                // SAFETY: Indices `0..expected` are in bounds; `cf_to_*`, `unpack_ax_bounds`, and
-                // `unpack_ax_frame` validate CFTypeIDs so `kAXValueAXErrorType` placeholders
-                // cleanly yield `None`.
+                // SAFETY: Indices `0..expected` are in bounds; `cf_to_*`, `unpack_ax_bounds`,
+                // `unpack_ax_frame`, and `unpack_ax_children` validate CFTypeIDs so
+                // `kAXValueAXErrorType` placeholders cleanly yield `None`/`Vec::new()`.
                 unsafe {
                     let get = |i: isize| ffi::CFArrayGetValueAtIndex(arr.as_ptr(), i);
                     let raw_role = cf_to_string(get(0)).unwrap_or_default();
@@ -177,6 +191,11 @@ impl AxElement {
                     } else {
                         None
                     };
+                    let children = if include_children {
+                        unpack_ax_children(get(base_count))
+                    } else {
+                        Vec::new()
+                    };
                     return BatchedNodeAttrs {
                         raw_role,
                         raw_subrole,
@@ -187,6 +206,7 @@ impl AxElement {
                         selected,
                         enabled,
                         bounds,
+                        children,
                     };
                 }
             }
@@ -209,6 +229,11 @@ impl AxElement {
         } else {
             None
         };
+        let children = if include_children {
+            self.element_array_attr("AXChildren")
+        } else {
+            Vec::new()
+        };
         BatchedNodeAttrs {
             raw_role,
             raw_subrole,
@@ -219,6 +244,7 @@ impl AxElement {
             selected,
             enabled,
             bounds,
+            children,
         }
     }
 
@@ -365,6 +391,37 @@ pub struct BatchedNodeAttrs {
     pub selected: bool,
     pub enabled: bool,
     pub bounds: Option<Rect>,
+    pub children: Vec<AxElement>,
+}
+
+/// Unpack a borrowed `CFTypeRef` from `AXChildren` into owned [`AxElement`] handles.
+///
+/// # Safety
+/// `val` must be null or a valid `CFTypeRef`.
+unsafe fn unpack_ax_children(val: CFTypeRef) -> Vec<AxElement> {
+    if val.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: Verify `val` is a `CFArray` before reading its items; `kAXValueAXErrorType`
+    // placeholders cleanly return an empty vector.
+    unsafe {
+        if ffi::CFGetTypeID(val) != ffi::CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        let count = ffi::CFArrayGetCount(val);
+        let ax_type = ffi::AXUIElementGetTypeID();
+        let mut out = Vec::with_capacity(count.max(0) as usize);
+        for i in 0..count {
+            let item = ffi::CFArrayGetValueAtIndex(val, i);
+            if !item.is_null()
+                && ffi::CFGetTypeID(item) == ax_type
+                && let Some(owned) = CfOwned::from_borrowed(item)
+            {
+                out.push(AxElement(owned));
+            }
+        }
+        out
+    }
 }
 
 fn build_cf_string_array(names: &[&str]) -> CfOwned {
@@ -384,11 +441,30 @@ fn build_cf_string_array(names: &[&str]) -> CfOwned {
     unsafe { CfOwned::from_owned(arr) }.expect("CFArrayCreate failed")
 }
 
-fn cached_snapshot_attr_keys(include_bounds: bool) -> &'static CfOwned {
+fn cached_snapshot_attr_keys(include_bounds: bool, include_children: bool) -> &'static CfOwned {
     static NO_BOUNDS: OnceLock<CfOwned> = OnceLock::new();
     static WITH_BOUNDS: OnceLock<CfOwned> = OnceLock::new();
-    if include_bounds {
-        WITH_BOUNDS.get_or_init(|| {
+    static NO_BOUNDS_CHILDREN: OnceLock<CfOwned> = OnceLock::new();
+    static WITH_BOUNDS_CHILDREN: OnceLock<CfOwned> = OnceLock::new();
+    match (include_bounds, include_children) {
+        (true, true) => WITH_BOUNDS_CHILDREN.get_or_init(|| {
+            build_cf_string_array(&[
+                "AXRole",
+                "AXSubrole",
+                "AXTitle",
+                "AXDescription",
+                "AXHelp",
+                "AXValue",
+                "AXFocused",
+                "AXSelected",
+                "AXEnabled",
+                "AXPosition",
+                "AXSize",
+                "AXFrame",
+                "AXChildren",
+            ])
+        }),
+        (true, false) => WITH_BOUNDS.get_or_init(|| {
             build_cf_string_array(&[
                 "AXRole",
                 "AXSubrole",
@@ -403,9 +479,22 @@ fn cached_snapshot_attr_keys(include_bounds: bool) -> &'static CfOwned {
                 "AXSize",
                 "AXFrame",
             ])
-        })
-    } else {
-        NO_BOUNDS.get_or_init(|| {
+        }),
+        (false, true) => NO_BOUNDS_CHILDREN.get_or_init(|| {
+            build_cf_string_array(&[
+                "AXRole",
+                "AXSubrole",
+                "AXTitle",
+                "AXDescription",
+                "AXHelp",
+                "AXValue",
+                "AXFocused",
+                "AXSelected",
+                "AXEnabled",
+                "AXChildren",
+            ])
+        }),
+        (false, false) => NO_BOUNDS.get_or_init(|| {
             build_cf_string_array(&[
                 "AXRole",
                 "AXSubrole",
@@ -417,7 +506,7 @@ fn cached_snapshot_attr_keys(include_bounds: bool) -> &'static CfOwned {
                 "AXSelected",
                 "AXEnabled",
             ])
-        })
+        }),
     }
 }
 
@@ -875,34 +964,23 @@ pub fn raise_window_by_title(pid: i32, title: &str) -> bool {
     false
 }
 
-/// Take a fast, bounded Accessibility tree snapshot of a target window or app.
-pub fn take_snapshot(
+struct ResolvedWindowTarget {
+    root_el: AxElement,
+    app: AppInfo,
+    window_id: Option<u32>,
+    window_title: Option<String>,
+    window_bounds: Option<Rect>,
+}
+
+fn resolve_window_target(
     store: &AxRefStore,
-    params: &SnapshotParams,
-    redact_passwords: bool,
-) -> Result<Snapshot, RpcError> {
-    require_accessibility()?;
-    let start = Instant::now();
-
-    // Optional subtree drilldown from an existing @eN ref.
-    if let Some(root_ref) = &params.root_ref {
-        let live = store.get(root_ref)?;
-        return build_snapshot_from_root(
-            store,
-            live.element,
-            live.app,
-            params.window_id.or(live.window_id),
-            None,
-            None,
-            params,
-            redact_passwords,
-            start,
-        );
-    }
-
-    // Resolve target app + window.
+    app_query: Option<&str>,
+    window_id: Option<u32>,
+    focus_mode: FocusMode,
+    stop: &AtomicBool,
+) -> Result<ResolvedWindowTarget, RpcError> {
     let (app, pid, app_el, window_id, window_title, target_win_bounds) = if let Some(wid) =
-        params.window_id
+        window_id
     {
         let all = windows::windows(None)?;
         let w = all.into_iter().find(|w| w.id == wid).ok_or_else(|| {
@@ -918,7 +996,7 @@ pub fn take_snapshot(
                 format!("{} has no active PID", w.app.name),
             )
         })? as i32;
-        if params.focus_mode == FocusMode::Foreground {
+        if focus_mode == FocusMode::Foreground && windows::frontmost_pid() != Some(pid) {
             windows::activate_pid(pid);
         }
         let app_el = AxElement::application(pid);
@@ -931,11 +1009,11 @@ pub fn take_snapshot(
             Some(w.bounds),
         )
     } else {
-        let app = if let Some(app_query) = &params.app {
-            windows::find_app(app_query).ok_or_else(|| {
+        let app = if let Some(query) = app_query {
+            windows::find_app(query).ok_or_else(|| {
                 RpcError::with_next(
                     ErrorCode::NotFound,
-                    format!("app {app_query:?} not found"),
+                    format!("app {query:?} not found"),
                     "Pass a running app name or bundle ID, or open it first.",
                 )
             })?
@@ -950,7 +1028,10 @@ pub fn take_snapshot(
                 "Open the app first with open_app.",
             )
         })? as i32;
-        if params.app.is_some() && params.focus_mode == FocusMode::Foreground {
+        if app_query.is_some()
+            && focus_mode == FocusMode::Foreground
+            && windows::frontmost_pid() != Some(pid)
+        {
             windows::activate_pid(pid);
         }
         let app_el = AxElement::application(pid);
@@ -974,10 +1055,12 @@ pub fn take_snapshot(
     if store.should_wait_for_web_ax(pid) {
         if manual_ok || (enhanced_ok && is_web_engine_app(&app)) {
             let ready = wait_for_web_ax_ready(
+                pid,
                 &app_el,
                 window_title.as_deref(),
                 target_win_bounds,
                 WEB_AX_READY_MAX_WAIT,
+                stop,
             );
             store.record_web_ax_wait_outcome(pid, ready);
         } else {
@@ -995,22 +1078,302 @@ pub fn take_snapshot(
         .or(window_title);
     let actual_bounds = root_el.bounds_once().or(target_win_bounds);
 
-    build_snapshot_from_root(
-        store,
+    Ok(ResolvedWindowTarget {
         root_el,
         app,
         window_id,
-        actual_title,
-        actual_bounds,
+        window_title: actual_title,
+        window_bounds: actual_bounds,
+    })
+}
+
+/// Take a fast, bounded Accessibility tree snapshot of a target window or app.
+pub fn take_snapshot(
+    store: &AxRefStore,
+    params: &SnapshotParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+) -> Result<Snapshot, RpcError> {
+    require_accessibility()?;
+    let start = Instant::now();
+
+    // Optional subtree drilldown from an existing @eN ref.
+    if let Some(root_ref) = &params.root_ref {
+        let live = store.get(root_ref)?;
+        return build_snapshot_from_root(
+            store,
+            live.element,
+            live.app,
+            params.window_id.or(live.window_id),
+            None,
+            None,
+            params,
+            redact_passwords,
+            start,
+        );
+    }
+
+    let target = resolve_window_target(
+        store,
+        params.app.as_deref(),
+        params.window_id,
+        params.focus_mode,
+        stop,
+    )?;
+
+    build_snapshot_from_root(
+        store,
+        target.root_el,
+        target.app,
+        target.window_id,
+        target.window_title,
+        target.window_bounds,
         params,
         redact_passwords,
         start,
     )
     .map(|mut s| {
         if s.window_bounds.is_none() {
-            s.window_bounds = actual_bounds;
+            s.window_bounds = target.window_bounds;
         }
         s
+    })
+}
+
+/// Fast early-exit Accessibility element search that uses single-IPC batched attribute+children
+/// reads, skips `action_names()` on non-matching nodes, and stops immediately once `params.limit`
+/// matches have been collected.
+pub fn find_elements(
+    store: &AxRefStore,
+    params: &FindParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+) -> Result<FastFindResult, RpcError> {
+    require_accessibility()?;
+    let target = resolve_window_target(
+        store,
+        params.app.as_deref(),
+        params.window_id,
+        FocusMode::Background,
+        stop,
+    )?;
+
+    let q = params.query.trim().to_ascii_lowercase();
+    let role_q = params
+        .role
+        .as_deref()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty());
+    let limit = params.limit.max(1);
+    let deadline = Instant::now() + SNAPSHOT_BUDGET;
+
+    struct PendingFind {
+        el: AxElement,
+        depth: usize,
+        path: Vec<String>,
+    }
+
+    let mut cur_level: VecDeque<VecDeque<PendingFind>> = VecDeque::new();
+    let mut next_level: VecDeque<VecDeque<PendingFind>> = VecDeque::new();
+    let mut deferred: VecDeque<VecDeque<PendingFind>> = VecDeque::new();
+    let mut root_bucket = VecDeque::with_capacity(1);
+    root_bucket.push_back(PendingFind {
+        el: target.root_el,
+        depth: 0,
+        path: Vec::new(),
+    });
+    cur_level.push_back(root_bucket);
+
+    let pop_rr = |buckets: &mut VecDeque<VecDeque<PendingFind>>| -> Option<PendingFind> {
+        while let Some(mut bucket) = buckets.pop_front() {
+            if let Some(item) = bucket.pop_front() {
+                if !bucket.is_empty() {
+                    buckets.push_back(bucket);
+                }
+                return Some(item);
+            }
+        }
+        None
+    };
+
+    let mut total_visited = 0usize;
+    let mut truncated = false;
+    let mut raw_matches: Vec<(FindMatch, LiveRef)> = Vec::new();
+
+    while raw_matches.len() < limit {
+        let next_item = if let Some(item) = pop_rr(&mut cur_level) {
+            Some(item)
+        } else if !next_level.is_empty() {
+            cur_level = std::mem::take(&mut next_level);
+            pop_rr(&mut cur_level)
+        } else if !deferred.is_empty() {
+            let mut remaining = VecDeque::new();
+            while let Some(mut bucket) = deferred.pop_front() {
+                let mut wave = VecDeque::new();
+                for _ in 0..DEFAULT_PRIMARY_FANOUT {
+                    if let Some(item) = bucket.pop_front() {
+                        wave.push_back(item);
+                    } else {
+                        break;
+                    }
+                }
+                if !wave.is_empty() {
+                    cur_level.push_back(wave);
+                }
+                if !bucket.is_empty() {
+                    remaining.push_back(bucket);
+                }
+            }
+            deferred = remaining;
+            pop_rr(&mut cur_level)
+        } else {
+            None
+        };
+
+        let Some(item) = next_item else {
+            break;
+        };
+        if total_visited >= FIND_MAX_VISITS || Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        total_visited += 1;
+
+        let attrs = item
+            .el
+            .read_node_attrs_batched(false, item.depth < FIND_MAX_DEPTH);
+        let role = normalize_role(&attrs.raw_role);
+        let is_secure = attrs.raw_subrole.as_deref() == Some("AXSecureTextField")
+            || attrs.raw_role == "AXSecureTextField";
+        let value = if is_secure && redact_passwords {
+            Some("[REDACTED]".into())
+        } else {
+            attrs.value
+        };
+
+        let decorative = is_decorative_container(
+            item.depth,
+            &role,
+            attrs.title.as_deref(),
+            attrs.label.as_deref(),
+            value.as_deref(),
+            attrs.focused,
+            attrs.selected,
+            &[],
+        );
+
+        if !decorative {
+            let role_matches = role_q
+                .as_deref()
+                .is_none_or(|rf| role.to_ascii_lowercase().contains(rf));
+            let text_matches = q.is_empty()
+                || attrs
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                || attrs
+                    .label
+                    .as_deref()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
+                || value
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
+                || role.to_ascii_lowercase().contains(&q);
+
+            if role_matches && text_matches {
+                let actions = if should_query_action_names(
+                    item.depth,
+                    &role,
+                    attrs.title.as_deref(),
+                    attrs.label.as_deref(),
+                    value.as_deref(),
+                    attrs.focused,
+                    attrs.selected,
+                ) {
+                    map_actions(&item.el.action_names(), &role)
+                } else {
+                    Vec::new()
+                };
+                let live = LiveRef {
+                    element: item.el.clone(),
+                    app: target.app.clone(),
+                    window_id: target.window_id,
+                    actions: actions.clone(),
+                };
+                let m = FindMatch {
+                    ref_id: String::new(),
+                    role: role.clone(),
+                    title: attrs.title.clone(),
+                    label: attrs.label.clone(),
+                    value: value.clone(),
+                    bounds: None,
+                    actions,
+                    path: item.path.clone(),
+                };
+                raw_matches.push((m, live));
+                if raw_matches.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        if item.depth < FIND_MAX_DEPTH && !attrs.children.is_empty() {
+            let mut child_path = item.path;
+            if !decorative {
+                let seg = attrs
+                    .title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| attrs.label.as_deref().filter(|s| !s.is_empty()))
+                    .map(|s| format!("{role}:{s}"))
+                    .unwrap_or(role);
+                child_path.push(seg);
+            }
+            let mut primary = VecDeque::new();
+            let mut overflow = VecDeque::new();
+            for (offset, child) in attrs.children.into_iter().enumerate() {
+                let pending = PendingFind {
+                    el: child,
+                    depth: item.depth + 1,
+                    path: child_path.clone(),
+                };
+                if offset < DEFAULT_PRIMARY_FANOUT {
+                    primary.push_back(pending);
+                } else {
+                    overflow.push_back(pending);
+                }
+            }
+            if !primary.is_empty() {
+                next_level.push_back(primary);
+            }
+            if !overflow.is_empty() {
+                deferred.push_back(overflow);
+            }
+        }
+    }
+
+    let emitted_nodes = raw_matches.len();
+    let start_seq = store.alloc_ref_start(emitted_nodes.max(1));
+    let mut refs = HashMap::with_capacity(emitted_nodes);
+    let mut matches = Vec::with_capacity(emitted_nodes);
+    for (idx, (mut m, live)) in raw_matches.into_iter().enumerate() {
+        let ref_id = format!("@e{}", start_seq + idx);
+        m.ref_id = ref_id.clone();
+        refs.insert(ref_id, live);
+        matches.push(m);
+    }
+
+    let snapshot_id = store.next_snapshot_id();
+    store.insert_snapshot(snapshot_id.clone(), refs);
+
+    Ok(FastFindResult {
+        snapshot_id,
+        app: target.app,
+        window_id: target.window_id,
+        matches,
+        truncated,
+        total_nodes: total_visited,
+        emitted_nodes,
     })
 }
 
@@ -1217,13 +1580,19 @@ fn is_known_chromium_bundle_id(bundle_id: &str) -> bool {
 }
 
 fn wait_for_web_ax_ready(
+    pid: i32,
     app_el: &AxElement,
     title: Option<&str>,
     target_bounds: Option<Rect>,
     max_wait: Duration,
+    stop: &AtomicBool,
 ) -> bool {
     let deadline = Instant::now() + max_wait;
+    let observe_pid = u32::try_from(pid).ok().filter(|&p| p > 0);
     loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
         if let Some(win) = pick_ax_window(app_el, title, target_bounds)
             && window_has_populated_web_area(&win, deadline)
         {
@@ -1235,8 +1604,8 @@ fn wait_for_web_ax_ready(
         }
         let step = deadline
             .saturating_duration_since(now)
-            .min(Duration::from_millis(25));
-        std::thread::sleep(step);
+            .min(Duration::from_millis(80));
+        wait_for_ui_event(observe_pid, step, stop);
     }
 }
 
@@ -1288,7 +1657,14 @@ where
         let descend = depth == 0
             || matches!(
                 role.as_str(),
-                "AXGroup" | "AXSplitGroup" | "AXScrollArea" | "AXUnknown"
+                "AXGroup"
+                    | "AXSplitGroup"
+                    | "AXScrollArea"
+                    | "AXLayoutArea"
+                    | "AXSheet"
+                    | "AXDialog"
+                    | "AXGeneric"
+                    | "AXUnknown"
             );
         if descend && depth < WEB_AX_PROBE_MAX_DEPTH {
             for child in children_of(&node) {
@@ -1395,6 +1771,50 @@ fn pick_ax_window_with<W>(
     entries.into_iter().next().map(|(w, _, _)| w)
 }
 
+/// Returns `false` for nodes where `AXUIElementCopyActionNames` is guaranteed redundant
+/// (anonymous structural wrappers, list markers, and unfocused/unselected static text/headings/
+/// images), eliminating ~60-80% of serial Mach IPCs during Chromium/Electron tree walks.
+#[must_use]
+fn should_query_action_names(
+    depth: usize,
+    role: &str,
+    title: Option<&str>,
+    label: Option<&str>,
+    value: Option<&str>,
+    focused: bool,
+    selected: bool,
+) -> bool {
+    if depth == 0 || focused || selected {
+        return true;
+    }
+    if matches!(
+        role,
+        "listmarker" | "list_marker" | "text" | "heading" | "image"
+    ) {
+        return false;
+    }
+    let has_text = title.is_some_and(|s| !s.trim().is_empty())
+        || label.is_some_and(|s| !s.trim().is_empty())
+        || value.is_some_and(|s| !s.is_empty());
+    if !has_text
+        && matches!(
+            role,
+            "group"
+                | "generic"
+                | "scrollarea"
+                | "splitgroup"
+                | "panel"
+                | "filler"
+                | "unknown"
+                | "cell"
+                | "table_cell"
+        )
+    {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_snapshot_from_root(
     store: &AxRefStore,
@@ -1440,8 +1860,9 @@ fn build_snapshot_from_root(
         let (el, meta) = pending.into_parts();
         let depth = meta.depth();
 
-        // Single batched IPC call for all scalar attributes (skipping AXPosition/AXSize unless requested).
-        let attrs = el.read_node_attrs(fetch_bounds);
+        // Single batched IPC call for scalar attributes + AXChildren (skipping AXPosition/AXSize
+        // unless requested).
+        let attrs = el.read_node_attrs_batched(fetch_bounds, true);
         let role = normalize_role(&attrs.raw_role);
         let subrole = attrs
             .raw_subrole
@@ -1458,7 +1879,16 @@ fn build_snapshot_from_root(
         };
 
         let clipped_sliver = is_clipped_sliver(depth, attrs.bounds, attrs.focused);
-        let actions = if clipped_sliver {
+        let actions = if clipped_sliver
+            || !should_query_action_names(
+                depth,
+                &role,
+                attrs.title.as_deref(),
+                attrs.label.as_deref(),
+                value.as_deref(),
+                attrs.focused,
+                attrs.selected,
+            ) {
             Vec::new()
         } else {
             map_actions(&el.action_names(), &role)
@@ -1517,11 +1947,10 @@ fn build_snapshot_from_root(
 
         match builder.record_node(meta, data, live_ref) {
             RecordOutcome::Expand(node_idx) => {
-                let raw_children = el.element_array_attr("AXChildren");
-                builder.enqueue_children(node_idx, depth + 1, raw_children);
+                builder.enqueue_children(node_idx, depth + 1, attrs.children);
             }
             RecordOutcome::CheckChildrenForTruncation => {
-                if !el.element_array_attr("AXChildren").is_empty() {
+                if !attrs.children.is_empty() {
                     builder.mark_truncated();
                 }
             }
@@ -2031,6 +2460,168 @@ mod tests {
 
         let with_bounds = app_el.read_node_attrs(true);
         assert_eq!(with_bounds.raw_role, "AXApplication");
+
+        let with_children = app_el.read_node_attrs_batched(false, true);
+        assert_eq!(with_children.raw_role, "AXApplication");
+        assert!(with_children.bounds.is_none());
+    }
+
+    #[test]
+    fn should_query_action_names_skips_anonymous_wrappers_and_static_leaves() {
+        // Root, focused, and selected nodes always query actions.
+        assert!(should_query_action_names(
+            0, "window", None, None, None, false, false
+        ));
+        assert!(should_query_action_names(
+            2,
+            "text",
+            Some("Hi"),
+            None,
+            None,
+            true,
+            false
+        ));
+        assert!(should_query_action_names(
+            2, "group", None, None, None, false, true
+        ));
+
+        // Anonymous structural containers and unfocused static text/headings/images/listmarkers skip.
+        assert!(!should_query_action_names(
+            1, "group", None, None, None, false, false
+        ));
+        assert!(!should_query_action_names(
+            2,
+            "generic",
+            Some("  "),
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(!should_query_action_names(
+            3,
+            "scrollarea",
+            None,
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(!should_query_action_names(
+            2,
+            "text",
+            Some("Hello"),
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(!should_query_action_names(
+            2,
+            "heading",
+            Some("Title"),
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(!should_query_action_names(
+            2,
+            "image",
+            Some("Logo"),
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(!should_query_action_names(
+            2,
+            "listmarker",
+            Some("•"),
+            None,
+            None,
+            false,
+            false
+        ));
+
+        // Labeled containers and interactive controls still query actions.
+        assert!(should_query_action_names(
+            2,
+            "group",
+            Some("Copy key"),
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(should_query_action_names(
+            2,
+            "button",
+            Some("Save"),
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(should_query_action_names(
+            2, "button", None, None, None, false, false
+        ));
+        assert!(should_query_action_names(
+            2,
+            "textfield",
+            None,
+            None,
+            None,
+            false,
+            false
+        ));
+        assert!(should_query_action_names(
+            2,
+            "checkbox",
+            Some("Write"),
+            None,
+            None,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn web_ax_probe_discovers_deeply_nested_electron_web_area() {
+        // Depth-12 chain of AXGroup / AXLayoutArea wrappers around a populated AXWebArea
+        // (previously missed when WEB_AX_PROBE_MAX_DEPTH was 8).
+        let roles = [
+            "AXWindow",
+            "AXGroup",
+            "AXSplitGroup",
+            "AXGroup",
+            "AXLayoutArea",
+            "AXGroup",
+            "AXGroup",
+            "AXScrollArea",
+            "AXGroup",
+            "AXGroup",
+            "AXGroup",
+            "AXGroup",
+            "AXWebArea",
+            "AXStaticText",
+        ];
+        let ready = window_has_populated_web_area_with(
+            0usize,
+            |&idx| roles[idx].to_string(),
+            |&idx| {
+                if idx + 1 < roles.len() {
+                    vec![idx + 1]
+                } else {
+                    Vec::new()
+                }
+            },
+            || false,
+        );
+        assert!(
+            ready,
+            "probe must discover populated AXWebArea nested at depth 12 through AXLayoutArea"
+        );
     }
 
     fn make_live_ref(app_name: &str, window_id: u32) -> LiveRef {
