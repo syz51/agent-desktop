@@ -2692,7 +2692,9 @@ impl DesktopEngine {
                                 .collect();
                             rewrite_snapshot_refs(&mut s, &new_to_old);
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.last_snapshot = Some(s);
+                            if st.last_snapshot_id.as_deref() == Some(s.snapshot_id.as_str()) {
+                                st.last_snapshot = Some(s);
+                            }
                         }
                         diff
                     });

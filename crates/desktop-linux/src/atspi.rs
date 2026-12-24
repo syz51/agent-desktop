@@ -125,7 +125,7 @@ impl LinuxRefStore {
     pub fn resolve(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
         let entry = self.get(ref_id)?;
         Ok(ResolvedRef {
-            ref_id: entry.ref_id,
+            ref_id: ref_id.to_string(),
             app: entry.app,
             window_id: entry.window_id,
             bounds: entry.bounds,
@@ -1619,6 +1619,6 @@ mod tests {
                 &[("@e1".into(), next.root.ref_id.clone())],
             );
         }
-        assert!(store.get("@e1").is_ok());
+        assert_eq!(store.resolve("@e1").unwrap().ref_id, "@e1");
     }
 }

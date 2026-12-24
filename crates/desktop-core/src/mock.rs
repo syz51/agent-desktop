@@ -1067,13 +1067,15 @@ impl PlatformBackend for MockBackend {
             ));
         }
         if let Some(lru) = st.lru_refs.as_mut() {
-            return lru.get(ref_id).cloned().ok_or_else(|| {
+            let mut resolved = lru.get(ref_id).cloned().ok_or_else(|| {
                 RpcError::with_next(
                     ErrorCode::StaleRef,
                     format!("unknown or expired element ref {ref_id:?}"),
                     "Take a fresh snapshot or find call to obtain current @eN refs.",
                 )
-            });
+            })?;
+            resolved.ref_id = ref_id.to_string();
+            return Ok(resolved);
         }
         Ok(ResolvedRef {
             ref_id: ref_id.into(),

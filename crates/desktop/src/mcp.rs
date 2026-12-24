@@ -598,7 +598,7 @@ pub fn tools() -> Vec<Tool> {
             "text": { "type": "string" },
             "from": { "type": "string" },
             "quiet_ms": { "type": "integer" },
-            "target": { "type": "object" },
+            "target": { "type": "object", "description": "see screenshot" },
             "conditions": { "type": "array", "items": { "type": "object" } }
         },
         "additionalProperties": false
@@ -740,7 +740,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "find",
-            "Search AX tree by query/role for @eN refs.",
+            "Search AX tree for @eN refs.",
             json!({
                 "type": "object",
                 "required": ["query"],
@@ -757,7 +757,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "screenshot",
-            "Capture screen/window/region.",
+            "Capture screenshot.",
             json!({
                 "type": "object",
                 "properties": {
@@ -774,7 +774,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 steps.",
+            "Run 1..25 steps",
             json!({
                 "type": "object",
                 "required": ["steps"],
@@ -795,7 +795,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "read_text",
-            "Read @eN value/selection/clipboard.",
+            "Read value/selection/clipboard.",
             json!({
                 "type": "object",
                 "properties": {
@@ -838,7 +838,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "overlay",
-            "Show/clear click-through overlays.",
+            "Show/clear overlays.",
             json!({
                 "type": "object",
                 "properties": {
@@ -851,7 +851,7 @@ pub fn tools() -> Vec<Tool> {
                             "required": ["target"],
                             "properties": {
                                 "id": { "type": "string" },
-                                "target": { "type": "object", "description": "{ref}|{x,y,width,height}|{x,y}" },
+                                "target": { "type": "object", "description": "ref|x,y,width,height|x,y" },
                                 "style": { "type": "string", "enum": ["box", "circle", "arrow", "pointer", "callout"] },
                                 "label": { "type": "string" },
                                 "color": { "type": "string" },
