@@ -123,6 +123,7 @@ pub struct CdpConnection {
     ws: LoopbackWsClient,
     next_id: u64,
     sessions: HashMap<String, String>,
+    io_timeout: Duration,
     /// Set to `true` only on transport/socket/timeout failure (never on valid CDP JSON-RPC
     /// protocol errors such as detached DOM nodes), so callers know whether to recycle the socket.
     transport_broken: bool,
@@ -142,12 +143,13 @@ impl CdpConnection {
     /// Connect to a validated loopback [`CdpEndpoint`] (resolving `GET /json/version` first
     /// when configured as an HTTP discovery port).
     pub fn connect(endpoint: &CdpEndpoint) -> Result<Self, RpcError> {
-        Self::connect_with_handshake_timeout(endpoint, HANDSHAKE_TIMEOUT)
+        Self::connect_with_timeouts(endpoint, HANDSHAKE_TIMEOUT, IO_TIMEOUT)
     }
 
-    pub fn connect_with_handshake_timeout(
+    pub fn connect_with_timeouts(
         endpoint: &CdpEndpoint,
         handshake_timeout: Duration,
+        io_timeout: Duration,
     ) -> Result<Self, RpcError> {
         let resolved = match endpoint {
             CdpEndpoint::Ws { .. } => endpoint.clone(),
@@ -169,11 +171,12 @@ impl CdpConnection {
         };
         let mut ws =
             LoopbackWsClient::connect(&host, port, &path, CONNECT_TIMEOUT, handshake_timeout)?;
-        ws.set_io_timeout(IO_TIMEOUT);
+        ws.set_io_timeout(io_timeout);
         Ok(Self {
             ws,
             next_id: 1,
             sessions: HashMap::new(),
+            io_timeout,
             transport_broken: false,
         })
     }
@@ -217,7 +220,7 @@ impl CdpConnection {
         }
 
         // Read frames until the matching JSON-RPC response arrives (ignoring async CDP events).
-        let deadline = Instant::now() + IO_TIMEOUT;
+        let deadline = Instant::now() + self.io_timeout;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1360,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_timeout_waits_for_delayed_m144_consent_upgrade() {
+    fn handshake_timeout_decouples_m144_consent_wait_from_post_handshake_io_timeout() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::thread;
@@ -1369,33 +1372,40 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut key = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line.is_empty() {
-                    break;
+            for idx in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut key = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':')
+                        && n.trim().eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        key = v.trim().to_string();
+                    }
                 }
-                if let Some((n, v)) = line.split_once(':')
-                    && n.trim().eq_ignore_ascii_case("sec-websocket-key")
-                {
-                    key = v.trim().to_string();
+                // Delay 350 ms to simulate Chromium M144+ waiting for user Allow click.
+                thread::sleep(Duration::from_millis(350));
+                let accept = compute_ws_accept(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 WebSocket Protocol Handshake\r\n\
+                     Upgrade: WebSocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = reader.get_mut().write_all(resp.as_bytes());
+                let _ = reader.get_mut().flush();
+                if idx == 1 {
+                    // Hold socket open without replying to Target.getTargets so post-handshake
+                    // io_timeout (120 ms) is exercised distinctly from handshake_timeout (1.5 s).
+                    let _ = done_rx.recv_timeout(Duration::from_secs(3));
                 }
             }
-            // Simulate Chromium M144+ holding the 101 upgrade while user clicks Allow.
-            thread::sleep(Duration::from_millis(250));
-            let accept = compute_ws_accept(&key);
-            let resp = format!(
-                "HTTP/1.1 101 WebSocket Protocol Handshake\r\n\
-                 Upgrade: WebSocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            reader.get_mut().write_all(resp.as_bytes()).unwrap();
-            reader.get_mut().flush().unwrap();
         });
 
         let ep = CdpEndpoint::Ws {
@@ -1403,9 +1413,43 @@ mod tests {
             port,
             path: "/devtools/browser/consent-test".into(),
         };
-        let conn = CdpConnection::connect_with_handshake_timeout(&ep, Duration::from_secs(2))
-            .expect("handshake timeout must wait for delayed 101 approval");
+
+        // 1. Short handshake_timeout (100 ms < 350 ms delay) fails promptly with Timeout.
+        let t0 = Instant::now();
+        let err = CdpConnection::connect_with_timeouts(
+            &ep,
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+        )
+        .err()
+        .expect("short handshake_timeout must time out before 350 ms server delay");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(t0.elapsed() < Duration::from_millis(300));
+
+        // 2. Generous handshake_timeout (1.5 s > 350 ms) succeeds, and subsequent RPC honors the
+        //    shorter post-handshake io_timeout (120 ms), NOT the 1.5 s handshake timeout.
+        let mut conn = CdpConnection::connect_with_timeouts(
+            &ep,
+            Duration::from_millis(1_500),
+            Duration::from_millis(120),
+        )
+        .expect("generous handshake_timeout must wait for delayed 101 approval");
         assert!(!conn.is_transport_broken());
+
+        let t1 = Instant::now();
+        let rpc_err = conn.get_targets().unwrap_err();
+        assert!(matches!(
+            rpc_err.code,
+            ErrorCode::Timeout | ErrorCode::BackendError
+        ));
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "post-handshake RPC must use short io_timeout (120 ms), took {:?}",
+            t1.elapsed()
+        );
+        assert!(conn.is_transport_broken());
+
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 }
