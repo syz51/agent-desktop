@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use clap::Parser;
-use desktop_core::{AuditLog, DesktopEngine, PolicyStore, SystemClock};
+use desktop_core::{AuditLog, BrowserFastLaneBackend, DesktopEngine, PolicyStore, SystemClock};
 use desktop_daemon::paths::{
     default_fleet_path, default_policy_path, default_socket_path, default_state_dir,
 };
@@ -63,11 +63,13 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         if args.headless {
-            let backend = Arc::new(desktop_macos::MacOsBackend::headless());
+            let policy_store = PolicyStore::new(policy_path);
+            let inner = Arc::new(desktop_macos::MacOsBackend::headless());
+            let backend = Arc::new(BrowserFastLaneBackend::new(inner, policy_store.clone()));
             let engine = Arc::new(DesktopEngine::new(
                 backend,
                 Arc::new(SystemClock),
-                PolicyStore::new(policy_path),
+                policy_store,
                 AuditLog::new(&state_dir),
             ));
             let rt = tokio::runtime::Runtime::new()?;
@@ -81,15 +83,17 @@ fn main() -> Result<()> {
         let yield_pause = Arc::new(desktop_core::YieldPause::new(pause_flag));
         let ui = desktop_macos::UiHandle::new(Arc::clone(&kill_switch), Arc::clone(&yield_pause));
         let ui_shutdown = ui.clone();
-        let backend = Arc::new(desktop_macos::MacOsBackend::with_ui(
+        let policy_store = PolicyStore::new(policy_path);
+        let inner = Arc::new(desktop_macos::MacOsBackend::with_ui(
             Arc::clone(&kill_switch),
             Arc::clone(&yield_pause),
             ui,
         ));
+        let backend = Arc::new(BrowserFastLaneBackend::new(inner, policy_store.clone()));
         let engine = Arc::new(DesktopEngine::new(
             backend,
             Arc::new(SystemClock),
-            PolicyStore::new(policy_path),
+            policy_store,
             AuditLog::new(&state_dir),
         ));
 
@@ -125,13 +129,15 @@ fn main() -> Result<()> {
                 ..desktop_linux::xvfb::XvfbConfig::default()
             },
         };
-        let backend = Arc::new(
+        let policy_store = PolicyStore::new(policy_path);
+        let inner = Arc::new(
             desktop_linux::LinuxBackend::connect(cfg).map_err(|e| anyhow::anyhow!("{e}"))?,
         );
+        let backend = Arc::new(BrowserFastLaneBackend::new(inner, policy_store.clone()));
         let engine = Arc::new(DesktopEngine::new(
             backend,
             Arc::new(SystemClock),
-            PolicyStore::new(policy_path),
+            policy_store,
             AuditLog::new(&state_dir),
         ));
         let rt = tokio::runtime::Runtime::new()?;

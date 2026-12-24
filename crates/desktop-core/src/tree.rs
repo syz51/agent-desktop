@@ -544,14 +544,29 @@ impl<H, R> SnapshotWalkBuilder<H, R> {
     /// Finalize the snapshot using `alloc_start(emitted_count)` to choose the starting `@eN`
     /// sequence number so multi-snapshot LRU stores can assign non-overlapping `@eN` ranges.
     #[must_use]
-    pub fn finish_with_seq<F>(mut self, mut fallback_root: UiNode, alloc_start: F) -> WalkOutput<R>
+    pub fn finish_with_seq<F>(self, fallback_root: UiNode, alloc_start: F) -> WalkOutput<R>
+    where
+        F: FnOnce(usize) -> usize,
+    {
+        self.finish_with_prefix(fallback_root, "@e", alloc_start)
+    }
+
+    /// Finalize the snapshot using a custom ref prefix (e.g. `"@e"` for OS AX or `"@b"` for the
+    /// Chromium CDP fast lane) and `alloc_start(emitted_count)`.
+    #[must_use]
+    pub fn finish_with_prefix<F>(
+        mut self,
+        mut fallback_root: UiNode,
+        ref_prefix: &str,
+        alloc_start: F,
+    ) -> WalkOutput<R>
     where
         F: FnOnce(usize) -> usize,
     {
         let n = self.arena.len();
         if n == 0 || self.budget.max_nodes == 0 {
             let start = alloc_start(1);
-            fallback_root.ref_id = format!("@e{start}");
+            fallback_root.ref_id = format!("{ref_prefix}{start}");
             return WalkOutput {
                 root: fallback_root,
                 refs: HashMap::new(),
@@ -614,9 +629,17 @@ impl<H, R> SnapshotWalkBuilder<H, R> {
         let start_seq = alloc_start(kept_count);
         let mut refs = HashMap::with_capacity(kept_count);
         let mut seq = start_seq;
-        let built = build_subtree(0, &mut self.arena, &children_of, &kept, &mut refs, &mut seq);
+        let built = build_subtree(
+            0,
+            &mut self.arena,
+            &children_of,
+            &kept,
+            ref_prefix,
+            &mut refs,
+            &mut seq,
+        );
         let root = built.into_iter().next().unwrap_or_else(|| {
-            fallback_root.ref_id = format!("@e{start_seq}");
+            fallback_root.ref_id = format!("{ref_prefix}{start_seq}");
             fallback_root
         });
         let emitted_nodes = seq.saturating_sub(start_seq).max(1);
@@ -880,6 +903,7 @@ fn build_subtree<R>(
     arena: &mut [ArenaEntry<R>],
     children_of: &[Vec<usize>],
     kept: &[bool],
+    ref_prefix: &str,
     refs: &mut HashMap<String, R>,
     seq: &mut usize,
 ) -> Vec<UiNode> {
@@ -887,7 +911,7 @@ fn build_subtree<R>(
         let Some(data) = arena[idx].data.take() else {
             return Vec::new();
         };
-        let ref_id = format!("@e{}", *seq);
+        let ref_id = format!("{ref_prefix}{}", *seq);
         *seq += 1;
         if let Some(stored) = arena[idx].stored_ref.take() {
             refs.insert(ref_id.clone(), stored);
@@ -899,6 +923,7 @@ fn build_subtree<R>(
                 arena,
                 children_of,
                 kept,
+                ref_prefix,
                 refs,
                 seq,
             ));
@@ -925,6 +950,7 @@ fn build_subtree<R>(
                 arena,
                 children_of,
                 kept,
+                ref_prefix,
                 refs,
                 seq,
             ));
@@ -1141,6 +1167,14 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
 /// also returning `(prev_ref_id, next_ref_id)` pairs for every unchanged node so the engine can
 /// carry forward unchanged `@eN` ref IDs into the new snapshot's `SnapshotRefLru` slot.
 #[must_use]
+fn ref_namespace(ref_id: &str) -> &str {
+    let bare = ref_id.split_once(':').map_or(ref_id, |(_, s)| s);
+    let end = bare
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(bare.len());
+    &bare[..end]
+}
+
 pub fn compute_snapshot_diff_with_aliases(
     prev: Option<&Snapshot>,
     next: &Snapshot,
@@ -1148,6 +1182,7 @@ pub fn compute_snapshot_diff_with_aliases(
     let same_target = prev.is_some_and(|p| {
         p.app.canonical_key() == next.app.canonical_key()
             && (p.window_id.is_none() || next.window_id.is_none() || p.window_id == next.window_id)
+            && ref_namespace(&p.root.ref_id) == ref_namespace(&next.root.ref_id)
     });
     let base = prev.filter(|_| same_target);
 

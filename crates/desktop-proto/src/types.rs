@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
@@ -421,6 +422,303 @@ pub enum PolicyMode {
 
 pub const DEFAULT_MOUSE_DEADBAND_PX: f64 = 16.0;
 
+/// Opt-in configuration for the Chromium DevTools Protocol (CDP) browser fast lane.
+///
+/// Disabled by default (`enabled = false`). When enabled in `~/.config/agent-desktop/policy.toml`,
+/// `BrowserFastLaneBackend` accelerates supported Chromium browsers (Helium, Google Chrome,
+/// Brave, Arc, Chromium, Edge, Vivaldi) via loopback `DevToolsActivePort` or explicit loopback
+/// endpoints while enforcing strict origin isolation, least-privilege CDP commands, default-on
+/// secret redaction, and transparent fallback to OS Accessibility.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserFastLaneConfig {
+    /// Opt-in master toggle for Chromium CDP acceleration (default: `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional allowlist of browser app names or bundle IDs permitted to use CDP.
+    /// Empty means all built-in supported Chromium browsers.
+    #[serde(default)]
+    pub browsers: Vec<String>,
+    /// Optional explicit loopback CDP endpoints (`ws://` or `http://`) keyed by browser app name
+    /// or bundle ID (e.g. `"Helium" = "http://127.0.0.1:9222"`).
+    #[serde(default)]
+    pub endpoints: BTreeMap<String, String>,
+    /// Optional `http://`/`https://` origin allowlist (empty = all non-denied http/https origins).
+    /// Supports exact origins (`"https://app.example.com"`), port wildcards
+    /// (`"http://localhost:*"`), and subdomain wildcards (`"https://*.example.com"`).
+    #[serde(default)]
+    pub allow_origins: Vec<String>,
+    /// Origin denylist that always refuses CDP attachment and falls back transparently to OS AX.
+    #[serde(default)]
+    pub deny_origins: Vec<String>,
+    /// Redact password inputs, secret `autocomplete` tokens, and sensitive DOM fields over CDP.
+    /// Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+    /// Allow CDP attachment on `file://` pages (default: `false`).
+    #[serde(default)]
+    pub allow_file_origins: bool,
+}
+
+impl Default for BrowserFastLaneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            browsers: Vec::new(),
+            endpoints: BTreeMap::new(),
+            allow_origins: Vec::new(),
+            deny_origins: Vec::new(),
+            redact_secrets: true,
+            allow_file_origins: false,
+        }
+    }
+}
+
+/// Validate that a configured CDP endpoint uses `ws://` or `http://` strictly on a loopback host
+/// (`127.0.0.1`, `[::1]`, or `localhost`) with an explicit non-zero port and no credentials or
+/// path traversal.
+pub fn validate_cdp_endpoint(raw: &str) -> Result<(), RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("invalid CDP endpoint {raw:?}"),
+            "Use a loopback ws:// or http:// endpoint such as http://127.0.0.1:9222.",
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("ws://") {
+        &trimmed[5..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("CDP endpoint {raw:?} must use ws:// or http://"),
+            "Only local loopback ws:// or http:// CDP endpoints are allowed.",
+        ));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || path.contains('?')
+        || path.contains('#')
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("CDP endpoint {raw:?} contains disallowed credentials, query, or traversal"),
+            "Provide a clean loopback endpoint like http://127.0.0.1:9222 or ws://127.0.0.1:9222/devtools/browser/<id>.",
+        ));
+    }
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("CDP endpoint {raw:?} has malformed IPv6 authority"),
+                "Use [::1]:<port> for IPv6 loopback CDP endpoints.",
+            ));
+        };
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("CDP endpoint {raw:?} must include an explicit port"),
+                "Include an explicit port such as http://[::1]:9222.",
+            ));
+        };
+        (format!("[{ipv6}]"), port)
+    } else {
+        let Some((h, p)) = authority.rsplit_once(':') else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("CDP endpoint {raw:?} must include an explicit port"),
+                "Include an explicit port such as http://127.0.0.1:9222.",
+            ));
+        };
+        (h.to_string(), p)
+    };
+    let host_lc = host.to_ascii_lowercase();
+    if !matches!(host_lc.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("CDP endpoint host {host:?} is not loopback"),
+            "CDP fast lane strictly permits loopback hosts (127.0.0.1, localhost, [::1]) only.",
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("CDP endpoint {raw:?} has invalid port {port_str:?}"),
+            "Use a port between 1 and 65535.",
+        )
+    })?;
+    if port == 0 {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("CDP endpoint {raw:?} port must be 1..=65535"),
+            "Use a non-zero loopback port such as 9222.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an origin rule in `[browser].allow_origins` or `[browser].deny_origins`.
+///
+/// Accepts `http://` or `https://` with exact host or leading `*.domain.tld` subdomain wildcard
+/// and optional `:port` (`1..=65535`) or `:*`.
+pub fn validate_origin_pattern(raw: &str) -> Result<(), RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("invalid browser origin pattern {raw:?}"),
+            "Use http:// or https:// origins like \"https://github.com\" or \"https://*.example.com\".",
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let authority = if let Some(rest) = lower.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        rest
+    } else {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("browser origin pattern {raw:?} must start with http:// or https://"),
+            "Specify http:// or https:// origins only; internal browser schemes are always denied.",
+        ));
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "browser origin pattern {raw:?} must contain only scheme, host, and optional port"
+            ),
+            "Omit paths, queries, fragments, and credentials (e.g. \"https://app.example.com\").",
+        ));
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("browser origin pattern {raw:?} has malformed IPv6 host"),
+                "Use [::1] with optional :port or :*.",
+            ));
+        };
+        if ipv6.is_empty() || ipv6.contains('*') {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("browser origin pattern {raw:?} has invalid IPv6 host"),
+                "Provide a valid IPv6 literal without wildcards.",
+            ));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("browser origin pattern {raw:?} has unexpected characters after IPv6 host"),
+                "Follow [::1] with nothing, :port, or :*.",
+            ));
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+
+    if let Some(p) = port_opt
+        && p != "*"
+    {
+        let parsed: u16 = p.parse().map_err(|_| {
+            RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("browser origin pattern {raw:?} has invalid port {p:?}"),
+                "Use a port 1..=65535 or :*.",
+            )
+        })?;
+        if parsed == 0 {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("browser origin pattern {raw:?} port must be 1..=65535"),
+                "Use a non-zero port or :*.",
+            ));
+        }
+    }
+
+    if host.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("browser origin pattern {raw:?} has empty host"),
+            "Specify a host such as \"https://example.com\" or \"http://localhost:*\".",
+        ));
+    }
+    if let Some(suffix) = host.strip_prefix("*.") {
+        if suffix.is_empty()
+            || suffix.contains('*')
+            || !suffix.contains('.')
+            || suffix.split('.').any(|lbl| lbl.is_empty())
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("browser origin pattern {raw:?} has invalid wildcard host"),
+                "Wildcard hosts must look like \"*.example.com\" with at least two domain labels.",
+            ));
+        }
+    } else if host.contains('*')
+        || (!host.starts_with('[') && host.split('.').any(|l| l.is_empty()))
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("browser origin pattern {raw:?} has invalid host {host:?}"),
+            "Use an exact host or a leading subdomain wildcard like \"*.example.com\".",
+        ));
+    }
+    Ok(())
+}
+
+impl BrowserFastLaneConfig {
+    pub fn validate(&self) -> Result<(), RpcError> {
+        for (browser, endpoint) in &self.endpoints {
+            if browser.trim().is_empty() {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    "browser.endpoints key must not be empty",
+                    "Key browser endpoints by app name or bundle ID (e.g. \"Helium\").",
+                ));
+            }
+            validate_cdp_endpoint(endpoint)?;
+        }
+        for origin in &self.allow_origins {
+            validate_origin_pattern(origin)?;
+        }
+        for origin in &self.deny_origins {
+            validate_origin_pattern(origin)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
@@ -446,6 +744,9 @@ pub struct PolicyConfig {
     /// to trigger yield-pause. Defaults to `16.0`.
     #[serde(default = "default_mouse_deadband_px")]
     pub mouse_deadband_px: f64,
+    /// Opt-in Chromium CDP browser fast lane settings (`enabled = false` by default).
+    #[serde(default)]
+    pub browser: BrowserFastLaneConfig,
 }
 
 fn default_true() -> bool {
@@ -465,6 +766,7 @@ impl PolicyConfig {
                 "Set mouse_deadband_px to a value >= 0.0 (default 16.0).",
             ));
         }
+        self.browser.validate()?;
         Ok(())
     }
 }
@@ -479,6 +781,7 @@ impl Default for PolicyConfig {
             overlay: true,
             yield_on_mouse_move: true,
             mouse_deadband_px: DEFAULT_MOUSE_DEADBAND_PX,
+            browser: BrowserFastLaneConfig::default(),
         }
     }
 }
@@ -2245,5 +2548,74 @@ mod tests {
             .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn browser_fast_lane_config_defaults_and_validation() {
+        let def = BrowserFastLaneConfig::default();
+        assert!(!def.enabled, "CDP fast lane must be opt-in by default");
+        assert!(def.redact_secrets, "CDP secret redaction defaults to true");
+        assert!(!def.allow_file_origins);
+        def.validate().unwrap();
+
+        // Backward-compatible legacy PolicyConfig without [browser] deserializes cleanly.
+        let legacy: PolicyConfig = serde_json::from_str(r#"{"mode":"open"}"#).unwrap();
+        assert_eq!(legacy.browser, BrowserFastLaneConfig::default());
+
+        // Valid loopback endpoints and origin patterns pass validation.
+        for ok_ep in [
+            "http://127.0.0.1:9222",
+            "ws://127.0.0.1:9222/devtools/browser/abc-123",
+            "ws://localhost:9222/devtools/browser/abc",
+            "http://[::1]:9222",
+        ] {
+            validate_cdp_endpoint(ok_ep).unwrap_or_else(|e| panic!("expected ok {ok_ep}: {e}"));
+        }
+        for bad_ep in [
+            "",
+            "http://192.168.1.10:9222",
+            "ws://100.64.0.1:9222/devtools/browser/x",
+            "http://example.com:9222",
+            "wss://127.0.0.1:9222/devtools/browser/x",
+            "http://user:pass@127.0.0.1:9222",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "ws://127.0.0.1:9222/../etc/passwd",
+            "ws://127.0.0.1:9222/devtools/browser/x?token=1",
+        ] {
+            assert_eq!(
+                validate_cdp_endpoint(bad_ep).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "expected rejection for endpoint {bad_ep:?}"
+            );
+        }
+
+        for ok_origin in [
+            "https://github.com",
+            "https://*.example.com",
+            "http://localhost:*",
+            "http://127.0.0.1:3000",
+            "http://[::1]:8080",
+        ] {
+            validate_origin_pattern(ok_origin)
+                .unwrap_or_else(|e| panic!("expected ok {ok_origin}: {e}"));
+        }
+        for bad_origin in [
+            "",
+            "chrome://settings",
+            "file:///tmp/a.html",
+            "https://example.com/path",
+            "https://*",
+            "https://*.com",
+            "https://sub.*.example.com",
+            "https://user@example.com",
+            "https://example.com:0",
+        ] {
+            assert_eq!(
+                validate_origin_pattern(bad_origin).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "expected rejection for origin {bad_origin:?}"
+            );
+        }
     }
 }

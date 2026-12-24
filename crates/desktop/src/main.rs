@@ -1034,6 +1034,24 @@ enum PolicyAction {
         #[arg(value_enum)]
         mode: CliPolicyMode,
     },
+    /// Enable, disable, or inspect the opt-in Chromium CDP browser fast lane in policy.toml.
+    Browser {
+        /// Enable the Chromium CDP fast lane (`[browser].enabled = true`).
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable the Chromium CDP fast lane (`[browser].enabled = false`).
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Toggle CDP secret/password redaction (`true` or `false`).
+        #[arg(long)]
+        redact_secrets: Option<bool>,
+        /// Add an allowed origin pattern (e.g. `https://github.com`, `http://localhost:*`).
+        #[arg(long = "allow-origin")]
+        allow_origins: Vec<String>,
+        /// Add a denied origin pattern (e.g. `https://*.bank.example`).
+        #[arg(long = "deny-origin")]
+        deny_origins: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1767,6 +1785,47 @@ async fn run_cli_command(
                 };
                 let res = client.call(host, RpcMethod::PolicySet(cfg)).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            PolicyAction::Browser {
+                enable,
+                disable,
+                redact_secrets,
+                allow_origins,
+                deny_origins,
+            } => {
+                let mut cfg = match client.call(host, RpcMethod::PolicyGet).await? {
+                    RpcResult::Policy(c) => c,
+                    _ => unreachable!(),
+                };
+                let mutated = enable
+                    || disable
+                    || redact_secrets.is_some()
+                    || !allow_origins.is_empty()
+                    || !deny_origins.is_empty();
+                if enable {
+                    cfg.browser.enabled = true;
+                } else if disable {
+                    cfg.browser.enabled = false;
+                }
+                if let Some(redact) = redact_secrets {
+                    cfg.browser.redact_secrets = redact;
+                }
+                for origin in allow_origins {
+                    if !cfg.browser.allow_origins.contains(&origin) {
+                        cfg.browser.allow_origins.push(origin);
+                    }
+                }
+                for origin in deny_origins {
+                    if !cfg.browser.deny_origins.contains(&origin) {
+                        cfg.browser.deny_origins.push(origin);
+                    }
+                }
+                if mutated {
+                    let res = client.call(host, RpcMethod::PolicySet(cfg)).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&cfg.browser)?);
+                }
             }
         },
         Command::Grant => {
@@ -3665,5 +3724,42 @@ mod tests {
             }
             other => panic!("expected Wait, got {other:?}"),
         }
+
+        // Pillar 4 browser fast lane policy CLI flags parse cleanly and reject conflicting --enable/--disable.
+        let browser_enable = Cli::try_parse_from([
+            "desktop",
+            "policy",
+            "browser",
+            "--enable",
+            "--deny-origin",
+            "https://*.bank.example",
+            "--allow-origin",
+            "http://localhost:*",
+            "--redact-secrets",
+            "true",
+        ])
+        .unwrap();
+        match browser_enable.command {
+            Command::Policy {
+                action:
+                    Some(PolicyAction::Browser {
+                        enable,
+                        disable,
+                        redact_secrets,
+                        allow_origins,
+                        deny_origins,
+                    }),
+            } => {
+                assert!(enable);
+                assert!(!disable);
+                assert_eq!(redact_secrets, Some(true));
+                assert_eq!(allow_origins, vec!["http://localhost:*"]);
+                assert_eq!(deny_origins, vec!["https://*.bank.example"]);
+            }
+            other => panic!("expected Policy::Browser, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["desktop", "policy", "browser", "--enable", "--disable"]).is_err()
+        );
     }
 }
