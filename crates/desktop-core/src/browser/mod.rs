@@ -1,0 +1,1725 @@
+//! Opt-in Chromium DevTools Protocol (CDP) fast lane (`#![forbid(unsafe_code)]`).
+//!
+//! Wraps any [`PlatformBackend`] (`MacOsBackend`, `LinuxBackend`, `MockBackend`) and accelerates
+//! supported Chromium-family browsers (Helium, Google Chrome, Brave, Arc, Chromium, Edge,
+//! Vivaldi) via loopback `DevToolsActivePort` or explicit loopback `[browser.endpoints]` in
+//! `policy.toml`, while enforcing strict origin isolation, least-privilege CDP commands,
+//! default-on secret redaction, single-flight connection discipline, and transparent fallback to
+//! the inner OS Accessibility backend.
+
+pub mod cdp;
+pub mod security;
+pub mod ws;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use desktop_proto::{
+    AppInfo, BrowserFastLaneConfig, ClickMode, DisplayInfo, ErrorCode, FindParams, FocusMode,
+    ImageFormat, KeyCombo, MAX_READ_TEXT_CHARS, Modifiers, MouseButton, PermissionsStatus, Point,
+    PolicyConfig, ReadTextMode, ReadTextResult, RpcError, ScreenState, ScreenshotTarget,
+    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo, best_matching_window,
+    truncate_read_text,
+};
+
+use crate::backend::{
+    ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
+    ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
+};
+use crate::browser::cdp::{CdpConnection, CdpRefEntry, viewport_to_global_rect};
+use crate::browser::security::{
+    CdpEndpoint, CdpTargetInfo, OriginDecision, SECRET_REDACTED_VALUE, discover_cdp_endpoint,
+    evaluate_target_url, is_browser_ref, is_browser_snapshot_id, match_page_target,
+    match_supported_browser,
+};
+use crate::kill_switch::PauseReason;
+use crate::policy::PolicyStore;
+use crate::ref_store::SnapshotRefLru;
+use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
+use crate::tree::find_in_snapshot;
+
+/// Backoff after a failed or dismissed CDP connection so Chromium M144+'s native
+/// "Allow remote debugging?" dialog is never spammed by rapid retry storms.
+const CONNECT_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+
+struct PoolEntry {
+    conn: Option<CdpConnection>,
+    backoff_until: Option<Instant>,
+}
+
+/// Decorator implementing [`PlatformBackend`] that transparently routes eligible Chromium
+/// browser windows through a local loopback CDP fast lane (`@bN` refs) and falls back cleanly
+/// to the inner OS Accessibility backend everywhere else.
+pub struct BrowserFastLaneBackend {
+    inner: Arc<dyn PlatformBackend>,
+    policy: PolicyStore,
+    home_dir: Option<PathBuf>,
+    refs: Mutex<SnapshotRefLru<CdpRefEntry>>,
+    next_snapshot_seq: AtomicU64,
+    pool: Mutex<HashMap<String, PoolEntry>>,
+}
+
+impl BrowserFastLaneBackend {
+    #[must_use]
+    pub fn new(inner: Arc<dyn PlatformBackend>, policy: PolicyStore) -> Self {
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        Self::with_home_dir(inner, policy, home_dir)
+    }
+
+    #[must_use]
+    pub fn with_home_dir(
+        inner: Arc<dyn PlatformBackend>,
+        policy: PolicyStore,
+        home_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            inner,
+            policy,
+            home_dir,
+            refs: Mutex::new(SnapshotRefLru::new()),
+            next_snapshot_seq: AtomicU64::new(1),
+            pool: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn load_policy_best_effort(&self) -> PolicyConfig {
+        let cfg = self.policy.load().unwrap_or_default();
+        if !cfg.browser.enabled {
+            // Immediately release any cached CDP connections when toggled off.
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if !pool.is_empty() {
+                pool.clear();
+            }
+        }
+        cfg
+    }
+
+    fn next_snapshot_id(&self) -> String {
+        let seq = self.next_snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        format!("b{seq}")
+    }
+
+    fn resolve_target_window(
+        &self,
+        window_id: Option<u32>,
+        app: Option<&str>,
+    ) -> Option<WindowInfo> {
+        let windows = self.inner.windows(None).ok()?;
+        if let Some(wid) = window_id {
+            return windows.into_iter().find(|w| w.id == wid);
+        }
+        if let Some(app_query) = app {
+            return best_matching_window(&windows, app_query).cloned();
+        }
+        windows
+            .iter()
+            .find(|w| w.focused)
+            .or_else(|| windows.first())
+            .cloned()
+    }
+
+    fn with_connection<T, F>(&self, endpoint: &CdpEndpoint, f: F) -> Result<T, RpcError>
+    where
+        F: FnOnce(&mut CdpConnection) -> Result<T, RpcError>,
+    {
+        let key = endpoint.pool_key();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = pool.get(&key)
+            && entry.conn.is_none()
+            && entry.backoff_until.is_some_and(|until| now < until)
+        {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP endpoint in temporary reconnect backoff",
+            ));
+        }
+
+        let entry = pool.entry(key).or_insert(PoolEntry {
+            conn: None,
+            backoff_until: None,
+        });
+        if entry.conn.is_none() {
+            match CdpConnection::connect(endpoint) {
+                Ok(conn) => {
+                    entry.conn = Some(conn);
+                    entry.backoff_until = None;
+                }
+                Err(err) => {
+                    entry.backoff_until = Some(Instant::now() + CONNECT_FAILURE_BACKOFF);
+                    return Err(err);
+                }
+            }
+        }
+
+        let conn = entry.conn.as_mut().expect("checked connected above");
+        let res = f(conn);
+        if let Err(ref err) = res
+            && matches!(err.code, ErrorCode::BackendError | ErrorCode::Timeout)
+        {
+            // Drop broken transport socket and apply backoff so next call falls back cleanly.
+            entry.conn = None;
+            entry.backoff_until = Some(Instant::now() + CONNECT_FAILURE_BACKOFF);
+        }
+        res
+    }
+
+    fn verify_live_target_origin(
+        conn: &mut CdpConnection,
+        target_id: &str,
+        browser_cfg: &BrowserFastLaneConfig,
+    ) -> Result<CdpTargetInfo, RpcError> {
+        let targets = conn.get_targets()?;
+        let Some(target) = targets
+            .into_iter()
+            .find(|t| t.target_id == target_id && t.target_type == "page")
+        else {
+            conn.invalidate_session(target_id);
+            return Err(RpcError::with_next(
+                ErrorCode::StaleRef,
+                "browser tab closed or detached",
+                "Take a fresh snapshot or find to target the current tab.",
+            ));
+        };
+        match evaluate_target_url(&target.url, browser_cfg) {
+            OriginDecision::Allow { .. } => Ok(target),
+            OriginDecision::Deny { reason } => {
+                conn.invalidate_session(target_id);
+                Err(RpcError::with_next(
+                    ErrorCode::PolicyDenied,
+                    format!("browser tab navigated to a disallowed origin: {reason}"),
+                    "Adjust [browser] allow_origins/deny_origins in policy.toml or fall back to OS Accessibility.",
+                ))
+            }
+        }
+    }
+
+    fn try_cdp_snapshot(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+        ephemeral: bool,
+    ) -> Option<Snapshot> {
+        // Explicit `@eN` root_ref drills into OS AX chrome (e.g. toolbar/omnibox).
+        if let Some(root_ref) = params.root_ref.as_deref()
+            && !is_browser_ref(root_ref)
+        {
+            return None;
+        }
+
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return None;
+        }
+        let effective_redact = redact_passwords || policy.browser.redact_secrets;
+
+        let root_entry = if let Some(root_ref) = params.root_ref.as_deref() {
+            let mut lru = self.refs.lock().unwrap_or_else(|e| e.into_inner());
+            Some(lru.get(root_ref)?.clone())
+        } else {
+            None
+        };
+
+        let window = if let Some(ref entry) = root_entry {
+            self.resolve_target_window(entry.window_id, Some(&entry.app.name))?
+        } else {
+            self.resolve_target_window(params.window_id, params.app.as_deref())?
+        };
+        let browser = match_supported_browser(&window.app, &policy.browser)?;
+        let endpoint = if let Some(ref entry) = root_entry {
+            entry.endpoint.clone()
+        } else {
+            discover_cdp_endpoint(
+                &window.app,
+                browser,
+                &policy.browser,
+                self.home_dir.as_deref(),
+                self.inner.is_macos(),
+            )?
+        };
+
+        let snapshot_id = self.next_snapshot_id();
+        let root_ax_id = root_entry.as_ref().map(|e| e.ax_node_id.clone());
+        let root_target_id = root_entry.as_ref().map(|e| e.target_id.clone());
+
+        let result = self.with_connection(&endpoint, |conn| {
+            let targets = conn.get_targets()?;
+            let matched = if let Some(ref tid) = root_target_id {
+                targets
+                    .iter()
+                    .find(|t| t.target_id == *tid && t.target_type == "page")
+                    .cloned()
+                    .ok_or_else(|| {
+                        RpcError::new(ErrorCode::StaleRef, "root_ref browser tab closed")
+                    })?
+            } else {
+                match_page_target(&window.title, browser, &targets)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RpcError::new(ErrorCode::NotFound, "no unique matching CDP page target")
+                    })?
+            };
+
+            let canonical_origin = match evaluate_target_url(&matched.url, &policy.browser) {
+                OriginDecision::Allow { canonical_origin } => canonical_origin,
+                OriginDecision::Deny { reason } => {
+                    return Err(RpcError::new(ErrorCode::PolicyDenied, reason));
+                }
+            };
+
+            let session_id = conn.attach_target(&matched.target_id)?;
+            conn.build_snapshot(
+                &session_id,
+                &endpoint,
+                &matched,
+                &canonical_origin,
+                &window,
+                params,
+                root_ax_id.as_deref(),
+                effective_redact,
+                snapshot_id.clone(),
+                |count| {
+                    if ephemeral {
+                        1
+                    } else {
+                        self.refs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .alloc_ref_start(count)
+                    }
+                },
+            )
+        });
+
+        match result {
+            Ok((snap, ref_map)) => {
+                if !ephemeral && !ref_map.is_empty() {
+                    self.refs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(snap.snapshot_id.clone(), ref_map);
+                }
+                Some(snap)
+            }
+            Err(err) => {
+                tracing::debug!(
+                    app = %window.app.name,
+                    %err,
+                    "CDP fast lane snapshot fell back to OS AX"
+                );
+                None
+            }
+        }
+    }
+
+    fn lookup_browser_ref(&self, ref_id: &str) -> Result<CdpRefEntry, RpcError> {
+        self.refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ref_id)
+            .cloned()
+            .ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::StaleRef,
+                    format!("{ref_id} is no longer in the browser ref store"),
+                    "Take a fresh snapshot or find to get current element refs.",
+                )
+            })
+    }
+
+    fn check_not_stopped(&self) -> Result<(), RpcError> {
+        if self.inner.stop_flag().load(Ordering::Acquire) {
+            return Err(RpcError::with_next(
+                ErrorCode::StoppedByUser,
+                "aborted by user stop signal",
+                "Start a fresh session after the user is ready.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl PlatformBackend for BrowserFastLaneBackend {
+    fn os_name(&self) -> &'static str {
+        self.inner.os_name()
+    }
+    fn is_macos(&self) -> bool {
+        self.inner.is_macos()
+    }
+    fn host_name(&self) -> String {
+        self.inner.host_name()
+    }
+    fn permissions(&self) -> PermissionsStatus {
+        self.inner.permissions()
+    }
+    fn request_permissions(&self) -> PermissionsStatus {
+        self.inner.request_permissions()
+    }
+    fn screen_state(&self) -> ScreenState {
+        self.inner.screen_state()
+    }
+    fn wake_display(&self) -> Result<bool, RpcError> {
+        self.inner.wake_display()
+    }
+    fn set_display_awake(&self, active: bool) {
+        self.inner.set_display_awake(active);
+    }
+    fn release_warm_stream(&self, immediate: bool) {
+        self.inner.release_warm_stream(immediate);
+    }
+    fn invalidate_caches(&self) {
+        self.inner.invalidate_caches();
+    }
+    fn set_overlay(&self, text: Option<&str>) {
+        self.inner.set_overlay(text);
+    }
+    fn set_overlay_annotations(&self, items: &[ResolvedOverlayItem]) -> Result<(), RpcError> {
+        self.inner.set_overlay_annotations(items)
+    }
+    fn clear_overlay_annotations(&self) -> Result<(), RpcError> {
+        self.inner.clear_overlay_annotations()
+    }
+    fn take_dismissed_overlay_ids(&self) -> Vec<String> {
+        self.inner.take_dismissed_overlay_ids()
+    }
+    fn set_external_excluded_windows(&self, window_ids: &[u32]) {
+        self.inner.set_external_excluded_windows(window_ids);
+    }
+    fn set_control_active(&self, active: bool) {
+        self.inner.set_control_active(active);
+    }
+    fn configure_yield_pause(&self, enabled: bool, deadband_px: f64) {
+        self.inner.configure_yield_pause(enabled, deadband_px);
+    }
+    fn is_paused(&self) -> bool {
+        self.inner.is_paused()
+    }
+    fn pause_reason(&self) -> Option<PauseReason> {
+        self.inner.pause_reason()
+    }
+    fn resume_control(&self) -> bool {
+        self.inner.resume_control()
+    }
+    fn set_overlay_paused(&self, paused: bool) {
+        self.inner.set_overlay_paused(paused);
+    }
+    fn confirm_dialog(&self, title: &str, message: &str) -> Result<bool, RpcError> {
+        self.inner.confirm_dialog(title, message)
+    }
+    fn confirm_step_nonblocking(
+        &self,
+        title: &str,
+        message: &str,
+        target_label: &str,
+    ) -> Result<bool, RpcError> {
+        self.inner
+            .confirm_step_nonblocking(title, message, target_label)
+    }
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.inner.stop_flag()
+    }
+    fn take_stop_triggered_at(&self) -> Option<Timestamp> {
+        self.inner.take_stop_triggered_at()
+    }
+    fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
+        self.inner.displays()
+    }
+    fn windows(&self, app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
+        self.inner.windows(app_filter)
+    }
+    fn focused_app(&self) -> Result<Option<AppInfo>, RpcError> {
+        self.inner.focused_app()
+    }
+    fn app_at_point(&self, point: Point) -> Result<Option<AppInfo>, RpcError> {
+        self.inner.app_at_point(point)
+    }
+    fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {
+        self.inner.find_app(query)
+    }
+    fn open_app(&self, app: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
+        self.inner.open_app(app, focus_mode)
+    }
+    fn default_url_app(&self, url: &str) -> Result<Option<AppInfo>, RpcError> {
+        self.inner.default_url_app(url)
+    }
+    fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
+        self.inner.open_url(url, background)
+    }
+    fn default_file_app(&self, path: &str) -> Result<Option<AppInfo>, RpcError> {
+        self.inner.default_file_app(path)
+    }
+    fn open_file(
+        &self,
+        path: &str,
+        app: Option<&str>,
+        reveal: bool,
+        background: bool,
+    ) -> Result<(), RpcError> {
+        self.inner.open_file(path, app, reveal, background)
+    }
+    fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
+        self.inner.focus_window(window_id)
+    }
+
+    fn snapshot(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+    ) -> Result<Snapshot, RpcError> {
+        if let Some(snap) = self.try_cdp_snapshot(params, redact_passwords, false) {
+            return Ok(snap);
+        }
+        self.inner.snapshot(params, redact_passwords)
+    }
+
+    fn snapshot_ephemeral(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+    ) -> Result<Snapshot, RpcError> {
+        if let Some(snap) = self.try_cdp_snapshot(params, redact_passwords, true) {
+            return Ok(snap);
+        }
+        self.inner.snapshot_ephemeral(params, redact_passwords)
+    }
+
+    fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+        if is_browser_snapshot_id(snapshot_id) {
+            self.refs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alias_refs(snapshot_id, aliases);
+        } else {
+            self.inner.alias_snapshot_refs(snapshot_id, aliases);
+        }
+    }
+
+    fn find_elements(
+        &self,
+        params: &FindParams,
+        redact_passwords: bool,
+    ) -> Result<Option<FastFindResult>, RpcError> {
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return self.inner.find_elements(params, redact_passwords);
+        }
+        let Some(window) = self.resolve_target_window(params.window_id, params.app.as_deref())
+        else {
+            return self.inner.find_elements(params, redact_passwords);
+        };
+        let Some(browser) = match_supported_browser(&window.app, &policy.browser) else {
+            return self.inner.find_elements(params, redact_passwords);
+        };
+        let Some(endpoint) = discover_cdp_endpoint(
+            &window.app,
+            browser,
+            &policy.browser,
+            self.home_dir.as_deref(),
+            self.inner.is_macos(),
+        ) else {
+            return self.inner.find_elements(params, redact_passwords);
+        };
+
+        let effective_redact = redact_passwords || policy.browser.redact_secrets;
+        let snap_params = SnapshotParams {
+            app: params.app.clone(),
+            window_id: Some(window.id),
+            root_ref: None,
+            max_depth: Some(24),
+            max_nodes: Some(1_000),
+            focus_mode: FocusMode::Background,
+            include_bounds: false,
+        };
+        let snapshot_id = self.next_snapshot_id();
+        let cdp_res = self.with_connection(&endpoint, |conn| {
+            let targets = conn.get_targets()?;
+            let matched = match_page_target(&window.title, browser, &targets)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::NotFound, "no unique matching CDP page target")
+                })?;
+            let canonical_origin = match evaluate_target_url(&matched.url, &policy.browser) {
+                OriginDecision::Allow { canonical_origin } => canonical_origin,
+                OriginDecision::Deny { reason } => {
+                    return Err(RpcError::new(ErrorCode::PolicyDenied, reason));
+                }
+            };
+            let session_id = conn.attach_target(&matched.target_id)?;
+            conn.build_snapshot(
+                &session_id,
+                &endpoint,
+                &matched,
+                &canonical_origin,
+                &window,
+                &snap_params,
+                None,
+                effective_redact,
+                snapshot_id.clone(),
+                |count| {
+                    self.refs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .alloc_ref_start(count)
+                },
+            )
+        });
+
+        match cdp_res {
+            Ok((snap, ref_map)) => {
+                let matches =
+                    find_in_snapshot(&snap, &params.query, params.role.as_deref(), params.limit);
+                // Only insert matched refs into LRU so 0-match polls never evict prior refs.
+                if !matches.is_empty() {
+                    let matched_refs: HashMap<String, CdpRefEntry> = matches
+                        .iter()
+                        .filter_map(|m| {
+                            ref_map
+                                .get(&m.ref_id)
+                                .cloned()
+                                .map(|entry| (m.ref_id.clone(), entry))
+                        })
+                        .collect();
+                    if !matched_refs.is_empty() {
+                        self.refs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(snap.snapshot_id.clone(), matched_refs);
+                    }
+                }
+                Ok(Some(FastFindResult {
+                    snapshot_id: snap.snapshot_id,
+                    app: snap.app,
+                    window_id: snap.window_id,
+                    matches,
+                    truncated: snap.truncated,
+                    total_nodes: snap.total_nodes,
+                    emitted_nodes: snap.emitted_nodes,
+                }))
+            }
+            Err(_) => self.inner.find_elements(params, redact_passwords),
+        }
+    }
+
+    fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
+        self.inner.begin_action_batch(focus_mode)
+    }
+
+    fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
+        if !is_browser_ref(ref_id) {
+            return self.inner.resolve_ref(ref_id);
+        }
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                format!("browser fast lane disabled while resolving {ref_id}"),
+                "Take a fresh OS Accessibility snapshot or re-enable [browser].enabled in policy.toml.",
+            ));
+        }
+        let entry = self.lookup_browser_ref(ref_id)?;
+        let live_bounds = self.with_connection(&entry.endpoint, |conn| {
+            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            let Some(dom_id) = entry.backend_dom_node_id else {
+                return Ok(entry.bounds);
+            };
+            let session_id = conn.attach_target(&entry.target_id)?;
+            match conn.node_viewport_rect(&session_id, dom_id) {
+                Ok(vp) => Ok(entry
+                    .window_bounds
+                    .map(|wb| viewport_to_global_rect(vp, wb, entry.viewport_inset))
+                    .or(Some(vp))),
+                Err(_) => Ok(entry.bounds),
+            }
+        })?;
+        Ok(ResolvedRef {
+            ref_id: ref_id.to_string(),
+            app: entry.app,
+            window_id: entry.window_id,
+            bounds: live_bounds,
+            actions: entry.actions,
+        })
+    }
+
+    fn capture(
+        &self,
+        target: &ScreenshotTarget,
+        format: ImageFormat,
+        annotate: &[AnnotateBox],
+        focus_mode: FocusMode,
+        max_width: Option<u32>,
+    ) -> Result<RawScreenshot, RpcError> {
+        self.inner
+            .capture(target, format, annotate, focus_mode, max_width)
+    }
+
+    fn capture_raw_frame(
+        &self,
+        target: &ScreenshotTarget,
+        format: ImageFormat,
+        focus_mode: FocusMode,
+        max_width: Option<u32>,
+    ) -> Result<Option<Box<dyn RawFrame>>, RpcError> {
+        self.inner
+            .capture_raw_frame(target, format, focus_mode, max_width)
+    }
+
+    fn capture_visual_signature(
+        &self,
+        target: &ScreenshotTarget,
+    ) -> Result<VisualSample, RpcError> {
+        self.inner.capture_visual_signature(target)
+    }
+
+    fn capture_visual_signature_for_source(
+        &self,
+        target: &ScreenshotTarget,
+        preferred: Option<VisualSource>,
+    ) -> Result<VisualSample, RpcError> {
+        self.inner
+            .capture_visual_signature_for_source(target, preferred)
+    }
+
+    fn wait_for_ui_event(&self, pid: Option<u32>, timeout: Duration) {
+        self.inner.wait_for_ui_event(pid, timeout);
+    }
+
+    fn wait_for_visual_frame(&self, target: &ScreenshotTarget, timeout: Duration) {
+        self.inner.wait_for_visual_frame(target, timeout);
+    }
+
+    fn start_live_stream(
+        &self,
+        target: &ScreenshotTarget,
+        max_fps: u8,
+        sink: LiveFrameSink,
+    ) -> Result<Option<Box<dyn LiveStreamHandle>>, RpcError> {
+        self.inner.start_live_stream(target, max_fps, sink)
+    }
+
+    fn click_ref(
+        &self,
+        ref_id: &str,
+        button: MouseButton,
+        count: u8,
+        mods: Modifiers,
+        click_mode: ClickMode,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        if !is_browser_ref(ref_id) {
+            return self
+                .inner
+                .click_ref(ref_id, button, count, mods, click_mode, focus_mode);
+        }
+        self.check_not_stopped()?;
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                format!("browser fast lane disabled before clicking {ref_id}"),
+                "Take a fresh OS Accessibility snapshot or re-enable [browser].enabled in policy.toml.",
+            ));
+        }
+        let entry = self.lookup_browser_ref(ref_id)?;
+        let dom_id = entry.backend_dom_node_id.ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::StaleRef,
+                format!("{ref_id} has no backing DOM node id"),
+                "Take a fresh snapshot or target an interactive DOM control.",
+            )
+        })?;
+        let center = self.with_connection(&entry.endpoint, |conn| {
+            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            let session_id = conn.attach_target(&entry.target_id)?;
+            conn.click_node(&session_id, dom_id, button, count, mods, click_mode)
+        })?;
+        Ok(StepExecInfo {
+            detail: format!("cdp clicked {ref_id} at ({:.0},{:.0})", center.x, center.y),
+            used_background: true,
+        })
+    }
+
+    fn click_point(
+        &self,
+        point: Point,
+        button: MouseButton,
+        count: u8,
+        mods: Modifiers,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        self.inner
+            .click_point(point, button, count, mods, focus_mode)
+    }
+
+    fn hover_point(&self, point: Point, focus_mode: FocusMode) -> Result<StepExecInfo, RpcError> {
+        self.inner.hover_point(point, focus_mode)
+    }
+
+    fn drag(
+        &self,
+        from: Point,
+        to: Point,
+        mods: Modifiers,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        self.inner.drag(from, to, mods, focus_mode)
+    }
+
+    fn scroll(
+        &self,
+        point: Point,
+        direction: ScrollDirection,
+        amount: u32,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        self.inner.scroll(point, direction, amount, focus_mode)
+    }
+
+    fn scroll_ref(
+        &self,
+        ref_id: &str,
+        direction: ScrollDirection,
+        amount: u32,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        if !is_browser_ref(ref_id) {
+            return self.inner.scroll_ref(ref_id, direction, amount, focus_mode);
+        }
+        self.check_not_stopped()?;
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                format!("browser fast lane disabled before scrolling {ref_id}"),
+                "Take a fresh OS Accessibility snapshot or re-enable [browser].enabled in policy.toml.",
+            ));
+        }
+        let entry = self.lookup_browser_ref(ref_id)?;
+        let dom_id = entry.backend_dom_node_id.ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::StaleRef,
+                format!("{ref_id} has no backing DOM node id"),
+                "Take a fresh snapshot or scroll an explicit coordinate.",
+            )
+        })?;
+        self.with_connection(&entry.endpoint, |conn| {
+            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            let session_id = conn.attach_target(&entry.target_id)?;
+            conn.scroll_node(&session_id, dom_id, direction, amount)
+        })?;
+        Ok(StepExecInfo {
+            detail: format!("cdp scrolled {ref_id}"),
+            used_background: true,
+        })
+    }
+
+    fn set_text(
+        &self,
+        ref_id: Option<&str>,
+        text: &str,
+        replace: bool,
+        submit: bool,
+        method: TextMethod,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        let Some(r) = ref_id.filter(|id| is_browser_ref(id)) else {
+            return self
+                .inner
+                .set_text(ref_id, text, replace, submit, method, focus_mode);
+        };
+        self.check_not_stopped()?;
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                format!("browser fast lane disabled before set_text on {r}"),
+                "Take a fresh OS Accessibility snapshot or re-enable [browser].enabled in policy.toml.",
+            ));
+        }
+        let entry = self.lookup_browser_ref(r)?;
+        let dom_id = entry.backend_dom_node_id.ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::StaleRef,
+                format!("{r} has no backing DOM node id"),
+                "Take a fresh snapshot or target an editable DOM control.",
+            )
+        })?;
+        self.with_connection(&entry.endpoint, |conn| {
+            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            let session_id = conn.attach_target(&entry.target_id)?;
+            conn.set_text_node(&session_id, dom_id, text, replace, submit)
+        })?;
+        Ok(StepExecInfo {
+            detail: format!("cdp set_text on {r} ({} chars)", text.chars().count()),
+            used_background: true,
+        })
+    }
+
+    fn key(
+        &self,
+        combo: KeyCombo,
+        repeat: u8,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        self.inner.key(combo, repeat, focus_mode)
+    }
+
+    fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {
+        self.inner.menu(app, path)
+    }
+
+    fn read_text(
+        &self,
+        ref_id: Option<&str>,
+        window_id: Option<u32>,
+        mode: ReadTextMode,
+        redact_passwords: bool,
+    ) -> Result<ReadTextResult, RpcError> {
+        let Some(r) = ref_id.filter(|id| is_browser_ref(id)) else {
+            return self
+                .inner
+                .read_text(ref_id, window_id, mode, redact_passwords);
+        };
+        if mode == ReadTextMode::Clipboard {
+            return self
+                .inner
+                .read_text(ref_id, window_id, mode, redact_passwords);
+        }
+        let policy = self.load_policy_best_effort();
+        if !policy.browser.enabled {
+            return Err(RpcError::with_next(
+                ErrorCode::PolicyDenied,
+                format!("browser fast lane disabled before read_text on {r}"),
+                "Take a fresh OS Accessibility snapshot or re-enable [browser].enabled in policy.toml.",
+            ));
+        }
+        let effective_redact = redact_passwords || policy.browser.redact_secrets;
+        let entry = self.lookup_browser_ref(r)?;
+        let dom_id = entry.backend_dom_node_id.ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::StaleRef,
+                format!("{r} has no backing DOM node id"),
+                "Take a fresh snapshot or find to target a DOM element.",
+            )
+        })?;
+        let (dom_secret, raw_text) = self.with_connection(&entry.endpoint, |conn| {
+            Self::verify_live_target_origin(conn, &entry.target_id, &policy.browser)?;
+            let session_id = conn.attach_target(&entry.target_id)?;
+            conn.read_text_node(&session_id, dom_id, mode, effective_redact)
+        })?;
+
+        let source = format!("cdp:{r}");
+        if effective_redact && (entry.is_secret || dom_secret) {
+            return Ok(ReadTextResult {
+                text: SECRET_REDACTED_VALUE.to_string(),
+                source,
+            });
+        }
+        let text = truncate_read_text(raw_text, MAX_READ_TEXT_CHARS);
+        Ok(ReadTextResult { text, source })
+    }
+
+    fn set_clipboard(&self, text: &str) -> Result<(), RpcError> {
+        self.inner.set_clipboard(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use desktop_proto::{ActParams, ActionStep, PostAction, Rect, RpcMethod, RpcResult, Target};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::audit::AuditLog;
+    use crate::browser::ws::compute_ws_accept;
+    use crate::clock::MockClock;
+    use crate::engine::DesktopEngine;
+    use crate::mock::MockBackend;
+
+    struct MockCdpState {
+        tab_url: String,
+        tab_title: String,
+        input_value: String,
+        password_value: String,
+        clicked_coords: Vec<(f64, f64)>,
+        methods_called: Vec<String>,
+    }
+
+    struct MockCdpServer {
+        port: u16,
+        state: Arc<Mutex<MockCdpState>>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockCdpServer {
+        fn start(initial_url: &str, initial_title: &str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(Mutex::new(MockCdpState {
+                tab_url: initial_url.to_string(),
+                tab_title: initial_title.to_string(),
+                input_value: "initial".to_string(),
+                password_value: "super-secret-pw".to_string(),
+                clicked_coords: Vec::new(),
+                methods_called: Vec::new(),
+            }));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let state_bg = Arc::clone(&state);
+            let shut_bg = Arc::clone(&shutdown);
+
+            let handle = thread::spawn(move || {
+                while !shut_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let st = Arc::clone(&state_bg);
+                            let sh = Arc::clone(&shut_bg);
+                            thread::spawn(move || serve_mock_cdp_conn(stream, st, sh));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                state,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockCdpServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn write_ws_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+        let payload = text.as_bytes();
+        let mut head = Vec::new();
+        head.push(0x81);
+        if payload.len() < 126 {
+            head.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            head.push(126);
+            head.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            head.push(127);
+            head.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        stream.write_all(&head)?;
+        stream.write_all(payload)?;
+        stream.flush()
+    }
+
+    fn read_ws_client_text(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+        let mut h = [0u8; 2];
+        reader.read_exact(&mut h)?;
+        let mut len = u64::from(h[1] & 0x7F);
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext)?;
+            len = u64::from(u16::from_be_bytes(ext));
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext)?;
+            len = u64::from_be_bytes(ext);
+        }
+        let mut mask = [0u8; 4];
+        reader.read_exact(&mut mask)?;
+        let mut buf = vec![0u8; len as usize];
+        reader.read_exact(&mut buf)?;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    fn serve_mock_cdp_conn(
+        stream: TcpStream,
+        state: Arc<Mutex<MockCdpState>>,
+        shutdown: Arc<AtomicBool>,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut reader = BufReader::new(stream);
+        let mut key = String::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':')
+                        && n.trim().eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        key = v.trim().to_string();
+                    }
+                }
+            }
+        }
+        let accept = compute_ws_accept(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+            return;
+        }
+
+        while !shutdown.load(Ordering::Acquire) {
+            let raw = match read_ws_client_text(&mut reader) {
+                Ok(s) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let Ok(req): Result<Value, _> = serde_json::from_str(&raw) else {
+                continue;
+            };
+            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+            let mut st = state.lock().unwrap();
+            st.methods_called.push(method.clone());
+
+            let result = match method.as_str() {
+                "Target.getTargets" => json!({
+                    "targetInfos": [{
+                        "targetId": "page-1",
+                        "type": "page",
+                        "title": st.tab_title,
+                        "url": st.tab_url,
+                        "attached": false
+                    }]
+                }),
+                "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                "Runtime.evaluate" => json!({
+                    "result": {
+                        "value": {
+                            "outerWidth": 1200,
+                            "outerHeight": 800,
+                            "innerWidth": 1200,
+                            "innerHeight": 720
+                        }
+                    }
+                }),
+                "DOMSnapshot.captureSnapshot" => json!({
+                    "documents": [{
+                        "nodes": { "backendNodeId": [101, 102, 103] },
+                        "layout": {
+                            "nodeIndex": [0, 1, 2],
+                            "bounds": [
+                                [20.0, 40.0, 200.0, 32.0],
+                                [20.0, 90.0, 200.0, 32.0],
+                                [20.0, 140.0, 120.0, 36.0]
+                            ]
+                        }
+                    }]
+                }),
+                "Accessibility.getFullAXTree" => json!({
+                    "nodes": [
+                        {
+                            "nodeId": "ax-root",
+                            "ignored": false,
+                            "role": { "type": "role", "value": "RootWebArea" },
+                            "name": { "type": "computedString", "value": st.tab_title },
+                            "childIds": ["ax-input", "ax-pw", "ax-btn"]
+                        },
+                        {
+                            "nodeId": "ax-input",
+                            "ignored": false,
+                            "role": { "type": "role", "value": "textbox" },
+                            "name": { "type": "computedString", "value": "Search Repo" },
+                            "value": { "type": "string", "value": st.input_value },
+                            "backendDOMNodeId": 101,
+                            "properties": [
+                                { "name": "editable", "value": { "type": "string", "value": "plaintext" } }
+                            ],
+                            "childIds": []
+                        },
+                        {
+                            "nodeId": "ax-pw",
+                            "ignored": false,
+                            "role": { "type": "role", "value": "textbox" },
+                            "name": { "type": "computedString", "value": "API Token" },
+                            "value": { "type": "string", "value": st.password_value },
+                            "backendDOMNodeId": 102,
+                            "properties": [
+                                { "name": "isPassword", "value": { "type": "boolean", "value": true } },
+                                { "name": "autocomplete", "value": { "type": "string", "value": "current-password" } }
+                            ],
+                            "childIds": []
+                        },
+                        {
+                            "nodeId": "ax-btn",
+                            "ignored": false,
+                            "role": { "type": "role", "value": "button" },
+                            "name": { "type": "computedString", "value": "Submit" },
+                            "backendDOMNodeId": 103,
+                            "childIds": []
+                        }
+                    ]
+                }),
+                "DOM.scrollIntoViewIfNeeded" | "DOM.focus" => json!({}),
+                "DOM.getContentQuads" => {
+                    let node_id = params
+                        .get("backendNodeId")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let (x, y, w, h) = match node_id {
+                        101 => (20.0, 40.0, 200.0, 32.0),
+                        102 => (20.0, 90.0, 200.0, 32.0),
+                        _ => (20.0, 140.0, 120.0, 36.0),
+                    };
+                    json!({
+                        "quads": [[x, y, x + w, y, x + w, y + h, x, y + h]]
+                    })
+                }
+                "DOM.resolveNode" => {
+                    let node_id = params
+                        .get("backendNodeId")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    json!({ "object": { "objectId": format!("obj-{node_id}") } })
+                }
+                "Runtime.callFunctionOn" => {
+                    let obj_id = params.get("objectId").and_then(Value::as_str).unwrap_or("");
+                    let decl = params
+                        .get("functionDeclaration")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if decl.contains("selectAllChildren") {
+                        if obj_id == "obj-101" {
+                            st.input_value.clear();
+                        }
+                        json!({ "result": { "value": true } })
+                    } else {
+                        let redact = params
+                            .pointer("/arguments/1/value")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if obj_id == "obj-102" {
+                            if redact {
+                                json!({ "result": { "value": { "secret": true, "text": "" } } })
+                            } else {
+                                json!({ "result": { "value": { "secret": false, "text": st.password_value } } })
+                            }
+                        } else {
+                            json!({ "result": { "value": { "secret": false, "text": st.input_value } } })
+                        }
+                    }
+                }
+                "Input.insertText" => {
+                    if let Some(txt) = params.get("text").and_then(Value::as_str) {
+                        st.input_value.push_str(txt);
+                    }
+                    json!({})
+                }
+                "Input.dispatchKeyEvent" => json!({}),
+                "Input.dispatchMouseEvent" => {
+                    if params.get("type").and_then(Value::as_str) == Some("mousePressed") {
+                        let x = params.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                        let y = params.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                        st.clicked_coords.push((x, y));
+                    }
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            drop(st);
+
+            let reply = json!({ "id": id, "result": result }).to_string();
+            if write_ws_text(reader.get_mut(), &reply).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn setup_helium_mock(
+        home: &TempDir,
+        port: u16,
+        cfg: PolicyConfig,
+    ) -> (DesktopEngine, Arc<MockBackend>) {
+        let devtools_dir = home
+            .path()
+            .join("Library/Application Support/net.imput.helium");
+        std::fs::create_dir_all(&devtools_dir).unwrap();
+        std::fs::write(
+            devtools_dir.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/test-session\n"),
+        )
+        .unwrap();
+
+        let mock = Arc::new(MockBackend::new());
+        let helium_app = AppInfo {
+            name: "Helium".into(),
+            bundle_id: Some("net.imput.helium".into()),
+            pid: Some(9086),
+            path: Some("/Applications/Helium.app".into()),
+            running: true,
+        };
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.focused = Some(helium_app.clone());
+            st.extra_windows.push(WindowInfo {
+                id: 500,
+                title: "Project Board - Helium".into(),
+                app: helium_app,
+                bounds: Rect {
+                    x: 100.0,
+                    y: 50.0,
+                    width: 1200.0,
+                    height: 800.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: true,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            });
+        }
+
+        let policy_store = PolicyStore::new(home.path().join("policy.toml"));
+        policy_store.save(&cfg).unwrap();
+
+        let fast_lane = Arc::new(BrowserFastLaneBackend::with_home_dir(
+            mock.clone(),
+            policy_store.clone(),
+            Some(home.path().to_path_buf()),
+        ));
+        let engine = DesktopEngine::new(
+            fast_lane,
+            Arc::new(MockClock::new(chrono::Utc::now())),
+            policy_store,
+            AuditLog::new(home.path()),
+        );
+        (engine, mock)
+    }
+
+    #[test]
+    fn opt_in_default_disabled_falls_back_to_os_ax_without_touching_cdp() {
+        let home = TempDir::new().unwrap();
+        let server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+        let (engine, _mock) = setup_helium_mock(&home, server.port, PolicyConfig::default());
+
+        let res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap();
+        let RpcResult::Snapshot(snap) = res else {
+            panic!("expected Snapshot");
+        };
+        assert!(
+            snap.root.ref_id.starts_with("@e"),
+            "disabled browser fast lane must use OS AX @e refs, got {}",
+            snap.root.ref_id
+        );
+        assert!(
+            server.state.lock().unwrap().methods_called.is_empty(),
+            "disabled fast lane must never connect to DevToolsActivePort"
+        );
+    }
+
+    #[test]
+    fn cdp_fast_lane_end_to_end_snapshot_redaction_find_set_text_click_and_nav_denial() {
+        let home = TempDir::new().unwrap();
+        let server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+        let mut cfg = PolicyConfig::default();
+        cfg.browser.enabled = true;
+        cfg.browser.deny_origins = vec!["https://*.bank.example".into()];
+        let (engine, _mock) = setup_helium_mock(&home, server.port, cfg);
+
+        // 1. Snapshot over CDP emits @bN refs and redacts password value by default.
+        let RpcResult::Snapshot(snap) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot");
+        };
+        assert!(snap.snapshot_id.starts_with('b'));
+        let compact = snap.render_compact();
+        assert!(compact.contains("@b"), "expected @b refs in:\n{compact}");
+        assert!(
+            compact.contains(SECRET_REDACTED_VALUE),
+            "expected redacted password in:\n{compact}"
+        );
+        assert!(
+            !compact.contains("super-secret-pw"),
+            "raw password must never appear in CDP snapshot:\n{compact}"
+        );
+
+        // 2. Find locates the textbox, password input, and Submit button via CDP.
+        let RpcResult::Find { matches, .. } = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Find(FindParams {
+                    query: "API Token".into(),
+                    role: None,
+                    app: Some("Helium".into()),
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Find");
+        };
+        assert_eq!(matches.len(), 1);
+        let pw_ref = matches[0].ref_id.clone();
+        assert!(is_browser_ref(&pw_ref));
+
+        // 3. read_text on the password @bN ref is redacted even when global redact_passwords=false.
+        let RpcResult::ReadText(pw_read) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::ReadText(desktop_proto::ReadTextParams {
+                    ref_id: Some(pw_ref),
+                    window_id: None,
+                    mode: ReadTextMode::Value,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected ReadText");
+        };
+        assert_eq!(pw_read.text, SECRET_REDACTED_VALUE);
+
+        // 4. Batched act: inline Query set_text + click Submit + after="diff" runs over CDP.
+        let RpcResult::Act(act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::SetText {
+                            ref_id: None,
+                            query: Some("Search Repo".into()),
+                            role: Some("textfield".into()),
+                            app: Some("Helium".into()),
+                            window_id: None,
+                            timeout_ms: None,
+                            text: "agent-desktop".into(),
+                            replace: true,
+                            submit: false,
+                            method: TextMethod::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Click {
+                            target: Target::Query {
+                                query: "Submit".into(),
+                                role: Some("button".into()),
+                                app: Some("Helium".into()),
+                                window_id: None,
+                                timeout_ms: None,
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: Vec::new(),
+                            mode: ClickMode::Auto,
+                            confirm: false,
+                        },
+                    ],
+                    after: PostAction::Diff,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(act.completed, 2);
+        assert!(act.steps.iter().all(|o| o.used_background));
+        assert!(act.diff.is_some());
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.input_value, "agent-desktop");
+            assert_eq!(st.clicked_coords, vec![(80.0, 158.0)]);
+        }
+
+        // 5. Capture a fresh @bN ref for Submit, then navigate the tab to a denied banking origin.
+        let RpcResult::Find {
+            matches: btn_matches,
+            ..
+        } = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Find(FindParams {
+                    query: "Submit".into(),
+                    role: None,
+                    app: Some("Helium".into()),
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Find");
+        };
+        let submit_ref = btn_matches[0].ref_id.clone();
+
+        server.state.lock().unwrap().tab_url = "https://portal.bank.example/transfer".into();
+
+        // Attempting to act on the pre-navigation @bN ref must be blocked with PolicyDenied.
+        let RpcResult::Act(denied_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref { ref_id: submit_ref },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act result with PolicyDenied error");
+        };
+        assert_eq!(denied_act.completed, 0);
+        assert_eq!(
+            denied_act.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::PolicyDenied)
+        );
+        assert_eq!(
+            server.state.lock().unwrap().clicked_coords.len(),
+            1,
+            "denied navigation click must never dispatch CDP mouse events"
+        );
+
+        // Fresh snapshot on the denied banking origin transparently falls back to OS AX (@eN).
+        let RpcResult::Snapshot(fallback_snap) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected fallback Snapshot");
+        };
+        assert!(
+            fallback_snap.root.ref_id.starts_with("@e"),
+            "denied origin snapshot must fall back to OS AX, got {}",
+            fallback_snap.root.ref_id
+        );
+    }
+
+    #[test]
+    fn cdp_root_ref_os_ax_bypass_resolve_global_coords_scroll_and_stop_flag() {
+        let home = TempDir::new().unwrap();
+        let server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+        let mut cfg = PolicyConfig::default();
+        cfg.browser.enabled = true;
+        let (engine, mock) = setup_helium_mock(&home, server.port, cfg);
+
+        // 1. Explicit OS AX root_ref (`@e1`) must bypass CDP and delegate directly to OS AX.
+        let RpcResult::Snapshot(ax_snap) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    root_ref: Some("@e1".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected OS AX snapshot");
+        };
+        assert!(ax_snap.root.ref_id.starts_with("@e"));
+
+        // 2. Capture CDP snapshot and verify @bN global coordinates include window origin + 80px chrome inset.
+        let RpcResult::Snapshot(cdp_snap) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected CDP snapshot");
+        };
+        let submit_node = find_in_snapshot(&cdp_snap, "Submit", Some("button"), 5);
+        assert_eq!(submit_node.len(), 1);
+        let submit_ref = submit_node[0].ref_id.clone();
+        // Mock window=(100, 50), inset=(0, 80), Submit vp=(20, 140, 120, 36) => global=(120, 270, 120, 36).
+        let b = submit_node[0].bounds.expect("expected layout bounds");
+        assert_eq!(
+            b,
+            Rect {
+                x: 120.0,
+                y: 270.0,
+                width: 120.0,
+                height: 36.0,
+            }
+        );
+
+        // 3. Scroll via CDP ref works in background without waking/focusing.
+        let RpcResult::Act(scroll_res) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Scroll {
+                        target: Target::Ref {
+                            ref_id: submit_ref.clone(),
+                        },
+                        direction: ScrollDirection::Down,
+                        amount: 3,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(scroll_res.completed, 1);
+        assert!(scroll_res.steps[0].used_background);
+
+        // 4. Multiple consecutive after="diff" turns keep the original unchanged @bN ref resolvable
+        // even past the 3-slot SnapshotRefLru capacity.
+        for i in 0..4 {
+            server.state.lock().unwrap().input_value = format!("v{i}");
+            let RpcResult::Act(diff_act) = engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("test"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::Click {
+                            target: Target::Ref {
+                                ref_id: submit_ref.clone(),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: Vec::new(),
+                            mode: ClickMode::Auto,
+                            confirm: false,
+                        }],
+                        after: PostAction::Diff,
+                        expect_snapshot: None,
+                        focus_mode: FocusMode::Background,
+                        release_after: false,
+                        dry_run: false,
+                    }),
+                )
+                .unwrap()
+            else {
+                panic!("expected Act");
+            };
+            assert_eq!(diff_act.completed, 1);
+        }
+
+        // 5. Stop flag immediately aborts CDP actions.
+        mock.stop.store(true, Ordering::Release);
+        let stopped_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref { ref_id: submit_ref },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    expect_snapshot: None,
+                    focus_mode: FocusMode::Background,
+                    release_after: false,
+                    dry_run: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
+    }
+}

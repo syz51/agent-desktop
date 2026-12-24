@@ -157,9 +157,12 @@ fn draw_badge(
     }
 }
 
-/// Minimal 5x7 bitmap font for `e` and digits `0`-`9` used in Set-of-Marks badges.
+/// Minimal 5x7 bitmap font for `b`, `e`, and digits `0`-`9` used in Set-of-Marks badges.
 fn glyph_5x7(ch: u8) -> [u8; 7] {
     match ch {
+        b'b' | b'B' => [
+            0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
         b'e' | b'E' => [
             0b00000, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110, 0b00000,
         ],
@@ -321,5 +324,37 @@ mod tests {
         // Badge pixel at (10, 9) in BGRA order: B=38, G=38, R=220, A=255.
         let badge_off = 9 * w * 4 + 10 * 4;
         assert_eq!(&pixels[badge_off..badge_off + 4], &[38, 38, 220, 255]);
+    }
+
+    #[test]
+    fn draws_browser_b_badge_glyph_pixels() {
+        assert_ne!(glyph_5x7(b'b'), [0; 7]);
+        assert_ne!(glyph_5x7(b'B'), [0; 7]);
+        let w = 64;
+        let h = 48;
+        let mut pixels = vec![0u8; w * h * 4];
+        draw_annotations_rgba(
+            &mut pixels,
+            w,
+            h,
+            w * 4,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 48.0,
+            },
+            &[AnnotateBox {
+                ref_id: "@b7".into(),
+                bounds: Rect {
+                    x: 10.0,
+                    y: 16.0,
+                    width: 24.0,
+                    height: 16.0,
+                },
+            }],
+        );
+        let has_white_glyph = pixels.as_chunks::<4>().0.contains(&[255, 255, 255, 255]);
+        assert!(has_white_glyph, "expected white glyph pixels for @b7 badge");
     }
 }

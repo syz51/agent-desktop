@@ -3,6 +3,7 @@
 pub mod annotate;
 pub mod audit;
 pub mod backend;
+pub mod browser;
 pub mod clock;
 pub mod engine;
 pub mod frame_ring;
@@ -22,6 +23,7 @@ pub use backend::{
     ResolvedOverlayGeometry, ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp,
     VisualSample, VisualSource,
 };
+pub use browser::BrowserFastLaneBackend;
 pub use clock::{Clock, SystemClock};
 pub use engine::{DesktopEngine, EXPLICIT_STOP_COOLDOWN_SECS};
 pub use frame_ring::{

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use desktop_proto::{AppInfo, ErrorCode, PolicyConfig, PolicyMode, RpcError};
@@ -15,33 +15,41 @@ enum PolicyFileStamp {
     Uncacheable,
 }
 
+struct PolicyStoreInner {
+    path: PathBuf,
+    cache: Mutex<Option<(PolicyFileStamp, PolicyConfig)>>,
+}
+
 /// Reads and persists optional user policy in `~/.config/agent-desktop/policy.toml`.
 ///
 /// Caches the parsed policy keyed by `(mtime, byte_len)` so hot-path RPCs avoid re-reading and
 /// re-parsing TOML from disk while immediately picking up manual edits or `save()` updates.
+/// Clones share the same underlying cache and serialization lock.
 /// When no policy file exists, defaults to `PolicyConfig::default()` (`mode = "open"`,
 /// zero hardcoded app blocks, floating Stop overlay enabled).
+#[derive(Clone)]
 pub struct PolicyStore {
-    path: PathBuf,
-    cache: Mutex<Option<(PolicyFileStamp, PolicyConfig)>>,
+    inner: Arc<PolicyStoreInner>,
 }
 
 impl PolicyStore {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         Self {
-            path,
-            cache: Mutex::new(None),
+            inner: Arc::new(PolicyStoreInner {
+                path,
+                cache: Mutex::new(None),
+            }),
         }
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     fn current_stamp(&self) -> Result<PolicyFileStamp, RpcError> {
-        match fs::metadata(&self.path) {
+        match fs::metadata(&self.inner.path) {
             Ok(meta) => match meta.modified().ok() {
                 Some(mtime) => Ok(PolicyFileStamp::Present(mtime, meta.len())),
                 None => Ok(PolicyFileStamp::Uncacheable),
@@ -49,7 +57,7 @@ impl PolicyStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PolicyFileStamp::Missing),
             Err(err) => Err(RpcError::with_next(
                 ErrorCode::BackendError,
-                format!("could not stat policy {}: {err}", self.path.display()),
+                format!("could not stat policy {}: {err}", self.inner.path.display()),
                 "Fix file permissions or remove the broken policy.toml.",
             )),
         }
@@ -58,7 +66,7 @@ impl PolicyStore {
     pub fn load(&self) -> Result<PolicyConfig, RpcError> {
         let stamp = self.current_stamp()?;
         if stamp != PolicyFileStamp::Uncacheable {
-            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_stamp, cfg)) = guard.as_ref()
                 && *cached_stamp == stamp
             {
@@ -68,18 +76,18 @@ impl PolicyStore {
         let cfg = match stamp {
             PolicyFileStamp::Missing => PolicyConfig::default(),
             PolicyFileStamp::Present(_, _) | PolicyFileStamp::Uncacheable => {
-                let text = match fs::read_to_string(&self.path) {
+                let text = match fs::read_to_string(&self.inner.path) {
                     Ok(text) => text,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         let default_cfg = PolicyConfig::default();
-                        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        *self.inner.cache.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((PolicyFileStamp::Missing, default_cfg.clone()));
                         return Ok(default_cfg);
                     }
                     Err(err) => {
                         return Err(RpcError::with_next(
                             ErrorCode::BackendError,
-                            format!("could not read policy {}: {err}", self.path.display()),
+                            format!("could not read policy {}: {err}", self.inner.path.display()),
                             "Fix file permissions or remove the broken policy.toml.",
                         ));
                     }
@@ -87,7 +95,7 @@ impl PolicyStore {
                 let cfg: PolicyConfig = toml::from_str(&text).map_err(|err| {
                     RpcError::with_next(
                         ErrorCode::InvalidInput,
-                        format!("invalid TOML in {}: {err}", self.path.display()),
+                        format!("invalid TOML in {}: {err}", self.inner.path.display()),
                         "Fix policy.toml syntax or delete it to restore the default open policy.",
                     )
                 })?;
@@ -96,13 +104,14 @@ impl PolicyStore {
             }
         };
         if stamp != PolicyFileStamp::Uncacheable {
-            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, cfg.clone()));
+            *self.inner.cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((stamp, cfg.clone()));
         }
         Ok(cfg)
     }
 
     pub fn save(&self, config: &PolicyConfig) -> Result<(), RpcError> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.inner.path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 RpcError::new(
                     ErrorCode::BackendError,
@@ -115,22 +124,23 @@ impl PolicyStore {
         })?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
+            .inner
             .path
             .with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
         // Serialize in-process saves and invalidate the cache rather than caching a post-rename
         // stat that could race with an external writer and poison the cache.
-        let mut cache_guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache_guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
         fs::write(&tmp, body).map_err(|err| {
             RpcError::new(
                 ErrorCode::BackendError,
                 format!("write {}: {err}", tmp.display()),
             )
         })?;
-        if let Err(err) = fs::rename(&tmp, &self.path) {
+        if let Err(err) = fs::rename(&tmp, &self.inner.path) {
             let _ = fs::remove_file(&tmp);
             return Err(RpcError::new(
                 ErrorCode::BackendError,
-                format!("commit {}: {err}", self.path.display()),
+                format!("commit {}: {err}", self.inner.path.display()),
             ));
         }
         *cache_guard = None;
