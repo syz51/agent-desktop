@@ -548,7 +548,7 @@ enum CopilotVoiceSubcommand {
         #[arg(long)]
         check_only: bool,
         /// Force recreating and reinstalling the persistent OmniVoice `tts-venv`.
-        #[arg(long, conflicts_with = "check_only")]
+        #[arg(long, conflicts_with_all = ["check_only", "skip_model_download", "stt_only"])]
         force: bool,
         /// Only provision/verify local STT (SenseVoice INT8 + Silero VAD ONNX models).
         #[arg(long, conflicts_with = "tts_only")]
@@ -3315,18 +3315,37 @@ mod tests {
             }
         ));
 
-        assert!(
-            Cli::try_parse_from([
+        for invalid_force_args in [
+            [
                 "desktop",
                 "copilot",
                 "voice",
                 "setup",
                 "--check-only",
                 "--force",
-            ])
-            .is_err(),
-            "--check-only and --force must conflict"
-        );
+            ],
+            [
+                "desktop",
+                "copilot",
+                "voice",
+                "setup",
+                "--skip-model-download",
+                "--force",
+            ],
+            [
+                "desktop",
+                "copilot",
+                "voice",
+                "setup",
+                "--stt-only",
+                "--force",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid_force_args).is_err(),
+                "{invalid_force_args:?} must conflict"
+            );
+        }
 
         let stt_setup = Cli::try_parse_from([
             "desktop",

@@ -179,6 +179,9 @@ pub fn run_voice_setup(
     if check_only && force {
         anyhow::bail!("cannot combine `--check-only` and `--force`");
     }
+    if force && (skip_model_download || stt_only) {
+        anyhow::bail!("cannot combine `--force` with `--skip-model-download` or `--stt-only`");
+    }
 
     let tts_report = if !stt_only {
         Some(setup_and_verify_tts_with_options(
@@ -487,14 +490,14 @@ pub fn build_voice_status_payload(cfg: &CopilotConfig) -> serde_json::Value {
 
 /// Handler for `desktop copilot voice status`: read-only summary of TTS & STT config and models.
 pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
-    let refs = inspect_voice_refs(&cfg.tts.voice_dir);
-    let tts_venv = inspect_tts_venv(&cfg.tts.effective_venv_dir());
-    let stt_models = inspect_stt_models(&cfg.stt.models_dir);
     if json_out {
         let payload = build_voice_status_payload(cfg);
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
+    let refs = inspect_voice_refs(&cfg.tts.voice_dir);
+    let tts_venv = inspect_tts_venv(&cfg.tts.effective_venv_dir());
+    let stt_models = inspect_stt_models(&cfg.stt.models_dir);
     println!("Copilot Voice Status — TTS (OmniVoice 4-bit MLX)");
     println!("  enabled:            {}", cfg.tts.enabled);
     println!("  spoken_mode:        {:?}", cfg.tts.spoken_mode);
