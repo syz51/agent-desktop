@@ -127,6 +127,7 @@ pub struct MockState {
     pub screenshot_bytes: Vec<u8>,
     pub visual_sig: Option<[u8; 64]>,
     pub snapshot_seq: u64,
+    pub lru_refs: Option<crate::SnapshotRefLru<ResolvedRef>>,
     pub focused: Option<AppInfo>,
     pub ref_requires_focus: bool,
     pub ref_gone: bool,
@@ -208,6 +209,215 @@ impl MockBackend {
             live_sinks: Arc::new(Mutex::new(Vec::new())),
             next_sink_id: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// Enable a real 3-slot `SnapshotRefLru` on this mock backend with monotonic `@eN` allocation
+    /// and strict `StaleRef` eviction semantics matching macOS/Linux backends.
+    pub fn enable_lru_refs(&self) {
+        self.state.lock().unwrap().lru_refs = Some(crate::SnapshotRefLru::new());
+    }
+
+    fn build_mock_snapshot(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+        store_refs: bool,
+    ) -> Result<Snapshot, RpcError> {
+        let rendezvous = self.overlap_rendezvous.lock().unwrap().clone();
+        if let Some(rv) = rendezvous {
+            rv.arrive();
+        }
+        let all_wins = self.all_windows();
+        let mut st = self.state.lock().unwrap();
+        st.snapshot_calls.push(params.clone());
+        if st.fail_snapshot {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "mock snapshot failure",
+            ));
+        }
+        let seq = if store_refs {
+            st.snapshot_seq += 1;
+            st.snapshot_seq
+        } else {
+            st.snapshot_seq
+        };
+        let gone = st.ref_gone;
+        let non_finite = st.non_finite_snapshot_bounds;
+        let truncated = st.snapshot_truncated;
+        let use_lru = st.lru_refs.is_some();
+        let ref_start = if store_refs {
+            st.lru_refs
+                .as_mut()
+                .map(|lru| lru.alloc_ref_start(if gone { 2 } else { 3 }))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        drop(st);
+
+        let target_win = if let Some(wid) = params.window_id {
+            all_wins.into_iter().find(|w| w.id == wid).ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, format!("window w{wid} not found"))
+            })?
+        } else if let Some(app_q) = params.app.as_deref() {
+            best_matching_window(&all_wins, app_q)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::NotFound, format!("app {app_q:?} not found"))
+                })?
+        } else {
+            sample_window()
+        };
+
+        let wx = target_win.bounds.x;
+        let wy = target_win.bounds.y;
+        let root_ref = format!("@e{ref_start}");
+        let field_ref = format!("@e{}", ref_start + 1);
+        let btn_ref = format!("@e{}", ref_start + 2);
+        let field_bounds = Rect {
+            x: wx + 20.0,
+            y: wy + 40.0,
+            width: 200.0,
+            height: 28.0,
+        };
+        let btn_bounds = Rect {
+            x: wx + 240.0,
+            y: wy + 40.0,
+            width: 80.0,
+            height: 28.0,
+        };
+        let mut children = vec![UiNode {
+            ref_id: field_ref.clone(),
+            role: "textfield".into(),
+            subrole: Some("secure".into()),
+            title: Some("Secret".into()),
+            label: None,
+            value: Some(if redact_passwords {
+                "[REDACTED]".into()
+            } else {
+                "hunter2".into()
+            }),
+            bounds: Some(field_bounds),
+            enabled: true,
+            focused: true,
+            selected: false,
+            actions: vec![ElementAction::SetValue, ElementAction::Focus],
+            children: vec![],
+        }];
+        if !gone {
+            children.push(UiNode {
+                ref_id: btn_ref.clone(),
+                role: "button".into(),
+                subrole: None,
+                title: Some("Save".into()),
+                label: None,
+                value: None,
+                bounds: Some(btn_bounds),
+                enabled: true,
+                focused: false,
+                selected: false,
+                actions: vec![ElementAction::Press],
+                children: vec![],
+            });
+        }
+
+        let snapshot_id = if store_refs {
+            format!("s{seq}")
+        } else {
+            "ephemeral".into()
+        };
+        if use_lru && store_refs {
+            let mut map = std::collections::HashMap::new();
+            map.insert(
+                root_ref.clone(),
+                ResolvedRef {
+                    ref_id: root_ref.clone(),
+                    app: target_win.app.clone(),
+                    window_id: Some(target_win.id),
+                    bounds: Some(target_win.bounds),
+                    actions: vec![],
+                },
+            );
+            map.insert(
+                field_ref.clone(),
+                ResolvedRef {
+                    ref_id: field_ref,
+                    app: target_win.app.clone(),
+                    window_id: Some(target_win.id),
+                    bounds: Some(field_bounds),
+                    actions: vec![ElementAction::SetValue, ElementAction::Focus],
+                },
+            );
+            if !gone {
+                map.insert(
+                    btn_ref.clone(),
+                    ResolvedRef {
+                        ref_id: btn_ref,
+                        app: target_win.app.clone(),
+                        window_id: Some(target_win.id),
+                        bounds: Some(btn_bounds),
+                        actions: vec![ElementAction::Press],
+                    },
+                );
+            }
+            if let Some(lru) = self.state.lock().unwrap().lru_refs.as_mut() {
+                lru.insert(snapshot_id.clone(), map);
+            }
+        }
+
+        let mut snap = Snapshot {
+            snapshot_id,
+            app: target_win.app,
+            window_id: Some(target_win.id),
+            window_title: Some(target_win.title.clone()),
+            window_bounds: Some(target_win.bounds),
+            truncated,
+            total_nodes: if truncated {
+                children.len() + 50
+            } else {
+                children.len() + 1
+            },
+            emitted_nodes: children.len() + 1,
+            elapsed_ms: 4,
+            root: UiNode {
+                ref_id: root_ref,
+                role: "window".into(),
+                subrole: None,
+                title: Some(target_win.title),
+                label: None,
+                value: None,
+                bounds: Some(target_win.bounds),
+                enabled: true,
+                focused: target_win.focused,
+                selected: false,
+                actions: vec![],
+                children,
+            },
+        };
+        if non_finite {
+            snap.window_bounds = Some(Rect {
+                x: f64::INFINITY,
+                y: f64::INFINITY,
+                width: 0.0,
+                height: 0.0,
+            });
+            snap.root.bounds = Some(Rect {
+                x: 0.0,
+                y: f64::NAN,
+                width: 100.0,
+                height: 100.0,
+            });
+            if let Some(child) = snap.root.children.first_mut() {
+                child.bounds = Some(Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: f64::INFINITY,
+                    height: 30.0,
+                });
+            }
+        }
+        Ok(snap)
     }
 
     /// Push a live frame to all active mock push-stream subscribers (when `use_push_stream = true`).
@@ -831,148 +1041,41 @@ impl PlatformBackend for MockBackend {
         params: &SnapshotParams,
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError> {
-        let rendezvous = self.overlap_rendezvous.lock().unwrap().clone();
-        if let Some(rv) = rendezvous {
-            rv.arrive();
-        }
-        let all_wins = self.all_windows();
-        let mut st = self.state.lock().unwrap();
-        st.snapshot_calls.push(params.clone());
-        if st.fail_snapshot {
-            return Err(RpcError::new(
-                ErrorCode::BackendError,
-                "mock snapshot failure",
-            ));
-        }
-        st.snapshot_seq += 1;
-        let seq = st.snapshot_seq;
-        let gone = st.ref_gone;
-        let non_finite = st.non_finite_snapshot_bounds;
-        let truncated = st.snapshot_truncated;
-        drop(st);
+        self.build_mock_snapshot(params, redact_passwords, true)
+    }
 
-        let target_win = if let Some(wid) = params.window_id {
-            all_wins.into_iter().find(|w| w.id == wid).ok_or_else(|| {
-                RpcError::new(ErrorCode::NotFound, format!("window w{wid} not found"))
-            })?
-        } else if let Some(app_q) = params.app.as_deref() {
-            best_matching_window(&all_wins, app_q)
-                .cloned()
-                .ok_or_else(|| {
-                    RpcError::new(ErrorCode::NotFound, format!("app {app_q:?} not found"))
-                })?
-        } else {
-            sample_window()
-        };
+    fn snapshot_ephemeral(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+    ) -> Result<Snapshot, RpcError> {
+        self.build_mock_snapshot(params, redact_passwords, false)
+    }
 
-        let wx = target_win.bounds.x;
-        let wy = target_win.bounds.y;
-        let mut children = vec![UiNode {
-            ref_id: "@e2".into(),
-            role: "textfield".into(),
-            subrole: Some("secure".into()),
-            title: Some("Secret".into()),
-            label: None,
-            value: Some(if redact_passwords {
-                "[REDACTED]".into()
-            } else {
-                "hunter2".into()
-            }),
-            bounds: Some(Rect {
-                x: wx + 20.0,
-                y: wy + 40.0,
-                width: 200.0,
-                height: 28.0,
-            }),
-            enabled: true,
-            focused: true,
-            selected: false,
-            actions: vec![ElementAction::SetValue, ElementAction::Focus],
-            children: vec![],
-        }];
-        if !gone {
-            children.push(UiNode {
-                ref_id: "@e3".into(),
-                role: "button".into(),
-                subrole: None,
-                title: Some("Save".into()),
-                label: None,
-                value: None,
-                bounds: Some(Rect {
-                    x: wx + 240.0,
-                    y: wy + 40.0,
-                    width: 80.0,
-                    height: 28.0,
-                }),
-                enabled: true,
-                focused: false,
-                selected: false,
-                actions: vec![ElementAction::Press],
-                children: vec![],
-            });
+    fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+        if let Some(lru) = self.state.lock().unwrap().lru_refs.as_mut() {
+            lru.alias_refs(snapshot_id, aliases);
         }
-
-        let mut snap = Snapshot {
-            snapshot_id: format!("s{seq}"),
-            app: target_win.app,
-            window_id: Some(target_win.id),
-            window_title: Some(target_win.title.clone()),
-            window_bounds: Some(target_win.bounds),
-            truncated,
-            total_nodes: if truncated {
-                children.len() + 50
-            } else {
-                children.len() + 1
-            },
-            emitted_nodes: children.len() + 1,
-            elapsed_ms: 4,
-            root: UiNode {
-                ref_id: "@e1".into(),
-                role: "window".into(),
-                subrole: None,
-                title: Some(target_win.title),
-                label: None,
-                value: None,
-                bounds: Some(target_win.bounds),
-                enabled: true,
-                focused: target_win.focused,
-                selected: false,
-                actions: vec![],
-                children,
-            },
-        };
-        if non_finite {
-            snap.window_bounds = Some(Rect {
-                x: f64::INFINITY,
-                y: f64::INFINITY,
-                width: 0.0,
-                height: 0.0,
-            });
-            snap.root.bounds = Some(Rect {
-                x: 0.0,
-                y: f64::NAN,
-                width: 100.0,
-                height: 100.0,
-            });
-            if let Some(child) = snap.root.children.first_mut() {
-                child.bounds = Some(Rect {
-                    x: 10.0,
-                    y: 20.0,
-                    width: f64::INFINITY,
-                    height: 30.0,
-                });
-            }
-        }
-        Ok(snap)
     }
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         if ref_id == "@e3" && st.ref_gone {
             return Err(RpcError::new(
                 ErrorCode::StaleRef,
                 "@e3 is no longer present",
             ));
+        }
+        if let Some(lru) = st.lru_refs.as_mut() {
+            let mut resolved = lru.get(ref_id).cloned().ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::StaleRef,
+                    format!("unknown or expired element ref {ref_id:?}"),
+                    "Take a fresh snapshot or find call to obtain current @eN refs.",
+                )
+            })?;
+            resolved.ref_id = ref_id.to_string();
+            return Ok(resolved);
         }
         Ok(ResolvedRef {
             ref_id: ref_id.into(),

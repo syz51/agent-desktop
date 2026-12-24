@@ -312,6 +312,11 @@ pub trait PlatformBackend: Send + Sync {
         self.snapshot(params, redact_passwords)
     }
 
+    /// Alias prior unchanged `(old_ref_id, new_ref_id)` pairs into `snapshot_id`'s
+    /// `SnapshotRefLru` slot so `PostAction::Diff` keeps unchanged `@eN` refs valid even after
+    /// the original baseline snapshot ages out of the bounded LRU window.
+    fn alias_snapshot_refs(&self, _snapshot_id: &str, _aliases: &[(String, String)]) {}
+
     /// Optional backend-accelerated early-exit element search for `find`.
     ///
     /// Returning `Ok(None)` falls back cleanly to `snapshot` + `find_in_snapshot`.

@@ -330,6 +330,10 @@ mod macos_backend {
             ax::take_snapshot_ephemeral(&self.refs, params, redact_passwords, &self.stop_flag)
         }
 
+        fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+            self.refs.alias_snapshot_refs(snapshot_id, aliases);
+        }
+
         fn find_elements(
             &self,
             params: &FindParams,

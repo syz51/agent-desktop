@@ -20,11 +20,9 @@ use serde_json::{Value, json};
 
 use crate::client::DesktopClient;
 
-const INSTRUCTIONS: &str = "Desktop control (`host`, def \"local\"). \
-Web/Electron: prefer `find(query)`/`{query}` targets over `snapshot`, `@eN` over `screenshot` (`max_width`:0=full). \
-Chain `act`: `open_app`/`open_url`/`open_file`/`focus_window`/`set_clipboard`+`wait(settled|any_of|title_changed)`(no `sleep`)+`click`+`read_text`+`menu` (`after:\"diff\"|\"snapshot\"`,`release_after:true`). \
-`focus_mode`:auto|background|foreground. \
-`overlay`: `items:[{target:{ref}|{x,y,width,height}|{x,y},style?,label?,color?,ttl_ms?,sticky?}]`|`clear:true`.";
+const INSTRUCTIONS: &str = "Desktop(`host`,def \"local\"). Use `find(query)`/`{query}` over `snapshot`,`@eN` over `screenshot`(`max_width`:0=full). \
+`act`:`{steps:[{op:\"click\",ref|query,role?}|{op:\"set_text\",ref|query,text}|{op:\"key\",combo}|{op:\"wait\",until:{kind:\"exists\"|\"gone\"|\"settled\"|\"title_changed\"|\"any_of\"|\"focused_app\",query?,app?,quiet_ms?,conditions?}}|open_app|open_url|open_file|read_text|menu],after?:\"diff\"|\"snapshot\",focus_mode?,release_after?}`(avoid `sleep`). \
+`overlay`:`{items:[{target:{ref}|{x,y,width,height}|{x,y}}]}|{clear:true}`.";
 
 #[must_use]
 pub fn instructions() -> &'static str {
@@ -562,7 +560,6 @@ pub fn tools() -> Vec<Tool> {
     let screenshot_target_schema = json!({
         "type": "object",
         "required": ["kind"],
-        "description": "display|window|app|region",
         "properties": {
             "kind": { "type": "string", "enum": ["display", "window", "app", "region"] },
             "index": { "type": "integer" },
@@ -579,7 +576,6 @@ pub fn tools() -> Vec<Tool> {
     let wait_condition_schema = json!({
         "type": "object",
         "required": ["kind"],
-        "description": "exists|gone|focused_app|window_title_contains|title_changed|settled|visual_change|any_of",
         "properties": {
             "kind": {
                 "type": "string",
@@ -602,7 +598,7 @@ pub fn tools() -> Vec<Tool> {
             "text": { "type": "string" },
             "from": { "type": "string" },
             "quiet_ms": { "type": "integer" },
-            "target": { "type": "object", "description": "see screenshot.target" },
+            "target": { "type": "object", "description": "see screenshot" },
             "conditions": { "type": "array", "items": { "type": "object" } }
         },
         "additionalProperties": false
@@ -666,10 +662,7 @@ pub fn tools() -> Vec<Tool> {
             "window_id": { "type": "integer" },
             "path": { "type": "array", "items": { "type": "string" } },
             "reveal": { "type": "boolean" },
-            "until": {
-                "type": "object",
-                "description": "exists|gone|focused_app|window_title_contains|title_changed|settled|visual_change|any_of(wait.condition)"
-            },
+            "until": wait_condition_schema.clone(),
             "timeout_ms": { "type": "integer" },
             "ms": { "type": "integer" },
             "items": { "type": "array", "items": { "type": "object" } },
@@ -747,7 +740,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "find",
-            "Search AX tree by query/role for @eN refs.",
+            "Search AX tree for @eN refs.",
             json!({
                 "type": "object",
                 "required": ["query"],
@@ -764,7 +757,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "screenshot",
-            "Capture screen/window/region.",
+            "Capture screenshot.",
             json!({
                 "type": "object",
                 "properties": {
@@ -781,7 +774,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "act",
-            "Run 1..25 steps.",
+            "Run 1..25 steps",
             json!({
                 "type": "object",
                 "required": ["steps"],
@@ -802,7 +795,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "read_text",
-            "Read @eN value/selection/clipboard.",
+            "Read value/selection/clipboard.",
             json!({
                 "type": "object",
                 "properties": {
@@ -845,7 +838,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "overlay",
-            "Show/clear click-through overlays.",
+            "Show/clear overlays.",
             json!({
                 "type": "object",
                 "properties": {
@@ -858,7 +851,7 @@ pub fn tools() -> Vec<Tool> {
                             "required": ["target"],
                             "properties": {
                                 "id": { "type": "string" },
-                                "target": { "type": "object", "description": "{ref}|{x,y,width,height}|{x,y}" },
+                                "target": { "type": "object", "description": "ref|x,y,width,height|x,y" },
                                 "style": { "type": "string", "enum": ["box", "circle", "arrow", "pointer", "callout"] },
                                 "label": { "type": "string" },
                                 "color": { "type": "string" },
@@ -1419,11 +1412,13 @@ mod tests {
             .collect();
         let until_schema = &step_items["properties"]["until"];
         assert_eq!(until_schema["type"], "object");
-        let until_desc = until_schema["description"].as_str().unwrap();
-        assert!(
-            until_desc.contains("wait.condition"),
-            "act.steps[].until should reference wait.condition: {until_desc}"
-        );
+        assert_eq!(until_schema["required"], json!(["kind"]));
+        let until_kinds: Vec<&str> = until_schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
         for expected_kind in [
             "exists",
             "gone",
@@ -1439,11 +1434,12 @@ mod tests {
                 "missing WaitCondition kind {expected_kind}"
             );
             assert!(
-                until_desc.contains(expected_kind),
-                "act.steps[].until description missing kind {expected_kind}: {until_desc}"
+                until_kinds.contains(&expected_kind),
+                "act.steps[].until.properties.kind missing {expected_kind}"
             );
         }
         let cond_props = cond_schema["properties"].as_object().unwrap();
+        let until_props = until_schema["properties"].as_object().unwrap();
         for field in [
             "kind",
             "query",
@@ -1461,6 +1457,10 @@ mod tests {
                 cond_props.contains_key(field),
                 "missing WaitCondition field {field}"
             );
+            assert!(
+                until_props.contains_key(field),
+                "act.steps[].until.properties missing WaitCondition field {field}"
+            );
         }
 
         assert!(INSTRUCTIONS.contains("open_app"));
@@ -1472,6 +1472,10 @@ mod tests {
         assert!(INSTRUCTIONS.contains("release_after"));
         assert!(INSTRUCTIONS.contains("max_width"));
         assert!(INSTRUCTIONS.contains("overlay"));
+        assert!(INSTRUCTIONS.contains(r#"steps:[{op:"click",ref|query,role?}"#));
+        assert!(INSTRUCTIONS.contains(r#"{op:"set_text",ref|query,text}"#));
+        assert!(INSTRUCTIONS.contains(r#"{op:"key",combo}"#));
+        assert!(INSTRUCTIONS.contains(r#"{op:"wait",until:{kind:"#));
         assert!(INSTRUCTIONS.len() < 550);
 
         let bad_overlay = parse_args::<OverlayParams>("overlay", json!({"items":[{"bounds":{}}]}))
@@ -1505,8 +1509,8 @@ mod tests {
 
         let act_bytes = serde_json::to_string(act).unwrap().len();
         assert!(
-            act_bytes <= 2_260,
-            "act tool compact JSON ({act_bytes} B) exceeded 2260 B ceiling (>= 25% below 3015 B baseline)"
+            act_bytes <= 2_650,
+            "act tool compact JSON ({act_bytes} B) exceeded 2650 B ceiling (with inlined until schema; still below 3015 B baseline)"
         );
 
         let total_tools_bytes: usize = all_tools

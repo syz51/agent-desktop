@@ -228,6 +228,53 @@ fn run_cached_action<S, T>(
     result
 }
 
+impl LinuxBackend {
+    fn snapshot_inner(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+        store_refs: bool,
+    ) -> Result<Snapshot, RpcError> {
+        let wins = self.windows(None).unwrap_or_default();
+        let fallback_win = params
+            .window_id
+            .and_then(|wid| wins.iter().find(|w| w.id == wid))
+            .or_else(|| {
+                params
+                    .app
+                    .as_deref()
+                    .and_then(|q| desktop_proto::best_matching_window(&wins, q))
+            })
+            .or_else(|| wins.iter().find(|w| w.focused))
+            .or_else(|| wins.first());
+
+        // Propagate real caller errors (`StaleRef`, explicit app `NotFound`); only fall back when
+        // AT-SPI2 itself is unavailable (e.g. minimal Xvfb container without at-spi2-core).
+        let res = if store_refs {
+            atspi::take_atspi_snapshot(&self.refs, params, fallback_win, redact_passwords)?
+        } else {
+            atspi::take_atspi_snapshot_ephemeral(
+                &self.refs,
+                params,
+                fallback_win,
+                redact_passwords,
+            )?
+        };
+        match res {
+            AtSpiSnapshotResult::Snapshot(snap) => Ok(*snap),
+            AtSpiSnapshotResult::Unavailable => {
+                if store_refs {
+                    Ok(atspi::fallback_window_snapshot(&self.refs, &wins, params))
+                } else {
+                    Ok(atspi::fallback_window_snapshot_ephemeral(
+                        &self.refs, &wins, params,
+                    ))
+                }
+            }
+        }
+    }
+}
+
 impl PlatformBackend for LinuxBackend {
     fn os_name(&self) -> &'static str {
         "linux"
@@ -583,27 +630,19 @@ impl PlatformBackend for LinuxBackend {
         params: &SnapshotParams,
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError> {
-        let wins = self.windows(None).unwrap_or_default();
-        let fallback_win = params
-            .window_id
-            .and_then(|wid| wins.iter().find(|w| w.id == wid))
-            .or_else(|| {
-                params
-                    .app
-                    .as_deref()
-                    .and_then(|q| desktop_proto::best_matching_window(&wins, q))
-            })
-            .or_else(|| wins.iter().find(|w| w.focused))
-            .or_else(|| wins.first());
+        self.snapshot_inner(params, redact_passwords, true)
+    }
 
-        // Propagate real caller errors (`StaleRef`, explicit app `NotFound`); only fall back when
-        // AT-SPI2 itself is unavailable (e.g. minimal Xvfb container without at-spi2-core).
-        match atspi::take_atspi_snapshot(&self.refs, params, fallback_win, redact_passwords)? {
-            AtSpiSnapshotResult::Snapshot(snap) => Ok(*snap),
-            AtSpiSnapshotResult::Unavailable => {
-                Ok(atspi::fallback_window_snapshot(&self.refs, &wins, params))
-            }
-        }
+    fn snapshot_ephemeral(
+        &self,
+        params: &SnapshotParams,
+        redact_passwords: bool,
+    ) -> Result<Snapshot, RpcError> {
+        self.snapshot_inner(params, redact_passwords, false)
+    }
+
+    fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+        self.refs.alias_snapshot_refs(snapshot_id, aliases);
     }
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
