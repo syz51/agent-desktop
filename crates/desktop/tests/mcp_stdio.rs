@@ -387,8 +387,15 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
-    for expected in ["notify", "reminder", "history_search", "threads"] {
+    assert_eq!(tools.len(), 6);
+    for expected in [
+        "notify",
+        "reminder",
+        "history_search",
+        "threads",
+        "fleet_status",
+        "allowlist",
+    ] {
         assert!(tools.iter().any(|t| t["name"] == expected));
     }
 
@@ -495,6 +502,77 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
             .as_str()
             .unwrap()
             .contains("0 recent episodes found")
+    );
+
+    // fleet_status and allowlist list/add work cleanly over live stdio MCP.
+    let fleet_st = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "fleet_status",
+                "arguments": { "include_tailscale": false }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(fleet_st["result"]["isError"], Value::Bool(false));
+    assert!(
+        fleet_st["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("sandbox_mode=auto")
+    );
+
+    let allow_add = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "allowlist",
+                "arguments": {
+                    "action": "add",
+                    "rule": "command(ps)",
+                    "reason": "Inspect local processes"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(allow_add["result"]["isError"], Value::Bool(false));
+    assert!(
+        allow_add["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("added `command(ps)`")
+    );
+
+    let allow_list = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "allowlist",
+                "arguments": { "action": "list" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(allow_list["result"]["isError"], Value::Bool(false));
+    assert!(
+        allow_list["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("command(ps)")
     );
 
     drop(stdin);

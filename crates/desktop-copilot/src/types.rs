@@ -34,6 +34,9 @@ pub const WAITING_THREAD_STALE_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_RECENT_FILES: usize = 5;
 /// Maximum number of extra `--add-dir` paths permitted in [`CopilotConfig::extra_add_dirs`].
 pub const MAX_EXTRA_ADD_DIRS: usize = 16;
+/// Maximum number of validated Antigravity `permissions.allow` rules permitted in
+/// [`CopilotConfig::sandbox_allow`].
+pub const MAX_SANDBOX_ALLOW_RULES: usize = 64;
 /// Default desktop target host alias.
 pub const DEFAULT_HOST: &str = "local";
 /// Default global hotkey for summoning the copilot HUD (`Option+Space` / `⌥Space`).
@@ -284,6 +287,77 @@ pub(crate) fn validate_gemini_model(field: &str, model: &str) -> Result<String, 
     Ok(trimmed.to_string())
 }
 
+/// Terminal sandbox & permission policy for `desktop-copilot`'s `agy acp` session.
+///
+/// Configured host-locally via `sandbox_mode` in `copilot.local.toml` (never synced across
+/// fleet machines via `copilot.shared.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Default: OS terminal sandbox enabled (`mode = "auto"`). Commands run inside Seatbelt /
+    /// namespaces by default; `agy` auto-evaluates safe read-only `BypassSandbox: true` commands
+    /// and prompts via the HUD Allow/Deny strip for risky or irreversible actions.
+    #[default]
+    Auto,
+    /// Strict review: OS terminal sandbox enabled (`mode = "default"`). Every command outside
+    /// the sandbox prompts for explicit HUD approval unless covered by `sandbox_allow`.
+    Review,
+    /// Opt-in full bypass (`--dangerously-skip-permissions`): disables the OS terminal sandbox
+    /// and permission prompts (blocking `schedule` timers remain hard-denied). Shows a visible
+    /// HUD warning indicator.
+    Bypass,
+}
+
+impl SandboxMode {
+    /// Canonical lowercase string representation (`"auto"`, `"review"`, `"bypass"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Review => "review",
+            Self::Bypass => "bypass",
+        }
+    }
+
+    /// Corresponding ACP `session/set_config_option` `mode` value (`None` when `Bypass` passes
+    /// `--dangerously-skip-permissions` instead).
+    #[must_use]
+    pub const fn acp_mode(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some("auto"),
+            Self::Review => Some("default"),
+            Self::Bypass => None,
+        }
+    }
+
+    /// Returns `true` iff this mode disables the OS terminal sandbox.
+    #[must_use]
+    pub const fn is_bypass(self) -> bool {
+        matches!(self, Self::Bypass)
+    }
+}
+
+impl fmt::Display for SandboxMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SandboxMode {
+    type Err = CopilotError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "review" | "default" | "sandbox" => Ok(Self::Review),
+            "bypass" => Ok(Self::Bypass),
+            other => Err(CopilotError::Config(format!(
+                "invalid sandbox_mode {other:?}; expected \"auto\", \"review\", or \"bypass\""
+            ))),
+        }
+    }
+}
+
 /// Configuration for the Tier 2 desktop copilot runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "CopilotConfigDef")]
@@ -310,9 +384,17 @@ pub struct CopilotConfig {
     pub hotkey: Option<String>,
     /// Path to the official unmodified `agy` CLI binary used for warm `agy acp --stdio` sessions.
     pub agy_bin: PathBuf,
-    /// Opt-in flag to pass `--dangerously-skip-permissions` to `agy` (disables the OS terminal
-    /// sandbox; never enabled by default).
+    /// Host-local sandbox & permission mode (`auto`, `review`, or `bypass`; default `auto`).
+    #[serde(default)]
+    pub sandbox_mode: SandboxMode,
+    /// Legacy opt-in alias for `sandbox_mode = "bypass"` (passes `--dangerously-skip-permissions`
+    /// to `agy`; never enabled by default).
     pub unsafe_skip_permissions: bool,
+    /// Host-local list of validated Antigravity `permissions.allow` rules written exclusively into
+    /// Copilot's isolated `antigravity-cli/settings.json` (e.g. `"command(gh)"`,
+    /// `"read_file(/var/log/app)"`, `"write_file(/tmp/out)"`, `"read_url(example.com)"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_allow: Vec<String>,
     /// Primary Gemini 4 model slug for copilot sessions (default `"gemini-4-hydrogen"`).
     pub model: String,
     /// Smart Gemini 4 model slug for heavier reasoning (default `"gemini-4-neon"`).
@@ -1354,7 +1436,9 @@ impl Default for CopilotConfig {
             default_host: DEFAULT_HOST.to_string(),
             hotkey: Some(DEFAULT_HOTKEY.to_string()),
             agy_bin: resolve_executable(&agy_default, "agy", &default_agy_candidates(&home)),
+            sandbox_mode: SandboxMode::Auto,
             unsafe_skip_permissions: false,
+            sandbox_allow: Vec::new(),
             model: DEFAULT_COPILOT_MODEL.to_string(),
             smart_model: DEFAULT_SMART_COPILOT_MODEL.to_string(),
             auto_reset_context_tokens: DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
@@ -1393,6 +1477,17 @@ impl CopilotConfig {
             history_db_path: memory_dir.join("history.db"),
             memory_dir,
             ..Self::default()
+        }
+    }
+
+    /// Effective sandbox mode, honoring both `sandbox_mode` and the legacy
+    /// `unsafe_skip_permissions` boolean alias.
+    #[must_use]
+    pub const fn effective_sandbox_mode(&self) -> SandboxMode {
+        if self.sandbox_mode.is_bypass() || self.unsafe_skip_permissions {
+            SandboxMode::Bypass
+        } else {
+            self.sandbox_mode
         }
     }
 
@@ -1463,6 +1558,16 @@ impl CopilotConfig {
         }
         for (idx, dir) in self.extra_add_dirs.iter().enumerate() {
             validate_non_empty_path(&format!("extra_add_dirs[{idx}]"), dir)?;
+        }
+        if self.sandbox_allow.len() > MAX_SANDBOX_ALLOW_RULES {
+            return Err(CopilotError::Config(format!(
+                "sandbox_allow may contain at most {MAX_SANDBOX_ALLOW_RULES} entries"
+            )));
+        }
+        for (idx, rule) in self.sandbox_allow.iter().enumerate() {
+            validate_sandbox_allow_rule(rule).map_err(|err| {
+                CopilotError::Config(format!("invalid sandbox_allow[{idx}]: {err}"))
+            })?;
         }
         if self.allowed_mcp_servers.len() > MAX_ALLOWED_MCP_SERVERS {
             return Err(CopilotError::Config(format!(
@@ -1554,6 +1659,345 @@ impl CopilotConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
+}
+
+/// Validate and normalize one Antigravity `permissions.allow` rule stored in
+/// [`CopilotConfig::sandbox_allow`] (and accepted by `copilot` MCP `allowlist`).
+///
+/// Supported forms:
+/// - `command(<prefix>)` — non-empty command prefix without wildcards, shell metacharacters,
+///   or high-risk interpreters/privilege-escalation tools (`sudo`, `rm`, `sh`, `bash`, `zsh`, etc.)
+/// - `read_file(<abs-path>)` — absolute path (expands leading `~/`), no `..` or `*`, not `/`
+/// - `write_file(<abs-path>)` — same as `read_file`, plus rejects `$HOME` root and sensitive
+///   credential/config roots (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini`, `.agy-gemini`)
+/// - `read_url(<domain>)` — hostname/domain (or `localhost:<port>` / IPv4), no wildcards or schemes
+pub fn validate_sandbox_allow_rule(raw: &str) -> Result<String, CopilotError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 320 {
+        return Err(CopilotError::InvalidInput(
+            "allowlist rule must be 1..=320 characters".into(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CopilotError::InvalidInput(
+            "allowlist rule must not contain control characters".into(),
+        ));
+    }
+    let Some(open_idx) = trimmed.find('(') else {
+        return Err(CopilotError::InvalidInput(format!(
+            "allowlist rule {trimmed:?} must use action(target) syntax: command(...), read_file(...), write_file(...), or read_url(...)"
+        )));
+    };
+    if !trimmed.ends_with(')') {
+        return Err(CopilotError::InvalidInput(format!(
+            "allowlist rule {trimmed:?} must end with ')'"
+        )));
+    }
+    let action = trimmed[..open_idx].trim().to_ascii_lowercase();
+    let target = trimmed[open_idx + 1..trimmed.len() - 1].trim();
+    if target.is_empty() {
+        return Err(CopilotError::InvalidInput(format!(
+            "allowlist rule {trimmed:?} has an empty target"
+        )));
+    }
+    if target.contains('*') {
+        return Err(CopilotError::InvalidInput(format!(
+            "wildcard '*' is not allowed in {trimmed:?}; specify a concrete command, path, or domain"
+        )));
+    }
+
+    match action.as_str() {
+        "command" => {
+            if target.to_ascii_lowercase().starts_with("regex:") {
+                return Err(CopilotError::InvalidInput(
+                    "regex: command rules are not accepted in sandbox_allow; specify a literal command prefix".into(),
+                ));
+            }
+            if target.len() > 256
+                || target.chars().any(|ch| {
+                    matches!(
+                        ch,
+                        ';' | '&'
+                            | '|'
+                            | '`'
+                            | '$'
+                            | '('
+                            | ')'
+                            | '<'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '\\'
+                            | '\n'
+                            | '\r'
+                    )
+                })
+            {
+                return Err(CopilotError::InvalidInput(format!(
+                    "command allowlist target {target:?} contains disallowed shell metacharacters or quotes"
+                )));
+            }
+            let normalized = target.split_whitespace().collect::<Vec<_>>().join(" ");
+            let first = normalized.split_whitespace().next().unwrap_or("");
+            if first.contains('=') {
+                return Err(CopilotError::InvalidInput(format!(
+                    "command({normalized}) must start with a command binary, not an environment variable assignment"
+                )));
+            }
+            let bin = Path::new(first)
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or(first)
+                .to_ascii_lowercase();
+            const DISALLOWED_COMMAND_BINS: &[&str] = &[
+                "sudo",
+                "su",
+                "doas",
+                "rm",
+                "rmdir",
+                "sh",
+                "bash",
+                "zsh",
+                "fish",
+                "dash",
+                "ksh",
+                "csh",
+                "tcsh",
+                "pwsh",
+                "powershell",
+                "cmd",
+                "env",
+                "launchctl",
+                "diskutil",
+                "dd",
+                "mkfs",
+                "chmod",
+                "chown",
+                "shutdown",
+                "reboot",
+                "halt",
+                "kill",
+                "killall",
+                "pkill",
+            ];
+            if DISALLOWED_COMMAND_BINS.contains(&bin.as_str()) {
+                return Err(CopilotError::InvalidInput(format!(
+                    "command({normalized}) is refused for permanent allowlisting; use explicit one-time approval or sandbox_mode = \"bypass\" instead"
+                )));
+            }
+            Ok(format!("command({normalized})"))
+        }
+        "read_file" => {
+            let path = validate_allowlist_path(target, false)?;
+            Ok(format!("read_file({})", path.display()))
+        }
+        "write_file" => {
+            let path = validate_allowlist_path(target, true)?;
+            Ok(format!("write_file({})", path.display()))
+        }
+        "read_url" => {
+            let domain = validate_allowlist_domain(target)?;
+            Ok(format!("read_url({domain})"))
+        }
+        other => Err(CopilotError::InvalidInput(format!(
+            "unsupported allowlist action {other:?}; expected command, read_file, write_file, or read_url"
+        ))),
+    }
+}
+
+/// Validate a directory path for `extra_add_dirs` allowlisting (expands leading `~/`).
+///
+/// Refuses relative paths, `..` traversal, wildcards, root `/`, `$HOME` itself, and sensitive
+/// credential/config roots (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini`, `.agy-gemini`).
+pub fn validate_allowlist_dir(raw: &str) -> Result<PathBuf, CopilotError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('*') {
+        return Err(CopilotError::InvalidInput(format!(
+            "invalid allowlist directory {raw:?}"
+        )));
+    }
+    validate_allowlist_path(trimmed, true)
+}
+
+fn resolve_canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let mut existing = current.clone();
+        let mut tail = Vec::new();
+        let mut symlink_target: Option<PathBuf> = None;
+
+        loop {
+            match std::fs::symlink_metadata(&existing) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let link = std::fs::read_link(&existing).ok()?;
+                    let resolved_link = if link.is_absolute() {
+                        link
+                    } else {
+                        existing.parent()?.join(link)
+                    };
+                    symlink_target = Some(resolved_link);
+                    break;
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    let name = existing.file_name()?.to_os_string();
+                    tail.push(name);
+                    existing = existing.parent()?.to_path_buf();
+                }
+            }
+        }
+
+        if let Some(mut next) = symlink_target {
+            for seg in tail.into_iter().rev() {
+                next.push(seg);
+            }
+            current = next;
+            continue;
+        }
+
+        let mut canonical = std::fs::canonicalize(&existing).ok()?;
+        for seg in tail.into_iter().rev() {
+            canonical.push(seg);
+        }
+        return Some(canonical);
+    }
+    None
+}
+
+fn check_sensitive_write_target(candidate: &Path) -> Result<(), CopilotError> {
+    if candidate == Path::new("/") {
+        return Err(CopilotError::InvalidInput(
+            "allowlist path must not resolve to filesystem root '/'".into(),
+        ));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        for home_root in [&home, &canon_home] {
+            if candidate == home_root || home_root.starts_with(candidate) {
+                return Err(CopilotError::InvalidInput(
+                    "write/add_dir allowlist must not grant $HOME or an ancestor of $HOME; pick a specific subdirectory".into(),
+                ));
+            }
+            for sensitive in [".ssh", ".aws", ".gnupg", ".gemini"] {
+                let root = home_root.join(sensitive);
+                if candidate == root || candidate.starts_with(&root) || root.starts_with(candidate)
+                {
+                    return Err(CopilotError::InvalidInput(format!(
+                        "write/add_dir allowlist refuses sensitive directory {}",
+                        root.display()
+                    )));
+                }
+            }
+        }
+    }
+    let isolated_gemini = crate::agy_session::default_isolated_gemini_dir();
+    let canon_isolated = resolve_canonical_with_missing_tail(&isolated_gemini)
+        .unwrap_or_else(|| isolated_gemini.clone());
+    for iso_root in [&isolated_gemini, &canon_isolated] {
+        if candidate == iso_root
+            || candidate.starts_with(iso_root)
+            || iso_root.starts_with(candidate)
+        {
+            return Err(CopilotError::InvalidInput(
+                "write/add_dir allowlist must not target or encompass Copilot's isolated gemini config directory"
+                    .into(),
+            ));
+        }
+    }
+    let touches_isolated = candidate.components().any(|c| {
+        matches!(
+            c,
+            Component::Normal(seg)
+                if seg.to_str().is_some_and(|s| {
+                    s == ".agy-gemini"
+                        || s.ends_with(".agy-gemini")
+                        || s == "agy-copilot-gemini"
+                })
+        )
+    });
+    if touches_isolated {
+        return Err(CopilotError::InvalidInput(
+            "write/add_dir allowlist must not target Copilot's isolated gemini config directory"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_allowlist_path(
+    raw: &str,
+    block_sensitive_write: bool,
+) -> Result<PathBuf, CopilotError> {
+    let expanded = expand_tilde_path(PathBuf::from(raw));
+    if !expanded.is_absolute() {
+        return Err(CopilotError::InvalidInput(format!(
+            "allowlist path {raw:?} must be an absolute path (or start with ~/)"
+        )));
+    }
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CopilotError::InvalidInput(format!(
+            "allowlist path {raw:?} must not contain '..' traversal segments"
+        )));
+    }
+    if expanded == Path::new("/") {
+        return Err(CopilotError::InvalidInput(
+            "allowlist path must not be filesystem root '/'".into(),
+        ));
+    }
+    if block_sensitive_write {
+        check_sensitive_write_target(&expanded)?;
+        if let Some(canonical) = resolve_canonical_with_missing_tail(&expanded) {
+            check_sensitive_write_target(&canonical)?;
+        }
+    }
+    Ok(expanded)
+}
+
+fn validate_allowlist_domain(raw: &str) -> Result<String, CopilotError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(CopilotError::InvalidInput(
+            "read_url domain must be 1..=253 characters".into(),
+        ));
+    }
+    if trimmed.contains("://") || trimmed.contains('/') || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CopilotError::InvalidInput(format!(
+            "read_url target {raw:?} must be a bare hostname/domain (e.g. read_url(api.github.com)), without scheme or path"
+        )));
+    }
+    let (host, port_opt) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed.as_str(), None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(CopilotError::InvalidInput(format!(
+            "invalid read_url domain {raw:?}"
+        )));
+    }
+    if let Some(port) = port_opt {
+        let parsed: u16 = port.parse().map_err(|_| {
+            CopilotError::InvalidInput(format!("invalid port {port:?} in read_url({raw})"))
+        })?;
+        if parsed == 0 {
+            return Err(CopilotError::InvalidInput(format!(
+                "port must be 1..=65535 in read_url({raw})"
+            )));
+        }
+    }
+    Ok(trimmed)
 }
 
 /// Validate a reminder or notification `target_host` boundary parameter.
@@ -1908,7 +2352,11 @@ struct CopilotConfigDef {
     #[serde(default)]
     agy_bin: Option<PathBuf>,
     #[serde(default)]
+    sandbox_mode: Option<SandboxMode>,
+    #[serde(default)]
     unsafe_skip_permissions: Option<bool>,
+    #[serde(default)]
+    sandbox_allow: Option<Vec<String>>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -1991,8 +2439,17 @@ impl From<CopilotConfigDef> for CopilotConfig {
         if let Some(agy_bin) = raw.agy_bin {
             cfg.agy_bin = agy_bin;
         }
-        if let Some(unsafe_skip_permissions) = raw.unsafe_skip_permissions {
+        if let Some(sandbox_mode) = raw.sandbox_mode {
+            cfg.sandbox_mode = sandbox_mode;
+            cfg.unsafe_skip_permissions = sandbox_mode.is_bypass();
+        } else if let Some(unsafe_skip_permissions) = raw.unsafe_skip_permissions {
             cfg.unsafe_skip_permissions = unsafe_skip_permissions;
+            if unsafe_skip_permissions {
+                cfg.sandbox_mode = SandboxMode::Bypass;
+            }
+        }
+        if let Some(sandbox_allow) = raw.sandbox_allow {
+            cfg.sandbox_allow = sandbox_allow;
         }
         if let Some(model) = raw.model {
             cfg.model = model;

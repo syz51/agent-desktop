@@ -24,10 +24,11 @@ pub use agy_session::{
     SessionRecycleReason, SessionUsage, StreamEventCallback, StreamTurnEvent, StreamTurnOptions,
     StreamTurnOutcome, build_agy_acp_args, build_agy_acp_args_with_extra_dirs,
     build_agy_acp_args_with_options, build_agy_stream_args, build_fleet_delta_header,
-    build_fleet_handoff_block, default_isolated_gemini_dir, effective_idle_reset_secs,
-    filter_mcp_config_json, format_tool_activity_line, has_enabled_http_mcp_servers,
-    infer_agent_desktop_config_dir, is_auto_allowed_permission, materialize_isolated_gemini_dir,
-    resolve_isolated_gemini_dir,
+    build_fleet_handoff_block, build_isolated_settings_json, default_isolated_gemini_dir,
+    effective_idle_reset_secs, filter_mcp_config_json, format_tool_activity_line,
+    has_enabled_http_mcp_servers, infer_agent_desktop_config_dir, is_auto_allowed_permission,
+    materialize_isolated_gemini_dir, materialize_isolated_gemini_dir_with_sandbox_allow,
+    resolve_isolated_gemini_dir, sync_isolated_copilot_settings,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
@@ -104,19 +105,20 @@ pub use types::{
     LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_PASTE_SETTLE_MS,
     MAX_EXTRA_ADD_DIRS, MAX_FLEET_DELTA_CHARS, MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS,
     MAX_HUB_CONNECT_TIMEOUT_MS, MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_T3_PROJECTS,
-    MAX_RECENT_FILES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS,
-    MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS,
-    MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_DICTATION_PASTE_SETTLE_MS,
-    MIN_HUB_CONNECT_TIMEOUT_MS, MIN_HUB_SYNC_INTERVAL_SECS, MIN_TTS_ACK_FALLBACK_DELAY_MS,
-    MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle,
-    MemorySearchHit, PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus,
-    RuntimeIdentity, SHARED_CONFIG_FILENAME, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
-    TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
-    WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir, default_tts_venv_dir,
-    display_model_name, format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
-    load_layered_copilot_config, merge_toml_tables, parse_double_tap_modifier_hotkey,
-    resolve_copilot_config_paths, resolve_executable, resolve_local_config_write_path,
-    resolve_shared_config_path, split_legacy_copilot_toml, validate_target_host,
+    MAX_RECENT_FILES, MAX_SANDBOX_ALLOW_RULES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS,
+    MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS,
+    MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
+    MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS, MIN_HUB_SYNC_INTERVAL_SECS,
+    MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar,
+    McpServerSpec, MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput,
+    ReminderRecord, ReminderStatus, RuntimeIdentity, SHARED_CONFIG_FILENAME, SandboxMode,
+    SttConfig, SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS,
+    TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode, WAITING_THREAD_STALE_TTL_SECS,
+    default_stt_models_dir, default_tts_venv_dir, display_model_name, format_dictated_text,
+    hotkeys_conflict, is_local_t3_environment_id, load_layered_copilot_config, merge_toml_tables,
+    parse_double_tap_modifier_hotkey, resolve_copilot_config_paths, resolve_executable,
+    resolve_local_config_write_path, resolve_shared_config_path, split_legacy_copilot_toml,
+    validate_allowlist_dir, validate_sandbox_allow_rule, validate_target_host,
 };
 pub use watcher::{
     DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS, DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS,
@@ -1204,5 +1206,160 @@ t3_environment_id = "env-a"
         let (s2, l2) = split_legacy_copilot_toml(&local_only);
         assert!(!s2.contains_key("tts"));
         assert!(l2.contains_key("tts"));
+    }
+
+    #[test]
+    fn sandbox_mode_and_allowlist_rule_validation_and_host_local_split() {
+        // 1. Default mode is Auto; legacy unsafe_skip_permissions aliases Bypass.
+        let default_cfg = CopilotConfig::default();
+        assert_eq!(default_cfg.sandbox_mode, SandboxMode::Auto);
+        assert_eq!(default_cfg.effective_sandbox_mode(), SandboxMode::Auto);
+        assert_eq!(SandboxMode::Auto.acp_mode(), Some("auto"));
+        assert_eq!(SandboxMode::Review.acp_mode(), Some("default"));
+        assert_eq!(SandboxMode::Bypass.acp_mode(), None);
+
+        let from_legacy: CopilotConfig =
+            toml::from_str("unsafe_skip_permissions = true\n").unwrap();
+        assert_eq!(from_legacy.sandbox_mode, SandboxMode::Bypass);
+        assert_eq!(from_legacy.effective_sandbox_mode(), SandboxMode::Bypass);
+        assert!(from_legacy.unsafe_skip_permissions);
+
+        let from_review: CopilotConfig =
+            toml::from_str("sandbox_mode = \"review\"\nsandbox_allow = [\"command(gh)\", \"read_url(api.github.com)\"]\n")
+                .unwrap();
+        assert_eq!(from_review.sandbox_mode, SandboxMode::Review);
+        assert!(!from_review.unsafe_skip_permissions);
+        from_review.validate().expect("valid review config");
+
+        // 2. Host-local split keeps sandbox_mode and sandbox_allow strictly in local table.
+        let tbl: toml::Table = toml::from_str(
+            "model = \"gemini-4-neon\"\nsandbox_mode = \"bypass\"\nsandbox_allow = [\"command(ps)\"]\n",
+        )
+        .unwrap();
+        let (shared, local) = split_legacy_copilot_toml(&tbl);
+        assert!(shared.contains_key("model"));
+        assert!(!shared.contains_key("sandbox_mode"));
+        assert!(!shared.contains_key("sandbox_allow"));
+        assert!(local.contains_key("sandbox_mode"));
+        assert!(local.contains_key("sandbox_allow"));
+
+        // 3. Valid allowlist rules normalize cleanly.
+        assert_eq!(
+            validate_sandbox_allow_rule(" command( gh   pr  view ) ").unwrap(),
+            "command(gh pr view)"
+        );
+        assert_eq!(
+            validate_sandbox_allow_rule("read_file(/var/log/app)").unwrap(),
+            "read_file(/var/log/app)"
+        );
+        assert_eq!(
+            validate_sandbox_allow_rule("write_file(/tmp/build-output)").unwrap(),
+            "write_file(/tmp/build-output)"
+        );
+        assert_eq!(
+            validate_sandbox_allow_rule("read_url(API.GitHub.com)").unwrap(),
+            "read_url(api.github.com)"
+        );
+        assert_eq!(
+            validate_sandbox_allow_rule("read_url(localhost:8080)").unwrap(),
+            "read_url(localhost:8080)"
+        );
+
+        // 4. Dangerous/malformed rules are strictly rejected.
+        for bad in [
+            "",
+            "ps",
+            "command()",
+            "command(*)",
+            "command(regex:git.*)",
+            "command(REGEX:git.*)",
+            "command(FOO=1 sudo)",
+            "command(\"sudo\")",
+            "command('sudo')",
+            "command(sudo ls)",
+            "command(rm -rf /tmp/x)",
+            "command(sh -c id)",
+            "command(bash)",
+            "command(launchctl list)",
+            "command(ps; id)",
+            "command(ps | cat)",
+            "read_file(*)",
+            "read_file(relative/path)",
+            "read_file(/tmp/../etc/passwd)",
+            "read_file(/)",
+            "write_file(/)",
+            "write_file(~/.ssh/config)",
+            "write_file(~/.aws/credentials)",
+            "write_file(~/.local/state/agent-desktop/agy-copilot-gemini/config/mcp_config.json)",
+            "read_url(*)",
+            "read_url(https://example.com)",
+            "read_url(example.com/path)",
+            "read_url(localhost:0)",
+            "mcp(*)",
+        ] {
+            assert!(
+                validate_sandbox_allow_rule(bad).is_err(),
+                "expected validate_sandbox_allow_rule({bad:?}) to reject"
+            );
+        }
+
+        // 5. validate_allowlist_dir accepts normal absolute paths and rejects sensitive roots.
+        assert_eq!(
+            validate_allowlist_dir("/tmp/project-worktree").unwrap(),
+            PathBuf::from("/tmp/project-worktree")
+        );
+        for bad_dir in [
+            "",
+            "relative/dir",
+            "/",
+            "/tmp/../etc",
+            "~/.ssh",
+            "~/.gemini",
+            "/tmp/.foo.agy-gemini",
+        ] {
+            assert!(
+                validate_allowlist_dir(bad_dir).is_err(),
+                "expected validate_allowlist_dir({bad_dir:?}) to reject"
+            );
+        }
+
+        // 6. Ancestors of $HOME / isolated gemini dir, and dangling/live symlinks into sensitive roots, are rejected.
+        if let Some(home) = dirs::home_dir()
+            && let Some(home_parent) = home.parent()
+        {
+            assert!(validate_allowlist_dir(home_parent.to_str().unwrap()).is_err());
+        }
+        if let Some(iso_parent) = default_isolated_gemini_dir().parent() {
+            assert!(validate_allowlist_dir(iso_parent.to_str().unwrap()).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let iso_dir = tmp.path().join("agy-copilot-gemini");
+            std::fs::create_dir_all(&iso_dir).unwrap();
+            let sneaky_link = tmp.path().join("innocent-dir");
+            std::os::unix::fs::symlink(&iso_dir, &sneaky_link).unwrap();
+            assert!(validate_allowlist_dir(sneaky_link.to_str().unwrap()).is_err());
+            assert!(
+                validate_sandbox_allow_rule(&format!(
+                    "write_file({}/settings.json)",
+                    sneaky_link.display()
+                ))
+                .is_err()
+            );
+            // Dangling symlink targeting a non-existent file inside sensitive ~/.ssh must be rejected.
+            if let Some(home) = dirs::home_dir() {
+                let dangling = tmp.path().join("dangling-ssh-key");
+                std::os::unix::fs::symlink(
+                    home.join(".ssh").join("nonexistent_test_key_98765"),
+                    &dangling,
+                )
+                .unwrap();
+                assert!(
+                    validate_sandbox_allow_rule(&format!("write_file({})", dangling.display()))
+                        .is_err()
+                );
+            }
+        }
     }
 }
