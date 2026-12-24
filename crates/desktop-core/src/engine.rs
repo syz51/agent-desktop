@@ -2554,7 +2554,7 @@ impl DesktopEngine {
 
         let total = params.steps.len();
         self.clear_dry_run_overlays();
-        let batch_focus_guard = self.backend.begin_action_batch(params.focus_mode);
+        let mut batch_focus_guard = self.backend.begin_action_batch(params.focus_mode);
         let mut outcomes = Vec::with_capacity(total);
         let mut failed_error: Option<RpcError> = None;
         let mut stopped_early = false;
@@ -2617,6 +2617,31 @@ impl DesktopEngine {
                 }
             };
             let already_confirmed = step_confirm_result == Some(true);
+            // Coordinate batch-level focus restore with steps that explicitly change or wait on
+            // the frontmost app:
+            // - `Wait(FocusedApp)` flushes any borrowed focus first so waiting for the prior app
+            //   to be frontmost does not stall until the end of the batch.
+            // - Explicit focus-changing steps (`FocusWindow`, foreground `OpenApp`, non-background
+            //   `OpenUrl`/`OpenFile`) discard any pending restore so dropping the guard at batch
+            //   end never yanks focus away from the newly focused target.
+            if let Some(guard) = batch_focus_guard.as_mut() {
+                match &step {
+                    ActionStep::Wait {
+                        until: WaitCondition::FocusedApp { .. },
+                        ..
+                    } => guard.flush_restore(),
+                    ActionStep::FocusWindow { .. } => guard.discard_restore(),
+                    ActionStep::OpenApp { .. } if params.focus_mode == FocusMode::Foreground => {
+                        guard.discard_restore();
+                    }
+                    ActionStep::OpenUrl { .. } | ActionStep::OpenFile { .. }
+                        if params.focus_mode != FocusMode::Background =>
+                    {
+                        guard.discard_restore();
+                    }
+                    _ => {}
+                }
+            }
             match self.execute_step(
                 step,
                 params.focus_mode,
@@ -6657,6 +6682,37 @@ mod tests {
             let st = backend.state.lock().unwrap();
             assert_eq!(st.batch_begin_calls, vec![FocusMode::Auto]);
             assert_eq!(st.batch_drop_count, 1);
+        }
+
+        // Verify batch focus guard flushes before Wait(FocusedApp) and discards on FocusWindow.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Wait {
+                            until: WaitCondition::FocusedApp {
+                                app: "Notes".into(),
+                            },
+                            timeout_ms: 500,
+                            confirm: false,
+                        },
+                        ActionStep::FocusWindow {
+                            window_id: 101,
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.batch_flush_count, 1);
+            assert_eq!(st.batch_discard_count, 1);
         }
 
         // Fast find still enforces deny_apps policy before returning matches.

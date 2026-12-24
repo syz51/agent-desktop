@@ -125,6 +125,16 @@ pub struct ResolvedRef {
     pub actions: Vec<ElementAction>,
 }
 
+/// RAII guard returned by [`PlatformBackend::begin_action_batch`] to scope `FocusMode::Auto`
+/// focus/cursor borrow-and-restore across a multi-step `act` batch.
+pub trait ActionBatchGuard: Send {
+    /// Immediately perform any pending focus/cursor restore (e.g. before `Wait(FocusedApp)`).
+    fn flush_restore(&mut self);
+    /// Discard any pending focus/cursor restore without restoring (e.g. when a later step in the
+    /// batch explicitly focuses a different window/app via `FocusWindow` or foreground `OpenUrl`).
+    fn discard_restore(&mut self);
+}
+
 #[derive(Debug, Clone)]
 pub struct StepExecInfo {
     pub detail: String,
@@ -304,7 +314,7 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Optional RAII guard held across an `act` batch so `FocusMode::Auto` saves and restores
     /// the frontmost app and cursor position once per batch instead of once per step.
-    fn begin_action_batch(&self, _focus_mode: FocusMode) -> Option<Box<dyn Send>> {
+    fn begin_action_batch(&self, _focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
         None
     }
 

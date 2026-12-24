@@ -1054,15 +1054,18 @@ fn resolve_window_target(
     let enhanced_ok = app_el.set_bool_true("AXEnhancedUserInterface").is_ok();
     if store.should_wait_for_web_ax(pid) {
         if manual_ok || (enhanced_ok && is_web_engine_app(&app)) {
-            let ready = wait_for_web_ax_ready(
+            match wait_for_web_ax_ready(
                 pid,
                 &app_el,
                 window_title.as_deref(),
                 target_win_bounds,
                 WEB_AX_READY_MAX_WAIT,
                 stop,
-            );
-            store.record_web_ax_wait_outcome(pid, ready);
+            ) {
+                WebAxWaitOutcome::Ready => store.record_web_ax_wait_outcome(pid, true),
+                WebAxWaitOutcome::TimedOut => store.record_web_ax_wait_outcome(pid, false),
+                WebAxWaitOutcome::Stopped => {}
+            }
         } else {
             // Native non-web AppKit process: mark settled once so future snapshots skip disk checks.
             store.record_web_ax_wait_outcome(pid, true);
@@ -1140,51 +1143,59 @@ pub fn take_snapshot(
     })
 }
 
-/// Fast early-exit Accessibility element search that uses single-IPC batched attribute+children
-/// reads, skips `action_names()` on non-matching nodes, and stops immediately once `params.limit`
-/// matches have been collected.
-pub fn find_elements(
-    store: &AxRefStore,
-    params: &FindParams,
-    redact_passwords: bool,
-    stop: &AtomicBool,
-) -> Result<FastFindResult, RpcError> {
-    require_accessibility()?;
-    let target = resolve_window_target(
-        store,
-        params.app.as_deref(),
-        params.window_id,
-        FocusMode::Background,
-        stop,
-    )?;
+struct FindNodeAttrs<N> {
+    raw_role: String,
+    raw_subrole: Option<String>,
+    title: Option<String>,
+    label: Option<String>,
+    value: Option<String>,
+    focused: bool,
+    selected: bool,
+    children: Vec<N>,
+}
 
-    let q = params.query.trim().to_ascii_lowercase();
-    let role_q = params
-        .role
-        .as_deref()
+/// Pure, sans-IO round-robin BFS early-exit search core used by [`find_elements`].
+#[allow(clippy::too_many_arguments)]
+fn find_elements_with<N, FRead, FActions, FDeadline>(
+    root: N,
+    query: &str,
+    role_filter: Option<&str>,
+    limit: usize,
+    redact_passwords: bool,
+    mut read_node: FRead,
+    mut read_actions: FActions,
+    mut is_past_deadline: FDeadline,
+) -> (Vec<(FindMatch, N)>, bool, usize)
+where
+    N: Clone,
+    FRead: FnMut(&N, bool) -> FindNodeAttrs<N>,
+    FActions: FnMut(&N, &str) -> Vec<ElementAction>,
+    FDeadline: FnMut() -> bool,
+{
+    let q = query.trim().to_ascii_lowercase();
+    let role_q = role_filter
         .map(|r| r.trim().to_ascii_lowercase())
         .filter(|r| !r.is_empty());
-    let limit = params.limit.max(1);
-    let deadline = Instant::now() + SNAPSHOT_BUDGET;
+    let limit = limit.max(1);
 
-    struct PendingFind {
-        el: AxElement,
+    struct PendingFind<N> {
+        el: N,
         depth: usize,
         path: Vec<String>,
     }
 
-    let mut cur_level: VecDeque<VecDeque<PendingFind>> = VecDeque::new();
-    let mut next_level: VecDeque<VecDeque<PendingFind>> = VecDeque::new();
-    let mut deferred: VecDeque<VecDeque<PendingFind>> = VecDeque::new();
+    let mut cur_level: VecDeque<VecDeque<PendingFind<N>>> = VecDeque::new();
+    let mut next_level: VecDeque<VecDeque<PendingFind<N>>> = VecDeque::new();
+    let mut deferred: VecDeque<VecDeque<PendingFind<N>>> = VecDeque::new();
     let mut root_bucket = VecDeque::with_capacity(1);
     root_bucket.push_back(PendingFind {
-        el: target.root_el,
+        el: root,
         depth: 0,
         path: Vec::new(),
     });
     cur_level.push_back(root_bucket);
 
-    let pop_rr = |buckets: &mut VecDeque<VecDeque<PendingFind>>| -> Option<PendingFind> {
+    let pop_rr = |buckets: &mut VecDeque<VecDeque<PendingFind<N>>>| -> Option<PendingFind<N>> {
         while let Some(mut bucket) = buckets.pop_front() {
             if let Some(item) = bucket.pop_front() {
                 if !bucket.is_empty() {
@@ -1198,7 +1209,7 @@ pub fn find_elements(
 
     let mut total_visited = 0usize;
     let mut truncated = false;
-    let mut raw_matches: Vec<(FindMatch, LiveRef)> = Vec::new();
+    let mut raw_matches: Vec<(FindMatch, N)> = Vec::new();
 
     while raw_matches.len() < limit {
         let next_item = if let Some(item) = pop_rr(&mut cur_level) {
@@ -1233,15 +1244,13 @@ pub fn find_elements(
         let Some(item) = next_item else {
             break;
         };
-        if total_visited >= FIND_MAX_VISITS || Instant::now() >= deadline {
+        if total_visited >= FIND_MAX_VISITS || is_past_deadline() {
             truncated = true;
             break;
         }
         total_visited += 1;
 
-        let attrs = item
-            .el
-            .read_node_attrs_batched(false, item.depth < FIND_MAX_DEPTH);
+        let attrs = read_node(&item.el, item.depth < FIND_MAX_DEPTH);
         let role = normalize_role(&attrs.raw_role);
         let is_secure = attrs.raw_subrole.as_deref() == Some("AXSecureTextField")
             || attrs.raw_role == "AXSecureTextField";
@@ -1290,15 +1299,9 @@ pub fn find_elements(
                     attrs.focused,
                     attrs.selected,
                 ) {
-                    map_actions(&item.el.action_names(), &role)
+                    read_actions(&item.el, &role)
                 } else {
                     Vec::new()
-                };
-                let live = LiveRef {
-                    element: item.el.clone(),
-                    app: target.app.clone(),
-                    window_id: target.window_id,
-                    actions: actions.clone(),
                 };
                 let m = FindMatch {
                     ref_id: String::new(),
@@ -1310,7 +1313,7 @@ pub fn find_elements(
                     actions,
                     path: item.path.clone(),
                 };
-                raw_matches.push((m, live));
+                raw_matches.push((m, item.el.clone()));
                 if raw_matches.len() >= limit {
                     break;
                 }
@@ -1352,13 +1355,64 @@ pub fn find_elements(
         }
     }
 
+    (raw_matches, truncated, total_visited)
+}
+
+/// Fast early-exit Accessibility element search that uses single-IPC batched attribute+children
+/// reads, skips `action_names()` on non-matching nodes, and stops immediately once `params.limit`
+/// matches have been collected.
+pub fn find_elements(
+    store: &AxRefStore,
+    params: &FindParams,
+    redact_passwords: bool,
+    stop: &AtomicBool,
+) -> Result<FastFindResult, RpcError> {
+    require_accessibility()?;
+    let target = resolve_window_target(
+        store,
+        params.app.as_deref(),
+        params.window_id,
+        FocusMode::Background,
+        stop,
+    )?;
+
+    let deadline = Instant::now() + SNAPSHOT_BUDGET;
+    let (raw_matches, truncated, total_visited) = find_elements_with(
+        target.root_el,
+        &params.query,
+        params.role.as_deref(),
+        params.limit,
+        redact_passwords,
+        |el, include_children| {
+            let a = el.read_node_attrs_batched(false, include_children);
+            FindNodeAttrs {
+                raw_role: a.raw_role,
+                raw_subrole: a.raw_subrole,
+                title: a.title,
+                label: a.label,
+                value: a.value,
+                focused: a.focused,
+                selected: a.selected,
+                children: a.children,
+            }
+        },
+        |el, role| map_actions(&el.action_names(), role),
+        || Instant::now() >= deadline,
+    );
+
     let emitted_nodes = raw_matches.len();
     let start_seq = store.alloc_ref_start(emitted_nodes.max(1));
     let mut refs = HashMap::with_capacity(emitted_nodes);
     let mut matches = Vec::with_capacity(emitted_nodes);
-    for (idx, (mut m, live)) in raw_matches.into_iter().enumerate() {
+    for (idx, (mut m, el)) in raw_matches.into_iter().enumerate() {
         let ref_id = format!("@e{}", start_seq + idx);
         m.ref_id = ref_id.clone();
+        let live = LiveRef {
+            element: el,
+            app: target.app.clone(),
+            window_id: target.window_id,
+            actions: m.actions.clone(),
+        };
         refs.insert(ref_id, live);
         matches.push(m);
     }
@@ -1579,6 +1633,15 @@ fn is_known_chromium_bundle_id(bundle_id: &str) -> bool {
         || lower.starts_with("com.electron.")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebAxWaitOutcome {
+    Ready,
+    TimedOut,
+    Stopped,
+}
+
+const WEB_AX_MIN_PROBE_INTERVAL: Duration = Duration::from_millis(20);
+
 fn wait_for_web_ax_ready(
     pid: i32,
     app_el: &AxElement,
@@ -1586,26 +1649,40 @@ fn wait_for_web_ax_ready(
     target_bounds: Option<Rect>,
     max_wait: Duration,
     stop: &AtomicBool,
-) -> bool {
+) -> WebAxWaitOutcome {
     let deadline = Instant::now() + max_wait;
     let observe_pid = u32::try_from(pid).ok().filter(|&p| p > 0);
     loop {
         if stop.load(Ordering::Acquire) {
-            return false;
+            return WebAxWaitOutcome::Stopped;
         }
         if let Some(win) = pick_ax_window(app_el, title, target_bounds)
             && window_has_populated_web_area(&win, deadline)
         {
-            return true;
+            return WebAxWaitOutcome::Ready;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
+        let wait_start = Instant::now();
+        if wait_start >= deadline {
+            return WebAxWaitOutcome::TimedOut;
         }
         let step = deadline
-            .saturating_duration_since(now)
+            .saturating_duration_since(wait_start)
             .min(Duration::from_millis(80));
         wait_for_ui_event(observe_pid, step, stop);
+        if stop.load(Ordering::Acquire) {
+            return WebAxWaitOutcome::Stopped;
+        }
+        // Debounce rapid bursty startup notifications so we do not thrash AXObserver creation and
+        // full probe BFS loops sub-millisecond before the renderer populates AXWebArea.
+        let elapsed = wait_start.elapsed();
+        if elapsed < WEB_AX_MIN_PROBE_INTERVAL {
+            let now = Instant::now();
+            if now < deadline {
+                let pad = (WEB_AX_MIN_PROBE_INTERVAL - elapsed)
+                    .min(deadline.saturating_duration_since(now));
+                std::thread::sleep(pad);
+            }
+        }
     }
 }
 
@@ -1787,10 +1864,7 @@ fn should_query_action_names(
     if depth == 0 || focused || selected {
         return true;
     }
-    if matches!(
-        role,
-        "listmarker" | "list_marker" | "text" | "heading" | "image"
-    ) {
+    if matches!(role, "listmarker" | "list_marker" | "text" | "heading") {
         return false;
     }
     let has_text = title.is_some_and(|s| !s.trim().is_empty())
@@ -1799,7 +1873,8 @@ fn should_query_action_names(
     if !has_text
         && matches!(
             role,
-            "group"
+            "image"
+                | "group"
                 | "generic"
                 | "scrollarea"
                 | "splitgroup"
@@ -2526,13 +2601,7 @@ mod tests {
             false
         ));
         assert!(!should_query_action_names(
-            2,
-            "image",
-            Some("Logo"),
-            None,
-            None,
-            false,
-            false
+            2, "image", None, None, None, false, false
         ));
         assert!(!should_query_action_names(
             2,
@@ -2544,7 +2613,16 @@ mod tests {
             false
         ));
 
-        // Labeled containers and interactive controls still query actions.
+        // Labeled images, labeled containers, and interactive controls still query actions.
+        assert!(should_query_action_names(
+            2,
+            "image",
+            Some("Logo"),
+            None,
+            None,
+            false,
+            false
+        ));
         assert!(should_query_action_names(
             2,
             "group",
@@ -2622,6 +2700,171 @@ mod tests {
             ready,
             "probe must discover populated AXWebArea nested at depth 12 through AXLayoutArea"
         );
+    }
+
+    #[test]
+    fn find_elements_with_handles_overflow_redaction_paths_and_early_exit() {
+        #[derive(Clone)]
+        struct FakeNode {
+            role: &'static str,
+            subrole: Option<&'static str>,
+            title: Option<&'static str>,
+            value: Option<&'static str>,
+            children: Vec<usize>,
+        }
+
+        let mut nodes: Vec<FakeNode> = vec![
+            FakeNode {
+                role: "AXWindow",
+                subrole: None,
+                title: Some("App"),
+                value: None,
+                children: vec![1, 20],
+            },
+            FakeNode {
+                role: "AXGroup",
+                subrole: None,
+                title: None,
+                value: None,
+                children: (2..20).collect(),
+            },
+        ];
+        for i in 0..18usize {
+            nodes.push(FakeNode {
+                role: "AXButton",
+                subrole: None,
+                title: if i == 17 {
+                    Some("Target Overflow")
+                } else {
+                    Some("Row Item")
+                },
+                value: None,
+                children: vec![],
+            });
+        }
+        nodes.push(FakeNode {
+            role: "AXGroup",
+            subrole: None,
+            title: Some("Credentials"),
+            value: None,
+            children: vec![21, 22, 23],
+        });
+        nodes.push(FakeNode {
+            role: "AXTextField",
+            subrole: Some("AXSecureTextField"),
+            title: Some("Password"),
+            value: Some("hunter2"),
+            children: vec![],
+        });
+        nodes.push(FakeNode {
+            role: "AXButton",
+            subrole: None,
+            title: Some("Save Now"),
+            value: None,
+            children: vec![],
+        });
+        nodes.push(FakeNode {
+            role: "AXButton",
+            subrole: None,
+            title: Some("Save Later"),
+            value: None,
+            children: vec![],
+        });
+
+        let read_fake = |&idx: &usize, include_children: bool| {
+            let n = &nodes[idx];
+            FindNodeAttrs {
+                raw_role: n.role.into(),
+                raw_subrole: n.subrole.map(str::to_string),
+                title: n.title.map(str::to_string),
+                label: None,
+                value: n.value.map(str::to_string),
+                focused: false,
+                selected: false,
+                children: if include_children {
+                    n.children.clone()
+                } else {
+                    vec![]
+                },
+            }
+        };
+
+        // 1. Overflow draining finds node #19 (past DEFAULT_PRIMARY_FANOUT=16) and omits the
+        //    anonymous decorative group (1) from its ancestor path.
+        let mut action_queries = 0usize;
+        let (hits, truncated, _visited) = find_elements_with(
+            0usize,
+            "Target Overflow",
+            Some("button"),
+            5,
+            true,
+            read_fake,
+            |_idx, _role| {
+                action_queries += 1;
+                vec![ElementAction::Press]
+            },
+            || false,
+        );
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, 19);
+        assert_eq!(hits[0].0.path, vec!["window:App"]);
+        assert_eq!(
+            action_queries, 1,
+            "action_names must only be queried for matched nodes"
+        );
+
+        // 2. Password redaction hides AXSecureTextField value when redact_passwords=true.
+        let (sec_hits, _, _) = find_elements_with(
+            0usize,
+            "hunter2",
+            None,
+            5,
+            true,
+            read_fake,
+            |_, _| vec![],
+            || false,
+        );
+        assert!(
+            sec_hits.is_empty(),
+            "redacted password must not match secret value"
+        );
+        let (pw_hits, _, _) = find_elements_with(
+            0usize,
+            "Password",
+            None,
+            5,
+            true,
+            read_fake,
+            |_, _| vec![ElementAction::SetValue],
+            || false,
+        );
+        assert_eq!(pw_hits.len(), 1);
+        assert_eq!(pw_hits[0].0.value.as_deref(), Some("[REDACTED]"));
+        assert_eq!(pw_hits[0].0.path, vec!["window:App", "group:Credentials"]);
+
+        // 3. Early exit stops immediately at limit=1 without visiting trailing matches.
+        let mut visited_ids = Vec::new();
+        let (early_hits, _, total_visited) = find_elements_with(
+            0usize,
+            "Save",
+            Some("button"),
+            1,
+            true,
+            |&idx, inc| {
+                visited_ids.push(idx);
+                read_fake(&idx, inc)
+            },
+            |_, _| vec![ElementAction::Press],
+            || false,
+        );
+        assert_eq!(early_hits.len(), 1);
+        assert_eq!(early_hits[0].0.title.as_deref(), Some("Save Now"));
+        assert!(
+            !visited_ids.contains(&23),
+            "early exit must stop before visiting trailing sibling #23"
+        );
+        assert_eq!(total_visited, visited_ids.len());
     }
 
     fn make_live_ref(app_name: &str, window_id: u32) -> LiveRef {

@@ -10,8 +10,8 @@ use desktop_proto::{
 };
 
 use crate::backend::{
-    AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayItem,
-    ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
+    ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
+    ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
@@ -147,6 +147,8 @@ pub struct MockState {
     pub fast_find_calls: usize,
     pub batch_begin_calls: Vec<FocusMode>,
     pub batch_drop_count: usize,
+    pub batch_flush_count: usize,
+    pub batch_discard_count: usize,
 }
 
 pub struct MockBackend {
@@ -798,8 +800,16 @@ impl PlatformBackend for MockBackend {
         Ok(None)
     }
 
-    fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn Send>> {
+    fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
         struct MockBatchGuard(Arc<Mutex<MockState>>);
+        impl ActionBatchGuard for MockBatchGuard {
+            fn flush_restore(&mut self) {
+                self.0.lock().unwrap().batch_flush_count += 1;
+            }
+            fn discard_restore(&mut self) {
+                self.0.lock().unwrap().batch_discard_count += 1;
+            }
+        }
         impl Drop for MockBatchGuard {
             fn drop(&mut self) {
                 self.0.lock().unwrap().batch_drop_count += 1;

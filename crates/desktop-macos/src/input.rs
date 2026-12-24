@@ -1,8 +1,8 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use desktop_core::StepExecInfo;
+use desktop_core::{ActionBatchGuard, StepExecInfo};
 use desktop_proto::{
     ClickMode, ElementAction, ErrorCode, FocusMode, KeyCode, KeyCombo, Modifiers, MouseButton,
     Point, RpcError, ScrollDirection, TextMethod,
@@ -131,10 +131,13 @@ pub(crate) fn current_cursor_point() -> Option<Point> {
     current_cursor_location().map(|pt| Point { x: pt.x, y: pt.y })
 }
 
+static NEXT_BATCH_FOCUS_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shared batch-level focus/cursor state held across a multi-step `act` batch so `FocusMode::Auto`
 /// borrows and restores the user's frontmost application and cursor position ONCE per batch instead
 /// of paying activate/restore sleeps on every step.
 pub struct BatchFocusState {
+    id: u64,
     focus_mode: FocusMode,
     saved: bool,
     prev_pid: Option<i32>,
@@ -150,6 +153,7 @@ pub fn new_batch_focus_handle() -> BatchFocusHandle {
 }
 
 pub struct BatchFocusGuard {
+    id: u64,
     handle: BatchFocusHandle,
 }
 
@@ -158,12 +162,14 @@ pub fn begin_action_batch(
     focus_mode: FocusMode,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-) -> Option<Box<dyn Send>> {
+) -> Option<Box<dyn ActionBatchGuard>> {
     if focus_mode != FocusMode::Auto {
         return None;
     }
+    let id = NEXT_BATCH_FOCUS_ID.fetch_add(1, Ordering::Relaxed);
     let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(BatchFocusState {
+        id,
         focus_mode,
         saved: false,
         prev_pid: None,
@@ -172,6 +178,7 @@ pub fn begin_action_batch(
         paused,
     });
     Some(Box::new(BatchFocusGuard {
+        id,
         handle: Arc::clone(handle),
     }))
 }
@@ -228,9 +235,52 @@ fn restore_cursor_and_focus(
     }
 }
 
+impl ActionBatchGuard for BatchFocusGuard {
+    fn flush_restore(&mut self) {
+        let to_restore = {
+            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bs) = guard.as_mut()
+                && bs.id == self.id
+                && bs.saved
+            {
+                bs.saved = false;
+                Some((
+                    bs.prev_cursor.take(),
+                    bs.prev_pid.take(),
+                    Arc::clone(&bs.stop),
+                    Arc::clone(&bs.paused),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((cursor, pid, stop, paused)) = to_restore {
+            restore_cursor_and_focus(cursor, pid, &stop, &paused);
+        }
+    }
+
+    fn discard_restore(&mut self) {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bs) = guard.as_mut()
+            && bs.id == self.id
+        {
+            bs.saved = false;
+            bs.prev_pid = None;
+            bs.prev_cursor = None;
+        }
+    }
+}
+
 impl Drop for BatchFocusGuard {
     fn drop(&mut self) {
-        let taken = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let taken = {
+            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|bs| bs.id == self.id) {
+                guard.take()
+            } else {
+                None
+            }
+        };
         if let Some(state) = taken
             && state.saved
         {
@@ -288,6 +338,7 @@ impl<'a> FocusRestoreGuard<'a> {
                 && bs.focus_mode == FocusMode::Auto
             {
                 let cur_pid = windows::frontmost_pid();
+                let had_prior_step = bs.saved;
                 if !bs.saved {
                     bs.prev_pid = cur_pid;
                     bs.prev_cursor = current_cursor_location();
@@ -298,8 +349,15 @@ impl<'a> FocusRestoreGuard<'a> {
                     && target_pid != cur_pid
                     && let Some(pid) = target_pid
                 {
-                    windows::activate_pid(pid);
-                    std::thread::sleep(Duration::from_millis(35));
+                    // Allow any prior step's async CGEventPost (mouse-up / Return) to finish
+                    // delivering to the previous app before switching focus to a different PID.
+                    if had_prior_step {
+                        let _ = sleep_abortable(stop, paused, Duration::from_millis(20));
+                    }
+                    if !stop.load(Ordering::Acquire) && !paused.load(Ordering::Acquire) {
+                        windows::activate_pid(pid);
+                        std::thread::sleep(Duration::from_millis(35));
+                    }
                 }
                 return Self {
                     prev_pid: None,
@@ -1793,5 +1851,48 @@ mod tests {
             handle.lock().unwrap().is_none(),
             "dropping BatchFocusGuard must clear active batch state"
         );
+
+        // Verify per-batch token prevents an older unwinding guard from clobbering a newer batch,
+        // and discard_restore clears saved state without clearing the active batch slot.
+        let guard_old = begin_action_batch(
+            &handle,
+            FocusMode::Auto,
+            Arc::clone(&stop),
+            Arc::clone(&paused),
+        )
+        .unwrap();
+        let mut guard_new = begin_action_batch(
+            &handle,
+            FocusMode::Auto,
+            Arc::clone(&stop),
+            Arc::clone(&paused),
+        )
+        .unwrap();
+        {
+            let mut st = handle.lock().unwrap();
+            let bs = st.as_mut().unwrap();
+            bs.saved = true;
+            bs.prev_pid = Some(999999);
+        }
+        drop(guard_old);
+        assert!(
+            handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|bs| bs.saved && bs.prev_pid == Some(999999)),
+            "stale BatchFocusGuard::drop must not clobber a newer batch"
+        );
+        guard_new.discard_restore();
+        assert!(
+            handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|bs| !bs.saved && bs.prev_pid.is_none()),
+            "discard_restore must clear saved focus state"
+        );
+        drop(guard_new);
+        assert!(handle.lock().unwrap().is_none());
     }
 }

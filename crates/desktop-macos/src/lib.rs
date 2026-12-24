@@ -30,9 +30,10 @@ mod macos_backend {
     use std::time::Duration;
 
     use desktop_core::{
-        AnnotateBox, EscKillSwitch, FastFindResult, LiveFrameSink, LiveStreamHandle, PauseReason,
-        PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayItem, ResolvedRef, StepExecInfo,
-        Timestamp, VisualSample, VisualSource, YieldPause,
+        ActionBatchGuard, AnnotateBox, EscKillSwitch, FastFindResult, LiveFrameSink,
+        LiveStreamHandle, PauseReason, PlatformBackend, RawFrame, RawScreenshot,
+        ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
+        YieldPause,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, FindParams, FocusMode, ImageFormat, KeyCombo, Modifiers,
@@ -329,7 +330,7 @@ mod macos_backend {
             ax::find_elements(&self.refs, params, redact_passwords, &self.stop_flag).map(Some)
         }
 
-        fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn Send>> {
+        fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
             input::begin_action_batch(
                 &self.batch_focus,
                 focus_mode,
