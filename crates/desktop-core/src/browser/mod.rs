@@ -1299,10 +1299,20 @@ mod tests {
                                 "role": { "type": "role", "value": "button" },
                                 "name": { "type": "computedString", "value": "Submit" },
                                 "backendDOMNodeId": 103,
+                                "childIds": ["ax-btn-itb"]
+                            }),
+                            // Chromium emits duplicate InlineTextBox leaves under StaticText/controls;
+                            // build_snapshot must skip them to avoid burning snapshot budget.
+                            json!({
+                                "nodeId": "ax-btn-itb",
+                                "ignored": false,
+                                "role": { "type": "internalRole", "value": "InlineTextBox" },
+                                "name": { "type": "computedString", "value": "Submit" },
                                 "childIds": []
                             }),
                             // Real Chromium omits autocomplete="one-time-code" and data-sensitive
-                            // from Accessibility.getFullAXTree; DOMSnapshot attributes must redact them.
+                            // from Accessibility.getFullAXTree AND nests shadow-DOM StaticText /
+                            // InlineTextBox children holding the plaintext value.
                             json!({
                                 "nodeId": "ax-otp",
                                 "ignored": false,
@@ -1311,6 +1321,14 @@ mod tests {
                                 "value": { "type": "string", "value": st.otp_value },
                                 "backendDOMNodeId": 104,
                                 "properties": [],
+                                "childIds": ["ax-otp-shadow"]
+                            }),
+                            json!({
+                                "nodeId": "ax-otp-shadow",
+                                "ignored": false,
+                                "role": { "type": "internalRole", "value": "StaticText" },
+                                "name": { "type": "computedString", "value": st.otp_value },
+                                "backendDOMNodeId": 1040,
                                 "childIds": []
                             }),
                             json!({
@@ -1321,6 +1339,14 @@ mod tests {
                                 "value": { "type": "string", "value": st.sensitive_value },
                                 "backendDOMNodeId": 105,
                                 "properties": [],
+                                "childIds": ["ax-sens-shadow"]
+                            }),
+                            json!({
+                                "nodeId": "ax-sens-shadow",
+                                "ignored": false,
+                                "role": { "type": "internalRole", "value": "StaticText" },
+                                "name": { "type": "computedString", "value": st.sensitive_value },
+                                "backendDOMNodeId": 1050,
                                 "childIds": []
                             }),
                         ];
@@ -1564,6 +1590,10 @@ mod tests {
         assert!(
             !compact.contains("sk-live-secret"),
             "HTML data-sensitive must be redacted via DOMSnapshot attributes:\n{compact}"
+        );
+        assert!(
+            !compact.contains("generic \"Submit\""),
+            "InlineTextBox duplicate child must be skipped:\n{compact}"
         );
 
         // 2. Find locates the textbox, password input, and Submit button via CDP.

@@ -939,16 +939,30 @@ impl CdpConnection {
             };
             match builder.record_node(meta, data, Some(stored)) {
                 RecordOutcome::Expand(parent_idx) => {
-                    let children: Vec<String> = node
-                        .child_ids
-                        .iter()
-                        .filter(|cid| parsed_nodes.contains_key(*cid))
-                        .cloned()
-                        .collect();
-                    builder.enqueue_children(parent_idx, meta.depth() + 1, children);
+                    // Never descend into user-agent shadow-DOM children of redacted secret inputs
+                    // (Chromium emits plaintext StaticText/InlineTextBox nodes inside <input>).
+                    if !(is_secret && redact_secrets) {
+                        let children: Vec<String> = node
+                            .child_ids
+                            .iter()
+                            .filter(|cid| {
+                                parsed_nodes.get(*cid).is_some_and(|child| {
+                                    !child.raw_role.eq_ignore_ascii_case("inlinetextbox")
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        builder.enqueue_children(parent_idx, meta.depth() + 1, children);
+                    }
                 }
                 RecordOutcome::CheckChildrenForTruncation => {
-                    if !node.child_ids.is_empty() {
+                    if !(is_secret && redact_secrets)
+                        && node.child_ids.iter().any(|cid| {
+                            parsed_nodes.get(cid).is_some_and(|child| {
+                                !child.raw_role.eq_ignore_ascii_case("inlinetextbox")
+                            })
+                        })
+                    {
                         builder.mark_truncated();
                     }
                 }
