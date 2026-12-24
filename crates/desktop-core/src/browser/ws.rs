@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -124,6 +124,127 @@ fn connect_loopback(host: &str, port: u16, timeout: Duration) -> Result<TcpStrea
     ))
 }
 
+fn remaining_deadline(deadline: Instant) -> Result<Duration, RpcError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(RpcError::new(
+            ErrorCode::Timeout,
+            "CDP /json/version discovery timed out",
+        ));
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    deadline: Instant,
+    label: &str,
+) -> Result<String, RpcError> {
+    let rem = remaining_deadline(deadline)?;
+    let _ = reader.get_ref().set_read_timeout(Some(rem));
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("CDP discovery {label}: {e}"),
+            )
+        })?;
+    if n > max_bytes {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            format!("CDP /json/version {label} exceeded byte limit"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        RpcError::new(
+            ErrorCode::BackendError,
+            format!("CDP /json/version {label} was not valid UTF-8"),
+        )
+    })
+}
+
+fn read_exact_bounded(
+    reader: &mut BufReader<TcpStream>,
+    len: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, RpcError> {
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        let rem = remaining_deadline(deadline)?;
+        let _ = reader.get_ref().set_read_timeout(Some(rem));
+        let n = reader.read(&mut buf[filled..]).map_err(|e| {
+            RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
+        })?;
+        if n == 0 {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version closed before sending complete body",
+            ));
+        }
+        filled += n;
+    }
+    Ok(buf)
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<Vec<u8>, RpcError> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_bounded_line(reader, 128, deadline, "chunk size")?;
+        if size_line.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version chunked body truncated",
+            ));
+        }
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("CDP /json/version invalid chunk size {hex_part:?}"),
+            )
+        })?;
+        if chunk_len == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let line = read_bounded_line(
+                    reader,
+                    MAX_HTTP_HEADER_BYTES.saturating_sub(trailer_bytes).max(1),
+                    deadline,
+                    "chunk trailer",
+                )?;
+                trailer_bytes = trailer_bytes.saturating_add(line.len());
+                if line.is_empty() || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version chunked body exceeded safety limit",
+            ));
+        }
+        let chunk = read_exact_bounded(reader, chunk_len, deadline)?;
+        out.extend_from_slice(&chunk);
+        let crlf = read_bounded_line(reader, 4, deadline, "chunk terminator")?;
+        if crlf != "\r\n" && crlf != "\n" {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version malformed chunk terminator",
+            ));
+        }
+    }
+}
+
 /// Resolve a loopback `http://127.0.0.1:<port>/json/version` discovery endpoint into its
 /// validated loopback `webSocketDebuggerUrl`.
 pub fn resolve_http_version_ws_url(
@@ -131,94 +252,125 @@ pub fn resolve_http_version_ws_url(
     port: u16,
     timeout: Duration,
 ) -> Result<String, RpcError> {
-    let mut stream = connect_loopback(host, port, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = connect_loopback(host, port, remaining_deadline(deadline)?)?;
     let req =
         format!("GET /json/version HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let _ = stream.set_write_timeout(Some(remaining_deadline(deadline)?));
     stream
         .write_all(req.as_bytes())
         .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("CDP discovery write: {e}")))?;
 
     // Chromium's DevTools HTTP server ignores `Connection: close` and keeps HTTP/1.1 keep-alive
-    // sockets open after writing the response body. Parse headers and honor `Content-Length`
-    // directly so discovery finishes in <1 ms instead of waiting for read timeout.
+    // sockets open after writing the response body. Parse headers with strict pre-read bounds and
+    // honor `Transfer-Encoding: chunked` / `Content-Length` directly under one wall-clock deadline.
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let mut total_hdr = reader.read_line(&mut status_line).map_err(|e| {
-        RpcError::new(
-            ErrorCode::BackendError,
-            format!("CDP discovery status: {e}"),
-        )
-    })?;
-    if total_hdr == 0 {
+    let status_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES, deadline, "status")?;
+    if status_line.is_empty() {
         return Err(RpcError::new(
             ErrorCode::BackendError,
             "CDP /json/version closed before sending headers",
         ));
     }
-    if !status_line.contains(" 200 ") {
+    let mut status_parts = status_line.split_ascii_whitespace();
+    let http_ver = status_parts.next().unwrap_or("");
+    let status_code = status_parts.next().unwrap_or("");
+    if !http_ver.starts_with("HTTP/") || status_code != "200" {
+        let preview: String = status_line.trim().chars().take(120).collect();
         return Err(RpcError::new(
             ErrorCode::BackendError,
-            format!("CDP /json/version returned {:?}", status_line.trim()),
+            format!("CDP /json/version returned {preview:?}"),
         ));
     }
+
+    let mut total_hdr = status_line.len();
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("CDP discovery header: {e}"),
-            )
-        })?;
-        if n == 0 {
-            return Err(RpcError::new(
-                ErrorCode::BackendError,
-                "CDP /json/version returned incomplete HTTP headers",
-            ));
-        }
-        total_hdr += n;
-        if total_hdr > MAX_HTTP_HEADER_BYTES {
+        let remaining_hdr = MAX_HTTP_HEADER_BYTES.saturating_sub(total_hdr);
+        if remaining_hdr == 0 {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
                 "CDP /json/version headers exceeded limit",
             ));
         }
+        let line = read_bounded_line(&mut reader, remaining_hdr, deadline, "header")?;
+        if line.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "CDP /json/version returned incomplete HTTP headers",
+            ));
+        }
+        total_hdr = total_hdr.saturating_add(line.len());
         if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            let len: usize = val.trim().parse().map_err(|_| {
-                RpcError::new(
-                    ErrorCode::BackendError,
-                    format!("CDP /json/version invalid Content-Length {:?}", val.trim()),
-                )
-            })?;
-            if len > MAX_HTTP_BODY_BYTES {
-                return Err(RpcError::new(
-                    ErrorCode::BackendError,
-                    format!("CDP /json/version body length {len} exceeds safety limit"),
-                ));
+        if let Some((name, val)) = line.split_once(':') {
+            let name_t = name.trim();
+            let val_t = val.trim();
+            if name_t.eq_ignore_ascii_case("transfer-encoding") {
+                if val_t
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if name_t.eq_ignore_ascii_case("content-length") {
+                if val_t.is_empty() || !val_t.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("CDP /json/version invalid Content-Length {val_t:?}"),
+                    ));
+                }
+                let len: usize = val_t.parse().map_err(|_| {
+                    RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("CDP /json/version invalid Content-Length {val_t:?}"),
+                    )
+                })?;
+                if len > MAX_HTTP_BODY_BYTES {
+                    return Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("CDP /json/version body length {len} exceeds safety limit"),
+                    ));
+                }
+                if let Some(prev) = content_length
+                    && prev != len
+                {
+                    return Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "CDP /json/version sent conflicting Content-Length headers",
+                    ));
+                }
+                content_length = Some(len);
             }
-            content_length = Some(len);
         }
     }
 
-    let body = if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|e| {
-            RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
-        })?;
-        buf
+    let body = if is_chunked {
+        read_chunked_body(&mut reader, deadline)?
+    } else if let Some(len) = content_length {
+        read_exact_bounded(&mut reader, len, deadline)?
     } else {
         let mut buf = Vec::new();
-        reader
-            .take(MAX_HTTP_BODY_BYTES as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
+        let mut chunk = [0u8; 4096];
+        loop {
+            let rem = remaining_deadline(deadline)?;
+            let _ = reader.get_ref().set_read_timeout(Some(rem));
+            let n = reader.read(&mut chunk).map_err(|e| {
                 RpcError::new(ErrorCode::BackendError, format!("CDP discovery body: {e}"))
             })?;
+            if n == 0 {
+                break;
+            }
+            if buf.len().saturating_add(n) > MAX_HTTP_BODY_BYTES {
+                return Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "CDP /json/version body exceeded safety limit",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
         buf
     };
 
@@ -707,6 +859,81 @@ mod tests {
             start.elapsed()
         );
         let _ = done_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_version_discovery_handles_chunked_eof_status_and_framing_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body =
+            format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/ok"}}"#);
+        let chunked_resp = format!(
+            "HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\nContent-Length: 99999\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let eof_resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+        let bad_status_resp = format!(
+            "HTTP/1.1 502 Upstream 200 ms\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let dup_cl_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Length: 400\r\n\r\n{body}",
+            body.len()
+        );
+        let signed_cl_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: +{}\r\n\r\n{body}",
+            body.len()
+        );
+        let huge_hdr_resp = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_HTTP_HEADER_BYTES + 64)
+        );
+
+        let (ka_tx, ka_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let responses = [
+                (chunked_resp, true),
+                (eof_resp, false),
+                (bad_status_resp, false),
+                (dup_cl_resp, false),
+                (signed_cl_resp, false),
+                (huge_hdr_resp, false),
+            ];
+            for (resp, hold_open) in responses {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                if hold_open {
+                    let _ = ka_rx.recv_timeout(Duration::from_secs(3));
+                }
+            }
+        });
+
+        let ok_chunked =
+            resolve_http_version_ws_url("127.0.0.1", port, Duration::from_millis(500)).unwrap();
+        assert_eq!(
+            ok_chunked,
+            format!("ws://127.0.0.1:{port}/devtools/browser/ok")
+        );
+        let _ = ka_tx.send(());
+
+        let ok_eof =
+            resolve_http_version_ws_url("127.0.0.1", port, Duration::from_millis(500)).unwrap();
+        assert_eq!(ok_eof, format!("ws://127.0.0.1:{port}/devtools/browser/ok"));
+
+        for _ in 0..4 {
+            assert_eq!(
+                resolve_http_version_ws_url("127.0.0.1", port, Duration::from_millis(500))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BackendError
+            );
+        }
+
         server.join().unwrap();
     }
 }
