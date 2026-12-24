@@ -10,8 +10,8 @@ use desktop_proto::{
 };
 
 use crate::backend::{
-    AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedOverlayItem, ResolvedRef,
-    StepExecInfo, Timestamp, VisualSample, VisualSource,
+    ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
+    ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
@@ -143,6 +143,12 @@ pub struct MockState {
     pub live_stream_starts: usize,
     pub live_stream_stops: usize,
     pub active_live_streams: usize,
+    pub scripted_fast_find: Option<FastFindResult>,
+    pub fast_find_calls: usize,
+    pub batch_begin_calls: Vec<FocusMode>,
+    pub batch_drop_count: usize,
+    pub batch_flush_count: usize,
+    pub batch_discard_count: usize,
 }
 
 pub struct MockBackend {
@@ -779,6 +785,42 @@ impl PlatformBackend for MockBackend {
             on_screen: true,
             display_index: Some(0),
         })
+    }
+
+    fn find_elements(
+        &self,
+        _params: &desktop_proto::FindParams,
+        _redact_passwords: bool,
+    ) -> Result<Option<FastFindResult>, RpcError> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(res) = st.scripted_fast_find.clone() {
+            st.fast_find_calls += 1;
+            return Ok(Some(res));
+        }
+        Ok(None)
+    }
+
+    fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
+        struct MockBatchGuard(Arc<Mutex<MockState>>);
+        impl ActionBatchGuard for MockBatchGuard {
+            fn flush_restore(&mut self) {
+                self.0.lock().unwrap().batch_flush_count += 1;
+            }
+            fn discard_restore(&mut self) {
+                self.0.lock().unwrap().batch_discard_count += 1;
+            }
+        }
+        impl Drop for MockBatchGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().batch_drop_count += 1;
+            }
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .batch_begin_calls
+            .push(focus_mode);
+        Some(Box::new(MockBatchGuard(Arc::clone(&self.state))))
     }
 
     fn snapshot(

@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 pub type Timestamp = DateTime<Utc>;
 
 use desktop_proto::{
-    AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FocusMode, ImageFormat, KeyCombo,
-    Modifiers, MouseButton, OverlayColor, OverlayStyle, PermissionsStatus, Point, ReadTextMode,
-    ReadTextResult, Rect, RpcError, ScreenState, ScreenshotTarget, ScrollDirection, Snapshot,
-    SnapshotParams, TextMethod, WindowInfo,
+    AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FindMatch, FindParams, FocusMode,
+    ImageFormat, KeyCombo, Modifiers, MouseButton, OverlayColor, OverlayStyle, PermissionsStatus,
+    Point, ReadTextMode, ReadTextResult, Rect, RpcError, ScreenState, ScreenshotTarget,
+    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
 };
 
 use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
@@ -125,10 +125,32 @@ pub struct ResolvedRef {
     pub actions: Vec<ElementAction>,
 }
 
+/// RAII guard returned by [`PlatformBackend::begin_action_batch`] to scope `FocusMode::Auto`
+/// focus/cursor borrow-and-restore across a multi-step `act` batch.
+pub trait ActionBatchGuard: Send {
+    /// Immediately perform any pending focus/cursor restore (e.g. before `Wait(FocusedApp)`).
+    fn flush_restore(&mut self);
+    /// Discard any pending focus/cursor restore without restoring (e.g. when a later step in the
+    /// batch explicitly focuses a different window/app via `FocusWindow` or foreground `OpenUrl`).
+    fn discard_restore(&mut self);
+}
+
 #[derive(Debug, Clone)]
 pub struct StepExecInfo {
     pub detail: String,
     pub used_background: bool,
+}
+
+/// Result of a backend-accelerated early-exit `find` walk.
+#[derive(Debug, Clone)]
+pub struct FastFindResult {
+    pub snapshot_id: String,
+    pub app: AppInfo,
+    pub window_id: Option<u32>,
+    pub matches: Vec<FindMatch>,
+    pub truncated: bool,
+    pub total_nodes: usize,
+    pub emitted_nodes: usize,
 }
 
 /// Platform abstraction implemented by `desktop-macos`, future `desktop-linux`, and `MockBackend`.
@@ -278,6 +300,24 @@ pub trait PlatformBackend: Send + Sync {
         params: &SnapshotParams,
         redact_passwords: bool,
     ) -> Result<Snapshot, RpcError>;
+
+    /// Optional backend-accelerated early-exit element search for `find`.
+    ///
+    /// Returning `Ok(None)` falls back cleanly to `snapshot` + `find_in_snapshot`.
+    fn find_elements(
+        &self,
+        _params: &FindParams,
+        _redact_passwords: bool,
+    ) -> Result<Option<FastFindResult>, RpcError> {
+        Ok(None)
+    }
+
+    /// Optional RAII guard held across an `act` batch so `FocusMode::Auto` saves and restores
+    /// the frontmost app and cursor position once per batch instead of once per step.
+    fn begin_action_batch(&self, _focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
+        None
+    }
+
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError>;
 
     fn capture(

@@ -165,6 +165,7 @@ struct ActiveOverlay {
 struct EngineState {
     phase: SessionPhase,
     last_snapshot: Option<Snapshot>,
+    last_snapshot_id: Option<String>,
     shots_by_display: HashMap<u32, CachedShot>,
     last_shot: Option<CachedShot>,
     last_shot_hash: Option<String>,
@@ -548,20 +549,61 @@ impl DesktopEngine {
                     &policy,
                     SessionAccess::Observe,
                 )?;
-                let snap_params = SnapshotParams {
-                    app: params.app.clone(),
-                    window_id: params.window_id,
-                    root_ref: None,
-                    max_depth: Some(16),
-                    max_nodes: Some(500),
-                    focus_mode: FocusMode::Background,
-                    include_bounds: false,
+                let (
+                    snapshot_id,
+                    matches,
+                    app_name,
+                    window_id,
+                    truncated,
+                    emitted_nodes,
+                    total_nodes,
+                ) = if let Some(fast) = self
+                    .backend
+                    .find_elements(&params, policy.redact_passwords)?
+                {
+                    self.ensure_app_allowed(&fast.app, &policy)?;
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_snapshot_id = Some(fast.snapshot_id.clone());
+                    }
+                    (
+                        fast.snapshot_id,
+                        fast.matches,
+                        fast.app.name,
+                        fast.window_id,
+                        fast.truncated,
+                        fast.emitted_nodes,
+                        fast.total_nodes,
+                    )
+                } else {
+                    let snap_params = SnapshotParams {
+                        app: params.app.clone(),
+                        window_id: params.window_id,
+                        root_ref: None,
+                        max_depth: Some(16),
+                        max_nodes: Some(500),
+                        focus_mode: FocusMode::Background,
+                        include_bounds: false,
+                    };
+                    let snap = self.capture_snapshot(&snap_params, &policy)?;
+                    let matches = find_in_snapshot(
+                        &snap,
+                        &params.query,
+                        params.role.as_deref(),
+                        params.limit,
+                    );
+                    (
+                        snap.snapshot_id,
+                        matches,
+                        snap.app.name,
+                        snap.window_id,
+                        snap.truncated,
+                        snap.emitted_nodes,
+                        snap.total_nodes,
+                    )
                 };
-                let snap = self.capture_snapshot(&snap_params, &policy)?;
-                let matches =
-                    find_in_snapshot(&snap, &params.query, params.role.as_deref(), params.limit);
                 let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
-                if snap.truncated || matches.is_empty() || elapsed_ms >= SLOW_RPC_AUDIT_MS {
+                if truncated || matches.is_empty() || elapsed_ms >= SLOW_RPC_AUDIT_MS {
                     let detail = format!("{} matches", matches.len());
                     self.audit.record(AuditEvent {
                         caller,
@@ -569,16 +611,16 @@ impl DesktopEngine {
                         detail: Some(&detail),
                         rpc: Some("find"),
                         duration_ms: Some(elapsed_ms),
-                        app: Some(&snap.app.name),
-                        window_id: snap.window_id,
-                        truncated: Some(snap.truncated),
-                        emitted_nodes: Some(snap.emitted_nodes),
-                        total_nodes: Some(snap.total_nodes),
+                        app: Some(&app_name),
+                        window_id,
+                        truncated: Some(truncated),
+                        emitted_nodes: Some(emitted_nodes),
+                        total_nodes: Some(total_nodes),
                         ..AuditEvent::new(self.clock.now(), "find")
                     });
                 }
                 Ok(RpcResult::Find {
-                    snapshot_id: snap.snapshot_id,
+                    snapshot_id,
                     matches,
                 })
             }
@@ -1958,6 +2000,7 @@ impl DesktopEngine {
         sanitize_snapshot_bounds(&mut snap);
         self.ensure_app_allowed(&snap.app, policy)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_snapshot_id = Some(snap.snapshot_id.clone());
         st.last_snapshot = Some(snap.clone());
         Ok(snap)
     }
@@ -2493,7 +2536,10 @@ impl DesktopEngine {
         let batch_start = Instant::now();
         if let Some(expected) = &params.expect_snapshot {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let current = st.last_snapshot.as_ref().map(|s| s.snapshot_id.as_str());
+            let current = st
+                .last_snapshot_id
+                .as_deref()
+                .or_else(|| st.last_snapshot.as_ref().map(|s| s.snapshot_id.as_str()));
             if current != Some(expected.as_str()) {
                 return Err(RpcError::with_next(
                     ErrorCode::StaleRef,
@@ -2508,6 +2554,7 @@ impl DesktopEngine {
 
         let total = params.steps.len();
         self.clear_dry_run_overlays();
+        let mut batch_focus_guard = self.backend.begin_action_batch(params.focus_mode);
         let mut outcomes = Vec::with_capacity(total);
         let mut failed_error: Option<RpcError> = None;
         let mut stopped_early = false;
@@ -2570,6 +2617,31 @@ impl DesktopEngine {
                 }
             };
             let already_confirmed = step_confirm_result == Some(true);
+            // Coordinate batch-level focus restore with steps that explicitly change or wait on
+            // the frontmost app:
+            // - `Wait(FocusedApp)` flushes any borrowed focus first so waiting for the prior app
+            //   to be frontmost does not stall until the end of the batch.
+            // - Explicit focus-changing steps (`FocusWindow`, foreground `OpenApp`, non-background
+            //   `OpenUrl`/`OpenFile`) discard any pending restore so dropping the guard at batch
+            //   end never yanks focus away from the newly focused target.
+            if let Some(guard) = batch_focus_guard.as_mut() {
+                match &step {
+                    ActionStep::Wait {
+                        until: WaitCondition::FocusedApp { .. },
+                        ..
+                    } => guard.flush_restore(),
+                    ActionStep::FocusWindow { .. } => guard.discard_restore(),
+                    ActionStep::OpenApp { .. } if params.focus_mode == FocusMode::Foreground => {
+                        guard.discard_restore();
+                    }
+                    ActionStep::OpenUrl { .. } | ActionStep::OpenFile { .. }
+                        if params.focus_mode != FocusMode::Background =>
+                    {
+                        guard.discard_restore();
+                    }
+                    _ => {}
+                }
+            }
             match self.execute_step(
                 step,
                 params.focus_mode,
@@ -2642,6 +2714,9 @@ impl DesktopEngine {
                 }
             }
         }
+
+        // Restore batch-level focus/cursor once after all steps finish, before post-action capture.
+        drop(batch_focus_guard);
 
         if !released && sticky_update != PostTargetUpdate::Keep {
             self.apply_sticky_screenshot_target(sticky_update);
@@ -2738,7 +2813,10 @@ impl DesktopEngine {
         let batch_start = Instant::now();
         if let Some(expected) = &params.expect_snapshot {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let current = st.last_snapshot.as_ref().map(|s| s.snapshot_id.as_str());
+            let current = st
+                .last_snapshot_id
+                .as_deref()
+                .or_else(|| st.last_snapshot.as_ref().map(|s| s.snapshot_id.as_str()));
             if current != Some(expected.as_str()) {
                 return Err(RpcError::with_next(
                     ErrorCode::StaleRef,
@@ -6500,5 +6578,169 @@ mod tests {
                 .external_excluded_windows
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn find_uses_backend_fast_path_enforces_policy_and_updates_expect_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(crate::clock::MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(crate::mock::MockBackend::with_clock(
+            Arc::clone(&clock) as Arc<dyn Clock>
+        ));
+        let engine = DesktopEngine::new(
+            Arc::clone(&backend) as Arc<dyn PlatformBackend>,
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+        let fast_app = AppInfo {
+            name: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+            pid: Some(1234),
+            path: None,
+            running: true,
+        };
+        backend.state.lock().unwrap().scripted_fast_find = Some(crate::FastFindResult {
+            snapshot_id: "s77".into(),
+            app: fast_app.clone(),
+            window_id: Some(101),
+            matches: vec![desktop_proto::FindMatch {
+                ref_id: "@e3".into(),
+                role: "button".into(),
+                title: Some("Save".into()),
+                label: None,
+                value: None,
+                bounds: None,
+                actions: vec![desktop_proto::ElementAction::Press],
+                path: vec!["window:Project Plan".into()],
+            }],
+            truncated: false,
+            total_nodes: 12,
+            emitted_nodes: 1,
+        });
+
+        let res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Find(desktop_proto::FindParams {
+                    query: "Save".into(),
+                    role: Some("button".into()),
+                    app: None,
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap();
+        match res {
+            RpcResult::Find {
+                snapshot_id,
+                matches,
+            } => {
+                assert_eq!(snapshot_id, "s77");
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].ref_id, "@e3");
+            }
+            other => panic!("expected Find result, got {other:?}"),
+        }
+        assert_eq!(backend.state.lock().unwrap().fast_find_calls, 1);
+        assert!(
+            backend.state.lock().unwrap().snapshot_calls.is_empty(),
+            "fast find path must bypass full snapshot traversal"
+        );
+
+        // `expect_snapshot: "s77"` must succeed against the snapshot_id produced by fast find,
+        // and `run_act` must begin and drop the batch focus guard once per batch.
+        let act_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    expect_snapshot: Some("s77".into()),
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+        match act_res {
+            RpcResult::Act(act) => assert_eq!(act.completed, 1),
+            other => panic!("expected Act result, got {other:?}"),
+        }
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.batch_begin_calls, vec![FocusMode::Auto]);
+            assert_eq!(st.batch_drop_count, 1);
+        }
+
+        // Verify batch focus guard flushes before Wait(FocusedApp) and discards on FocusWindow.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Wait {
+                            until: WaitCondition::FocusedApp {
+                                app: "Notes".into(),
+                            },
+                            timeout_ms: 500,
+                            confirm: false,
+                        },
+                        ActionStep::FocusWindow {
+                            window_id: 101,
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.batch_flush_count, 1);
+            assert_eq!(st.batch_discard_count, 1);
+        }
+
+        // Fast find still enforces deny_apps policy before returning matches.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Notes".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Find(desktop_proto::FindParams {
+                    query: "Save".into(),
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
     }
 }
