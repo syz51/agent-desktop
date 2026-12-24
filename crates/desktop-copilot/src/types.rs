@@ -16,8 +16,9 @@ use desktop_proto::{RpcError, RpcMethod, RpcResult};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default idle duration before resetting a warm `agy` session (10 minutes).
-pub const DEFAULT_IDLE_RESET_SECS: u64 = 600;
+/// Default idle duration before resetting a warm `agy` session (30 minutes for small contexts;
+/// heavy contexts `>= auto_reset_context_tokens / 2` reset after `idle_reset_secs / 3`).
+pub const DEFAULT_IDLE_RESET_SECS: u64 = 1_800;
 /// Default maximum number of recent action log entries retained in desk state.
 pub const DEFAULT_MAX_ACTION_LOG: usize = 10;
 /// Maximum number of cached T3 project name -> project ID entries retained in desk state.
@@ -72,9 +73,14 @@ pub const DEFAULT_COPILOT_MODEL: &str = "gemini-4-hydrogen";
 /// Default smart Gemini 4 model for complex copilot tasks.
 pub const DEFAULT_SMART_COPILOT_MODEL: &str = "gemini-4-neon";
 /// Default live context window token count that triggers automatic session reset.
-pub const DEFAULT_AUTO_RESET_CONTEXT_TOKENS: usize = 120_000;
+pub const DEFAULT_AUTO_RESET_CONTEXT_TOKENS: usize = 64_000;
 /// Minimum allowed value for [`CopilotConfig::auto_reset_context_tokens`].
 pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
+/// Default allowlisted MCP server names copied into the isolated Copilot `--gemini-dir`
+/// `mcp_config.json` (`copilot` MCP is injected separately via ACP `session/new` `mcpServers`).
+pub const DEFAULT_ALLOWED_MCP_SERVERS: &[&str] = &["desktop", "board", "t3-code"];
+/// Maximum number of entries permitted in [`CopilotConfig::allowed_mcp_servers`].
+pub const MAX_ALLOWED_MCP_SERVERS: usize = 32;
 /// Default bounded readiness settle window (ms) after `session/new` before Turn 1's
 /// `session/prompt` when remote HTTP MCP servers are enabled.
 pub const DEFAULT_HTTP_MCP_SETTLE_MS: u64 = 2_500;
@@ -331,6 +337,16 @@ pub struct CopilotConfig {
     /// (deduplicated against `memory_dir`; non-existent directories are skipped gracefully).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_add_dirs: Vec<PathBuf>,
+    /// Launch `agy acp --stdio` against an isolated lean `--gemini-dir` (symlinking auth state
+    /// only, omitting global developer `GEMINI.md`/skills, and filtering `mcp_config.json` to
+    /// [`Self::allowed_mcp_servers`]) when `~/.gemini` auth state is present. Host-local setting.
+    #[serde(default = "default_true")]
+    pub isolated_gemini_dir: bool,
+    /// Allowlist of MCP server names retained in the isolated `--gemini-dir` `mcp_config.json`
+    /// (default `["desktop", "board", "t3-code"]`; `copilot` MCP is injected via ACP `session/new`).
+    /// Host-local setting.
+    #[serde(default = "default_allowed_mcp_servers")]
+    pub allowed_mcp_servers: Vec<String>,
     /// Local OmniVoice 4-bit MLX Text-to-Speech talk-back configuration (`[tts]` in `copilot.toml`).
     #[serde(default)]
     pub tts: TtsConfig,
@@ -1281,6 +1297,13 @@ const fn is_false_bool(v: &bool) -> bool {
     !*v
 }
 
+fn default_allowed_mcp_servers() -> Vec<String> {
+    DEFAULT_ALLOWED_MCP_SERVERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 impl Default for CopilotConfig {
     fn default() -> Self {
         let home = default_home_dir();
@@ -1315,6 +1338,8 @@ impl Default for CopilotConfig {
             cli_max_output_bytes: DEFAULT_CLI_MAX_OUTPUT_BYTES,
             notify_on_thread_events: true,
             extra_add_dirs: Vec::new(),
+            isolated_gemini_dir: true,
+            allowed_mcp_servers: default_allowed_mcp_servers(),
             tts: TtsConfig::default(),
             stt: SttConfig::default(),
             dictation: DictationConfig::default(),
@@ -1407,6 +1432,23 @@ impl CopilotConfig {
         }
         for (idx, dir) in self.extra_add_dirs.iter().enumerate() {
             validate_non_empty_path(&format!("extra_add_dirs[{idx}]"), dir)?;
+        }
+        if self.allowed_mcp_servers.len() > MAX_ALLOWED_MCP_SERVERS {
+            return Err(CopilotError::Config(format!(
+                "allowed_mcp_servers may contain at most {MAX_ALLOWED_MCP_SERVERS} entries"
+            )));
+        }
+        for (idx, server) in self.allowed_mcp_servers.iter().enumerate() {
+            let trimmed = server.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\'))
+            {
+                return Err(CopilotError::Config(format!(
+                    "allowed_mcp_servers[{idx}] {server:?} must be non-empty without whitespace, path separators, or control characters"
+                )));
+            }
         }
         self.tts.validate()?;
         self.stt.validate()?;
@@ -1857,6 +1899,10 @@ struct CopilotConfigDef {
     #[serde(default)]
     extra_add_dirs: Option<Vec<PathBuf>>,
     #[serde(default)]
+    isolated_gemini_dir: Option<bool>,
+    #[serde(default)]
+    allowed_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
     tts: Option<TtsConfig>,
     #[serde(default)]
     stt: Option<SttConfig>,
@@ -1946,6 +1992,12 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(extra_add_dirs) = raw.extra_add_dirs {
             cfg.extra_add_dirs = extra_add_dirs;
+        }
+        if let Some(isolated_gemini_dir) = raw.isolated_gemini_dir {
+            cfg.isolated_gemini_dir = isolated_gemini_dir;
+        }
+        if let Some(allowed_mcp_servers) = raw.allowed_mcp_servers {
+            cfg.allowed_mcp_servers = allowed_mcp_servers;
         }
         if let Some(tts) = raw.tts {
             cfg.tts = tts;

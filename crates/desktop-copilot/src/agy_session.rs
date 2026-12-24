@@ -47,7 +47,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -350,6 +350,36 @@ pub fn infer_agent_desktop_config_dir(memory_dir: &Path) -> Option<&Path> {
     }
 }
 
+/// Reason a warm session is eligible for proactive background recycle & pre-warm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRecycleReason {
+    /// Warm session exceeded its effective idle reset threshold.
+    IdleExpired,
+    /// Warm session reached or exceeded `auto_reset_context_tokens`.
+    ContextExceeded,
+}
+
+/// Compute the effective idle reset threshold in seconds for a warm session.
+///
+/// Heavy contexts (`context_tokens >= auto_reset_context_tokens / 2`) use an
+/// accelerated threshold (`(idle_reset_secs / 3).max(1)`) so large sessions do
+/// not sit idle and incur a big upstream cache-miss spike, while small warm
+/// sessions stay alive for the full `idle_reset_secs`.
+#[must_use]
+pub fn effective_idle_reset_secs(
+    idle_reset_secs: u64,
+    context_tokens: u64,
+    auto_reset_context_tokens: usize,
+) -> u64 {
+    let heavy_threshold = (auto_reset_context_tokens / 2) as u64;
+    if heavy_threshold > 0 && context_tokens >= heavy_threshold {
+        (idle_reset_secs / 3).max(1)
+    } else {
+        idle_reset_secs
+    }
+}
+
 /// Build the exact CLI argument list for spawning a warm `agy acp --stdio`
 /// process with optional additional `--add-dir` paths from
 /// [`CopilotConfig::extra_add_dirs`].
@@ -365,6 +395,21 @@ pub fn build_agy_acp_args_with_extra_dirs(
     unsafe_skip_permissions: bool,
     memory_dir: Option<&Path>,
     extra_add_dirs: &[PathBuf],
+) -> Vec<OsString> {
+    build_agy_acp_args_with_options(unsafe_skip_permissions, memory_dir, extra_add_dirs, None)
+}
+
+/// Build the exact CLI argument list for spawning a warm `agy acp --stdio`
+/// process with optional extra `--add-dir` paths and an optional isolated
+/// `--gemini-dir` path.
+///
+/// Never passes `--agent` (keeps Antigravity billing strictly at 1x).
+#[must_use]
+pub fn build_agy_acp_args_with_options(
+    unsafe_skip_permissions: bool,
+    memory_dir: Option<&Path>,
+    extra_add_dirs: &[PathBuf],
+    gemini_dir: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = vec![OsString::from("acp"), OsString::from("--stdio")];
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
@@ -400,6 +445,12 @@ pub fn build_agy_acp_args_with_extra_dirs(
             continue;
         }
         args.push(OsString::from("--add-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    if let Some(dir) = gemini_dir
+        && !dir.as_os_str().is_empty()
+    {
+        args.push(OsString::from("--gemini-dir"));
         args.push(dir.as_os_str().to_os_string());
     }
     if unsafe_skip_permissions {
@@ -463,12 +514,230 @@ fn is_http_mcp_url(raw: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
-fn default_mcp_config_path() -> PathBuf {
+fn default_source_gemini_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join(".gemini")
+}
+
+fn default_mcp_config_path() -> PathBuf {
+    default_source_gemini_dir()
         .join("config")
         .join("mcp_config.json")
+}
+
+/// Default isolated `--gemini-dir` path for production Copilot sessions
+/// (`~/.local/state/agent-desktop/agy-copilot-gemini`, respecting an absolute `XDG_STATE_HOME`).
+#[must_use]
+pub fn default_isolated_gemini_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+        let candidate = PathBuf::from(xdg);
+        if candidate.is_absolute() {
+            return candidate.join("agent-desktop").join("agy-copilot-gemini");
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".local")
+        .join("state")
+        .join("agent-desktop")
+        .join("agy-copilot-gemini")
+}
+
+/// Resolve the isolated `--gemini-dir` target path for a Copilot session.
+///
+/// Uses [`default_isolated_gemini_dir`] for the standard `~/.config/agent-desktop/copilot`
+/// layout (or when `memory_dir` is `None`), and `<memory_dir>/.agy-gemini` for custom
+/// memory directories so tests and isolated profiles never collide with user state.
+#[must_use]
+pub fn resolve_isolated_gemini_dir(memory_dir: Option<&Path>) -> PathBuf {
+    let Some(dir) = memory_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return default_isolated_gemini_dir();
+    };
+    let default_mem = CopilotConfig::default().memory_dir;
+    if dir == default_mem {
+        default_isolated_gemini_dir()
+    } else {
+        dir.join(".agy-gemini")
+    }
+}
+
+/// Pure helper filtering a raw `mcp_config.json` document to retain ONLY entries
+/// in `mcpServers` whose name matches `allowed_mcp_servers` (trimmed, case-insensitive).
+///
+/// Malformed JSON or missing `mcpServers` gracefully produces `{"mcpServers": {}}`.
+#[must_use]
+pub fn filter_mcp_config_json(raw: &str, allowed_mcp_servers: &[String]) -> Value {
+    let allowlist: HashSet<String> = allowed_mcp_servers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut filtered = serde_json::Map::new();
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object)
+    {
+        for (name, spec) in servers {
+            if allowlist.contains(&name.trim().to_ascii_lowercase()) {
+                filtered.insert(name.clone(), spec.clone());
+            }
+        }
+    }
+    json!({ "mcpServers": filtered })
+}
+
+static ISOLATED_CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Materialize an isolated lean `--gemini-dir` for `agy acp --stdio` sessions.
+///
+/// Behavior:
+/// - If `source_gemini_dir/antigravity-cli` does not exist (e.g. fresh machine or mock-`agy`
+///   test without `~/.gemini`), returns `Ok(None)` so the caller cleanly omits `--gemini-dir`.
+/// - Symlinks ONLY native Antigravity CLI auth/state entries (`antigravity-cli` and, when
+///   present, `antigravity-unified-session`), deliberately omitting `config/GEMINI.md`,
+///   `config/skills/`, `config/SKILLS_CATALOG.md`, and `config/hooks.json`.
+/// - Atomically writes a `0600` filtered `config/mcp_config.json` containing only entries in
+///   `allowed_mcp_servers` (re-generated on every spawn/reload so edits to the user's source
+///   `mcp_config.json` take effect cleanly).
+/// - Uses `0700` permissions on created directories.
+pub fn materialize_isolated_gemini_dir(
+    source_gemini_dir: &Path,
+    target_gemini_dir: &Path,
+    source_mcp_config: Option<&Path>,
+    allowed_mcp_servers: &[String],
+) -> Result<Option<PathBuf>, CopilotError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            source_gemini_dir,
+            target_gemini_dir,
+            source_mcp_config,
+            allowed_mcp_servers,
+        );
+        Ok(None)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let src_cli_dir = source_gemini_dir.join("antigravity-cli");
+        if !src_cli_dir.exists() {
+            return Ok(None);
+        }
+
+        // Never risk overwriting the user's real ~/.gemini directory.
+        if let Ok(canon_src) = fs::canonicalize(source_gemini_dir)
+            && let Ok(canon_dst) = fs::canonicalize(target_gemini_dir)
+            && canon_src == canon_dst
+        {
+            return Ok(None);
+        }
+
+        let target_config_dir = target_gemini_dir.join("config");
+        fs::create_dir_all(&target_config_dir).map_err(|err| {
+            CopilotError::Config(format!(
+                "failed creating isolated gemini dir {}: {err}",
+                target_config_dir.display()
+            ))
+        })?;
+        let _ = fs::set_permissions(target_gemini_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&target_config_dir, fs::Permissions::from_mode(0o700));
+
+        // Symlink required native CLI auth/state directory.
+        let dst_cli_dir = target_gemini_dir.join("antigravity-cli");
+        ensure_isolated_symlink(&src_cli_dir, &dst_cli_dir)?;
+
+        // Symlink unified-session marker if present; remove stale symlink if absent.
+        let src_unified = source_gemini_dir.join("antigravity-unified-session");
+        let dst_unified = target_gemini_dir.join("antigravity-unified-session");
+        if fs::symlink_metadata(&src_unified).is_ok() {
+            ensure_isolated_symlink(&src_unified, &dst_unified)?;
+        } else if let Ok(meta) = fs::symlink_metadata(&dst_unified)
+            && meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_file(&dst_unified);
+        }
+
+        // Filter source mcp_config.json into 0600 isolated config/mcp_config.json.
+        let default_src_mcp = source_gemini_dir.join("config").join("mcp_config.json");
+        let effective_src_mcp = source_mcp_config.unwrap_or(&default_src_mcp);
+        let filtered_json = match fs::read_to_string(effective_src_mcp) {
+            Ok(raw) => filter_mcp_config_json(&raw, allowed_mcp_servers),
+            Err(_) => json!({ "mcpServers": {} }),
+        };
+        let mut rendered = serde_json::to_string_pretty(&filtered_json).map_err(|err| {
+            CopilotError::Config(format!(
+                "failed serializing isolated mcp_config.json: {err}"
+            ))
+        })?;
+        rendered.push('\n');
+
+        let dst_mcp = target_config_dir.join("mcp_config.json");
+        let seq = ISOLATED_CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_mcp =
+            target_config_dir.join(format!(".mcp_config.json.tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp_mcp, rendered.as_bytes()).map_err(|err| {
+            CopilotError::Config(format!(
+                "failed writing isolated mcp_config temp file {}: {err}",
+                tmp_mcp.display()
+            ))
+        })?;
+        fs::set_permissions(&tmp_mcp, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            let _ = fs::remove_file(&tmp_mcp);
+            CopilotError::Config(format!(
+                "failed setting 0600 permissions on {}: {err}",
+                tmp_mcp.display()
+            ))
+        })?;
+        fs::rename(&tmp_mcp, &dst_mcp).map_err(|err| {
+            let _ = fs::remove_file(&tmp_mcp);
+            CopilotError::Config(format!(
+                "failed installing isolated mcp_config.json {}: {err}",
+                dst_mcp.display()
+            ))
+        })?;
+
+        Ok(Some(target_gemini_dir.to_path_buf()))
+    }
+}
+
+#[cfg(unix)]
+fn ensure_isolated_symlink(src: &Path, dst: &Path) -> Result<(), CopilotError> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                if fs::read_link(dst).ok().as_deref() == Some(src) {
+                    return Ok(());
+                }
+                fs::remove_file(dst).map_err(|err| {
+                    CopilotError::Config(format!(
+                        "failed replacing stale symlink {}: {err}",
+                        dst.display()
+                    ))
+                })?;
+            } else {
+                return Err(CopilotError::Config(format!(
+                    "refusing to replace non-symlink entry {} in isolated gemini dir",
+                    dst.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CopilotError::Config(format!(
+                "failed inspecting {}: {err}",
+                dst.display()
+            )));
+        }
+    }
+    std::os::unix::fs::symlink(src, dst).map_err(|err| {
+        CopilotError::Config(format!(
+            "failed symlinking {} -> {}: {err}",
+            dst.display(),
+            src.display()
+        ))
+    })
 }
 
 /// Pure, unit-tested permission auto-allow policy for incoming ACP
@@ -1024,7 +1293,8 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - For past Copilot recall, use `copilot` MCP `history_search` instead of shelling out to `sqlite3`.\n\
 - The HUD's **Reset Session** control cleanly restarts `agy acp` (reloading updated MCP binaries like `board` and edited `profile.md`) without quitting the HUD.\n\
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
-- To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), read `desk_state_path`, or use `desktop copilot memory recent` for compact history reviews instead of raw `sqlite3 -line` dumps on `history_db_path`.\n\
+- To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), read `desk_state_path`, or use `desktop copilot memory recent` for compact history reviews instead of raw `sqlite3 -line` dumps on `history_db_path`.
+- `profile.md` is fleet-shared across machines: keep standing rules host-agnostic, and never store unlabeled host-specific pointers (such as per-host T3 `projectId`s or directional SSH aliases) in `profile.md` — either explicitly host-label them (e.g. `HostA -> HostB SSH: ...`) or leave host/project mappings to `[fleet_meta]` and automatic `known_t3_projects_by_host`.\n\
 - For T3 Code threads (local or linked remote Macs): prefer `mcp_t3-code_*` tools (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_environment_links`) when available. If `t3-code` MCP tools are not connected, do NOT run bare `t3 thread list --json` from `$HOME` (it requires `--project <path>`); instead use `t3 environment list`, pass `--project <path>` for known repos, or inspect the visible `T3 Code` window directly with `desktop` tools (`find`/`snapshot`/`read_text`).\n\
 - 2-strike rule: if a CLI lookup or search fails twice, stop retrying blindly — inspect the visible app window with `desktop` tools or concisely report the exact blocker.\n\
 - Follow standing user profile rules and any matched playbooks below.",
@@ -3344,6 +3614,7 @@ struct WarmProcess {
     child: Child,
     pid: u32,
     cwd: PathBuf,
+    effective_mcp_config_path: PathBuf,
     spawned_at: Instant,
     stdin_tx: Option<std_mpsc::SyncSender<StdinRequest>>,
     stdout_rx: std_mpsc::Receiver<StdoutMsg>,
@@ -3371,6 +3642,7 @@ impl Drop for WarmProcess {
 }
 
 impl WarmProcess {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_process(
         agy_bin: &Path,
         model: &str,
@@ -3378,10 +3650,16 @@ impl WarmProcess {
         unsafe_skip_permissions: bool,
         memory_dir: Option<&Path>,
         extra_add_dirs: &[PathBuf],
+        gemini_dir: Option<&Path>,
+        effective_mcp_config_path: PathBuf,
         cwd: &Path,
     ) -> Result<Self, CopilotError> {
-        let args =
-            build_agy_acp_args_with_extra_dirs(unsafe_skip_permissions, memory_dir, extra_add_dirs);
+        let args = build_agy_acp_args_with_options(
+            unsafe_skip_permissions,
+            memory_dir,
+            extra_add_dirs,
+            gemini_dir,
+        );
         let board_agent = build_copilot_board_agent(resolve_os_hostname().as_deref());
         let mut cmd = Command::new(agy_bin);
         cmd.args(&args)
@@ -3509,6 +3787,7 @@ impl WarmProcess {
             child,
             pid,
             cwd: cwd.to_path_buf(),
+            effective_mcp_config_path,
             spawned_at: Instant::now(),
             stdin_tx: Some(stdin_tx),
             stdout_rx,
@@ -3807,6 +4086,8 @@ pub struct AgyStreamSession {
     cancel_grace_timeout: Duration,
     http_mcp_settle_ms: u64,
     mcp_config_path: PathBuf,
+    source_gemini_dir: PathBuf,
+    isolated_gemini_dir_override: Option<PathBuf>,
     mcp_servers: Vec<McpServerSpec>,
     hub_sync_notifier: Option<Arc<Notify>>,
 }
@@ -3891,6 +4172,8 @@ impl AgyStreamSession {
             cancel_grace_timeout: CANCEL_GRACE_TIMEOUT,
             http_mcp_settle_ms,
             mcp_config_path: default_mcp_config_path(),
+            source_gemini_dir: default_source_gemini_dir(),
+            isolated_gemini_dir_override: None,
             mcp_servers: Vec::new(),
             hub_sync_notifier: None,
         }
@@ -3922,11 +4205,228 @@ impl AgyStreamSession {
     }
 
     /// Override the `mcp_config.json` path inspected when deciding whether
-    /// remote HTTP MCP servers are enabled.
+    /// remote HTTP MCP servers are enabled (and used as the source config
+    /// when filtering into an isolated `--gemini-dir`).
     #[must_use]
     pub fn with_mcp_config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.mcp_config_path = path.into();
         self
+    }
+
+    /// Override the source `~/.gemini` directory inspected when materializing
+    /// an isolated `--gemini-dir` (useful in tests).
+    #[must_use]
+    pub fn with_source_gemini_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.source_gemini_dir = path.into();
+        self
+    }
+
+    /// Override the target directory materialized when `isolated_gemini_dir` is enabled.
+    #[must_use]
+    pub fn with_isolated_gemini_dir_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.isolated_gemini_dir_override = Some(path.into());
+        self
+    }
+
+    fn resolve_launch_gemini_and_mcp(&self) -> (Option<PathBuf>, PathBuf) {
+        if !self.config.isolated_gemini_dir {
+            return (None, self.mcp_config_path.clone());
+        }
+        let target = self
+            .isolated_gemini_dir_override
+            .clone()
+            .unwrap_or_else(|| resolve_isolated_gemini_dir(Some(&self.config.memory_dir)));
+        match materialize_isolated_gemini_dir(
+            &self.source_gemini_dir,
+            &target,
+            Some(&self.mcp_config_path),
+            &self.config.allowed_mcp_servers,
+        ) {
+            Ok(Some(isolated_dir)) => {
+                let effective_mcp = isolated_dir.join("config").join("mcp_config.json");
+                (Some(isolated_dir), effective_mcp)
+            }
+            Ok(None) => (None, self.mcp_config_path.clone()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    target = %target.display(),
+                    "failed materializing isolated --gemini-dir; falling back to default ~/.gemini"
+                );
+                (None, self.mcp_config_path.clone())
+            }
+        }
+    }
+
+    fn evaluate_recycle_reason(
+        config: &CopilotConfig,
+        state: &SessionState,
+        now: DateTime<Utc>,
+    ) -> Option<SessionRecycleReason> {
+        let has_turn_context =
+            state.usage.turn_count > 0 || state.warm.as_ref().is_some_and(|w| w.preamble_sent);
+        if !has_turn_context {
+            return None;
+        }
+        if state.usage.context_tokens >= config.auto_reset_context_tokens as u64 {
+            return Some(SessionRecycleReason::ContextExceeded);
+        }
+        let idle_secs = effective_idle_reset_secs(
+            config.idle_reset_secs,
+            state.usage.context_tokens,
+            config.auto_reset_context_tokens,
+        );
+        let idle_expired = state.last_turn_at.is_some_and(|last| {
+            let threshold = i64::try_from(idle_secs)
+                .ok()
+                .and_then(ChronoDuration::try_seconds)
+                .unwrap_or(ChronoDuration::MAX);
+            now.signed_duration_since(last) >= threshold
+        });
+        idle_expired.then_some(SessionRecycleReason::IdleExpired)
+    }
+
+    /// Return whether the currently parked warm session has exceeded its
+    /// context threshold or effective idle timeout and should be proactively
+    /// recycled & pre-warmed in the background.
+    #[must_use]
+    pub fn needs_proactive_recycle(&self) -> Option<SessionRecycleReason> {
+        let guard = self.state.lock().ok()?;
+        guard.warm.as_ref()?;
+        Self::evaluate_recycle_reason(&self.config, &guard, self.clock.now())
+    }
+
+    /// If the currently parked warm session has exceeded `auto_reset_context_tokens`
+    /// or its effective idle reset threshold, recycle it and immediately pre-warm a
+    /// fresh 0-token ACP session in the background so the user's next turn hits a
+    /// ready session with 0 ms `session/new` wait.
+    ///
+    /// Non-disruptive: returns `Ok(None)` immediately if no recycle is needed or
+    /// if a turn is currently active (`turn_lock` busy).
+    pub async fn recycle_and_prewarm_if_needed(
+        &self,
+        cwd: Option<PathBuf>,
+        stop: &AtomicBool,
+    ) -> Result<Option<SessionRecycleReason>, CopilotError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(CopilotError::Cancelled(
+                "background recycle cancelled before start".into(),
+            ));
+        }
+        if self.needs_proactive_recycle().is_none() {
+            return Ok(None);
+        }
+
+        let Ok(_turn_guard) = self.turn_lock.try_lock() else {
+            return Ok(None);
+        };
+
+        let spawn_cwd = resolve_session_cwd(cwd.as_deref());
+        let (reason, old_warm, model, effort, recycle_generation) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+            if guard.warm.is_none() {
+                return Ok(None);
+            }
+            let Some(reason) =
+                Self::evaluate_recycle_reason(&self.config, &guard, self.clock.now())
+            else {
+                return Ok(None);
+            };
+            guard.generation = guard.generation.saturating_add(1);
+            guard.conversation_id = None;
+            guard.usage = SessionUsage::default();
+            guard.last_turn_at = None;
+            let old = guard.warm.take();
+            (
+                reason,
+                old,
+                guard.model.clone(),
+                guard.effort,
+                guard.generation,
+            )
+        };
+
+        if let Some(old) = old_warm {
+            run_blocking_aware(move || old.terminate());
+        }
+        if let Err(err) = self.memory.checkpoint_wal() {
+            tracing::debug!(
+                error = %err,
+                "best-effort WAL checkpoint during proactive recycle failed"
+            );
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            return Err(CopilotError::Cancelled(
+                "background recycle cancelled before replacement prewarm".into(),
+            ));
+        }
+
+        let deadline = Instant::now() + PREWARM_TIMEOUT;
+        let validated_model = validate_gemini_model("model", &model)?;
+        let agy_bin = resolve_default_agy(&self.config.agy_bin);
+        let memory_dir_for_agy = match self.memory.ensure_layout() {
+            Ok(()) => Some(self.config.memory_dir.as_path()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed materializing copilot memory layout before recycle prewarm"
+                );
+                self.config
+                    .memory_dir
+                    .is_dir()
+                    .then_some(self.config.memory_dir.as_path())
+            }
+        };
+        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+
+        let mut spawned = spawn_and_handshake_acp(
+            &agy_bin,
+            &validated_model,
+            effort,
+            self.config.unsafe_skip_permissions,
+            memory_dir_for_agy,
+            &self.config.extra_add_dirs,
+            gemini_dir_for_agy.as_deref(),
+            effective_mcp_path,
+            &spawn_cwd,
+            &self.mcp_servers,
+            stop,
+            deadline,
+            PREWARM_TIMEOUT,
+        )
+        .await?;
+
+        if stop.load(Ordering::Relaxed) {
+            run_blocking_aware(move || spawned.terminate());
+            return Err(CopilotError::Cancelled(
+                "background recycle cancelled after replacement handshake".into(),
+            ));
+        }
+
+        let alive = spawned.is_alive();
+        let obsolete = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CopilotError::Llm("session state lock poisoned".into()))?;
+            if guard.generation == recycle_generation && guard.warm.is_none() && alive {
+                guard.conversation_id = Some(spawned.session_id.clone());
+                guard.usage = SessionUsage::default();
+                guard.last_turn_at = None;
+                guard.warm = Some(spawned);
+                None
+            } else {
+                Some(spawned)
+            }
+        };
+        if let Some(stale) = obsolete {
+            run_blocking_aware(move || stale.terminate());
+        }
+        Ok(Some(reason))
     }
 
     /// Attach a default [`PermissionPromptHandler`] for interactive permission
@@ -4114,6 +4614,8 @@ impl AgyStreamSession {
             }
         };
 
+        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+
         let mut spawned = spawn_and_handshake_acp(
             &agy_bin,
             &validated_model,
@@ -4121,6 +4623,8 @@ impl AgyStreamSession {
             self.config.unsafe_skip_permissions,
             memory_dir_for_agy,
             &self.config.extra_add_dirs,
+            gemini_dir_for_agy.as_deref(),
+            effective_mcp_path,
             &spawn_cwd,
             &self.mcp_servers,
             stop,
@@ -4407,26 +4911,16 @@ impl AgyStreamSession {
 
             // Fresh 0-turn pre-warmed sessions have no conversation context (`last_turn_at == None`,
             // `preamble_sent == false`) and must not churn while idle; sessions that already sent a
-            // prompt (including an in-band cancelled Turn 1) still honor `idle_reset_secs`.
-            let has_turn_context =
-                guard.usage.turn_count > 0 || guard.warm.as_ref().is_some_and(|w| w.preamble_sent);
-            let idle_expired = has_turn_context
-                && guard.last_turn_at.is_some_and(|last| {
-                    let threshold = i64::try_from(self.config.idle_reset_secs)
-                        .ok()
-                        .and_then(ChronoDuration::try_seconds)
-                        .unwrap_or(ChronoDuration::MAX);
-                    now.signed_duration_since(last) >= threshold
-                });
-            let context_exceeded =
-                guard.usage.context_tokens >= self.config.auto_reset_context_tokens as u64;
+            // prompt (including an in-band cancelled Turn 1) honor the effective idle timeout and
+            // context auto-reset threshold.
+            let recycle_needed = Self::evaluate_recycle_reason(&self.config, &guard, now).is_some();
             let child_dead = guard.warm.as_mut().is_some_and(|w| !w.is_alive());
             let prewarm_cwd_mismatch = opts.cwd.is_some()
                 && guard.warm.as_ref().is_some_and(|w| {
                     w.turns_completed == 0 && !w.preamble_sent && w.cwd != spawn_cwd
                 });
 
-            let stale = if idle_expired || context_exceeded || child_dead || prewarm_cwd_mismatch {
+            let stale = if recycle_needed || child_dead || prewarm_cwd_mismatch {
                 guard.conversation_id = None;
                 guard.usage = SessionUsage::default();
                 guard.last_turn_at = None;
@@ -4561,6 +5055,7 @@ impl AgyStreamSession {
                     short_model_phase_name(&validated_model)
                 )));
                 let spawn_started = Instant::now();
+                let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
                 let spawned = match spawn_and_handshake_acp(
                     &agy_bin,
                     &validated_model,
@@ -4568,6 +5063,8 @@ impl AgyStreamSession {
                     self.config.unsafe_skip_permissions,
                     memory_dir_for_agy,
                     &self.config.extra_add_dirs,
+                    gemini_dir_for_agy.as_deref(),
+                    effective_mcp_path,
                     &spawn_cwd,
                     &self.mcp_servers,
                     stop,
@@ -4776,6 +5273,8 @@ impl AgyStreamSession {
                             short_model_phase_name(&validated_model)
                         )));
                         let spawn_started = Instant::now();
+                        let (gemini_dir_for_agy, effective_mcp_path) =
+                            self.resolve_launch_gemini_and_mcp();
                         let spawned = match spawn_and_handshake_acp(
                             &agy_bin,
                             &validated_model,
@@ -4783,6 +5282,8 @@ impl AgyStreamSession {
                             self.config.unsafe_skip_permissions,
                             memory_dir_for_agy,
                             &self.config.extra_add_dirs,
+                            gemini_dir_for_agy.as_deref(),
+                            effective_mcp_path,
                             &spawn_cwd,
                             &self.mcp_servers,
                             stop,
@@ -5679,11 +6180,12 @@ impl AgyStreamSession {
         emit: &impl Fn(StreamTurnEvent),
     ) -> Result<ActiveWarmGuard<'a>, CopilotError> {
         let spawned_at = guard_warm.as_mut().spawned_at;
+        let effective_mcp_config_path = guard_warm.as_mut().effective_mcp_config_path.clone();
         match wait_for_http_mcp_settle(
             spawned_at,
             first_turn_eligible,
             self.http_mcp_settle_ms,
-            &self.mcp_config_path,
+            &effective_mcp_config_path,
             stop,
             deadline,
             timeout,
@@ -6176,6 +6678,8 @@ async fn spawn_and_handshake_acp(
     unsafe_skip_permissions: bool,
     memory_dir: Option<&Path>,
     extra_add_dirs: &[PathBuf],
+    gemini_dir: Option<&Path>,
+    effective_mcp_config_path: PathBuf,
     cwd: &Path,
     mcp_servers: &[McpServerSpec],
     stop: &AtomicBool,
@@ -6190,6 +6694,8 @@ async fn spawn_and_handshake_acp(
             unsafe_skip_permissions,
             memory_dir,
             extra_add_dirs,
+            gemini_dir,
+            effective_mcp_config_path,
             cwd,
         )
     })?;
@@ -10911,6 +11417,374 @@ done
                 .map(String::as_str),
             Some("proj-live-1"),
             "known_t3_projects must populate from real ACP quoted ToolName + content spill notice"
+        );
+    }
+
+    #[test]
+    fn build_agy_acp_args_with_options_appends_gemini_dir_and_never_agent() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mem = tmp.path().join("mem");
+        let isolated = tmp.path().join("isolated-gemini");
+        let args: Vec<String> =
+            build_agy_acp_args_with_options(true, Some(&mem), &[], Some(&isolated))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        let joined = args.join(" ");
+        assert!(joined.starts_with("acp --stdio --add-dir "));
+        assert!(joined.contains(&format!("--gemini-dir {}", isolated.display())));
+        assert!(joined.ends_with("--dangerously-skip-permissions"));
+        assert!(
+            !args.iter().any(|a| a == "--agent"),
+            "must never pass --agent (keeps Antigravity billing strictly at 1x)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_gemini_dir_materializes_auth_symlinks_filters_mcp_and_refreshes_on_reload() {
+        let tmp = TempDir::new().expect("tempdir");
+        let src_gemini = tmp.path().join("src-gemini");
+        let target_gemini = tmp.path().join("isolated-gemini");
+        let allowlist: Vec<String> = vec!["desktop".into(), "board".into(), "t3-code".into()];
+
+        // 1. Gracefully skips when source antigravity-cli auth dir is absent.
+        fs::create_dir_all(src_gemini.join("config")).unwrap();
+        assert_eq!(
+            materialize_isolated_gemini_dir(&src_gemini, &target_gemini, None, &allowlist)
+                .expect("missing auth dir must not error"),
+            None
+        );
+        assert!(!target_gemini.exists());
+
+        // 2. Populate realistic source ~/.gemini with auth, GEMINI.md, skills, hooks, and mixed MCPs.
+        fs::create_dir_all(src_gemini.join("antigravity-cli")).unwrap();
+        fs::write(src_gemini.join("antigravity-unified-session"), b"").unwrap();
+        fs::write(
+            src_gemini.join("config").join("GEMINI.md"),
+            "global dev rules",
+        )
+        .unwrap();
+        fs::create_dir_all(src_gemini.join("config").join("skills").join("rust")).unwrap();
+        fs::write(src_gemini.join("config").join("hooks.json"), "{}").unwrap();
+        let src_mcp = src_gemini.join("config").join("mcp_config.json");
+        fs::write(
+            &src_mcp,
+            r#"{
+  "mcpServers": {
+    "desktop": { "command": "desktop", "args": ["mcp"] },
+    "board": { "command": "board", "args": ["mcp"] },
+    "t3-code": { "serverUrl": "https://relay.example.com/mcp" },
+    "gemini-notebook": { "serverUrl": "https://notebook.example.com/mcp" },
+    "unrelated-tool": { "command": "foo" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        // 3. Same-path guard refuses to overwrite source.
+        assert_eq!(
+            materialize_isolated_gemini_dir(&src_gemini, &src_gemini, None, &allowlist)
+                .expect("same path must not error"),
+            None
+        );
+
+        // 4. Materialize isolated dir and verify layout, symlinks, permissions, and filtered MCPs.
+        let materialized =
+            materialize_isolated_gemini_dir(&src_gemini, &target_gemini, None, &allowlist)
+                .expect("materialize succeeds")
+                .expect("should return isolated path");
+        assert_eq!(materialized, target_gemini);
+
+        assert_eq!(
+            fs::metadata(&target_gemini).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(target_gemini.join("config"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::read_link(target_gemini.join("antigravity-cli")).unwrap(),
+            src_gemini.join("antigravity-cli")
+        );
+        assert_eq!(
+            fs::read_link(target_gemini.join("antigravity-unified-session")).unwrap(),
+            src_gemini.join("antigravity-unified-session")
+        );
+        // Deliberately excluded global customizations.
+        assert!(!target_gemini.join("config").join("GEMINI.md").exists());
+        assert!(!target_gemini.join("config").join("skills").exists());
+        assert!(!target_gemini.join("config").join("hooks.json").exists());
+
+        let dst_mcp = target_gemini.join("config").join("mcp_config.json");
+        assert_eq!(
+            fs::metadata(&dst_mcp).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&dst_mcp).unwrap()).unwrap();
+        let servers = parsed["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key("desktop"));
+        assert!(servers.contains_key("board"));
+        assert!(servers.contains_key("t3-code"));
+        assert!(!servers.contains_key("gemini-notebook"));
+        assert!(!servers.contains_key("unrelated-tool"));
+
+        // 5. Updating source mcp_config.json and re-materializing refreshes cleanly.
+        fs::write(
+            &src_mcp,
+            r#"{"mcpServers":{"desktop":{"command":"desktop","args":["mcp","--v2"]}}}"#,
+        )
+        .unwrap();
+        materialize_isolated_gemini_dir(&src_gemini, &target_gemini, None, &allowlist)
+            .expect("refresh succeeds");
+        let refreshed: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_mcp).unwrap()).unwrap();
+        let refreshed_servers = refreshed["mcpServers"].as_object().unwrap();
+        assert_eq!(refreshed_servers.len(), 1);
+        assert_eq!(refreshed_servers["desktop"]["args"][1], "--v2");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_gemini_dir_session_passes_flag_and_skips_http_settle_when_filtered_out() {
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-iso.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let src_gemini = tmp.path().join("fake-home-gemini");
+        fs::create_dir_all(src_gemini.join("antigravity-cli")).unwrap();
+        fs::create_dir_all(src_gemini.join("config")).unwrap();
+        let src_mcp = src_gemini.join("config").join("mcp_config.json");
+        fs::write(
+            &src_mcp,
+            r#"{
+  "mcpServers": {
+    "desktop": { "command": "desktop", "args": ["mcp"] },
+    "gemini-notebook": { "serverUrl": "https://notebook.example.com/mcp" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let stop = AtomicBool::new(false);
+
+        // 1. With isolated_gemini_dir = true and allowlist excluding HTTP servers,
+        //    --gemini-dir is passed AND the 3_000 ms HTTP settle sleep is skipped!
+        let mut cfg1 = CopilotConfig::with_memory_dir(tmp.path().join("mem1"));
+        cfg1.agy_bin = script.clone();
+        cfg1.isolated_gemini_dir = true;
+        cfg1.allowed_mcp_servers = vec!["desktop".into()];
+        let mem1 = Arc::new(MemoryStore::new(cfg1.clone(), clock.clone()));
+        let iso_target = tmp.path().join("iso1");
+        let session1 = AgyStreamSession::new(cfg1, clock.clone(), mem1)
+            .with_http_mcp_settle_ms(3_000)
+            .with_mcp_config_path(&src_mcp)
+            .with_source_gemini_dir(&src_gemini)
+            .with_isolated_gemini_dir_path(&iso_target);
+
+        let phases: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let phases_cb = Arc::clone(&phases);
+        let started = Instant::now();
+        session1
+            .send_turn(
+                "Hello lean session",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    on_event: Some(Arc::new(move |ev| {
+                        if let StreamTurnEvent::Phase(p) = ev {
+                            phases_cb.lock().unwrap().push(p);
+                        }
+                    })),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("isolated turn succeeds");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "expected HTTP settle sleep to be skipped when effective isolated mcp_config has no HTTP servers"
+        );
+        assert!(
+            !phases
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("Connecting MCP")),
+            "must not emit Connecting MCP phase when isolated mcp_config is stdio-only"
+        );
+        let logged1 = fs::read_to_string(&args_log).unwrap();
+        assert!(logged1.contains(&format!("--gemini-dir {}", iso_target.display())));
+        assert!(!logged1.contains("--agent"));
+
+        // 2. With isolated_gemini_dir = false, --gemini-dir is omitted.
+        let args_log2 = tmp.path().join("args2.log");
+        let script2 = write_executable_script(
+            tmp.path(),
+            "fake-agy-optout.sh",
+            &fake_agy_acp_script(&args_log2, &env_log, &stdin_log, &pid_log),
+        );
+        let mut cfg2 = CopilotConfig::with_memory_dir(tmp.path().join("mem2"));
+        cfg2.agy_bin = script2;
+        cfg2.isolated_gemini_dir = false;
+        let mem2 = Arc::new(MemoryStore::new(cfg2.clone(), clock.clone()));
+        let session2 = AgyStreamSession::new(cfg2, clock, mem2)
+            .with_http_mcp_settle_ms(0)
+            .with_source_gemini_dir(&src_gemini);
+        session2
+            .send_turn(
+                "Opt out",
+                StreamTurnOptions {
+                    cwd: Some(tmp.path().to_path_buf()),
+                    timeout_ms: Some(10_000),
+                    ..StreamTurnOptions::default()
+                },
+                &stop,
+            )
+            .await
+            .expect("opt-out turn succeeds");
+        let logged2 = fs::read_to_string(&args_log2).unwrap();
+        assert!(!logged2.contains("--gemini-dir"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adaptive_idle_reset_and_proactive_recycle_prewarm() {
+        // Pure helper unit assertions.
+        assert_eq!(effective_idle_reset_secs(1_800, 0, 64_000), 1_800);
+        assert_eq!(effective_idle_reset_secs(1_800, 31_999, 64_000), 1_800);
+        assert_eq!(effective_idle_reset_secs(1_800, 32_000, 64_000), 600);
+        assert_eq!(effective_idle_reset_secs(2, 50_000, 64_000), 1);
+
+        let tmp = TempDir::new().expect("tempdir");
+        let args_log = tmp.path().join("args.log");
+        let env_log = tmp.path().join("env.log");
+        let stdin_log = tmp.path().join("stdin.log");
+        let pid_log = tmp.path().join("pid.log");
+        let script = write_executable_script(
+            tmp.path(),
+            "fake-agy-recycle.sh",
+            &fake_agy_acp_script(&args_log, &env_log, &stdin_log, &pid_log),
+        );
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.agy_bin = script;
+        cfg.idle_reset_secs = 900;
+        cfg.auto_reset_context_tokens = 64_000;
+        cfg.isolated_gemini_dir = false;
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let session = AgyStreamSession::new(cfg, clock.clone(), memory).with_http_mcp_settle_ms(0);
+        let stop = AtomicBool::new(false);
+        let opts = || StreamTurnOptions {
+            cwd: Some(tmp.path().to_path_buf()),
+            timeout_ms: Some(10_000),
+            ..StreamTurnOptions::default()
+        };
+
+        // 1. Small context turn stays alive past idle_reset_secs / 3 (300s), expires at 900s.
+        session
+            .send_turn("Small turn", opts(), &stop)
+            .await
+            .expect("t1");
+        let pid1 = session.child_pid().expect("pid1");
+        clock.advance(chrono::Duration::seconds(301));
+        assert_eq!(session.needs_proactive_recycle(), None);
+        assert_eq!(
+            session
+                .recycle_and_prewarm_if_needed(Some(tmp.path().to_path_buf()), &stop)
+                .await
+                .expect("no-op recycle"),
+            None
+        );
+        assert_eq!(session.child_pid(), Some(pid1));
+
+        clock.advance(chrono::Duration::seconds(600));
+        assert_eq!(
+            session.needs_proactive_recycle(),
+            Some(SessionRecycleReason::IdleExpired)
+        );
+        assert_eq!(
+            session
+                .recycle_and_prewarm_if_needed(Some(tmp.path().to_path_buf()), &stop)
+                .await
+                .expect("idle recycle prewarm"),
+            Some(SessionRecycleReason::IdleExpired)
+        );
+        let pid2 = session.child_pid().expect("prewarmed pid2");
+        assert_ne!(pid1, pid2);
+        assert!(session.is_warm());
+        assert!(session.needs_turn1_preamble());
+        assert_eq!(session.usage(), SessionUsage::default());
+        assert_eq!(session.needs_proactive_recycle(), None);
+
+        // Next user turn hits the already pre-warmed pid2 with 0ms spawn_ms!
+        let out2 = session
+            .send_turn("HIGH_CONTEXT prompt", opts(), &stop)
+            .await
+            .expect("t2 on prewarmed pid2");
+        assert!(!out2.session_restarted);
+        assert_eq!(out2.spawn_ms, None);
+        assert_eq!(session.child_pid(), Some(pid2));
+        assert!(out2.usage.context_tokens >= 64_000);
+
+        // 2. Context-exceeded turn is immediately eligible for background recycle + pre-warm.
+        assert_eq!(
+            session.needs_proactive_recycle(),
+            Some(SessionRecycleReason::ContextExceeded)
+        );
+        assert_eq!(
+            session
+                .recycle_and_prewarm_if_needed(Some(tmp.path().to_path_buf()), &stop)
+                .await
+                .expect("context recycle prewarm"),
+            Some(SessionRecycleReason::ContextExceeded)
+        );
+        let pid3 = session.child_pid().expect("prewarmed pid3");
+        assert_ne!(pid2, pid3);
+        assert!(session.is_warm());
+        assert!(session.needs_turn1_preamble());
+
+        // Subsequent turn reuses pid3 with zero spawn wait.
+        let out3 = session
+            .send_turn("Fresh turn after context prewarm", opts(), &stop)
+            .await
+            .expect("t3 on prewarmed pid3");
+        assert!(!out3.session_restarted);
+        assert_eq!(out3.spawn_ms, None);
+        assert_eq!(session.child_pid(), Some(pid3));
+    }
+
+    #[test]
+    fn turn1_preamble_includes_fleet_shared_profile_host_agnostic_guidance() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        let bundle = MemoryBundle::default();
+        let preamble = build_turn1_preamble(&bundle, &cfg, None);
+        assert!(
+            preamble.contains("profile.md` is fleet-shared across machines"),
+            "preamble must state that profile.md is fleet-shared"
+        );
+        assert!(
+            preamble.contains("host-label")
+                && preamble.contains("[fleet_meta]")
+                && preamble.contains("known_t3_projects_by_host"),
+            "preamble must guide host-labeled pointers or [fleet_meta]/known_t3_projects_by_host"
         );
     }
 }
