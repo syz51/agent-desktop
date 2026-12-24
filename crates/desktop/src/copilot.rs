@@ -6036,7 +6036,16 @@ async fn run_hud_coordinator(
                     status.phase,
                     SttPhase::Loading | SttPhase::Listening | SttPhase::Transcribing
                 );
-                tts_for_stt.set_playback_paused(stt_active);
+                if stt_active {
+                    tts_for_stt.set_playback_paused(true);
+                } else {
+                    // Yield once so `run_hud_coordinator`'s `stt_transcript_rx` arm can run
+                    // `tts.barge_in()` on `AutoSubmit` before deferred TTS clauses resume.
+                    tokio::task::yield_now().await;
+                    if status_rx.borrow().phase == SttPhase::Idle {
+                        tts_for_stt.set_playback_paused(false);
+                    }
+                }
                 let hud_phase = match status.phase {
                     SttPhase::Idle => HudSttPhase::Idle,
                     SttPhase::Loading => HudSttPhase::Loading,
@@ -6155,11 +6164,27 @@ async fn run_hud_coordinator(
         &prewarm_stop,
     ));
 
+    #[derive(Debug, Clone, Copy)]
+    struct PendingVoiceTiming {
+        capture_ms: u64,
+        endpoint_ms: u64,
+        decode_ms: u64,
+        audio_ms: u64,
+    }
+
+    enum HudRuntimeCmd {
+        Hud(MacHudCommand),
+        VoiceSubmit {
+            prompt: String,
+            timing: PendingVoiceTiming,
+        },
+    }
+
     // Bridge blocking std::sync::mpsc receiver onto an async Tokio channel (zero polling).
     // Immediately advance `interrupt_epoch`, barge-in TTS (< 1 ms audio flush), and trip
     // the active turn's stop flag on interrupting commands so a concurrent permission prompt
     // cleared by AppKit on the main thread resolves as `Cancel` rather than `Deny`.
-    let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HudRuntimeCmd>();
     let voice_cmd_tx = async_cmd_tx.clone();
     let cmd_active_model = Arc::clone(&active_model_shared);
     let cmd_stt_enabled = Arc::clone(&stt_enabled_shared);
@@ -6201,25 +6226,16 @@ async fn run_hud_coordinator(
                     }
                 }
                 let is_exit = matches!(cmd, MacHudCommand::Quit | MacHudCommand::RestartHud);
-                if async_cmd_tx.send(cmd).is_err() || is_exit {
+                if async_cmd_tx.send(HudRuntimeCmd::Hud(cmd)).is_err() || is_exit {
                     break;
                 }
             }
         });
 
-    #[derive(Debug, Clone, Copy)]
-    struct PendingVoiceTiming {
-        capture_ms: u64,
-        endpoint_ms: u64,
-        decode_ms: u64,
-        audio_ms: u64,
-    }
-
     let mut active_turn_stop: Option<Arc<AtomicBool>> = None;
     let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending_control: Option<PendingControlAction> = None;
     let mut pending_wakeups: VecDeque<WakeupTurn> = VecDeque::new();
-    let mut pending_voice_timing: Option<PendingVoiceTiming> = None;
     let mut restart_requested = false;
     let mut watcher_open = true;
     let mut reminder_open = reminder_events.is_some();
@@ -6605,8 +6621,14 @@ async fn run_hud_coordinator(
     loop {
         tokio::select! {
             maybe_cmd = async_cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
+                let Some(runtime_cmd) = maybe_cmd else {
                     break;
+                };
+                let (cmd, turn_stt_timing) = match runtime_cmd {
+                    HudRuntimeCmd::Hud(cmd) => (cmd, None),
+                    HudRuntimeCmd::VoiceSubmit { prompt, timing } => {
+                        (MacHudCommand::Submit(prompt), Some(timing))
+                    }
                 };
                 match cmd {
                     MacHudCommand::Submit(prompt) => {
@@ -6720,7 +6742,6 @@ async fn run_hud_coordinator(
                         let turn_ack_mode = active_cfg.tts.ack_mode;
                         let turn_ack_fallback_delay_ms = active_cfg.tts.ack_fallback_delay_ms;
                         let turn_is_cjk = desktop_copilot::tts::contains_cjk(&prompt);
-                        let turn_stt_timing = pending_voice_timing.take();
                         let turn_submit_started = std::time::Instant::now();
 
                         active_turn_task = Some(tokio::spawn(async move {
@@ -7344,8 +7365,13 @@ async fn run_hud_coordinator(
                                     desktop_copilot::Clock::now(clock.as_ref()),
                                 );
                             }
-                            tts.set_playback_paused(true);
-                            tts.silence_current();
+                            // Only pause+silence here if the command bridge thread didn't already
+                            // do so; calling `silence_current()` a second time would drop deferred
+                            // reply clauses queued between bridge receipt and coordinator dequeue.
+                            if !tts.is_playback_paused() {
+                                tts.set_playback_paused(true);
+                                tts.silence_current();
+                            }
                             if tts.is_enabled() {
                                 tts.prewarm();
                             }
@@ -7357,8 +7383,10 @@ async fn run_hud_coordinator(
                     }
                     MacHudCommand::StartDictation { auto_stop_on_pause } => {
                         if active_cfg.dictation.enabled {
-                            tts.set_playback_paused(true);
-                            tts.silence_current();
+                            if !tts.is_playback_paused() {
+                                tts.set_playback_paused(true);
+                                tts.silence_current();
+                            }
                             hud.set_tts_runtime_state(tts.is_enabled(), tts.is_loading(), false);
                             stt.start_listening_for(auto_stop_on_pause, SttTarget::Dictation);
                         } else if !stt.is_listening() {
@@ -7435,11 +7463,11 @@ async fn run_hud_coordinator(
                     stt_open = false;
                     continue;
                 };
-                if !stt.is_listening() {
-                    tts.set_playback_paused(false);
-                }
                 match ev.target {
                     SttTarget::Dictation => {
+                        if !stt.is_listening() {
+                            tts.set_playback_paused(false);
+                        }
                         let Some(insert_text) = format_dictated_text(
                             &ev.text,
                             active_cfg.dictation.trailing_space,
@@ -7464,8 +7492,16 @@ async fn run_hud_coordinator(
                             ev.auto_submit,
                             active_cfg.stt.filter_filler_utterances,
                         ) {
-                            SttTranscriptAction::IgnoreEmpty => continue,
+                            SttTranscriptAction::IgnoreEmpty => {
+                                if !stt.is_listening() {
+                                    tts.set_playback_paused(false);
+                                }
+                                continue;
+                            }
                             SttTranscriptAction::IgnoreFiller(text) => {
+                                if !stt.is_listening() {
+                                    tts.set_playback_paused(false);
+                                }
                                 tracing::debug!(
                                     text = %text,
                                     capture_ms = ev.capture_ms,
@@ -7491,25 +7527,35 @@ async fn run_hud_coordinator(
                                     auto_submit = true,
                                     "local SenseVoice STT transcript ready"
                                 );
+                                // Barge in BEFORE unpausing so deferred clauses from any
+                                // interrupted turn are discarded before the TTS coordinator wakes.
                                 tts.barge_in();
+                                if !stt.is_listening() {
+                                    tts.set_playback_paused(false);
+                                }
                                 interrupt_epoch.fetch_add(1, Ordering::AcqRel);
                                 if let Ok(guard) = active_turn_stop_shared.lock()
                                     && let Some(stop_flag) = guard.as_ref()
                                 {
                                     stop_flag.store(true, Ordering::Release);
                                 }
-                                pending_voice_timing = Some(PendingVoiceTiming {
-                                    capture_ms: ev.capture_ms,
-                                    endpoint_ms: ev.endpoint_ms,
-                                    decode_ms: ev.decode_ms,
-                                    audio_ms: ev.audio_ms,
-                                });
                                 // Record user's spoken prompt in HUD transcript silently without stealing
                                 // focus when triggered in the background, then submit straight to the warm session.
                                 hud.begin_background_turn(&text);
-                                let _ = voice_cmd_tx.send(MacHudCommand::Submit(text));
+                                let _ = voice_cmd_tx.send(HudRuntimeCmd::VoiceSubmit {
+                                    prompt: text,
+                                    timing: PendingVoiceTiming {
+                                        capture_ms: ev.capture_ms,
+                                        endpoint_ms: ev.endpoint_ms,
+                                        decode_ms: ev.decode_ms,
+                                        audio_ms: ev.audio_ms,
+                                    },
+                                });
                             }
                             SttTranscriptAction::PopulateComposer(text) => {
+                                if !stt.is_listening() {
+                                    tts.set_playback_paused(false);
+                                }
                                 tracing::info!(
                                     chars = text.chars().count(),
                                     capture_ms = ev.capture_ms,

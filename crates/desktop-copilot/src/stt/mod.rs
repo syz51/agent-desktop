@@ -683,8 +683,11 @@ async fn run_stt_coordinator(
                         }
                         if vad_active {
                             // User resumed speaking (or continued past `max_speech_ms`): cancel
-                            // any pending auto-stop grace countdown so the utterance continues.
+                            // any pending auto-stop grace countdown and clear the prior segment's
+                            // close timestamp so manual-stop `endpoint_ms` does not include the
+                            // resumed speech duration.
                             cap.pause_deadline = None;
+                            cap.last_segment_closed_at = None;
                         } else if cap.auto_stop_on_pause && !cap.segments.is_empty() {
                             if cfg.pause_grace_ms == 0 {
                                 should_finalize = true;
@@ -945,12 +948,9 @@ async fn finalize_active_capture(
     listening.store(false, Ordering::Release);
     *last_used = Some(Instant::now());
     let target = cap.target;
-    status_tx.send_modify(|s| {
-        s.phase = SttPhase::Idle;
-        s.target = SttTarget::Copilot;
-        s.rms_level = 0.0;
-    });
 
+    // Emit the transcript BEFORE flipping `status_tx` to `Idle` so Copilot's `AutoSubmit`
+    // handler can run `tts.barge_in()` before `SttPhase::Idle` unpauses deferred TTS clauses.
     if !cap.segments.is_empty() {
         let text = join_segment_texts(&cap.segments);
         if !text.is_empty() {
@@ -976,6 +976,12 @@ async fn finalize_active_capture(
             });
         }
     }
+
+    status_tx.send_modify(|s| {
+        s.phase = SttPhase::Idle;
+        s.target = SttTarget::Copilot;
+        s.rms_level = 0.0;
+    });
 }
 
 fn apply_set_auto_stop_on_pause(

@@ -1078,13 +1078,21 @@ impl EphemeralSeqOverrides {
 
 struct PruneSeqOnDrop<'a> {
     seq: u64,
+    armed: bool,
     has_overrides: &'a AtomicBool,
     overrides: &'a Mutex<EphemeralSeqOverrides>,
 }
 
+impl PruneSeqOnDrop<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
 impl Drop for PruneSeqOnDrop<'_> {
     fn drop(&mut self) {
-        if self.has_overrides.load(Ordering::Acquire)
+        if self.armed
+            && self.has_overrides.load(Ordering::Acquire)
             && let Ok(mut guard) = self.overrides.lock()
             && guard.prune_seq(self.seq)
         {
@@ -2079,18 +2087,18 @@ async fn run_tts_coordinator(
             generation: clause_gen,
             kind: clause_kind,
         } = queued;
+        let mut prune_seq = PruneSeqOnDrop {
+            seq: clause_seq,
+            armed: true,
+            has_overrides: &has_ephemeral_overrides,
+            overrides: &ephemeral_overrides,
+        };
 
         // Drop stale clauses immediately if barge-in, silence_current, or ephemeral superseding
         // fired while queued.
         if generation.load(Ordering::Acquire) != clause_gen
             || clause_seq < min_playable_seq.load(Ordering::Acquire)
         {
-            if has_ephemeral_overrides.load(Ordering::Acquire)
-                && let Ok(mut guard) = ephemeral_overrides.lock()
-                && guard.prune_seq(clause_seq)
-            {
-                has_ephemeral_overrides.store(false, Ordering::Release);
-            }
             continue;
         }
         let mut is_ephemeral_effective = matches!(clause_kind, ClauseKind::Ephemeral { .. });
@@ -2102,12 +2110,6 @@ async fn run_tts_coordinator(
                 ack_epoch.load(Ordering::Acquire),
                 cfg.ack_max_age_duration(),
             ) {
-                drop(guard);
-                if let Ok(mut g) = ephemeral_overrides.lock()
-                    && g.prune_seq(clause_seq)
-                {
-                    has_ephemeral_overrides.store(false, Ordering::Release);
-                }
                 continue;
             }
             if guard.is_demoted(clause_seq) {
@@ -2121,24 +2123,12 @@ async fn run_tts_coordinator(
             && (ack_epoch.load(Ordering::Acquire) != expected_epoch
                 || enqueued_at.elapsed() > cfg.ack_max_age_duration())
         {
-            if has_ephemeral_overrides.load(Ordering::Acquire)
-                && let Ok(mut guard) = ephemeral_overrides.lock()
-                && guard.prune_seq(clause_seq)
-            {
-                has_ephemeral_overrides.store(false, Ordering::Release);
-            }
             continue;
         }
         if is_ephemeral_effective {
             // Never trigger a cold 3-6 s worker load just to speak an ephemeral ack.
             let worker_alive = worker.as_mut().is_some_and(TtsWorkerProcess::is_alive);
             if !worker_alive || !worker_loaded.load(Ordering::Acquire) {
-                if has_ephemeral_overrides.load(Ordering::Acquire)
-                    && let Ok(mut guard) = ephemeral_overrides.lock()
-                    && guard.prune_seq(clause_seq)
-                {
-                    has_ephemeral_overrides.store(false, Ordering::Release);
-                }
                 continue;
             }
         }
@@ -2176,6 +2166,7 @@ async fn run_tts_coordinator(
                 && generation.load(Ordering::Acquire) == clause_gen
                 && clause_seq >= min_playable_seq.load(Ordering::Acquire)
             {
+                prune_seq.disarm();
                 pending_clauses.push_front(QueuedClause {
                     seq: clause_seq,
                     clause,
@@ -2186,12 +2177,6 @@ async fn run_tts_coordinator(
             last_used = Some(Instant::now());
             continue;
         }
-
-        let _prune_seq = PruneSeqOnDrop {
-            seq: clause_seq,
-            has_overrides: &has_ephemeral_overrides,
-            overrides: &ephemeral_overrides,
-        };
 
         // Re-check superseding/expiry/silence after any cold-spawn delay.
         if generation.load(Ordering::Acquire) != clause_gen
@@ -2246,8 +2231,8 @@ async fn run_tts_coordinator(
             }
         });
         if paused_now {
-            drop(_prune_seq);
             if !is_ephemeral_effective {
+                prune_seq.disarm();
                 pending_clauses.push_front(QueuedClause {
                     seq: clause_seq,
                     clause,
@@ -2364,6 +2349,7 @@ async fn run_tts_coordinator(
                     && clause_seq >= min_playable_seq.load(Ordering::Acquire)
                     && let Some(requeue_clause) = clause_for_requeue
                 {
+                    prune_seq.disarm();
                     pending_clauses.push_front(QueuedClause {
                         seq: clause_seq,
                         clause: requeue_clause,

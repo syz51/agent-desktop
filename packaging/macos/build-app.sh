@@ -165,11 +165,14 @@ if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
     fi
     chmod 644 "$TMP_COPILOT_PLIST"
     mv -f "$TMP_COPILOT_PLIST" "$COPILOT_PLIST_PATH"
-    TTS_VENV_DIR="${HOME}/.local/share/agent-desktop/tts-venv"
-    TTS_VENV_PY="${TTS_VENV_DIR}/bin/python"
-    if [[ ! -f "$TTS_VENV_PY" || -e "${TTS_VENV_DIR}/.tts-venv.incomplete" ]]; then
+    TTS_VENV_READY=0
+    if PATH="$COPILOT_PATH" "$BIN_DIR/desktop" copilot voice setup --tts-only --check-only --json 2>/dev/null \
+        | grep -Eq '"venv_ready"[[:space:]]*:[[:space:]]*true'; then
+        TTS_VENV_READY=1
+    fi
+    if [[ "$TTS_VENV_READY" -eq 0 ]]; then
         if PATH="$COPILOT_PATH" command -v uv >/dev/null 2>&1; then
-            echo "Provisioning persistent OmniVoice TTS venv (~/.local/share/agent-desktop/tts-venv)..."
+            echo "Provisioning persistent OmniVoice TTS venv via '$BIN_DIR/desktop copilot voice setup --tts-only'..."
             if ! PATH="$COPILOT_PATH" "$BIN_DIR/desktop" copilot voice setup --tts-only; then
                 echo "WARNING: Failed provisioning persistent TTS venv (continuing; worker will use uv fallback)." >&2
             fi
