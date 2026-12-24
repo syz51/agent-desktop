@@ -28,6 +28,9 @@ pub const OMNIVOICE_WORKER_SCRIPT: &str = include_str!("omnivoice_worker.py");
 /// File name of the private voice reference manifest inside `tts.voice_dir`.
 pub const VOICE_REFS_FILENAME: &str = "voice-refs.json";
 
+/// Python packages installed into the persistent `tts-venv` for OmniVoice 4-bit MLX.
+pub const TTS_VENV_PACKAGES: &[&str] = &["mlx-audio", "soundfile"];
+
 /// Startup timeout for the OmniVoice MLX worker (covers first-run model download/load).
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// Per-clause synthesis timeout so a wedged worker never stalls forever.
@@ -165,11 +168,55 @@ fn validate_ref_slot(
     Ok(resolved)
 }
 
+/// Expected Python interpreter path inside a persistent `tts-venv` directory
+/// (`<venv_dir>/bin/python` on Unix, `<venv_dir>/Scripts/python.exe` on Windows).
+#[must_use]
+pub fn tts_venv_python_path(venv_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        venv_dir.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        venv_dir.join("bin").join("python")
+    }
+}
+
+/// Read-only inspection result for the persistent OmniVoice TTS Python virtual environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsVenvInspection {
+    pub venv_dir: PathBuf,
+    pub python_path: PathBuf,
+    pub venv_ready: bool,
+    pub launch_mode: String,
+}
+
+/// Inspect a persistent `tts-venv` directory without creating or modifying any files.
+#[must_use]
+pub fn inspect_tts_venv(venv_dir: &Path) -> TtsVenvInspection {
+    let python_path = tts_venv_python_path(venv_dir);
+    let venv_ready = python_path.is_file();
+    let launch_mode = if venv_ready {
+        "persistent_venv".to_string()
+    } else {
+        "uv_ephemeral_fallback".to_string()
+    };
+    TtsVenvInspection {
+        venv_dir: venv_dir.to_path_buf(),
+        python_path,
+        venv_ready,
+        launch_mode,
+    }
+}
+
 /// Strategy describing how to launch the OmniVoice worker process.
 ///
-/// Defaults to `uv run --python <py> --with mlx-audio --with soundfile python -u <script>`,
-/// and can be overridden with a custom command in tests so CI runs without MLX.
-#[derive(Debug, Clone)]
+/// Uses the persistent `tts-venv` Python interpreter directly (`<venv_python> -u <script>`)
+/// when present on disk for zero `uv` startup overhead and offline-safe wake-from-idle.
+/// Falls back cleanly to `uv run --python <py> --with mlx-audio --with soundfile python -u <script>`
+/// when the persistent venv has not been provisioned yet. Can be overridden with a custom
+/// command in tests so CI runs without MLX.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TtsWorkerLaunchSpec {
     pub program: PathBuf,
     pub prefix_args: Vec<String>,
@@ -177,9 +224,31 @@ pub struct TtsWorkerLaunchSpec {
 }
 
 impl TtsWorkerLaunchSpec {
-    /// Build the default `uv run --python <py> --with mlx-audio --with soundfile python -u` spec.
+    /// Resolve the worker launch spec from `cfg`: prefers the persistent `tts-venv`
+    /// Python interpreter (`<venv_python> -u <script>`) when present on disk, falling
+    /// back to `uv run --python <py> --with mlx-audio --with soundfile python -u`.
     #[must_use]
     pub fn from_config(cfg: &TtsConfig) -> Self {
+        let venv_python = tts_venv_python_path(&cfg.effective_venv_dir());
+        if venv_python.is_file() {
+            return Self::persistent_venv(venv_python);
+        }
+        Self::ephemeral_uv(cfg)
+    }
+
+    /// Direct persistent-venv launch spec (`<venv_python> -u <script>`).
+    #[must_use]
+    pub fn persistent_venv(venv_python: impl Into<PathBuf>) -> Self {
+        Self {
+            program: venv_python.into(),
+            prefix_args: vec!["-u".to_string()],
+            script_path_override: None,
+        }
+    }
+
+    /// Ephemeral `uv run --python <py> --with mlx-audio --with soundfile python -u` fallback spec.
+    #[must_use]
+    pub fn ephemeral_uv(cfg: &TtsConfig) -> Self {
         Self {
             program: cfg.uv_bin.clone(),
             prefix_args: vec![
@@ -252,6 +321,17 @@ pub struct TtsTestReport {
     pub saved_wav: Option<PathBuf>,
 }
 
+/// Options controlling `desktop copilot voice setup` TTS provisioning and verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TtsSetupOptions {
+    /// Check local runtimes/directories without downloading packages or model weights.
+    pub skip_model_download: bool,
+    /// Strictly non-mutating check: never creates directories, modifies `tts-venv`, or spawns worker.
+    pub check_only: bool,
+    /// Force recreating/reinstalling the persistent `tts-venv` even when already import-ready.
+    pub force_venv: bool,
+}
+
 /// Setup/verification report returned by `desktop copilot voice setup`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TtsSetupReport {
@@ -259,10 +339,15 @@ pub struct TtsSetupReport {
     pub uv_available: bool,
     pub python_version: String,
     pub model: String,
+    pub venv_dir: PathBuf,
+    pub venv_ready: bool,
+    pub venv_provisioned: bool,
+    pub launch_mode: String,
     pub voice_refs: VoiceRefInspection,
     pub worker_verified: bool,
     pub worker_ready: Option<WorkerReadyInfo>,
     pub skipped_model_download: bool,
+    pub check_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2265,6 +2350,7 @@ fn handle_control_msg(
             let needs_worker_recycle = new_cfg.model != cfg.model
                 || new_cfg.voice_dir != cfg.voice_dir
                 || new_cfg.uv_bin != cfg.uv_bin
+                || new_cfg.venv_dir != cfg.venv_dir
                 || new_cfg.python_version != cfg.python_version;
             *cfg = new_cfg;
             if needs_worker_recycle && let Some(old) = worker.take() {
@@ -2292,17 +2378,149 @@ fn handle_control_msg(
     }
 }
 
-/// Provision and verify the OmniVoice 4-bit MLX runtime and private voice reference
-/// directory (`~/.config/agent-desktop/voice/`) for `desktop copilot voice setup`.
+fn probe_tts_venv_imports(venv_python: &Path) -> bool {
+    Command::new(venv_python)
+        .args(["-c", "import mlx_audio, soundfile"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn format_cmd_output_tail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    if text.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.lines().rev().take(6).collect();
+    let tail: Vec<&str> = lines.into_iter().rev().collect();
+    format!(" — {}", tail.join(" | "))
+}
+
+/// Ensure the persistent `tts-venv` exists and imports `mlx_audio` and `soundfile`.
+///
+/// Skips reinstall when `<venv_python>` already exists and imports both packages unless
+/// `force` is `true`. Returns `Ok(true)` if the venv was created or updated, `Ok(false)`
+/// if already ready and left untouched.
+fn provision_tts_venv(cfg: &TtsConfig, force: bool) -> Result<bool, CopilotError> {
+    let venv_dir = cfg.effective_venv_dir();
+    let venv_python = tts_venv_python_path(&venv_dir);
+
+    if !force && venv_python.is_file() && probe_tts_venv_imports(&venv_python) {
+        return Ok(false);
+    }
+
+    if force || !venv_python.is_file() {
+        if let Some(parent) = venv_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CopilotError::Tts(format!(
+                    "failed creating TTS venv parent directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut venv_cmd = Command::new(&cfg.uv_bin);
+        venv_cmd.args(["venv", "--no-project", "--python", &cfg.python_version]);
+        if venv_dir.exists() {
+            venv_cmd.arg("--clear");
+        }
+        venv_cmd.arg(&venv_dir).stdin(Stdio::null());
+        let output = venv_cmd.output().map_err(|e| {
+            CopilotError::Tts(format!(
+                "failed executing `{}` to create persistent TTS venv {}: {e}",
+                cfg.uv_bin.display(),
+                venv_dir.display()
+            ))
+        })?;
+        if !output.status.success() {
+            return Err(CopilotError::Tts(format!(
+                "failed creating persistent TTS venv at {} via `uv venv` ({}){}",
+                venv_dir.display(),
+                output.status,
+                format_cmd_output_tail(&output)
+            )));
+        }
+        if !venv_python.is_file() {
+            return Err(CopilotError::Tts(format!(
+                "`uv venv` succeeded but Python interpreter is missing at {}",
+                venv_python.display()
+            )));
+        }
+    }
+
+    let install_output = Command::new(&cfg.uv_bin)
+        .args(["pip", "install", "--python"])
+        .arg(&venv_python)
+        .args(TTS_VENV_PACKAGES)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            CopilotError::Tts(format!(
+                "failed executing `{}` to install {:?} into {}: {e}",
+                cfg.uv_bin.display(),
+                TTS_VENV_PACKAGES,
+                venv_dir.display()
+            ))
+        })?;
+    if !install_output.status.success() {
+        return Err(CopilotError::Tts(format!(
+            "failed installing {:?} into persistent TTS venv {} ({}){}",
+            TTS_VENV_PACKAGES,
+            venv_dir.display(),
+            install_output.status,
+            format_cmd_output_tail(&install_output)
+        )));
+    }
+
+    if !probe_tts_venv_imports(&venv_python) {
+        return Err(CopilotError::Tts(format!(
+            "persistent TTS venv {} failed verifying `import mlx_audio, soundfile` after installation",
+            venv_dir.display()
+        )));
+    }
+
+    Ok(true)
+}
+
+/// Provision and verify the OmniVoice 4-bit MLX runtime, persistent `tts-venv`,
+/// and private voice reference directory (`~/.config/agent-desktop/voice/`) for
+/// `desktop copilot voice setup`.
 pub fn setup_and_verify_tts(
     cfg: &TtsConfig,
     skip_model_download: bool,
     launch_spec: Option<&TtsWorkerLaunchSpec>,
 ) -> Result<TtsSetupReport, CopilotError> {
+    setup_and_verify_tts_with_options(
+        cfg,
+        TtsSetupOptions {
+            skip_model_download,
+            check_only: false,
+            force_venv: false,
+        },
+        launch_spec,
+    )
+}
+
+/// Provision and verify the OmniVoice 4-bit MLX runtime with explicit [`TtsSetupOptions`]
+/// (`--check-only`, `--skip-model-download`, `--force`).
+pub fn setup_and_verify_tts_with_options(
+    cfg: &TtsConfig,
+    options: TtsSetupOptions,
+    launch_spec: Option<&TtsWorkerLaunchSpec>,
+) -> Result<TtsSetupReport, CopilotError> {
     cfg.validate()?;
 
-    // Ensure the private voice reference directory exists (0700), never overwriting user clips.
-    if !cfg.voice_dir.exists() {
+    if !options.check_only && !cfg.voice_dir.exists() {
+        // Ensure the private voice reference directory exists (0700), never overwriting user clips.
         std::fs::create_dir_all(&cfg.voice_dir).map_err(|e| {
             CopilotError::Tts(format!(
                 "failed creating voice directory {}: {e}",
@@ -2325,17 +2543,24 @@ pub fn setup_and_verify_tts(
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
+    let venv_dir = cfg.effective_venv_dir();
 
-    if skip_model_download {
+    if options.check_only || options.skip_model_download {
+        let venv = inspect_tts_venv(&venv_dir);
         return Ok(TtsSetupReport {
             uv_bin: cfg.uv_bin.clone(),
             uv_available,
             python_version: cfg.python_version.clone(),
             model: cfg.model.clone(),
+            venv_dir: venv.venv_dir,
+            venv_ready: venv.venv_ready,
+            venv_provisioned: false,
+            launch_mode: venv.launch_mode,
             voice_refs,
             worker_verified: false,
             worker_ready: None,
             skipped_model_download: true,
+            check_only: options.check_only,
         });
     }
 
@@ -2346,6 +2571,13 @@ pub fn setup_and_verify_tts(
         )));
     }
 
+    let venv_provisioned = if launch_spec.is_none() {
+        provision_tts_venv(cfg, options.force_venv)?
+    } else {
+        false
+    };
+    let venv = inspect_tts_venv(&venv_dir);
+
     let worker = TtsWorkerProcess::spawn(cfg, launch_spec, true, None)?;
     let ready = worker.ready_info.clone();
     worker.shutdown();
@@ -2355,10 +2587,15 @@ pub fn setup_and_verify_tts(
         uv_available,
         python_version: cfg.python_version.clone(),
         model: cfg.model.clone(),
+        venv_dir: venv.venv_dir,
+        venv_ready: venv.venv_ready,
+        venv_provisioned,
+        launch_mode: venv.launch_mode,
         voice_refs,
         worker_verified: true,
         worker_ready: Some(ready),
         skipped_model_download: false,
+        check_only: false,
     })
 }
 
@@ -3388,5 +3625,255 @@ done
         );
 
         ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn launch_spec_prefers_persistent_venv_and_falls_back_to_ephemeral_uv() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let venv_dir = dir.path().join("tts-venv");
+        let cfg = TtsConfig {
+            uv_bin: PathBuf::from("/usr/local/bin/uv"),
+            venv_dir: Some(venv_dir.clone()),
+            python_version: "3.12".to_string(),
+            voice_dir: dir.path().join("voice"),
+            ..TtsConfig::default()
+        };
+
+        // Absent venv -> falls back cleanly to ephemeral `uv run --python ... --with ...`.
+        let absent_inspection = inspect_tts_venv(&venv_dir);
+        assert!(!absent_inspection.venv_ready);
+        assert_eq!(absent_inspection.launch_mode, "uv_ephemeral_fallback");
+        assert_eq!(absent_inspection.venv_dir, venv_dir);
+
+        let fallback = TtsWorkerLaunchSpec::from_config(&cfg);
+        assert_eq!(fallback.program, PathBuf::from("/usr/local/bin/uv"));
+        assert_eq!(
+            fallback.prefix_args,
+            vec![
+                "run",
+                "--python",
+                "3.12",
+                "--with",
+                "mlx-audio",
+                "--with",
+                "soundfile",
+                "python",
+                "-u",
+            ]
+        );
+        assert!(fallback.script_path_override.is_none());
+
+        // Present persistent venv Python -> launches `<venv_python> -u <script>` directly.
+        let venv_python = tts_venv_python_path(&venv_dir);
+        std::fs::create_dir_all(venv_python.parent().expect("python parent"))
+            .expect("create venv bin dir");
+        std::fs::write(&venv_python, "#!/bin/sh\n").expect("write stub venv python");
+
+        let ready_inspection = inspect_tts_venv(&venv_dir);
+        assert!(ready_inspection.venv_ready);
+        assert_eq!(ready_inspection.launch_mode, "persistent_venv");
+        assert_eq!(ready_inspection.python_path, venv_python);
+
+        let direct = TtsWorkerLaunchSpec::from_config(&cfg);
+        assert_eq!(direct.program, venv_python);
+        assert_eq!(direct.prefix_args, vec!["-u"]);
+        assert!(direct.script_path_override.is_none());
+    }
+
+    #[test]
+    fn setup_check_only_is_non_mutating_for_absent_and_ready_venv() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let voice_dir = dir.path().join("voice-never-created");
+        let venv_dir = dir.path().join("tts-venv");
+        let cfg = TtsConfig {
+            uv_bin: PathBuf::from("/nonexistent/uv"),
+            venv_dir: Some(venv_dir.clone()),
+            voice_dir: voice_dir.clone(),
+            ..TtsConfig::default()
+        };
+
+        let absent = setup_and_verify_tts_with_options(
+            &cfg,
+            TtsSetupOptions {
+                skip_model_download: false,
+                check_only: true,
+                force_venv: false,
+            },
+            None,
+        )
+        .expect("check-only with absent venv should succeed");
+        assert!(absent.check_only);
+        assert!(absent.skipped_model_download);
+        assert!(!absent.venv_ready);
+        assert!(!absent.venv_provisioned);
+        assert_eq!(absent.venv_dir, venv_dir);
+        assert_eq!(absent.launch_mode, "uv_ephemeral_fallback");
+        assert!(!absent.worker_verified);
+        assert!(
+            !voice_dir.exists(),
+            "--check-only must not create voice_dir"
+        );
+        assert!(!venv_dir.exists(), "--check-only must not create venv_dir");
+
+        // Provision a stub persistent venv Python on disk and re-run `--check-only`.
+        let venv_python = tts_venv_python_path(&venv_dir);
+        std::fs::create_dir_all(venv_python.parent().expect("python parent"))
+            .expect("create venv bin dir");
+        std::fs::write(&venv_python, "#!/bin/sh\n").expect("write stub venv python");
+
+        let ready = setup_and_verify_tts_with_options(
+            &cfg,
+            TtsSetupOptions {
+                skip_model_download: false,
+                check_only: true,
+                force_venv: false,
+            },
+            None,
+        )
+        .expect("check-only with ready venv should succeed");
+        assert!(ready.check_only);
+        assert!(ready.venv_ready);
+        assert!(!ready.venv_provisioned);
+        assert_eq!(ready.launch_mode, "persistent_venv");
+        assert!(!voice_dir.exists(), "--check-only must stay non-mutating");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_provisions_skips_when_ready_repairs_missing_imports_and_rebuilds_on_force() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uv_log = dir.path().join("uv.log");
+        let venv_dir = dir.path().join("tts-venv");
+        let voice_dir = dir.path().join("voice");
+        let fake_uv = dir.path().join("fake-uv");
+
+        let uv_script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{log}"
+case "${{1:-}}" in
+  --version)
+    echo "uv 0.99.0-mock"
+    exit 0
+    ;;
+  venv)
+    target=""
+    for arg in "$@"; do
+      target="$arg"
+    done
+    mkdir -p "$target/bin"
+    cat > "$target/bin/python" <<'PY'
+#!/bin/sh
+if [ "${{1:-}}" = "-c" ]; then
+  if [ -f "$(dirname "$0")/../.packages_installed" ]; then
+    exit 0
+  fi
+  exit 1
+fi
+echo '{{"type":"ready","model":"mock-omnivoice","sample_rate":24000,"refs_loaded":[],"mode":"voice_design","load_ms":3}}'
+exit 0
+PY
+    chmod 755 "$target/bin/python"
+    rm -f "$target/.packages_installed"
+    exit 0
+    ;;
+  pip)
+    py_path=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--python" ]; then
+        py_path="$arg"
+      fi
+      prev="$arg"
+    done
+    touch "$(dirname "$py_path")/../.packages_installed"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            log = uv_log.display(),
+        );
+        std::fs::write(&fake_uv, uv_script).expect("write fake uv");
+        std::fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake uv");
+
+        let cfg = TtsConfig {
+            uv_bin: fake_uv,
+            venv_dir: Some(venv_dir.clone()),
+            voice_dir,
+            python_version: "3.12".to_string(),
+            ..TtsConfig::default()
+        };
+
+        // 1. Fresh install creates venv, installs mlx-audio + soundfile, and verifies via venv python.
+        let first = setup_and_verify_tts_with_options(&cfg, TtsSetupOptions::default(), None)
+            .expect("initial setup");
+        assert!(first.uv_available);
+        assert!(first.venv_ready);
+        assert!(first.venv_provisioned);
+        assert_eq!(first.launch_mode, "persistent_venv");
+        assert!(first.worker_verified);
+        let log1 = std::fs::read_to_string(&uv_log).expect("read uv log 1");
+        assert!(log1.contains("venv --no-project --python 3.12"));
+        assert!(log1.contains("pip install --python"));
+        assert!(log1.contains("mlx-audio soundfile"));
+
+        // 2. Subsequent setup when imports succeed skips both `uv venv` and `uv pip install`.
+        std::fs::write(&uv_log, "").expect("reset log");
+        let second = setup_and_verify_tts_with_options(&cfg, TtsSetupOptions::default(), None)
+            .expect("idempotent setup");
+        assert!(second.venv_ready);
+        assert!(!second.venv_provisioned);
+        assert!(second.worker_verified);
+        let log2 = std::fs::read_to_string(&uv_log).expect("read uv log 2");
+        assert!(
+            !log2.contains("venv "),
+            "should skip uv venv when ready: {log2}"
+        );
+        assert!(
+            !log2.contains("pip install"),
+            "should skip uv pip install when imports succeed: {log2}"
+        );
+
+        // 3. Missing package import triggers `uv pip install` repair without wiping venv.
+        std::fs::remove_file(venv_dir.join(".packages_installed")).expect("simulate missing pkg");
+        std::fs::write(&uv_log, "").expect("reset log");
+        let repaired = setup_and_verify_tts_with_options(&cfg, TtsSetupOptions::default(), None)
+            .expect("repair setup");
+        assert!(repaired.venv_ready);
+        assert!(repaired.venv_provisioned);
+        let log3 = std::fs::read_to_string(&uv_log).expect("read uv log 3");
+        assert!(
+            !log3.contains("venv "),
+            "repair should reuse existing venv: {log3}"
+        );
+        assert!(
+            log3.contains("pip install --python"),
+            "repair should run uv pip install: {log3}"
+        );
+
+        // 4. `--force` clears and recreates the venv and reinstalls packages.
+        std::fs::write(&uv_log, "").expect("reset log");
+        let forced = setup_and_verify_tts_with_options(
+            &cfg,
+            TtsSetupOptions {
+                skip_model_download: false,
+                check_only: false,
+                force_venv: true,
+            },
+            None,
+        )
+        .expect("forced setup");
+        assert!(forced.venv_ready);
+        assert!(forced.venv_provisioned);
+        let log4 = std::fs::read_to_string(&uv_log).expect("read uv log 4");
+        assert!(
+            log4.contains("venv --no-project --python 3.12 --clear"),
+            "force must pass --clear when venv exists: {log4}"
+        );
+        assert!(log4.contains("pip install --python"));
     }
 }

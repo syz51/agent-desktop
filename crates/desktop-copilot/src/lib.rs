@@ -71,11 +71,13 @@ pub use tts::{
     ClauseVoiceRoute, DualTrackConfig, DualTrackDemuxer, DualTrackFinish, DualTrackMode,
     DualTrackStep, FALLBACK_TRUNCATION_CUE_EN, FALLBACK_TRUNCATION_CUE_ZH, LoadedVoiceRefs,
     NullAudioSink, OMNIVOICE_WORKER_SCRIPT, PreparedClause, RecordedAudioChunk, RecordingAudioSink,
-    TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupReport, TtsStatus, TtsTestReport,
-    TtsTurnStream, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig, VoiceRefEntry,
-    VoiceRefInspection, WorkerReadyInfo, fallback_truncation_cue, inspect_voice_refs,
+    TTS_VENV_PACKAGES, TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupOptions,
+    TtsSetupReport, TtsStatus, TtsTestReport, TtsTurnStream, TtsVenvInspection,
+    TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig, VoiceRefEntry, VoiceRefInspection,
+    WorkerReadyInfo, fallback_truncation_cue, inspect_tts_venv, inspect_voice_refs,
     is_technical_id_token, normalize_spoken_text, prepare_spoken_clause, route_clause_voice,
-    sanitize_for_speech, setup_and_verify_tts, split_dual_track_reply, synthesize_and_test_tts,
+    sanitize_for_speech, setup_and_verify_tts, setup_and_verify_tts_with_options,
+    split_dual_track_reply, synthesize_and_test_tts, tts_venv_python_path,
 };
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
@@ -107,8 +109,8 @@ pub use types::{
     PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity,
     SHARED_CONFIG_FILENAME, SttConfig, SttInputMode, T3Runner, T3ThreadSummary,
     TERMINAL_THREAD_RETENTION_SECS, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
-    WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir, display_model_name,
-    format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
+    WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir, default_tts_venv_dir,
+    display_model_name, format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
     load_layered_copilot_config, merge_toml_tables, parse_double_tap_modifier_hotkey,
     resolve_copilot_config_paths, resolve_executable, resolve_local_config_write_path,
     resolve_shared_config_path, split_legacy_copilot_toml, validate_target_host,
@@ -659,7 +661,56 @@ mod tests {
         assert_eq!(cfg.idle_unload_secs, DEFAULT_TTS_IDLE_UNLOAD_SECS);
         assert_eq!(cfg.min_clause_chars, DEFAULT_TTS_MIN_CLAUSE_CHARS);
         assert_eq!(cfg.sample_rate, DEFAULT_TTS_SAMPLE_RATE);
+        assert_eq!(cfg.venv_dir, None);
+        let default_venv = default_tts_venv_dir();
+        assert!(
+            default_venv.ends_with(".local/share/agent-desktop/tts-venv"),
+            "unexpected default_tts_venv_dir: {}",
+            default_venv.display()
+        );
+        assert_eq!(cfg.effective_venv_dir(), default_venv);
         cfg.validate().expect("default TtsConfig must be valid");
+
+        // TOML round-trip for optional `tts.venv_dir` (None omitted, explicit preserved, `~/` expanded).
+        let default_toml = toml::to_string(&cfg).expect("serialize default TtsConfig to TOML");
+        assert!(
+            !default_toml.contains("venv_dir"),
+            "None venv_dir should be omitted from TOML: {default_toml}"
+        );
+        let custom_venv_cfg: TtsConfig = toml::from_str("venv_dir = \"/tmp/custom-tts-venv\"\n")
+            .expect("parse explicit venv_dir");
+        assert_eq!(
+            custom_venv_cfg.venv_dir,
+            Some(PathBuf::from("/tmp/custom-tts-venv"))
+        );
+        assert_eq!(
+            custom_venv_cfg.effective_venv_dir(),
+            PathBuf::from("/tmp/custom-tts-venv")
+        );
+        custom_venv_cfg
+            .validate()
+            .expect("explicit venv_dir should validate");
+        let rt_toml = toml::to_string(&custom_venv_cfg).expect("serialize custom TtsConfig");
+        let rt_parsed: TtsConfig = toml::from_str(&rt_toml).expect("round-trip custom TtsConfig");
+        assert_eq!(rt_parsed, custom_venv_cfg);
+
+        let tilde_venv_cfg: TtsConfig =
+            toml::from_str("venv_dir = \"~/custom/tts-venv\"\n").expect("parse tilde venv_dir");
+        assert!(
+            tilde_venv_cfg
+                .effective_venv_dir()
+                .ends_with("custom/tts-venv")
+        );
+        assert!(
+            !tilde_venv_cfg
+                .effective_venv_dir()
+                .to_string_lossy()
+                .starts_with('~')
+        );
+
+        let mut bad_venv = cfg.clone();
+        bad_venv.venv_dir = Some(PathBuf::from("   "));
+        assert!(matches!(bad_venv.validate(), Err(CopilotError::Config(_))));
 
         let partial: CopilotConfig = serde_json::from_str(r#"{"tts":{"enabled":true,"steps":12}}"#)
             .expect("partial tts config");
@@ -1000,6 +1051,7 @@ idle_unload_secs = 300
 voice_dir = "/tmp/voice"
 voice_design_instruct = "warm, concise"
 uv_bin = "/usr/local/bin/uv"
+venv_dir = "/tmp/tts-venv"
 python_version = "3.12"
 min_clause_chars = 16
 sample_rate = 24000
@@ -1085,6 +1137,8 @@ t3_environment_id = "env-a"
         assert!(tts_local.contains_key("enabled"));
         assert!(tts_local.contains_key("steps"));
         assert!(tts_local.contains_key("voice_dir"));
+        assert!(tts_local.contains_key("venv_dir"));
+        assert!(!tts_shared.contains_key("venv_dir"));
         assert!(tts_local.contains_key("unknown_tts_key"));
 
         let stt_shared = shared["stt"].as_table().unwrap();

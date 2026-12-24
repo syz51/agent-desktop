@@ -544,6 +544,12 @@ enum CopilotVoiceSubcommand {
         /// Check local runtimes/directories without downloading or loading model weights.
         #[arg(long)]
         skip_model_download: bool,
+        /// Inspect local runtimes, persistent TTS venv, and models without creating or modifying files.
+        #[arg(long)]
+        check_only: bool,
+        /// Force recreating and reinstalling the persistent OmniVoice `tts-venv`.
+        #[arg(long, conflicts_with = "check_only")]
+        force: bool,
         /// Only provision/verify local STT (SenseVoice INT8 + Silero VAD ONNX models).
         #[arg(long, conflicts_with = "tts_only")]
         stt_only: bool,
@@ -2057,6 +2063,8 @@ async fn run_cli_command(
                 match action {
                     CopilotVoiceSubcommand::Setup {
                         skip_model_download,
+                        check_only,
+                        force,
                         stt_only,
                         tts_only,
                         models_dir,
@@ -2064,6 +2072,8 @@ async fn run_cli_command(
                         desktop::copilot::run_voice_setup(
                             &cfg,
                             skip_model_download,
+                            check_only,
+                            force,
                             stt_only,
                             tts_only,
                             models_dir.as_deref(),
@@ -3242,6 +3252,8 @@ mod tests {
                 action: CopilotSubcommand::Voice {
                     action: CopilotVoiceSubcommand::Setup {
                         skip_model_download: true,
+                        check_only: false,
+                        force: false,
                         stt_only: false,
                         tts_only: false,
                         models_dir: None,
@@ -3250,6 +3262,71 @@ mod tests {
                 ..
             }
         ));
+
+        let check_only_setup = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "setup",
+            "--check-only",
+            "--tts-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            check_only_setup.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Setup {
+                        skip_model_download: false,
+                        check_only: true,
+                        force: false,
+                        stt_only: false,
+                        tts_only: true,
+                        models_dir: None,
+                    }
+                },
+                ..
+            }
+        ));
+
+        let force_setup = Cli::try_parse_from([
+            "desktop",
+            "copilot",
+            "voice",
+            "setup",
+            "--force",
+            "--tts-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            force_setup.command,
+            Command::Copilot {
+                action: CopilotSubcommand::Voice {
+                    action: CopilotVoiceSubcommand::Setup {
+                        skip_model_download: false,
+                        check_only: false,
+                        force: true,
+                        stt_only: false,
+                        tts_only: true,
+                        models_dir: None,
+                    }
+                },
+                ..
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "desktop",
+                "copilot",
+                "voice",
+                "setup",
+                "--check-only",
+                "--force",
+            ])
+            .is_err(),
+            "--check-only and --force must conflict"
+        );
 
         let stt_setup = Cli::try_parse_from([
             "desktop",
@@ -3267,6 +3344,8 @@ mod tests {
                 action: CopilotSubcommand::Voice {
                     action: CopilotVoiceSubcommand::Setup {
                         skip_model_download: false,
+                        check_only: false,
+                        force: false,
                         stt_only: true,
                         tts_only: false,
                         models_dir: Some(_),
