@@ -614,7 +614,7 @@ async fn handle_push_batch(
     Json(batch): Json<HubPushBatch>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_auth(&state, peer, &headers).await?;
-    let origin = batch.origin_host.clone();
+    let origin = batch.origin_host.trim().to_string();
     let had_reminders = !batch.reminders.is_empty();
     let presence_update = batch.presence.clone().map(|mut p| {
         if p.host_alias.trim().is_empty() {
