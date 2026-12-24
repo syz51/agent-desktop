@@ -141,12 +141,15 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-    assert_eq!(wait_kinds.len(), 5);
+    assert_eq!(wait_kinds.len(), 8);
     assert!(wait_kinds.contains(&"window_title_contains"));
+    assert!(wait_kinds.contains(&"title_changed"));
+    assert!(wait_kinds.contains(&"settled"));
     assert!(wait_kinds.contains(&"visual_change"));
+    assert!(wait_kinds.contains(&"any_of"));
     assert_eq!(
         wait_tool["inputSchema"]["properties"]["after"]["enum"],
-        json!(["none", "snapshot", "screenshot", "annotated"])
+        json!(["none", "snapshot", "diff", "screenshot", "annotated"])
     );
 
     // 4. Call status.

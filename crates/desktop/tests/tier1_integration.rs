@@ -183,6 +183,11 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
                     },
                     ActionStep::SetText {
                         ref_id: Some("@e2".into()),
+                        query: None,
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None,
                         text: "preview only".into(),
                         replace: true,
                         submit: false,

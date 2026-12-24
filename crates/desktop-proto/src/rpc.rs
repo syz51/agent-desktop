@@ -7,7 +7,8 @@ use crate::stream::StreamParams;
 use crate::types::{
     ActResult, ActionStep, DisplayInfo, FindMatch, FocusMode, HostStatus, ImageFormat, LeaseInfo,
     OverlayItem, OverlayTarget, PolicyConfig, PostAction, ReadTextMode, ReadTextResult,
-    ScreenshotResult, ScreenshotTarget, Snapshot, WaitCondition, WindowInfo, parse_overlay_color,
+    ScreenshotResult, ScreenshotTarget, Snapshot, SnapshotDiff, Target, WaitCondition, WindowInfo,
+    parse_overlay_color,
 };
 
 pub const MAX_BATCH_STEPS: usize = 25;
@@ -15,6 +16,10 @@ pub const MAX_TEXT_CHARS: usize = 100_000;
 pub const MAX_READ_TEXT_CHARS: usize = 16_384;
 pub const MAX_SLEEP_MS: u64 = 5_000;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_QUERY_TARGET_TIMEOUT_MS: u64 = 3_000;
+pub const MIN_SETTLED_QUIET_MS: u64 = 50;
+pub const MAX_SETTLED_QUIET_MS: u64 = 5_000;
+pub const MAX_ANY_OF_CONDITIONS: usize = 8;
 pub const MAX_SNAPSHOT_DEPTH: usize = 32;
 pub const MAX_SNAPSHOT_NODES: usize = 1_000;
 pub const MAX_OVERLAY_ITEMS: usize = 32;
@@ -367,6 +372,118 @@ impl ActParams {
     }
 }
 
+fn validate_target(idx: usize, target: &Target) -> Result<(), RpcError> {
+    match target {
+        Target::Ref { ref_id } => {
+            if ref_id.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: ref must not be empty"),
+                ));
+            }
+        }
+        Target::Point { x, y, .. } => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: point coordinates must be finite"),
+                ));
+            }
+        }
+        Target::Query {
+            query,
+            role,
+            timeout_ms,
+            ..
+        } => {
+            if query.trim().is_empty() && role.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: query target requires a non-empty query or role"),
+                    "Pass query (e.g. \"Save\") and/or role (e.g. \"button\").",
+                ));
+            }
+            if let Some(ms) = timeout_ms
+                && (*ms == 0 || *ms > MAX_WAIT_TIMEOUT_MS)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: query timeout_ms must be 1..={MAX_WAIT_TIMEOUT_MS}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_wait_condition(cond: &WaitCondition, depth: usize) -> Result<(), RpcError> {
+    match cond {
+        WaitCondition::Exists { query, role, .. } => {
+            if query.trim().is_empty() && role.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    "wait exists requires a non-empty query or role",
+                ));
+            }
+        }
+        WaitCondition::Gone { ref_id, query, .. } => {
+            if ref_id.as_deref().unwrap_or("").trim().is_empty()
+                && query.as_deref().unwrap_or("").trim().is_empty()
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    "wait gone requires a non-empty ref or query",
+                ));
+            }
+        }
+        WaitCondition::FocusedApp { app } => {
+            if app.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    "wait focused_app requires a non-empty app",
+                ));
+            }
+        }
+        WaitCondition::WindowTitleContains { text, .. } => {
+            if text.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    "wait window_title_contains requires non-empty text",
+                ));
+            }
+        }
+        WaitCondition::TitleChanged { .. } | WaitCondition::VisualChange { .. } => {}
+        WaitCondition::Settled { quiet_ms, .. } => {
+            if *quiet_ms < MIN_SETTLED_QUIET_MS || *quiet_ms > MAX_SETTLED_QUIET_MS {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "wait settled quiet_ms must be {MIN_SETTLED_QUIET_MS}..={MAX_SETTLED_QUIET_MS}"
+                    ),
+                ));
+            }
+        }
+        WaitCondition::AnyOf { conditions } => {
+            if depth >= 1 {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    "wait any_of cannot nest another any_of condition",
+                ));
+            }
+            if conditions.is_empty() || conditions.len() > MAX_ANY_OF_CONDITIONS {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("wait any_of requires 1..={MAX_ANY_OF_CONDITIONS} conditions"),
+                ));
+            }
+            for child in conditions {
+                validate_wait_condition(child, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_step(
     idx: usize,
     total: usize,
@@ -375,8 +492,12 @@ fn validate_step(
 ) -> Result<(), RpcError> {
     match step {
         ActionStep::Click {
-            count, modifiers, ..
+            target,
+            count,
+            modifiers,
+            ..
         } => {
+            validate_target(idx, target)?;
             if *count == 0 || *count > 3 {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -385,10 +506,21 @@ fn validate_step(
             }
             crate::keys::parse_modifiers(modifiers, is_macos)?;
         }
-        ActionStep::Drag { modifiers, .. } => {
+        ActionStep::Hover { target, .. } => {
+            validate_target(idx, target)?;
+        }
+        ActionStep::Drag {
+            from,
+            to,
+            modifiers,
+            ..
+        } => {
+            validate_target(idx, from)?;
+            validate_target(idx, to)?;
             crate::keys::parse_modifiers(modifiers, is_macos)?;
         }
-        ActionStep::Scroll { amount, .. } => {
+        ActionStep::Scroll { target, amount, .. } => {
+            validate_target(idx, target)?;
             if *amount == 0 || *amount > 100 {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -396,7 +528,49 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::SetText { text, .. } => {
+        ActionStep::SetText {
+            ref_id,
+            query,
+            role,
+            app,
+            window_id,
+            timeout_ms,
+            text,
+            ..
+        } => {
+            if ref_id.is_some() && query.is_some() {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: set_text cannot combine both ref and query"),
+                    "Pass either ref (e.g. \"@e5\") or query (e.g. \"Search\"), not both.",
+                ));
+            }
+            if query.is_none()
+                && (role.is_some() || app.is_some() || window_id.is_some() || timeout_ms.is_some())
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: set_text role/app/window_id/timeout_ms require query"),
+                    "Pass query (e.g. {\"op\":\"set_text\",\"query\":\"Search\",\"role\":\"textfield\",\"text\":\"...\"}) or omit query filters to type into the focused element.",
+                ));
+            }
+            if let Some(q) = query
+                && q.trim().is_empty()
+                && role.as_deref().unwrap_or("").trim().is_empty()
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: set_text query must not be empty"),
+                ));
+            }
+            if let Some(ms) = timeout_ms
+                && (*ms == 0 || *ms > MAX_WAIT_TIMEOUT_MS)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: set_text timeout_ms must be 1..={MAX_WAIT_TIMEOUT_MS}"),
+                ));
+            }
             if text.chars().count() > MAX_TEXT_CHARS {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -471,7 +645,14 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::Wait { timeout_ms, .. } => {
+        ActionStep::Wait {
+            until, timeout_ms, ..
+        } => {
+            validate_wait_condition(until, 0).map_err(|err| RpcError {
+                code: err.code,
+                message: format!("step {idx}: {}", err.message),
+                next: err.next,
+            })?;
             if *timeout_ms == 0 || *timeout_ms > MAX_WAIT_TIMEOUT_MS {
                 return Err(RpcError::new(
                     ErrorCode::InvalidInput,
@@ -503,8 +684,7 @@ fn validate_step(
                 ));
             }
         }
-        ActionStep::Hover { .. } | ActionStep::FocusWindow { .. } | ActionStep::ReadText { .. } => {
-        }
+        ActionStep::FocusWindow { .. } | ActionStep::ReadText { .. } => {}
     }
     Ok(())
 }
@@ -549,6 +729,7 @@ pub struct WaitParams {
 
 impl WaitParams {
     pub fn validate(&self) -> Result<(), RpcError> {
+        validate_wait_condition(&self.condition, 0)?;
         if self.timeout_ms == 0 || self.timeout_ms > MAX_WAIT_TIMEOUT_MS {
             return Err(RpcError::new(
                 ErrorCode::InvalidInput,
@@ -843,6 +1024,8 @@ pub enum RpcResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<Box<Snapshot>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<Box<SnapshotDiff>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         screenshot: Option<Box<ScreenshotResult>>,
     },
     Overlay {
@@ -1127,6 +1310,7 @@ mod tests {
             duration_ms: 42,
             steps: vec![],
             snapshot: None,
+            diff: None,
             screenshot: None,
             released: false,
         };
@@ -1692,6 +1876,77 @@ mod tests {
                 .expect_err(&format!("max_width={invalid:?} must fail"));
             assert_eq!(err.code, ErrorCode::InvalidInput);
             assert!(err.next.is_some());
+        }
+    }
+
+    #[test]
+    fn validates_pillar1_query_targets_wait_conditions_and_post_diff() {
+        // 1. Target::Query in Click, Hover, Scroll, Drag, and SetText round-trip & validate.
+        let act: ActParams = serde_json::from_str(
+            r#"{
+                "steps": [
+                    {"op": "click", "query": "Save", "role": "button", "timeout_ms": 2000},
+                    {"op": "set_text", "query": "Search", "role": "textfield", "text": "hello", "replace": true},
+                    {"op": "hover", "query": "More", "app": "Notes"},
+                    {"op": "scroll", "query": "List", "direction": "down", "amount": 3},
+                    {"op": "drag", "from": {"query": "Item A"}, "to": {"query": "Item B"}}
+                ],
+                "after": "diff"
+            }"#,
+        )
+        .unwrap();
+        act.validate(true).unwrap();
+        assert_eq!(act.after, PostAction::Diff);
+        let rt: ActParams = serde_json::from_str(&serde_json::to_string(&act).unwrap()).unwrap();
+        assert_eq!(rt, act);
+
+        // Reject blank query, invalid timeout_ms, and SetText with both ref and query.
+        for bad_json in [
+            r#"{"steps":[{"op":"click","query":"   "}]}"#,
+            r#"{"steps":[{"op":"click","query":"Save","timeout_ms":0}]}"#,
+            r#"{"steps":[{"op":"click","query":"Save","timeout_ms":99999}]}"#,
+            r#"{"steps":[{"op":"set_text","ref":"@e2","query":"Search","text":"x"}]}"#,
+            r#"{"steps":[{"op":"set_text","query":"   ","text":"x"}]}"#,
+            r#"{"steps":[{"op":"set_text","role":"textfield","text":"x"}]}"#,
+        ] {
+            let parsed: ActParams = serde_json::from_str(bad_json).unwrap();
+            assert_eq!(
+                parsed.validate(true).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for {bad_json}"
+            );
+        }
+
+        // 2. New WaitConditions: title_changed, settled, any_of.
+        for ok_wait in [
+            r#"{"condition":{"kind":"title_changed","app":"Helium"},"timeout_ms":3000,"after":"diff"}"#,
+            r#"{"condition":{"kind":"title_changed","from":"Old Title","window_id":101},"timeout_ms":3000}"#,
+            r#"{"condition":{"kind":"settled","quiet_ms":250,"app":"Helium"},"timeout_ms":3000}"#,
+            r#"{"condition":{"kind":"settled"},"timeout_ms":3000}"#,
+            r#"{"condition":{"kind":"any_of","conditions":[{"kind":"exists","query":"Done"},{"kind":"title_changed"}]},"timeout_ms":4000}"#,
+        ] {
+            let parsed: WaitParams = serde_json::from_str(ok_wait).unwrap();
+            parsed
+                .validate()
+                .unwrap_or_else(|e| panic!("{ok_wait}: {e}"));
+            let rt: WaitParams =
+                serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(rt, parsed);
+        }
+
+        // Reject invalid settled quiet_ms, empty/too-large/nested any_of.
+        for bad_wait in [
+            r#"{"condition":{"kind":"settled","quiet_ms":10},"timeout_ms":3000}"#,
+            r#"{"condition":{"kind":"settled","quiet_ms":6000},"timeout_ms":3000}"#,
+            r#"{"condition":{"kind":"any_of","conditions":[]},"timeout_ms":3000}"#,
+            r#"{"condition":{"kind":"any_of","conditions":[{"kind":"any_of","conditions":[{"kind":"settled"}]}]},"timeout_ms":3000}"#,
+        ] {
+            let parsed: WaitParams = serde_json::from_str(bad_wait).unwrap();
+            assert_eq!(
+                parsed.validate().unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for {bad_wait}"
+            );
         }
     }
 }

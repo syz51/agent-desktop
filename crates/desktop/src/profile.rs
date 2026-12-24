@@ -357,6 +357,7 @@ pub fn sample_act_result() -> ActResult {
             },
         ],
         snapshot: None,
+        diff: None,
         screenshot: None,
         released: true,
     }

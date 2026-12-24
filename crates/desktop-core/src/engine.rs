@@ -8,13 +8,14 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use desktop_proto::{
     ActParams, ActResult, ActionStep, AppInfo, DEFAULT_DRY_RUN_OVERLAY_TTL_MS,
-    DEFAULT_OVERLAY_TTL_MS, ErrorCode, ExcludeWindowsParams, FocusMode, HostStatus, LeaseInfo,
-    ListWindowsParams, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS,
-    MouseButton, OverlayColor, OverlayParams, OverlayStyle, OverlayTarget, Point, PolicyConfig,
-    PolicyMode, PostAction, ReadTextMode, Rect, RpcError, RpcMethod, RpcResult, ScreenState,
-    ScreenshotParams, ScreenshotResult, ScreenshotTarget, ScrollDirection, SessionStartParams,
-    Snapshot, SnapshotParams, StepOutcome, StreamParams, Target, WaitCondition, parse_key_combo,
-    parse_modifiers, parse_overlay_color, sanitize_text, screenshot_to_global, truncate_read_text,
+    DEFAULT_OVERLAY_TTL_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode, ExcludeWindowsParams,
+    FindParams, FocusMode, HostStatus, LeaseInfo, ListWindowsParams, MAX_OVERLAY_ITEMS,
+    MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS, MouseButton, OverlayColor, OverlayParams,
+    OverlayStyle, OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
+    RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams, ScreenshotResult,
+    ScreenshotTarget, ScrollDirection, SessionStartParams, Snapshot, SnapshotDiff, SnapshotParams,
+    StepOutcome, StreamParams, Target, WaitCondition, parse_key_combo, parse_modifiers,
+    parse_overlay_color, sanitize_text, screenshot_to_global, truncate_read_text,
     validate_open_file_path, validate_open_url,
 };
 use sha2::{Digest, Sha256};
@@ -29,7 +30,10 @@ use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
 use crate::kill_switch::PauseReason;
 use crate::policy::{PolicyStore, check_app_policy};
 use crate::stream_hub::{StreamHub, StreamSubscription};
-use crate::tree::{collect_annotate_boxes, find_in_snapshot};
+use crate::tree::{
+    collect_annotate_boxes, compute_snapshot_diff, find_in_snapshot,
+    snapshot_structural_fingerprint,
+};
 
 /// Threshold above which non-`act` RPCs (`snapshot`, `find`, `screenshot`, `read_text`, `menu`,
 /// `wait`) emit a diagnostic telemetry record into `events.jsonl`.
@@ -747,7 +751,7 @@ impl DesktopEngine {
             RpcMethod::Wait(params) => {
                 params.validate()?;
                 let policy = self.policy.load()?;
-                let require_sc = matches!(params.condition, WaitCondition::VisualChange { .. })
+                let require_sc = condition_requires_screen_recording(&params.condition)
                     || matches!(params.after, PostAction::Screenshot | PostAction::Annotated);
                 self.ensure_display_ready(require_sc)?;
                 let active_sid = self.ensure_active_session(
@@ -757,6 +761,15 @@ impl DesktopEngine {
                     &policy,
                     SessionAccess::Observe,
                 )?;
+                let pre_wait_snapshot = if params.after == PostAction::Diff {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_snapshot
+                        .clone()
+                } else {
+                    None
+                };
                 let (matched, elapsed_ms, detail) =
                     self.run_wait(&params.condition, params.timeout_ms, &policy, &active_sid)?;
                 let is_visual = matches!(params.condition, WaitCondition::VisualChange { .. });
@@ -773,10 +786,15 @@ impl DesktopEngine {
                     // so SCShareableContent / warm stream geometry refreshes cleanly.
                     self.invalidate_frame_caches();
                 }
-                let (snapshot, screenshot) = if matched && params.after != PostAction::None {
-                    self.capture_post_wait(params.after, &params.condition, &policy)
+                let (snapshot, diff, screenshot) = if matched && params.after != PostAction::None {
+                    self.capture_post_wait(
+                        params.after,
+                        &params.condition,
+                        pre_wait_snapshot.as_ref(),
+                        &policy,
+                    )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 if !matched || elapsed_ms >= SLOW_RPC_AUDIT_MS {
                     self.audit.record(AuditEvent {
@@ -794,6 +812,7 @@ impl DesktopEngine {
                     elapsed_ms,
                     detail,
                     snapshot: snapshot.map(Box::new),
+                    diff: diff.map(Box::new),
                     screenshot: screenshot.map(Box::new),
                 })
             }
@@ -2257,6 +2276,101 @@ impl DesktopEngine {
         Ok((meta, bytes_opt))
     }
 
+    fn find_matches_once(
+        &self,
+        query: &str,
+        role: Option<&str>,
+        app: Option<&str>,
+        window_id: Option<u32>,
+        limit: usize,
+        policy: &PolicyConfig,
+    ) -> Result<(Vec<desktop_proto::FindMatch>, AppInfo, Option<u32>), RpcError> {
+        let find_params = FindParams {
+            query: query.to_string(),
+            role: role.map(str::to_string),
+            app: app.map(str::to_string),
+            window_id,
+            limit,
+        };
+        if let Some(fast) = self
+            .backend
+            .find_elements(&find_params, policy.redact_passwords)?
+        {
+            self.ensure_app_allowed(&fast.app, policy)?;
+            return Ok((fast.matches, fast.app, fast.window_id));
+        }
+        let snap_params = SnapshotParams {
+            app: app.map(str::to_string),
+            window_id,
+            root_ref: None,
+            max_depth: Some(16),
+            max_nodes: Some(500),
+            focus_mode: FocusMode::Background,
+            include_bounds: false,
+        };
+        let snap = self
+            .backend
+            .snapshot(&snap_params, policy.redact_passwords)?;
+        self.ensure_app_allowed(&snap.app, policy)?;
+        let matches = find_in_snapshot(&snap, query, role, limit);
+        Ok((matches, snap.app, snap.window_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_query_target(
+        &self,
+        query: &str,
+        role: Option<&str>,
+        explicit_app: Option<&str>,
+        explicit_window_id: Option<u32>,
+        timeout_ms: Option<u64>,
+        policy: &PolicyConfig,
+        active_sid: &str,
+        post_target_hint: Option<&ActPostTarget>,
+    ) -> Result<(String, Option<ActPostTarget>), RpcError> {
+        let (eff_app, eff_wid) = match (explicit_app, explicit_window_id) {
+            (Some(a), w) => (Some(a.to_string()), w),
+            (None, Some(w)) => (None, Some(w)),
+            (None, None) => match post_target_hint {
+                Some(ActPostTarget::Window(wid)) => (None, Some(*wid)),
+                Some(ActPostTarget::App(a)) => (Some(a.clone()), None),
+                None => (None, None),
+            },
+        };
+        let timeout =
+            StdDuration::from_millis(timeout_ms.unwrap_or(DEFAULT_QUERY_TARGET_TIMEOUT_MS));
+        let start = Instant::now();
+        let deadline = start + timeout;
+
+        loop {
+            self.check_session_not_paused(active_sid)?;
+            let (matches, app, wid) =
+                self.find_matches_once(query, role, eff_app.as_deref(), eff_wid, 1, policy)?;
+            if let Some(hit) = matches.into_iter().next() {
+                let target = wid.map(ActPostTarget::Window).or_else(|| {
+                    let key = app_target_key(&app, "");
+                    (!key.trim().is_empty()).then_some(ActPostTarget::App(key))
+                });
+                return Ok((hit.ref_id, target));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let role_desc = role.map(|r| format!(" (role={r:?})")).unwrap_or_default();
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!(
+                        "query {query:?}{role_desc} did not match any element within {} ms",
+                        start.elapsed().as_millis()
+                    ),
+                    "Check the element label/role with find or snapshot, or raise timeout_ms.",
+                ));
+            }
+            let rem = deadline.saturating_duration_since(now);
+            self.backend
+                .wait_for_ui_event(app.pid, rem.min(StdDuration::from_millis(120)));
+        }
+    }
+
     fn resolve_target_point(
         &self,
         target: &Target,
@@ -2309,6 +2423,10 @@ impl DesktopEngine {
                 }
                 Ok((Point { x: *x, y: *y }, None))
             }
+            Target::Query { .. } => Err(RpcError::new(
+                ErrorCode::Internal,
+                "query target must be resolved to a ref before point resolution",
+            )),
         }
     }
 
@@ -2351,10 +2469,15 @@ impl DesktopEngine {
         &self,
         after: PostAction,
         condition: &WaitCondition,
+        base_snapshot: Option<&Snapshot>,
         policy: &PolicyConfig,
-    ) -> (Option<Snapshot>, Option<ScreenshotResult>) {
+    ) -> (
+        Option<Snapshot>,
+        Option<SnapshotDiff>,
+        Option<ScreenshotResult>,
+    ) {
         if after == PostAction::None {
-            return (None, None);
+            return (None, None, None);
         }
 
         // For `wait(visual_change, after: "screenshot" | "annotated")`, capture the exact
@@ -2387,11 +2510,17 @@ impl DesktopEngine {
                     .ok(),
                 Err(_) => None,
             };
-            return (None, shot);
+            return (None, None, shot);
         }
 
         let post_target = self.post_target_for_wait_condition(condition);
-        self.capture_post_action(after, FocusMode::Background, post_target.as_ref(), policy)
+        self.capture_post_action(
+            after,
+            FocusMode::Background,
+            post_target.as_ref(),
+            base_snapshot,
+            policy,
+        )
     }
 
     fn post_target_for_wait_condition(&self, condition: &WaitCondition) -> Option<ActPostTarget> {
@@ -2412,6 +2541,21 @@ impl DesktopEngine {
             | WaitCondition::WindowTitleContains { app: Some(app), .. } => {
                 Some(ActPostTarget::App(app.clone()))
             }
+            WaitCondition::TitleChanged {
+                window_id: Some(wid),
+                ..
+            }
+            | WaitCondition::Settled {
+                window_id: Some(wid),
+                ..
+            } => Some(ActPostTarget::Window(*wid)),
+            WaitCondition::TitleChanged { app: Some(app), .. }
+            | WaitCondition::Settled { app: Some(app), .. } => {
+                Some(ActPostTarget::App(app.clone()))
+            }
+            WaitCondition::AnyOf { conditions } => conditions
+                .iter()
+                .find_map(|c| self.post_target_for_wait_condition(c)),
             WaitCondition::VisualChange {
                 target: ScreenshotTarget::Window { window_id },
             } => Some(ActPostTarget::Window(*window_id)),
@@ -2427,15 +2571,20 @@ impl DesktopEngine {
         after: PostAction,
         focus_mode: FocusMode,
         post_target: Option<&ActPostTarget>,
+        base_snapshot: Option<&Snapshot>,
         policy: &PolicyConfig,
-    ) -> (Option<Snapshot>, Option<ScreenshotResult>) {
+    ) -> (
+        Option<Snapshot>,
+        Option<SnapshotDiff>,
+        Option<ScreenshotResult>,
+    ) {
         if after == PostAction::None {
-            return (None, None);
+            return (None, None, None);
         }
 
         match after {
             PostAction::None => unreachable!("handled above"),
-            PostAction::Snapshot => {
+            PostAction::Snapshot | PostAction::Diff => {
                 let usable_target = self.resolve_usable_post_target(post_target, false);
                 let targeted = match &usable_target {
                     Some(ActPostTarget::Window(wid)) => Some(self.capture_snapshot(
@@ -2469,7 +2618,14 @@ impl DesktopEngine {
                         )
                         .ok(),
                 };
-                (snap, None)
+                if after == PostAction::Diff {
+                    let diff = snap
+                        .as_ref()
+                        .map(|s| compute_snapshot_diff(base_snapshot, s));
+                    (None, diff, None)
+                } else {
+                    (snap, None, None)
+                }
             }
             PostAction::Screenshot | PostAction::Annotated => {
                 let annotate = after == PostAction::Annotated;
@@ -2520,7 +2676,7 @@ impl DesktopEngine {
                         )
                         .ok(),
                 };
-                (None, shot)
+                (None, None, shot)
             }
         }
     }
@@ -2551,6 +2707,16 @@ impl DesktopEngine {
                 ));
             }
         }
+
+        let pre_batch_snapshot = if params.after == PostAction::Diff {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_snapshot
+                .clone()
+        } else {
+            None
+        };
 
         let total = params.steps.len();
         self.clear_dry_run_overlays();
@@ -2648,6 +2814,7 @@ impl DesktopEngine {
                 policy,
                 active_sid,
                 already_confirmed,
+                post_target.as_ref(),
             ) {
                 Ok(exec) => {
                     // Invalidate warm frame caches after steps that may change screen contents
@@ -2723,15 +2890,16 @@ impl DesktopEngine {
         }
 
         let completed = outcomes.iter().filter(|s| s.ok).count();
-        let (snapshot, screenshot) = if failed_error.is_none() {
+        let (snapshot, diff, screenshot) = if failed_error.is_none() {
             self.capture_post_action(
                 params.after,
                 params.focus_mode,
                 post_target.as_ref(),
+                pre_batch_snapshot.as_ref(),
                 policy,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let duration_ms = batch_start.elapsed().as_millis() as u64;
@@ -2748,22 +2916,22 @@ impl DesktopEngine {
         } else {
             format!("{completed}/{total} steps")
         };
-        let app_name =
-            snapshot
-                .as_ref()
-                .map(|s| s.app.name.as_str())
-                .or(match post_target.as_ref() {
-                    Some(ActPostTarget::App(a)) => Some(a.as_str()),
-                    _ => None,
-                });
-        let window_id =
-            snapshot
-                .as_ref()
-                .and_then(|s| s.window_id)
-                .or(match post_target.as_ref() {
-                    Some(ActPostTarget::Window(wid)) => Some(*wid),
-                    _ => None,
-                });
+        let app_name = snapshot
+            .as_ref()
+            .map(|s| s.app.name.as_str())
+            .or_else(|| diff.as_ref().map(|d| d.app.name.as_str()))
+            .or(match post_target.as_ref() {
+                Some(ActPostTarget::App(a)) => Some(a.as_str()),
+                _ => None,
+            });
+        let window_id = snapshot
+            .as_ref()
+            .and_then(|s| s.window_id)
+            .or_else(|| diff.as_ref().and_then(|d| d.window_id))
+            .or(match post_target.as_ref() {
+                Some(ActPostTarget::Window(wid)) => Some(*wid),
+                _ => None,
+            });
         self.audit.record(AuditEvent {
             caller,
             session_id: Some(active_sid),
@@ -2773,9 +2941,18 @@ impl DesktopEngine {
             error_code: failed_error.as_ref().map(|e| error_code_label(e.code)),
             app: app_name,
             window_id,
-            truncated: snapshot.as_ref().map(|s| s.truncated),
-            emitted_nodes: snapshot.as_ref().map(|s| s.emitted_nodes),
-            total_nodes: snapshot.as_ref().map(|s| s.total_nodes),
+            truncated: snapshot
+                .as_ref()
+                .map(|s| s.truncated)
+                .or_else(|| diff.as_ref().map(|d| d.truncated)),
+            emitted_nodes: snapshot
+                .as_ref()
+                .map(|s| s.emitted_nodes)
+                .or_else(|| diff.as_ref().map(|d| d.emitted_nodes)),
+            total_nodes: snapshot
+                .as_ref()
+                .map(|s| s.total_nodes)
+                .or_else(|| diff.as_ref().map(|d| d.total_nodes)),
             ..AuditEvent::new(self.clock.now(), "act")
         });
 
@@ -2795,6 +2972,7 @@ impl DesktopEngine {
             duration_ms,
             steps: outcomes,
             snapshot,
+            diff,
             screenshot,
             released,
         })
@@ -2937,6 +3115,7 @@ impl DesktopEngine {
             duration_ms,
             steps: outcomes,
             snapshot: None,
+            diff: None,
             screenshot: None,
             released: false,
         })
@@ -3207,6 +3386,70 @@ impl DesktopEngine {
                             requires_policy_confirm: policy_confirm,
                         })
                     }
+                    Target::Query {
+                        query,
+                        role,
+                        app,
+                        window_id,
+                        ..
+                    } => {
+                        let short = match role.as_deref() {
+                            Some(r) => format!("{mod_prefix}{verb} {r} {query:?}"),
+                            None => format!("{mod_prefix}{verb} {query:?}"),
+                        };
+                        if let Ok((matches, matched_app, _)) = self.find_matches_once(
+                            query,
+                            role.as_deref(),
+                            app.as_deref(),
+                            *window_id,
+                            1,
+                            policy,
+                        ) && let Some(hit) = matches.first()
+                            && let Ok(resolved) = self.backend.resolve_ref(&hit.ref_id)
+                        {
+                            let policy_confirm =
+                                self.check_app_policy_read_only(&resolved.app, policy, false)?;
+                            let bounds = resolved.bounds.filter(|b| !b.is_empty());
+                            let point = bounds.map(|b| b.center());
+                            let target_label =
+                                format!("{short} ({}) in {}", hit.ref_id, matched_app.name);
+                            let overlay_geometries = bounds
+                                .map(|b| {
+                                    vec![(
+                                        ResolvedOverlayGeometry::Rect(b),
+                                        OverlayStyle::Box,
+                                        short,
+                                    )]
+                                })
+                                .unwrap_or_default();
+                            return Ok(StepPlan {
+                                summary: format!("dry_run: {target_label}"),
+                                target_label,
+                                preview_bounds: bounds,
+                                preview_point: point,
+                                overlay_geometries,
+                                requires_policy_confirm: policy_confirm,
+                            });
+                        }
+                        let policy_confirm = match app.as_deref() {
+                            Some(a) => match self.backend.find_app(a)? {
+                                Some(info) => {
+                                    self.check_app_policy_read_only(&info, policy, false)?
+                                }
+                                None => false,
+                            },
+                            None => false,
+                        };
+                        let target_label = format!("{short} (dynamic)");
+                        Ok(StepPlan {
+                            summary: format!("dry_run: {target_label}"),
+                            target_label,
+                            preview_bounds: None,
+                            preview_point: None,
+                            overlay_geometries: Vec::new(),
+                            requires_policy_confirm: policy_confirm,
+                        })
+                    }
                 }
             }
             ActionStep::Hover { target, .. } => match target {
@@ -3263,6 +3506,29 @@ impl DesktopEngine {
                             OverlayStyle::Pointer,
                             short,
                         )],
+                        requires_policy_confirm: policy_confirm,
+                    })
+                }
+                Target::Query {
+                    query, role, app, ..
+                } => {
+                    let policy_confirm = match app.as_deref() {
+                        Some(a) => match self.backend.find_app(a)? {
+                            Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    let short = match role.as_deref() {
+                        Some(r) => format!("hover {r} {query:?}"),
+                        None => format!("hover {query:?}"),
+                    };
+                    Ok(StepPlan {
+                        summary: format!("dry_run: {short} (dynamic)"),
+                        target_label: format!("{short} (dynamic)"),
+                        preview_bounds: None,
+                        preview_point: None,
+                        overlay_geometries: Vec::new(),
                         requires_policy_confirm: policy_confirm,
                     })
                 }
@@ -3355,10 +3621,38 @@ impl DesktopEngine {
                             requires_policy_confirm: policy_confirm,
                         })
                     }
+                    Target::Query {
+                        query, role, app, ..
+                    } => {
+                        let policy_confirm = match app.as_deref() {
+                            Some(a) => match self.backend.find_app(a)? {
+                                Some(info) => {
+                                    self.check_app_policy_read_only(&info, policy, false)?
+                                }
+                                None => false,
+                            },
+                            None => false,
+                        };
+                        let short = match role.as_deref() {
+                            Some(r) => format!("scroll {dir} x{amount} {r} {query:?}"),
+                            None => format!("scroll {dir} x{amount} {query:?}"),
+                        };
+                        Ok(StepPlan {
+                            summary: format!("dry_run: {short} (dynamic)"),
+                            target_label: format!("{short} (dynamic)"),
+                            preview_bounds: None,
+                            preview_point: None,
+                            overlay_geometries: Vec::new(),
+                            requires_policy_confirm: policy_confirm,
+                        })
+                    }
                 }
             }
             ActionStep::SetText {
                 ref_id,
+                query,
+                role,
+                app,
                 text,
                 submit,
                 ..
@@ -3388,6 +3682,28 @@ impl DesktopEngine {
                         preview_bounds: bounds,
                         preview_point: bounds.map(|b| b.center()),
                         overlay_geometries,
+                        requires_policy_confirm: policy_confirm,
+                    })
+                } else if let Some(q) = query {
+                    let policy_confirm = match app.as_deref() {
+                        Some(a) => match self.backend.find_app(a)? {
+                            Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    let q_desc = match role.as_deref() {
+                        Some(r) => format!("{r} {q:?}"),
+                        None => format!("{q:?}"),
+                    };
+                    let target_label =
+                        format!("set_text {q_desc} {text_preview}{submit_suffix} (dynamic)");
+                    Ok(StepPlan {
+                        summary: format!("dry_run: {target_label}"),
+                        target_label,
+                        preview_bounds: None,
+                        preview_point: None,
+                        overlay_geometries: Vec::new(),
                         requires_policy_confirm: policy_confirm,
                     })
                 } else {
@@ -3660,6 +3976,16 @@ impl DesktopEngine {
                     WaitCondition::WindowTitleContains { text, .. } => {
                         format!("window_title {text:?}")
                     }
+                    WaitCondition::TitleChanged { from, .. } => match from {
+                        Some(t) => format!("title_changed from {t:?}"),
+                        None => "title_changed".into(),
+                    },
+                    WaitCondition::Settled { quiet_ms, .. } => {
+                        format!("settled ({quiet_ms}ms)")
+                    }
+                    WaitCondition::AnyOf { conditions } => {
+                        format!("any_of ({} conditions)", conditions.len())
+                    }
                     WaitCondition::VisualChange { .. } => "visual_change".into(),
                 };
                 let target_label = format!("wait {cond_desc} (timeout {timeout_ms}ms)");
@@ -3767,6 +4093,30 @@ impl DesktopEngine {
                     c,
                 ))
             }
+            Target::Query {
+                query,
+                role,
+                app,
+                window_id,
+                ..
+            } => {
+                let (matches, _, _) = self.find_matches_once(
+                    query,
+                    role.as_deref(),
+                    app.as_deref(),
+                    *window_id,
+                    1,
+                    policy,
+                )?;
+                let hit = matches.into_iter().next().ok_or_else(|| {
+                    RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("drag endpoint query {query:?} did not match any visible element"),
+                        "Take a fresh snapshot or specify explicit coordinates.",
+                    )
+                })?;
+                self.inspect_endpoint_target(&Target::Ref { ref_id: hit.ref_id }, policy)
+            }
         }
     }
 
@@ -3777,6 +4127,7 @@ impl DesktopEngine {
         policy: &PolicyConfig,
         active_sid: &str,
         already_confirmed: bool,
+        post_target_hint: Option<&ActPostTarget>,
     ) -> Result<StepRun, RpcError> {
         let is_macos = self.backend.is_macos();
         match step {
@@ -3789,6 +4140,28 @@ impl DesktopEngine {
                 ..
             } => {
                 let mods = parse_modifiers(&modifiers, is_macos)?;
+                let target = match target {
+                    Target::Query {
+                        query,
+                        role,
+                        app,
+                        window_id,
+                        timeout_ms,
+                    } => {
+                        let (ref_id, _) = self.resolve_query_target(
+                            &query,
+                            role.as_deref(),
+                            app.as_deref(),
+                            window_id,
+                            timeout_ms,
+                            policy,
+                            active_sid,
+                            post_target_hint,
+                        )?;
+                        Target::Ref { ref_id }
+                    }
+                    other => other,
+                };
                 match target {
                     Target::Ref { ref_id } => {
                         let resolved = self.backend.resolve_ref(&ref_id)?;
@@ -3824,9 +4197,32 @@ impl DesktopEngine {
                         }
                         Ok(run)
                     }
+                    Target::Query { .. } => unreachable!("resolved above"),
                 }
             }
             ActionStep::Hover { target, .. } => {
+                let target = match target {
+                    Target::Query {
+                        query,
+                        role,
+                        app,
+                        window_id,
+                        timeout_ms,
+                    } => {
+                        let (ref_id, _) = self.resolve_query_target(
+                            &query,
+                            role.as_deref(),
+                            app.as_deref(),
+                            window_id,
+                            timeout_ms,
+                            policy,
+                            active_sid,
+                            post_target_hint,
+                        )?;
+                        Target::Ref { ref_id }
+                    }
+                    other => other,
+                };
                 let explicit_display = matches!(
                     target,
                     Target::Point {
@@ -3853,6 +4249,50 @@ impl DesktopEngine {
                 ..
             } => {
                 let mods = parse_modifiers(&modifiers, is_macos)?;
+                let from = match from {
+                    Target::Query {
+                        query,
+                        role,
+                        app,
+                        window_id,
+                        timeout_ms,
+                    } => {
+                        let (ref_id, _) = self.resolve_query_target(
+                            &query,
+                            role.as_deref(),
+                            app.as_deref(),
+                            window_id,
+                            timeout_ms,
+                            policy,
+                            active_sid,
+                            post_target_hint,
+                        )?;
+                        Target::Ref { ref_id }
+                    }
+                    other => other,
+                };
+                let to = match to {
+                    Target::Query {
+                        query,
+                        role,
+                        app,
+                        window_id,
+                        timeout_ms,
+                    } => {
+                        let (ref_id, _) = self.resolve_query_target(
+                            &query,
+                            role.as_deref(),
+                            app.as_deref(),
+                            window_id,
+                            timeout_ms,
+                            policy,
+                            active_sid,
+                            post_target_hint,
+                        )?;
+                        Target::Ref { ref_id }
+                    }
+                    other => other,
+                };
                 let explicit_display = matches!(
                     from,
                     Target::Point {
@@ -3887,65 +4327,110 @@ impl DesktopEngine {
                 direction,
                 amount,
                 ..
-            } => match target {
-                Target::Ref { ref_id } => {
-                    let resolved = self.backend.resolve_ref(&ref_id)?;
-                    self.ensure_app_allowed_with_options(
-                        &resolved.app,
-                        policy,
-                        false,
-                        already_confirmed,
-                    )?;
-                    // When pointer-wheel fallback is permitted, also verify policy on whichever
-                    // window currently sits at the target point (prevents scrolling an occluding
-                    // denied app on backends without window activation or background AX scroll).
-                    if focus_mode != FocusMode::Background
-                        && let Some(bounds) = resolved.bounds.filter(|b| !b.is_empty())
-                        && let Some(top) = self.backend.app_at_point(bounds.center())?
-                    {
+            } => {
+                let target = match target {
+                    Target::Query {
+                        query,
+                        role,
+                        app,
+                        window_id,
+                        timeout_ms,
+                    } => {
+                        let (ref_id, _) = self.resolve_query_target(
+                            &query,
+                            role.as_deref(),
+                            app.as_deref(),
+                            window_id,
+                            timeout_ms,
+                            policy,
+                            active_sid,
+                            post_target_hint,
+                        )?;
+                        Target::Ref { ref_id }
+                    }
+                    other => other,
+                };
+                match target {
+                    Target::Ref { ref_id } => {
+                        let resolved = self.backend.resolve_ref(&ref_id)?;
                         self.ensure_app_allowed_with_options(
-                            &top,
+                            &resolved.app,
                             policy,
                             false,
                             already_confirmed,
                         )?;
+                        // When pointer-wheel fallback is permitted, also verify policy on whichever
+                        // window currently sits at the target point (prevents scrolling an occluding
+                        // denied app on backends without window activation or background AX scroll).
+                        if focus_mode != FocusMode::Background
+                            && let Some(bounds) = resolved.bounds.filter(|b| !b.is_empty())
+                            && let Some(top) = self.backend.app_at_point(bounds.center())?
+                        {
+                            self.ensure_app_allowed_with_options(
+                                &top,
+                                policy,
+                                false,
+                                already_confirmed,
+                            )?;
+                        }
+                        let post_target = post_target_from_resolved(&resolved);
+                        let info = self
+                            .backend
+                            .scroll_ref(&ref_id, direction, amount, focus_mode)?;
+                        Ok(StepRun::mutating(info.detail, info.used_background)
+                            .with_optional_target(post_target))
                     }
-                    let post_target = post_target_from_resolved(&resolved);
-                    let info = self
-                        .backend
-                        .scroll_ref(&ref_id, direction, amount, focus_mode)?;
-                    Ok(StepRun::mutating(info.detail, info.used_background)
-                        .with_optional_target(post_target))
+                    point_target @ Target::Point { display, .. } => {
+                        let (p, post_target) = self.resolve_target_point(&point_target)?;
+                        if let Some(app) = self.backend.app_at_point(p)? {
+                            self.ensure_app_allowed_with_options(
+                                &app,
+                                policy,
+                                false,
+                                already_confirmed,
+                            )?;
+                        }
+                        let info = self.backend.scroll(p, direction, amount, focus_mode)?;
+                        let mut run = StepRun::mutating(info.detail, info.used_background)
+                            .with_optional_target(post_target);
+                        if display.is_some() {
+                            run.post_target = PostTargetUpdate::Clear;
+                        }
+                        Ok(run)
+                    }
+                    Target::Query { .. } => unreachable!("resolved above"),
                 }
-                point_target @ Target::Point { display, .. } => {
-                    let (p, post_target) = self.resolve_target_point(&point_target)?;
-                    if let Some(app) = self.backend.app_at_point(p)? {
-                        self.ensure_app_allowed_with_options(
-                            &app,
-                            policy,
-                            false,
-                            already_confirmed,
-                        )?;
-                    }
-                    let info = self.backend.scroll(p, direction, amount, focus_mode)?;
-                    let mut run = StepRun::mutating(info.detail, info.used_background)
-                        .with_optional_target(post_target);
-                    if display.is_some() {
-                        run.post_target = PostTargetUpdate::Clear;
-                    }
-                    Ok(run)
-                }
-            },
+            }
             ActionStep::SetText {
                 ref_id,
+                query,
+                role,
+                app,
+                window_id,
+                timeout_ms,
                 text,
                 replace,
                 submit,
                 method,
                 ..
             } => {
+                let effective_ref_id = if let Some(q) = query {
+                    let (resolved_ref, _) = self.resolve_query_target(
+                        &q,
+                        role.as_deref(),
+                        app.as_deref(),
+                        window_id,
+                        timeout_ms,
+                        policy,
+                        active_sid,
+                        post_target_hint,
+                    )?;
+                    Some(resolved_ref)
+                } else {
+                    ref_id
+                };
                 let mut post_target = None;
-                if let Some(r) = &ref_id {
+                if let Some(r) = &effective_ref_id {
                     let resolved = self.backend.resolve_ref(r)?;
                     self.ensure_app_allowed_with_options(
                         &resolved.app,
@@ -3958,7 +4443,7 @@ impl DesktopEngine {
                     self.ensure_app_allowed_with_options(&app, policy, true, already_confirmed)?;
                 }
                 let info = self.backend.set_text(
-                    ref_id.as_deref(),
+                    effective_ref_id.as_deref(),
                     &text,
                     replace,
                     submit,
@@ -4161,6 +4646,251 @@ impl DesktopEngine {
         }
     }
 
+    fn current_window_title(
+        &self,
+        app: Option<&str>,
+        window_id: Option<u32>,
+    ) -> Result<(Option<String>, Option<u32>), RpcError> {
+        let wins = self.backend.windows(app)?;
+        let win = if let Some(wid) = window_id {
+            wins.into_iter().find(|w| w.id == wid)
+        } else {
+            wins.iter()
+                .find(|w| w.focused)
+                .cloned()
+                .or_else(|| wins.into_iter().next())
+        };
+        Ok((
+            win.as_ref().map(|w| w.title.clone()),
+            win.and_then(|w| w.app.pid),
+        ))
+    }
+
+    fn init_wait_tracker(
+        &self,
+        condition: &WaitCondition,
+        policy: &PolicyConfig,
+    ) -> Result<WaitTracker, RpcError> {
+        match condition {
+            WaitCondition::VisualChange { target } => Ok(WaitTracker::Visual(
+                self.backend
+                    .capture_visual_signature_for_source(target, None)?,
+            )),
+            WaitCondition::TitleChanged {
+                from,
+                app,
+                window_id,
+            } => {
+                let baseline = match from {
+                    Some(t) => Some(t.clone()),
+                    None => self.current_window_title(app.as_deref(), *window_id)?.0,
+                };
+                Ok(WaitTracker::Title { baseline })
+            }
+            WaitCondition::Settled { app, window_id, .. } => {
+                let snap = self.capture_snapshot(
+                    &SnapshotParams {
+                        app: app.clone(),
+                        window_id: *window_id,
+                        focus_mode: FocusMode::Background,
+                        ..SnapshotParams::default()
+                    },
+                    policy,
+                )?;
+                let fp = snapshot_structural_fingerprint(&snap);
+                Ok(WaitTracker::Settled {
+                    last_fp: fp,
+                    last_change: Instant::now(),
+                    initial_skipped: false,
+                })
+            }
+            WaitCondition::AnyOf { conditions } => {
+                let mut children = Vec::with_capacity(conditions.len());
+                for c in conditions {
+                    children.push(self.init_wait_tracker(c, policy)?);
+                }
+                Ok(WaitTracker::AnyOf(children))
+            }
+            _ => Ok(WaitTracker::Stateless),
+        }
+    }
+
+    fn check_wait_condition(
+        &self,
+        condition: &WaitCondition,
+        tracker: &mut WaitTracker,
+        policy: &PolicyConfig,
+    ) -> Result<(Option<String>, Option<u32>), RpcError> {
+        match condition {
+            WaitCondition::Exists { query, role, app } => {
+                let (hits, matched_app, _) = self.find_matches_once(
+                    query,
+                    role.as_deref(),
+                    app.as_deref(),
+                    None,
+                    1,
+                    policy,
+                )?;
+                if let Some(hit) = hits.first() {
+                    return Ok((
+                        Some(format!("found {} ({})", hit.ref_id, hit.role)),
+                        matched_app.pid,
+                    ));
+                }
+                Ok((None, matched_app.pid))
+            }
+            WaitCondition::Gone { ref_id, query, app } => {
+                if let Some(r) = ref_id {
+                    match self.backend.resolve_ref(r) {
+                        Err(_) => Ok((Some(format!("{r} is gone")), None)),
+                        Ok(resolved) => Ok((None, resolved.app.pid)),
+                    }
+                } else if let Some(q) = query {
+                    let (hits, matched_app, _) =
+                        self.find_matches_once(q, None, app.as_deref(), None, 1, policy)?;
+                    if hits.is_empty() {
+                        return Ok((Some(format!("no element matching {q:?}")), matched_app.pid));
+                    }
+                    Ok((None, matched_app.pid))
+                } else {
+                    Ok((None, None))
+                }
+            }
+            WaitCondition::FocusedApp { app } => {
+                if let Some(focused) = self.backend.focused_app()? {
+                    if focused.matches_query(app) {
+                        return Ok((Some(format!("{} is focused", focused.name)), focused.pid));
+                    }
+                    return Ok((None, focused.pid));
+                }
+                Ok((None, None))
+            }
+            WaitCondition::WindowTitleContains { text, app } => {
+                let needle = text.to_ascii_lowercase();
+                let wins = self.backend.windows(app.as_deref())?;
+                let pid = wins.first().and_then(|w| w.app.pid);
+                if let Some(w) = wins
+                    .iter()
+                    .find(|w| w.title.to_ascii_lowercase().contains(&needle))
+                {
+                    return Ok((
+                        Some(format!("window w{} matched {:?}", w.id, w.title)),
+                        w.app.pid.or(pid),
+                    ));
+                }
+                Ok((None, pid))
+            }
+            WaitCondition::TitleChanged { app, window_id, .. } => {
+                let (cur_title, pid) = self.current_window_title(app.as_deref(), *window_id)?;
+                if let WaitTracker::Title { baseline } = tracker
+                    && cur_title != *baseline
+                    && let Some(new_title) = cur_title
+                {
+                    return Ok((Some(format!("window title changed to {new_title:?}")), pid));
+                }
+                Ok((None, pid))
+            }
+            WaitCondition::Settled {
+                quiet_ms,
+                app,
+                window_id,
+            } => {
+                if let WaitTracker::Settled {
+                    last_fp,
+                    last_change,
+                    initial_skipped,
+                } = tracker
+                {
+                    let now = Instant::now();
+                    if !*initial_skipped
+                        && now.duration_since(*last_change) < StdDuration::from_millis(*quiet_ms)
+                    {
+                        *initial_skipped = true;
+                        return Ok((None, None));
+                    }
+                    let snap = self.capture_snapshot(
+                        &SnapshotParams {
+                            app: app.clone(),
+                            window_id: *window_id,
+                            focus_mode: FocusMode::Background,
+                            ..SnapshotParams::default()
+                        },
+                        policy,
+                    )?;
+                    let fp = snapshot_structural_fingerprint(&snap);
+                    let pid = snap.app.pid;
+                    let after = Instant::now();
+                    if fp != *last_fp {
+                        *last_fp = fp;
+                        *last_change = after;
+                    } else if after.duration_since(*last_change)
+                        >= StdDuration::from_millis(*quiet_ms)
+                    {
+                        return Ok((Some(format!("UI settled (quiet for {quiet_ms} ms)")), pid));
+                    }
+                    return Ok((None, pid));
+                }
+                Ok((None, None))
+            }
+            WaitCondition::AnyOf { conditions } => {
+                let mut observe_pid = None;
+                if let WaitTracker::AnyOf(trackers) = tracker {
+                    for (idx, (cond, sub_tracker)) in
+                        conditions.iter().zip(trackers.iter_mut()).enumerate()
+                    {
+                        let (hit, pid) = self.check_wait_condition(cond, sub_tracker, policy)?;
+                        if observe_pid.is_none() {
+                            observe_pid = pid;
+                        }
+                        if let Some(detail) = hit {
+                            return Ok((Some(format!("any_of[{idx}]: {detail}")), pid));
+                        }
+                    }
+                }
+                Ok((None, observe_pid))
+            }
+            WaitCondition::VisualChange { target } => {
+                let WaitTracker::Visual(base) = tracker else {
+                    return Ok((None, None));
+                };
+                let sample = self
+                    .backend
+                    .capture_visual_signature_for_source(target, Some(base.source))?;
+                let bounds_changed = matches!(
+                    (base.bounds, sample.bounds),
+                    (Some(a), Some(b)) if !rects_approx_eq(a, b)
+                );
+                if bounds_changed {
+                    return Ok((Some("visual change detected (bounds)".into()), None));
+                }
+                if base.source != sample.source {
+                    // Never compare signatures across distinct capture engines; re-seed baseline.
+                    *base = sample;
+                    return Ok((None, None));
+                }
+                let changed = match (&base.visual_sig, &sample.visual_sig) {
+                    (Some(a), Some(b)) => {
+                        if base.sha.is_some() && base.sha == sample.sha {
+                            false
+                        } else {
+                            crate::frame_ring::max_visual_delta(a, b)
+                                >= crate::frame_ring::DEFAULT_VISUAL_DIFF_THRESHOLD
+                        }
+                    }
+                    _ => match (base.sha.as_deref(), sample.sha.as_deref()) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => false,
+                    },
+                };
+                if changed {
+                    let tag = sample.sha.as_deref().unwrap_or("sig");
+                    return Ok((Some(format!("visual change detected ({tag})")), None));
+                }
+                Ok((None, None))
+            }
+        }
+    }
+
     fn run_wait(
         &self,
         condition: &WaitCondition,
@@ -4170,148 +4900,14 @@ impl DesktopEngine {
     ) -> Result<(bool, u64, String), RpcError> {
         let start = Instant::now();
         let deadline = start + StdDuration::from_millis(timeout_ms);
-
-        // Capture initial lightweight visual sample for VisualChange comparisons without
-        // forcing JPEG encoding when the backend supports direct pixel signatures.
-        let mut initial_visual = if let WaitCondition::VisualChange { target } = condition {
-            Some(
-                self.backend
-                    .capture_visual_signature_for_source(target, None)?,
-            )
-        } else {
-            None
-        };
+        let mut tracker = self.init_wait_tracker(condition, policy)?;
 
         loop {
             self.check_session_not_paused(active_sid)?;
-            let mut observe_pid: Option<u32> = None;
-            match condition {
-                WaitCondition::Exists { query, role, app } => {
-                    let snap = self.capture_snapshot(
-                        &SnapshotParams {
-                            app: app.clone(),
-                            focus_mode: FocusMode::Background,
-                            ..SnapshotParams::default()
-                        },
-                        policy,
-                    )?;
-                    observe_pid = snap.app.pid;
-                    let hits = find_in_snapshot(&snap, query, role.as_deref(), 1);
-                    if let Some(hit) = hits.first() {
-                        return Ok((
-                            true,
-                            start.elapsed().as_millis() as u64,
-                            format!("found {} ({})", hit.ref_id, hit.role),
-                        ));
-                    }
-                }
-                WaitCondition::Gone { ref_id, query, app } => {
-                    if let Some(r) = ref_id {
-                        match self.backend.resolve_ref(r) {
-                            Err(_) => {
-                                return Ok((
-                                    true,
-                                    start.elapsed().as_millis() as u64,
-                                    format!("{r} is gone"),
-                                ));
-                            }
-                            Ok(resolved) => observe_pid = resolved.app.pid,
-                        }
-                    } else if let Some(q) = query {
-                        let snap = self.capture_snapshot(
-                            &SnapshotParams {
-                                app: app.clone(),
-                                focus_mode: FocusMode::Background,
-                                ..SnapshotParams::default()
-                            },
-                            policy,
-                        )?;
-                        observe_pid = snap.app.pid;
-                        if find_in_snapshot(&snap, q, None, 1).is_empty() {
-                            return Ok((
-                                true,
-                                start.elapsed().as_millis() as u64,
-                                format!("no element matching {q:?}"),
-                            ));
-                        }
-                    }
-                }
-                WaitCondition::FocusedApp { app } => {
-                    if let Some(focused) = self.backend.focused_app()? {
-                        observe_pid = focused.pid;
-                        if focused.matches_query(app) {
-                            return Ok((
-                                true,
-                                start.elapsed().as_millis() as u64,
-                                format!("{} is focused", focused.name),
-                            ));
-                        }
-                    }
-                }
-                WaitCondition::WindowTitleContains { text, app } => {
-                    let needle = text.to_ascii_lowercase();
-                    let wins = self.backend.windows(app.as_deref())?;
-                    observe_pid = wins.first().and_then(|w| w.app.pid);
-                    if let Some(w) = wins
-                        .iter()
-                        .find(|w| w.title.to_ascii_lowercase().contains(&needle))
-                    {
-                        return Ok((
-                            true,
-                            start.elapsed().as_millis() as u64,
-                            format!("window w{} matched {:?}", w.id, w.title),
-                        ));
-                    }
-                }
-                WaitCondition::VisualChange { target } => {
-                    let preferred = initial_visual.as_ref().map(|b| b.source);
-                    let sample = self
-                        .backend
-                        .capture_visual_signature_for_source(target, preferred)?;
-                    if let Some(base) = &initial_visual {
-                        let bounds_changed = matches!(
-                            (base.bounds, sample.bounds),
-                            (Some(a), Some(b)) if !rects_approx_eq(a, b)
-                        );
-                        if bounds_changed {
-                            return Ok((
-                                true,
-                                start.elapsed().as_millis() as u64,
-                                "visual change detected (bounds)".into(),
-                            ));
-                        }
-                        if base.source != sample.source {
-                            // Never compare signatures across distinct capture engines (e.g. if a
-                            // warm stream stopped externally and fell back to one-shot with
-                            // identical target bounds); re-seed the baseline on the new engine
-                            // instead of firing a false positive.
-                            initial_visual = Some(sample);
-                        } else {
-                            let changed = match (&base.visual_sig, &sample.visual_sig) {
-                                (Some(a), Some(b)) => {
-                                    if base.sha.is_some() && base.sha == sample.sha {
-                                        false
-                                    } else {
-                                        crate::frame_ring::max_visual_delta(a, b)
-                                            >= crate::frame_ring::DEFAULT_VISUAL_DIFF_THRESHOLD
-                                    }
-                                }
-                                _ => match (base.sha.as_deref(), sample.sha.as_deref()) {
-                                    (Some(a), Some(b)) => a != b,
-                                    _ => false,
-                                },
-                            };
-                            if changed {
-                                let tag = sample.sha.as_deref().unwrap_or("sig");
-                                return Ok((
-                                    true,
-                                    start.elapsed().as_millis() as u64,
-                                    format!("visual change detected ({tag})"),
-                                ));
-                            }
-                        }
-                    }
-                }
+            let (matched_detail, observe_pid) =
+                self.check_wait_condition(condition, &mut tracker, policy)?;
+            if let Some(detail) = matched_detail {
+                return Ok((true, start.elapsed().as_millis() as u64, detail));
             }
 
             let now = Instant::now();
@@ -4328,12 +4924,55 @@ impl DesktopEngine {
                     self.backend
                         .wait_for_visual_frame(target, rem.min(StdDuration::from_millis(120)));
                 }
+                WaitCondition::Settled { quiet_ms, .. } => {
+                    let slice = rem.min(StdDuration::from_millis((*quiet_ms / 2).clamp(25, 100)));
+                    self.backend.wait_for_ui_event(observe_pid, slice);
+                }
+                WaitCondition::AnyOf { conditions } => {
+                    let min_ms = conditions
+                        .iter()
+                        .map(|c| match c {
+                            WaitCondition::Settled { quiet_ms, .. } => {
+                                (*quiet_ms / 2).clamp(25, 100)
+                            }
+                            WaitCondition::VisualChange { .. } => 80,
+                            _ => 150,
+                        })
+                        .min()
+                        .unwrap_or(150);
+                    self.backend
+                        .wait_for_ui_event(observe_pid, rem.min(StdDuration::from_millis(min_ms)));
+                }
                 _ => {
                     self.backend
                         .wait_for_ui_event(observe_pid, rem.min(StdDuration::from_millis(150)));
                 }
             }
         }
+    }
+}
+
+enum WaitTracker {
+    Stateless,
+    Visual(crate::backend::VisualSample),
+    Title {
+        baseline: Option<String>,
+    },
+    Settled {
+        last_fp: u64,
+        last_change: Instant,
+        initial_skipped: bool,
+    },
+    AnyOf(Vec<WaitTracker>),
+}
+
+fn condition_requires_screen_recording(condition: &WaitCondition) -> bool {
+    match condition {
+        WaitCondition::VisualChange { .. } => true,
+        WaitCondition::AnyOf { conditions } => {
+            conditions.iter().any(condition_requires_screen_recording)
+        }
+        _ => false,
     }
 }
 
@@ -5176,6 +5815,11 @@ mod tests {
                         },
                         ActionStep::SetText {
                             ref_id: Some("@e2".into()),
+                            query: None,
+                            role: None,
+                            app: None,
+                            window_id: None,
+                            timeout_ms: None,
                             text: "hello".into(),
                             replace: true,
                             submit: false,
@@ -5527,6 +6171,11 @@ mod tests {
                         },
                         ActionStep::SetText {
                             ref_id: Some("@e2".into()),
+                            query: None,
+                            role: None,
+                            app: None,
+                            window_id: None,
+                            timeout_ms: None,
                             text: "ok".into(),
                             replace: true,
                             submit: false,
@@ -6742,5 +7391,238 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn pillar1_query_targets_wait_conditions_and_post_diff_end_to_end() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // Prime an initial snapshot so PostAction::Diff has a baseline.
+        let initial_snap = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Snapshot(s) => s,
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+        let initial_id = initial_snap.snapshot_id.clone();
+
+        // 1. Multi-step act chaining query targets + intermediate wait(settled) + after: Diff.
+        //    `pre_batch_snapshot` must stay pinned to `initial_id` despite intermediate wait(settled).
+        let act_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::OpenApp {
+                            app: "Notes".into(),
+                            confirm: false,
+                        },
+                        ActionStep::SetText {
+                            ref_id: None,
+                            query: Some("Secret".into()),
+                            role: Some("textfield".into()),
+                            app: None,
+                            window_id: None,
+                            timeout_ms: Some(500),
+                            text: "chained query text".into(),
+                            replace: true,
+                            submit: false,
+                            method: desktop_proto::TextMethod::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Click {
+                            target: Target::Query {
+                                query: "Save".into(),
+                                role: Some("button".into()),
+                                app: None,
+                                window_id: None,
+                                timeout_ms: Some(500),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: desktop_proto::ClickMode::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Wait {
+                            until: WaitCondition::Settled {
+                                quiet_ms: 60,
+                                app: Some("Notes".into()),
+                                window_id: None,
+                            },
+                            timeout_ms: 500,
+                            confirm: false,
+                        },
+                    ],
+                    after: PostAction::Diff,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(act_res.completed, 4);
+        assert!(act_res.error.is_none());
+        assert!(act_res.snapshot.is_none());
+        let diff = act_res
+            .diff
+            .expect("after=diff must populate ActResult.diff");
+        assert_eq!(diff.base_snapshot_id.as_deref(), Some(initial_id.as_str()));
+
+        // 2. Dry-run with query target resolves without mutating backend.
+        let before_actions = backend.state.lock().unwrap().actions_log.len();
+        let dry_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Query {
+                            query: "Save".into(),
+                            role: Some("button".into()),
+                            app: Some("Notes".into()),
+                            window_id: None,
+                            timeout_ms: Some(200),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(dry_res.dry_run);
+        assert_eq!(dry_res.completed, 1);
+        assert!(dry_res.steps[0].detail.contains("click button \"Save\""));
+        assert_eq!(
+            backend.state.lock().unwrap().actions_log.len(),
+            before_actions
+        );
+
+        // 3. Unmatched query target fails cleanly with NotFound after timeout_ms.
+        let missing_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Query {
+                            query: "DefinitelyMissingButton".into(),
+                            role: Some("button".into()),
+                            app: Some("Notes".into()),
+                            window_id: None,
+                            timeout_ms: Some(30),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(missing_res.completed, 0);
+        assert_eq!(missing_res.error.unwrap().code, ErrorCode::NotFound);
+
+        // 4. WaitCondition::TitleChanged with explicit `from` different from current matches immediately.
+        let title_wait = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(desktop_proto::WaitParams {
+                    condition: WaitCondition::TitleChanged {
+                        from: Some("Previous Page".into()),
+                        app: Some("Notes".into()),
+                        window_id: None,
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::Diff,
+                }),
+            )
+            .unwrap();
+        match title_wait {
+            RpcResult::Wait {
+                matched,
+                detail,
+                diff,
+                ..
+            } => {
+                assert!(matched);
+                assert!(detail.contains("window title changed"));
+                assert!(diff.is_some());
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // 5. WaitCondition::AnyOf short-circuits on matching branch #1.
+        let any_wait = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(desktop_proto::WaitParams {
+                    condition: WaitCondition::AnyOf {
+                        conditions: vec![
+                            WaitCondition::Exists {
+                                query: "NoSuchElement".into(),
+                                role: None,
+                                app: Some("Notes".into()),
+                            },
+                            WaitCondition::Exists {
+                                query: "Save".into(),
+                                role: Some("button".into()),
+                                app: Some("Notes".into()),
+                            },
+                        ],
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::None,
+                }),
+            )
+            .unwrap();
+        match any_wait {
+            RpcResult::Wait {
+                matched, detail, ..
+            } => {
+                assert!(matched);
+                assert!(detail.starts_with("any_of[1]:"));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
     }
 }

@@ -412,8 +412,33 @@ pub fn click_ref(
     check_interrupt(stop, paused)?;
     let live = refs.get(ref_id)?;
 
-    // Tier 1: Zero-focus semantic AXPress (fastest, zero cursor warp, works in background).
+    // Tier 1a: Under `ClickMode::Auto`, if a wrapper container (e.g. `group "Copy ..."`) wraps a
+    // single direct interactive control (like an unlabeled icon `AXButton`), delegate AXPress to
+    // that child BEFORE calling AXPress on the container itself (Chromium often advertises a no-op
+    // AXPress on wrapper `AXGroup`s).
+    if click_mode == ClickMode::Auto
+        && button == MouseButton::Left
+        && count == 1
+        && mods.is_empty()
+        && desktop_core::tree::is_label_inheriting_wrapper_role(&live.role)
+        && let Some(child_btn) = find_single_clickable_child(&live.element)
+        && child_btn.perform_action("AXPress").is_ok()
+    {
+        return Ok(StepExecInfo {
+            detail: format!(
+                "pressed clickable child of {ref_id} in {} via AXPress (background)",
+                live.app.name
+            ),
+            used_background: true,
+        });
+    }
+
+    // Tier 1b: Zero-focus semantic AXPress (fastest, zero cursor warp, works in background).
+    // Under `ClickMode::Auto`, skip semantic AXPress on `text`/`heading` leaves (Chromium attaches
+    // no-op AXPress to static text inside React dropdowns) so pointer click dispatches cleanly.
+    let skip_text_semantic = should_skip_direct_semantic_press(click_mode, &live.role);
     let can_semantic = click_mode != ClickMode::Pointer
+        && !skip_text_semantic
         && button == MouseButton::Left
         && count == 1
         && mods.is_empty()
@@ -468,6 +493,59 @@ pub fn click_ref(
         detail: format!("clicked {ref_id} in {} ({})", live.app.name, info.detail),
         used_background: false,
     })
+}
+
+fn should_skip_direct_semantic_press(click_mode: ClickMode, role: &str) -> bool {
+    click_mode == ClickMode::Auto && matches!(role, "text" | "heading")
+}
+
+fn find_single_clickable_child(container: &crate::ax::AxElement) -> Option<crate::ax::AxElement> {
+    find_single_clickable_child_with(
+        container,
+        |el| el.string_attr("AXRole").unwrap_or_default(),
+        |el| el.element_array_attr("AXChildren"),
+    )
+}
+
+fn find_single_clickable_child_with<N, R, C>(
+    container: &N,
+    mut role_of: R,
+    mut children_of: C,
+) -> Option<N>
+where
+    R: FnMut(&N) -> String,
+    C: FnMut(&N) -> Vec<N>,
+{
+    let mut found: Option<N> = None;
+    for child in children_of(container) {
+        let raw_role = role_of(&child);
+        if is_delegatable_clickable_ax_role(&raw_role) {
+            if found.is_some() {
+                // Ambiguous: container holds multiple interactive controls; do not guess.
+                return None;
+            }
+            found = Some(child);
+        } else if raw_role == "AXGroup" {
+            // Unwrap at most one intermediate wrapper group (e.g. `<div aria-label="Copy"><span><button/></span></div>`).
+            for grandchild in children_of(&child) {
+                let grand_role = role_of(&grandchild);
+                if is_delegatable_clickable_ax_role(&grand_role) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(grandchild);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn is_delegatable_clickable_ax_role(raw_role: &str) -> bool {
+    matches!(
+        raw_role,
+        "AXButton" | "AXLink" | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXMenuButton"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1894,5 +1972,94 @@ mod tests {
         );
         drop(guard_new);
         assert!(handle.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn smart_click_skips_text_semantic_press_and_delegates_single_clickable_child() {
+        assert!(should_skip_direct_semantic_press(ClickMode::Auto, "text"));
+        assert!(should_skip_direct_semantic_press(
+            ClickMode::Auto,
+            "heading"
+        ));
+        assert!(!should_skip_direct_semantic_press(
+            ClickMode::Auto,
+            "button"
+        ));
+        assert!(!should_skip_direct_semantic_press(
+            ClickMode::Semantic,
+            "text"
+        ));
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct FakeEl {
+            id: &'static str,
+            role: &'static str,
+            children: Vec<FakeEl>,
+        }
+
+        // Single direct button inside wrapper group -> delegated.
+        let single = FakeEl {
+            id: "wrapper",
+            role: "AXGroup",
+            children: vec![
+                FakeEl {
+                    id: "icon",
+                    role: "AXImage",
+                    children: vec![],
+                },
+                FakeEl {
+                    id: "btn",
+                    role: "AXButton",
+                    children: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            find_single_clickable_child_with(&single, |n| n.role.into(), |n| n.children.clone())
+                .map(|n| n.id),
+            Some("btn")
+        );
+
+        // Single button nested inside one decorative AXGroup -> delegated.
+        let nested = FakeEl {
+            id: "wrapper",
+            role: "AXGroup",
+            children: vec![FakeEl {
+                id: "span",
+                role: "AXGroup",
+                children: vec![FakeEl {
+                    id: "btn-nested",
+                    role: "AXButton",
+                    children: vec![],
+                }],
+            }],
+        };
+        assert_eq!(
+            find_single_clickable_child_with(&nested, |n| n.role.into(), |n| n.children.clone())
+                .map(|n| n.id),
+            Some("btn-nested")
+        );
+
+        // Multiple clickable controls inside container -> ambiguous, returns None.
+        let multi = FakeEl {
+            id: "row",
+            role: "AXRow",
+            children: vec![
+                FakeEl {
+                    id: "b1",
+                    role: "AXButton",
+                    children: vec![],
+                },
+                FakeEl {
+                    id: "b2",
+                    role: "AXLink",
+                    children: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            find_single_clickable_child_with(&multi, |n| n.role.into(), |n| n.children.clone()),
+            None
+        );
     }
 }

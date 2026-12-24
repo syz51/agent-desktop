@@ -1444,6 +1444,11 @@ mod tests {
                     steps: vec![
                         ActionStep::SetText {
                             ref_id: Some("@e2".into()),
+                            query: None,
+                            role: None,
+                            app: None,
+                            window_id: None,
+                            timeout_ms: None,
                             text: "hello world".into(),
                             replace: true,
                             submit: false,
@@ -3827,6 +3832,11 @@ mod tests {
                         },
                         ActionStep::SetText {
                             ref_id: None,
+                            query: None,
+                            role: None,
+                            app: None,
+                            window_id: None,
+                            timeout_ms: None,
                             text: "ok".into(),
                             replace: false,
                             submit: false,
@@ -4757,6 +4767,11 @@ mod tests {
                 RpcMethod::Act(ActParams {
                     steps: vec![ActionStep::SetText {
                         ref_id: None,
+                        query: None,
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None,
                         text: secret_text.into(),
                         replace: true,
                         submit: false,

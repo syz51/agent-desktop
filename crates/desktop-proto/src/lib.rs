@@ -17,13 +17,15 @@ pub use keys::{
     KeyCode, KeyCombo, Modifiers, char_to_x11_keysym, parse_key_combo, parse_modifiers,
 };
 pub use rpc::{
-    ActParams, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, DEFAULT_OVERLAY_TTL_MS, ErrorCode,
-    ExcludeWindowsParams, FindParams, ListWindowsParams, MAX_EXCLUDED_WINDOWS,
-    MAX_OPEN_FILE_PATH_CHARS, MAX_OPEN_URL_CHARS, MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS,
-    MAX_OVERLAY_LABEL_CHARS, MAX_OVERLAY_TTL_MS, MAX_READ_TEXT_CHARS, MAX_SCREENSHOT_MAX_WIDTH,
-    MIN_SCREENSHOT_MAX_WIDTH, MenuParams, OverlayParams, ReadTextParams, RpcError, RpcMethod,
-    RpcRequest, RpcResponse, RpcResult, ScreenshotParams, SessionStartParams, SnapshotParams,
-    WaitParams, validate_open_file_path, validate_open_url,
+    ActParams, DEFAULT_DRY_RUN_OVERLAY_TTL_MS, DEFAULT_OVERLAY_TTL_MS,
+    DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode, ExcludeWindowsParams, FindParams,
+    ListWindowsParams, MAX_ANY_OF_CONDITIONS, MAX_EXCLUDED_WINDOWS, MAX_OPEN_FILE_PATH_CHARS,
+    MAX_OPEN_URL_CHARS, MAX_OVERLAY_ID_CHARS, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS,
+    MAX_OVERLAY_TTL_MS, MAX_READ_TEXT_CHARS, MAX_SCREENSHOT_MAX_WIDTH, MAX_SETTLED_QUIET_MS,
+    MIN_SCREENSHOT_MAX_WIDTH, MIN_SETTLED_QUIET_MS, MenuParams, OverlayParams, ReadTextParams,
+    RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, ScreenshotParams, SessionStartParams,
+    SnapshotParams, WaitParams, validate_open_file_path, validate_open_url,
+    validate_wait_condition,
 };
 pub use stream::{
     DEFAULT_STREAM_FPS, DEFAULT_STREAM_HEARTBEAT_MS, DEFAULT_STREAM_MIN_DELTA, MAX_STREAM_FPS,
@@ -36,9 +38,9 @@ pub use types::{
     FocusMode, HostStatus, ImageFormat, LeaseInfo, MouseButton, OverlayColor, OverlayItem,
     OverlayStyle, OverlayTarget, PermissionsStatus, Point, PolicyConfig, PolicyMode, PostAction,
     ReadTextMode, ReadTextResult, Rect, ScreenState, ScreenshotResult, ScreenshotTarget,
-    ScrollDirection, Snapshot, SnapshotRenderOptions, StepOutcome, Target, TextMethod, UiNode,
-    WaitCondition, WindowInfo, best_matching_window, filter_render_actions, filter_windows_by_app,
-    fit_screenshot, fit_screenshot_for, is_input_value_role, parse_overlay_color,
-    rendered_display_name, sanitize_text, screenshot_to_global, truncate_read_text,
-    write_visible_actions,
+    ScrollDirection, Snapshot, SnapshotDiff, SnapshotDiffNode, SnapshotRenderOptions, StepOutcome,
+    Target, TextMethod, UiNode, WaitCondition, WindowInfo, best_matching_window,
+    filter_render_actions, filter_windows_by_app, fit_screenshot, fit_screenshot_for,
+    is_input_value_role, parse_overlay_color, rendered_display_name, sanitize_text,
+    screenshot_to_global, truncate_read_text, write_visible_actions,
 };

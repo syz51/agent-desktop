@@ -127,6 +127,11 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
                 steps: vec![
                     ActionStep::SetText {
                         ref_id: Some("@e2".into()),
+                        query: None,
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None,
                         text: "remote fleet".into(),
                         replace: true,
                         submit: false,

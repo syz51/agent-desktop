@@ -793,6 +793,30 @@ enum WaitAction {
         #[arg(long)]
         app: Option<String>,
     },
+    /// Wait until a window title changes (from an optional baseline title).
+    TitleChanged {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        window_id: Option<u32>,
+    },
+    /// Wait until the window's AX tree stays structurally stable for `quiet_ms`.
+    Settled {
+        #[arg(long, default_value_t = 300)]
+        quiet_ms: u64,
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        window_id: Option<u32>,
+    },
+    /// Wait until any of the JSON-encoded conditions matches first.
+    AnyOf {
+        /// JSON array of WaitCondition objects.
+        #[arg(value_parser = parse_wait_conditions_json)]
+        conditions: Vec<WaitCondition>,
+    },
     /// Wait until a display, window, app, or screen region visually changes.
     VisualChange {
         #[arg(long, conflicts_with_all = ["window", "app"])]
@@ -928,6 +952,11 @@ fn parse_point_arg(raw: &str) -> std::result::Result<(f64, f64), String> {
     Ok((x, y))
 }
 
+fn parse_wait_conditions_json(raw: &str) -> std::result::Result<Vec<WaitCondition>, String> {
+    serde_json::from_str::<Vec<WaitCondition>>(raw)
+        .map_err(|err| format!("invalid wait conditions JSON array: {err}"))
+}
+
 impl From<WaitAction> for WaitCondition {
     fn from(action: WaitAction) -> Self {
         match action {
@@ -935,6 +964,25 @@ impl From<WaitAction> for WaitCondition {
             WaitAction::Gone { ref_id, query, app } => Self::Gone { ref_id, query, app },
             WaitAction::FocusedApp { app } => Self::FocusedApp { app },
             WaitAction::WindowTitle { text, app } => Self::WindowTitleContains { text, app },
+            WaitAction::TitleChanged {
+                from,
+                app,
+                window_id,
+            } => Self::TitleChanged {
+                from,
+                app,
+                window_id,
+            },
+            WaitAction::Settled {
+                quiet_ms,
+                app,
+                window_id,
+            } => Self::Settled {
+                quiet_ms,
+                app,
+                window_id,
+            },
+            WaitAction::AnyOf { conditions } => Self::AnyOf { conditions },
             WaitAction::VisualChange {
                 display,
                 window,
@@ -1018,6 +1066,7 @@ impl From<CliImageFormat> for ImageFormat {
 enum CliPostAction {
     None,
     Snapshot,
+    Diff,
     Screenshot,
     Annotated,
 }
@@ -1027,6 +1076,7 @@ impl From<CliPostAction> for PostAction {
         match v {
             CliPostAction::None => Self::None,
             CliPostAction::Snapshot => Self::Snapshot,
+            CliPostAction::Diff => Self::Diff,
             CliPostAction::Screenshot => Self::Screenshot,
             CliPostAction::Annotated => Self::Annotated,
         }
@@ -1545,11 +1595,15 @@ async fn run_cli_command(
                 elapsed_ms,
                 ref detail,
                 ref snapshot,
+                ref diff,
                 ref screenshot,
             } = res
             {
                 let state = if matched { "matched" } else { "timed out" };
                 println!("wait: {state} in {elapsed_ms}ms ({detail})");
+                if let Some(diff) = diff {
+                    println!("{}", diff.render_compact());
+                }
                 if let Some(snap) = snapshot {
                     print!("{}", snap.render_compact());
                 }

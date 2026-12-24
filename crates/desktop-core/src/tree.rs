@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use desktop_proto::{
-    ElementAction, FindMatch, Rect, Snapshot, UiNode, rendered_display_name, sanitize_text,
+    ElementAction, FindMatch, Rect, Snapshot, SnapshotDiff, SnapshotDiffNode, UiNode,
+    rendered_display_name, sanitize_text,
 };
 
 use crate::backend::AnnotateBox;
@@ -932,7 +933,21 @@ fn build_subtree<R>(
     }
 }
 
+/// Returns `true` for labeled wrapper roles whose display label may be inherited by a direct
+/// unlabeled primary interactive child (e.g. `<div aria-label="Copy ..."><button><svg/></button></div>`).
+#[must_use]
+pub fn is_label_inheriting_wrapper_role(role: &str) -> bool {
+    matches!(
+        role,
+        "group" | "generic" | "row" | "cell" | "listitem" | "panel"
+    )
+}
+
 /// Search a snapshot's UI tree by case-insensitive substring across title, label, value, and role.
+///
+/// Direct unlabeled primary interactive children (such as an icon-only `<button>` inside a
+/// labeled `<group aria-label="Copy ...">`) inherit their immediate wrapper parent's label for
+/// query matching so `find(query: "Copy", role: "button")` resolves the actual clickable control.
 #[must_use]
 pub fn find_in_snapshot(
     snapshot: &Snapshot,
@@ -950,6 +965,7 @@ pub fn find_in_snapshot(
         &snapshot.root,
         &q,
         role_q.as_deref(),
+        None,
         limit,
         &mut path,
         &mut matches,
@@ -961,6 +977,7 @@ fn visit_find(
     node: &UiNode,
     query: &str,
     role_filter: Option<&str>,
+    inherited_wrapper_label: Option<&str>,
     limit: usize,
     path: &mut Vec<String>,
     out: &mut Vec<FindMatch>,
@@ -969,6 +986,12 @@ fn visit_find(
         return;
     }
     let role_matches = role_filter.is_none_or(|rf| node.role.to_ascii_lowercase().contains(rf));
+    let has_own_text = node.title.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || node.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || node.value.as_deref().is_some_and(|s| !s.is_empty());
+    let inherited_match = !has_own_text
+        && is_primary_interactive_role(&node.role)
+        && inherited_wrapper_label.is_some_and(|lbl| lbl.contains(query));
     let text_matches = query.is_empty()
         || node
             .title
@@ -982,7 +1005,8 @@ fn visit_find(
             .value
             .as_deref()
             .is_some_and(|v| v.to_ascii_lowercase().contains(query))
-        || node.role.to_ascii_lowercase().contains(query);
+        || node.role.to_ascii_lowercase().contains(query)
+        || inherited_match;
 
     if role_matches && text_matches {
         out.push(FindMatch {
@@ -997,21 +1021,248 @@ fn visit_find(
         });
     }
 
-    let label = node
-        .title
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| node.label.as_deref().filter(|s| !s.is_empty()))
+    let own_display = rendered_display_name(node.title.as_deref(), node.label.as_deref());
+    let next_inherited = if is_label_inheriting_wrapper_role(&node.role) {
+        if let Some(d) = own_display.as_deref() {
+            Some(d.to_ascii_lowercase())
+        } else {
+            inherited_wrapper_label.map(str::to_string)
+        }
+    } else {
+        None
+    };
+
+    let label = own_display
         .map(|s| format!("{}:{s}", node.role))
         .unwrap_or_else(|| node.role.clone());
     path.push(label);
     for child in &node.children {
-        visit_find(child, query, role_filter, limit, path, out);
+        visit_find(
+            child,
+            query,
+            role_filter,
+            next_inherited.as_deref(),
+            limit,
+            path,
+            out,
+        );
         if out.len() >= limit {
             break;
         }
     }
     path.pop();
+}
+
+const MAX_DIFF_REMOVED_ITEMS: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiffNodeKey {
+    parent_path: String,
+    role: String,
+    display_name: String,
+    ordinal: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffNodeState {
+    value: Option<String>,
+    enabled: bool,
+    focused: bool,
+    selected: bool,
+}
+
+fn collect_diff_entries(
+    node: &UiNode,
+    path: &mut Vec<String>,
+    seen_counts: &mut HashMap<(String, String, String), usize>,
+    out: &mut Vec<(DiffNodeKey, DiffNodeState, SnapshotDiffNode)>,
+) {
+    let display_name =
+        rendered_display_name(node.title.as_deref(), node.label.as_deref()).unwrap_or_default();
+    let compact_path: Vec<String> = path
+        .iter()
+        .filter(|seg| !seg.starts_with("window:") && seg.as_str() != "window")
+        .cloned()
+        .collect();
+    let parent_path = compact_path.join(" > ");
+    let base_key = (parent_path.clone(), node.role.clone(), display_name.clone());
+    let ordinal = {
+        let entry = seen_counts.entry(base_key).or_insert(0);
+        let cur = *entry;
+        *entry += 1;
+        cur
+    };
+    let key = DiffNodeKey {
+        parent_path,
+        role: node.role.clone(),
+        display_name: display_name.clone(),
+        ordinal,
+    };
+    let state = DiffNodeState {
+        value: node.value.clone(),
+        enabled: node.enabled,
+        focused: node.focused,
+        selected: node.selected,
+    };
+    let diff_node = SnapshotDiffNode {
+        ref_id: node.ref_id.clone(),
+        role: node.role.clone(),
+        subrole: node.subrole.clone(),
+        title: node.title.clone(),
+        label: node.label.clone(),
+        value: node.value.clone(),
+        enabled: node.enabled,
+        focused: node.focused,
+        selected: node.selected,
+        actions: node.actions.clone(),
+        path: compact_path,
+    };
+    out.push((key, state, diff_node));
+
+    let seg = if display_name.is_empty() {
+        node.role.clone()
+    } else {
+        format!("{}:{display_name}", node.role)
+    };
+    path.push(seg);
+    for child in &node.children {
+        collect_diff_entries(child, path, seen_counts, out);
+    }
+    path.pop();
+}
+
+/// Compute a compact structural delta between an optional previous snapshot and a new snapshot.
+#[must_use]
+pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> SnapshotDiff {
+    let same_target = prev.is_some_and(|p| {
+        p.app.canonical_key() == next.app.canonical_key()
+            && (p.window_id.is_none() || next.window_id.is_none() || p.window_id == next.window_id)
+    });
+    let base = prev.filter(|_| same_target);
+
+    let mut next_entries = Vec::new();
+    let mut next_path = Vec::new();
+    let mut next_counts = HashMap::new();
+    collect_diff_entries(
+        &next.root,
+        &mut next_path,
+        &mut next_counts,
+        &mut next_entries,
+    );
+
+    let mut prev_map: HashMap<DiffNodeKey, (DiffNodeState, String)> = HashMap::new();
+    let mut prev_order: Vec<DiffNodeKey> = Vec::new();
+    if let Some(p) = base {
+        let mut prev_entries = Vec::new();
+        let mut prev_path = Vec::new();
+        let mut prev_counts = HashMap::new();
+        collect_diff_entries(&p.root, &mut prev_path, &mut prev_counts, &mut prev_entries);
+        for (key, state, node) in prev_entries {
+            let summary = if key.display_name.is_empty() {
+                if let Some(val) = &node.value {
+                    format!("{} {:?}", key.role, sanitize_text(val, 40))
+                } else {
+                    key.role.clone()
+                }
+            } else {
+                format!("{} {:?}", key.role, sanitize_text(&key.display_name, 48))
+            };
+            prev_order.push(key.clone());
+            prev_map.insert(key, (state, summary));
+        }
+    }
+
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged_count = 0usize;
+    let mut seen_in_next = std::collections::HashSet::with_capacity(next_entries.len());
+
+    for (key, state, diff_node) in next_entries {
+        seen_in_next.insert(key.clone());
+        match prev_map.get(&key) {
+            Some((prev_state, _)) => {
+                if *prev_state == state {
+                    unchanged_count += 1;
+                } else {
+                    changed.push(diff_node);
+                }
+            }
+            None => added.push(diff_node),
+        }
+    }
+
+    let mut removed = Vec::new();
+    let mut extra_removed = 0usize;
+    for key in prev_order {
+        if !seen_in_next.contains(&key)
+            && let Some((_, summary)) = prev_map.get(&key)
+        {
+            if removed.len() < MAX_DIFF_REMOVED_ITEMS {
+                removed.push(summary.clone());
+            } else {
+                extra_removed += 1;
+            }
+        }
+    }
+    if extra_removed > 0 {
+        removed.push(format!("... (+{extra_removed} more removed)"));
+    }
+
+    SnapshotDiff {
+        snapshot_id: next.snapshot_id.clone(),
+        base_snapshot_id: base.map(|p| p.snapshot_id.clone()),
+        app: next.app.clone(),
+        window_id: next.window_id,
+        window_title: next.window_title.clone(),
+        title_changed: base.is_some_and(|p| p.window_title != next.window_title),
+        truncated: next.truncated,
+        total_nodes: next.total_nodes,
+        emitted_nodes: next.emitted_nodes,
+        unchanged_count,
+        added,
+        changed,
+        removed,
+    }
+}
+
+/// Fast deterministic FNV-1a structural fingerprint of a snapshot (ignoring transient `@eN` ref IDs
+/// and `elapsed_ms`), used by `WaitCondition::Settled` to detect UI quietness.
+#[must_use]
+pub fn snapshot_structural_fingerprint(snapshot: &Snapshot) -> u64 {
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    fn walk(node: &UiNode, h: &mut u64) {
+        mix(h, node.role.as_bytes());
+        if let Some(t) = &node.title {
+            mix(h, t.as_bytes());
+        }
+        if let Some(l) = &node.label {
+            mix(h, l.as_bytes());
+        }
+        if let Some(v) = &node.value {
+            mix(h, v.as_bytes());
+        }
+        let flags =
+            u8::from(node.enabled) | (u8::from(node.focused) << 1) | (u8::from(node.selected) << 2);
+        mix(h, &[flags]);
+        mix(h, &(node.children.len() as u32).to_le_bytes());
+        for c in &node.children {
+            walk(c, h);
+        }
+    }
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Some(title) = &snapshot.window_title {
+        mix(&mut h, title.as_bytes());
+    }
+    walk(&snapshot.root, &mut h);
+    h
 }
 
 /// Minimum width/height (in display points) for a Set-of-Marks target box.
@@ -3041,5 +3292,209 @@ mod tests {
         );
         assert!(out.emitted_nodes <= 900);
         assert!(out.total_visited <= 4_500);
+    }
+
+    #[test]
+    fn find_in_snapshot_inherits_wrapper_label_for_unlabeled_interactive_child() {
+        let snap = Snapshot {
+            snapshot_id: "s-inherit".into(),
+            app: AppInfo {
+                name: "Helium".into(),
+                bundle_id: Some("net.imput.helium".into()),
+                pid: Some(10),
+                path: None,
+                running: true,
+            },
+            window_id: Some(1),
+            window_title: Some("App".into()),
+            window_bounds: None,
+            truncated: false,
+            total_nodes: 5,
+            emitted_nodes: 5,
+            elapsed_ms: 1,
+            root: UiNode {
+                ref_id: "@e1".into(),
+                role: "window".into(),
+                subrole: None,
+                title: Some("App".into()),
+                label: None,
+                value: None,
+                bounds: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                actions: vec![],
+                children: vec![UiNode {
+                    ref_id: "@e2".into(),
+                    role: "group".into(),
+                    subrole: None,
+                    title: None,
+                    label: Some("Copy thread ID".into()),
+                    value: None,
+                    bounds: None,
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                    actions: vec![],
+                    children: vec![
+                        UiNode {
+                            ref_id: "@e3".into(),
+                            role: "button".into(),
+                            subrole: None,
+                            title: None,
+                            label: None,
+                            value: None,
+                            bounds: None,
+                            enabled: true,
+                            focused: false,
+                            selected: false,
+                            actions: vec![ElementAction::Press],
+                            children: vec![],
+                        },
+                        UiNode {
+                            ref_id: "@e4".into(),
+                            role: "button".into(),
+                            subrole: None,
+                            title: Some("Delete".into()),
+                            label: None,
+                            value: None,
+                            bounds: None,
+                            enabled: true,
+                            focused: false,
+                            selected: false,
+                            actions: vec![ElementAction::Press],
+                            children: vec![],
+                        },
+                    ],
+                }],
+            },
+        };
+
+        let matches = find_in_snapshot(&snap, "Copy thread ID", Some("button"), 5);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].ref_id, "@e3");
+        assert_eq!(matches[0].role, "button");
+        assert!(matches[0].path.iter().any(|p| p.contains("Copy thread ID")));
+    }
+
+    #[test]
+    fn compute_snapshot_diff_tracks_added_changed_removed_and_unchanged() {
+        let mk_snap = |id: &str, title: &str, val: &str, extra_btn: bool, keep_old: bool| {
+            let mut children = vec![UiNode {
+                ref_id: "@e2".into(),
+                role: "textfield".into(),
+                subrole: None,
+                title: Some("Search".into()),
+                label: None,
+                value: Some(val.into()),
+                bounds: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                actions: vec![ElementAction::SetValue],
+                children: vec![],
+            }];
+            if keep_old {
+                children.push(UiNode {
+                    ref_id: "@e3".into(),
+                    role: "button".into(),
+                    subrole: None,
+                    title: Some("Cancel".into()),
+                    label: None,
+                    value: None,
+                    bounds: None,
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                    actions: vec![ElementAction::Press],
+                    children: vec![],
+                });
+            }
+            if extra_btn {
+                children.push(UiNode {
+                    ref_id: "@e4".into(),
+                    role: "button".into(),
+                    subrole: None,
+                    title: Some("Continue".into()),
+                    label: None,
+                    value: None,
+                    bounds: None,
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                    actions: vec![ElementAction::Press],
+                    children: vec![],
+                });
+            }
+            Snapshot {
+                snapshot_id: id.into(),
+                app: AppInfo {
+                    name: "Notes".into(),
+                    bundle_id: Some("com.apple.Notes".into()),
+                    pid: Some(42),
+                    path: None,
+                    running: true,
+                },
+                window_id: Some(101),
+                window_title: Some(title.into()),
+                window_bounds: None,
+                truncated: false,
+                total_nodes: children.len() + 1,
+                emitted_nodes: children.len() + 1,
+                elapsed_ms: 5,
+                root: UiNode {
+                    ref_id: "@e1".into(),
+                    role: "window".into(),
+                    subrole: None,
+                    title: Some(title.into()),
+                    label: None,
+                    value: None,
+                    bounds: None,
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                    actions: vec![],
+                    children,
+                },
+            }
+        };
+
+        let s1 = mk_snap("s1", "Draft", "a", false, true);
+        let s2 = mk_snap("s2", "Saved", "ab", true, false);
+        let diff = compute_snapshot_diff(Some(&s1), &s2);
+        assert_eq!(diff.base_snapshot_id.as_deref(), Some("s1"));
+        assert_eq!(diff.snapshot_id, "s2");
+        assert!(diff.title_changed);
+        assert_eq!(diff.added.iter().filter(|n| n.role == "button").count(), 1);
+        assert!(
+            diff.added
+                .iter()
+                .any(|n| n.title.as_deref() == Some("Continue"))
+        );
+        assert!(
+            diff.changed
+                .iter()
+                .any(|n| n.role == "textfield" && n.value.as_deref() == Some("ab"))
+        );
+        assert!(diff.removed.iter().any(|r| r.contains("Cancel")));
+        let rendered = diff.render_compact();
+        assert!(rendered.contains("snapshot_id: s2 (diff vs s1)"));
+        assert!(rendered.contains("(changed)"));
+        assert!(rendered.contains("Continue"));
+        assert!(rendered.contains("Cancel"));
+
+        // Identical snapshot produces no-changes diff and identical structural fingerprint.
+        let same_diff = compute_snapshot_diff(Some(&s2), &s2);
+        assert!(same_diff.added.is_empty());
+        assert!(same_diff.changed.is_empty());
+        assert!(same_diff.removed.is_empty());
+        assert_eq!(
+            snapshot_structural_fingerprint(&s2),
+            snapshot_structural_fingerprint(&s2)
+        );
+        assert_ne!(
+            snapshot_structural_fingerprint(&s1),
+            snapshot_structural_fingerprint(&s2)
+        );
     }
 }
