@@ -774,7 +774,7 @@ pub fn materialize_isolated_gemini_dir_with_sandbox_allow(
                 }
                 let src_entry = src_cli_dir.join(&name);
                 let dst_entry = dst_cli_dir.join(&name);
-                ensure_isolated_symlink(&src_entry, &dst_entry)?;
+                ensure_isolated_cli_entry_symlink(&src_entry, &dst_entry)?;
                 active_cli_entries.insert(name);
             }
         }
@@ -920,6 +920,25 @@ fn write_atomic_0600_json(
         ))
     })?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_isolated_cli_entry_symlink(src: &Path, dst: &Path) -> Result<(), CopilotError> {
+    if let Ok(meta) = fs::symlink_metadata(dst)
+        && meta.file_type().is_file()
+        && fs::symlink_metadata(src).is_ok_and(|s| s.file_type().is_file())
+    {
+        // `agy` periodically refreshes auth/state files via temp-file + `rename()`, which
+        // replaces a per-file symlink inside isolated `antigravity-cli/` with a regular file.
+        // Restore the symlink cleanly so reloads never fall back to unisolated `~/.gemini`.
+        fs::remove_file(dst).map_err(|err| {
+            CopilotError::Config(format!(
+                "failed restoring symlink over rewritten cli file {}: {err}",
+                dst.display()
+            ))
+        })?;
+    }
+    ensure_isolated_symlink(src, dst)
 }
 
 #[cfg(unix)]
@@ -1148,7 +1167,19 @@ fn is_copilot_allowlist_tool(name: &str, args: Option<&Value>) -> bool {
 
 fn extract_mcp_inner_arguments(args: Option<&Value>) -> Option<Value> {
     let val = args?;
-    let map = val.as_object()?;
+    let owned_parsed;
+    let map = match val {
+        Value::Object(map) => map,
+        Value::String(s) => {
+            let unwrapped = unwrap_json_quoted_str(s);
+            if !unwrapped.starts_with('{') {
+                return None;
+            }
+            owned_parsed = serde_json::from_str::<Value>(&unwrapped).ok()?;
+            owned_parsed.as_object()?
+        }
+        _ => return None,
+    };
     if let Some(nested) = map.get("Arguments").or_else(|| map.get("arguments")) {
         match nested {
             Value::Object(_) => return Some(nested.clone()),
@@ -1163,7 +1194,7 @@ fn extract_mcp_inner_arguments(args: Option<&Value>) -> Option<Value> {
             _ => {}
         }
     }
-    Some(val.clone())
+    Some(Value::Object(map.clone()))
 }
 
 fn extract_copilot_allowlist_action(args: Option<&Value>) -> Option<String> {
@@ -12270,6 +12301,30 @@ done
             iso_settings["permissions"]["allow"],
             json!(["command(gh)", "read_url(example.com)"])
         );
+        // Simulate `agy` atomically replacing a symlinked state file with a regular file:
+        // re-materialization must recover cleanly instead of failing back to ~/.gemini.
+        fs::remove_file(cli_dir.join("antigravity-oauth-token-unified")).unwrap();
+        fs::write(
+            cli_dir.join("antigravity-oauth-token-unified"),
+            b"rewritten",
+        )
+        .unwrap();
+        materialize_isolated_gemini_dir_with_sandbox_allow(
+            &src_gemini,
+            &target_gemini,
+            None,
+            &["desktop".to_string()],
+            &["command(gh)".to_string()],
+        )
+        .expect("re-materialize recovers from rewritten regular state file")
+        .expect("isolated path returned");
+        assert!(
+            fs::symlink_metadata(cli_dir.join("antigravity-oauth-token-unified"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
         // Shared source settings.json remains untouched.
         let src_settings: Value = serde_json::from_str(
             &fs::read_to_string(src_gemini.join("antigravity-cli").join("settings.json")).unwrap(),
@@ -12366,7 +12421,32 @@ done
             ));
         }
 
-        // 4. Permission copy formats crisp HUD headline & detail for allowlist prompts.
+        // 4. String-encoded outer `args` JSON is also parsed consistently for list/add and HUD copy.
+        let str_list_args = Value::String(
+            r#"{"ServerName":"copilot","ToolName":"allowlist","Arguments":{"action":"list"}}"#
+                .to_string(),
+        );
+        assert!(is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&str_list_args),
+            &mem_dir,
+            false
+        ));
+        let str_add_args = Value::String(
+            r#"{"ServerName":"copilot","ToolName":"allowlist","Arguments":{"action":"add","rule":"command(gh)","reason":"Check PR status"}}"#
+                .to_string(),
+        );
+        assert!(!is_auto_allowed_permission(
+            "call_mcp_tool",
+            Some(&str_add_args),
+            &mem_dir,
+            false
+        ));
+        let (title_s, detail_s) = format_allowlist_permission_copy(Some(&str_add_args));
+        assert_eq!(title_s, "Add to Copilot allowlist");
+        assert_eq!(detail_s.as_deref(), Some("command(gh) — Check PR status"));
+
+        // 5. Permission copy formats crisp HUD headline & detail for allowlist prompts.
         let (title, detail) = format_allowlist_permission_copy(Some(&json!({
             "ServerName": "copilot",
             "ToolName": "allowlist",

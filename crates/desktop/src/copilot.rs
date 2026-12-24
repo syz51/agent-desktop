@@ -34,6 +34,11 @@ use crate::client::DesktopClient;
 /// running Copilot HUD instance (`~/.local/state/agent-desktop/copilot-hud.sock`).
 pub const HUD_CONTROL_SOCKET_ENV: &str = "DESKTOP_COPILOT_CONTROL_SOCK";
 
+/// Environment variable propagating the active session's effective [`SandboxMode`]
+/// (including CLI `--sandbox-mode` / `--unsafe-skip-permissions` overrides) to the
+/// session-scoped `desktop copilot mcp` server.
+pub const COPILOT_SANDBOX_MODE_ENV: &str = "DESKTOP_COPILOT_SANDBOX_MODE";
+
 /// Non-zero exit code used when a LaunchAgent-managed Copilot HUD performs a
 /// hard self-restart (`EX_TEMPFAIL`), so `KeepAlive.SuccessfulExit = false`
 /// respawns the signed `.app` cleanly while explicit `Quit` (exit `0`) stays
@@ -229,6 +234,24 @@ pub fn persist_sandbox_allowlist_mutation(
         toml::Table::new()
     };
 
+    let lower_layer_has_field = {
+        let paths = resolve_copilot_config_paths(memory_dir);
+        let mut lower_paths = Vec::new();
+        if let Some(p) = paths.legacy_in_memory_dir {
+            lower_paths.push(p);
+        }
+        lower_paths.push(paths.legacy_path);
+        lower_paths.push(paths.shared_path);
+        lower_paths.into_iter().any(|p| {
+            p != path
+                && p.is_file()
+                && std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+                    .is_some_and(|tbl| tbl.contains_key(field))
+        })
+    };
+
     let mut entries: Vec<String> = match table.get(field) {
         Some(toml::Value::Array(arr)) => arr
             .iter()
@@ -237,7 +260,22 @@ pub fn persist_sandbox_allowlist_mutation(
         Some(_) => {
             anyhow::bail!("{field} in {} is not a TOML array", path.display());
         }
-        None => Vec::new(),
+        None => load_layered_copilot_config(memory_dir)
+            .ok()
+            .flatten()
+            .map(|loaded| {
+                if field == "sandbox_allow" {
+                    loaded.config.sandbox_allow
+                } else {
+                    loaded
+                        .config
+                        .extra_add_dirs
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect()
+                }
+            })
+            .unwrap_or_default(),
     };
 
     let matches_entry = |existing: &str| -> bool {
@@ -276,7 +314,7 @@ pub fn persist_sandbox_allowlist_mutation(
 
     let total_entries = entries.len();
     if changed {
-        if entries.is_empty() {
+        if entries.is_empty() && !lower_layer_has_field {
             table.remove(field);
         } else {
             table.insert(
@@ -293,18 +331,15 @@ pub fn persist_sandbox_allowlist_mutation(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| {
+                        format!("failed setting 0700 permissions on {}", parent.display())
+                    })?;
             }
         }
         let seq = LOCAL_TOML_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
-        std::fs::write(&tmp_path, serialized)
-            .with_context(|| format!("failed writing {}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_atomic_0600_toml(&tmp_path, serialized.as_bytes())?;
         std::fs::rename(&tmp_path, &path).with_context(|| {
             let _ = std::fs::remove_file(&tmp_path);
             format!("failed updating {}", path.display())
@@ -336,6 +371,27 @@ pub fn persist_sandbox_allowlist_mutation(
         total_entries,
         isolated_settings_synced,
     })
+}
+
+fn write_atomic_0600_toml(tmp_path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(tmp_path)
+        .with_context(|| format!("failed creating 0600 temp file {}", tmp_path.display()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+        drop(file);
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(err).with_context(|| format!("failed writing {}", tmp_path.display()));
+    }
+    Ok(())
 }
 
 /// Handler for `desktop copilot voice setup`: provisions and verifies local
@@ -1013,10 +1069,16 @@ pub fn build_copilot_mcp_server_spec(
             "--memory-dir".to_string(),
             mem_dir,
         ],
-        env: vec![McpEnvVar {
-            name: HUD_CONTROL_SOCKET_ENV.to_string(),
-            value: sock_str,
-        }],
+        env: vec![
+            McpEnvVar {
+                name: HUD_CONTROL_SOCKET_ENV.to_string(),
+                value: sock_str,
+            },
+            McpEnvVar {
+                name: COPILOT_SANDBOX_MODE_ENV.to_string(),
+                value: cfg.effective_sandbox_mode().as_str().to_string(),
+            },
+        ],
     })
 }
 

@@ -1272,6 +1272,10 @@ t3_environment_id = "env-a"
             "command()",
             "command(*)",
             "command(regex:git.*)",
+            "command(REGEX:git.*)",
+            "command(FOO=1 sudo)",
+            "command(\"sudo\")",
+            "command('sudo')",
             "command(sudo ls)",
             "command(rm -rf /tmp/x)",
             "command(sh -c id)",
@@ -1319,7 +1323,15 @@ t3_environment_id = "env-a"
             );
         }
 
-        // 6. Symlink escaping into isolated gemini dir or $HOME root is also rejected.
+        // 6. Ancestors of $HOME / isolated gemini dir, and dangling/live symlinks into sensitive roots, are rejected.
+        if let Some(home) = dirs::home_dir()
+            && let Some(home_parent) = home.parent()
+        {
+            assert!(validate_allowlist_dir(home_parent.to_str().unwrap()).is_err());
+        }
+        if let Some(iso_parent) = default_isolated_gemini_dir().parent() {
+            assert!(validate_allowlist_dir(iso_parent.to_str().unwrap()).is_err());
+        }
         #[cfg(unix)]
         {
             let tmp = tempfile::tempdir().unwrap();
@@ -1335,6 +1347,19 @@ t3_environment_id = "env-a"
                 ))
                 .is_err()
             );
+            // Dangling symlink targeting a non-existent file inside sensitive ~/.ssh must be rejected.
+            if let Some(home) = dirs::home_dir() {
+                let dangling = tmp.path().join("dangling-ssh-key");
+                std::os::unix::fs::symlink(
+                    home.join(".ssh").join("nonexistent_test_key_98765"),
+                    &dangling,
+                )
+                .unwrap();
+                assert!(
+                    validate_sandbox_allow_rule(&format!("write_file({})", dangling.display()))
+                        .is_err()
+                );
+            }
         }
     }
 }

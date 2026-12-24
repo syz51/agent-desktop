@@ -1708,7 +1708,7 @@ pub fn validate_sandbox_allow_rule(raw: &str) -> Result<String, CopilotError> {
 
     match action.as_str() {
         "command" => {
-            if target.starts_with("regex:") {
+            if target.to_ascii_lowercase().starts_with("regex:") {
                 return Err(CopilotError::InvalidInput(
                     "regex: command rules are not accepted in sandbox_allow; specify a literal command prefix".into(),
                 ));
@@ -1717,16 +1717,33 @@ pub fn validate_sandbox_allow_rule(raw: &str) -> Result<String, CopilotError> {
                 || target.chars().any(|ch| {
                     matches!(
                         ch,
-                        ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\n' | '\r'
+                        ';' | '&'
+                            | '|'
+                            | '`'
+                            | '$'
+                            | '('
+                            | ')'
+                            | '<'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '\\'
+                            | '\n'
+                            | '\r'
                     )
                 })
             {
                 return Err(CopilotError::InvalidInput(format!(
-                    "command allowlist target {target:?} contains disallowed shell metacharacters"
+                    "command allowlist target {target:?} contains disallowed shell metacharacters or quotes"
                 )));
             }
             let normalized = target.split_whitespace().collect::<Vec<_>>().join(" ");
             let first = normalized.split_whitespace().next().unwrap_or("");
+            if first.contains('=') {
+                return Err(CopilotError::InvalidInput(format!(
+                    "command({normalized}) must start with a command binary, not an environment variable assignment"
+                )));
+            }
             let bin = Path::new(first)
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -1803,18 +1820,50 @@ pub fn validate_allowlist_dir(raw: &str) -> Result<PathBuf, CopilotError> {
 }
 
 fn resolve_canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
-    let mut existing = path.to_path_buf();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let name = existing.file_name()?.to_os_string();
-        tail.push(name);
-        existing = existing.parent()?.to_path_buf();
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let mut existing = current.clone();
+        let mut tail = Vec::new();
+        let mut symlink_target: Option<PathBuf> = None;
+
+        loop {
+            match std::fs::symlink_metadata(&existing) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let link = std::fs::read_link(&existing).ok()?;
+                    let resolved_link = if link.is_absolute() {
+                        link
+                    } else {
+                        existing.parent()?.join(link)
+                    };
+                    symlink_target = Some(resolved_link);
+                    break;
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    let name = existing.file_name()?.to_os_string();
+                    tail.push(name);
+                    existing = existing.parent()?.to_path_buf();
+                }
+            }
+        }
+
+        if let Some(mut next) = symlink_target {
+            for seg in tail.into_iter().rev() {
+                next.push(seg);
+            }
+            current = next;
+            continue;
+        }
+
+        let mut canonical = std::fs::canonicalize(&existing).ok()?;
+        for seg in tail.into_iter().rev() {
+            canonical.push(seg);
+        }
+        return Some(canonical);
     }
-    let mut canonical = std::fs::canonicalize(&existing).ok()?;
-    for seg in tail.into_iter().rev() {
-        canonical.push(seg);
-    }
-    Some(canonical)
+    None
 }
 
 fn check_sensitive_write_target(candidate: &Path) -> Result<(), CopilotError> {
@@ -1826,20 +1875,35 @@ fn check_sensitive_write_target(candidate: &Path) -> Result<(), CopilotError> {
     if let Some(home) = dirs::home_dir() {
         let canon_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
         for home_root in [&home, &canon_home] {
-            if candidate == home_root {
+            if candidate == home_root || home_root.starts_with(candidate) {
                 return Err(CopilotError::InvalidInput(
-                    "write/add_dir allowlist must not grant all of $HOME; pick a specific subdirectory".into(),
+                    "write/add_dir allowlist must not grant $HOME or an ancestor of $HOME; pick a specific subdirectory".into(),
                 ));
             }
             for sensitive in [".ssh", ".aws", ".gnupg", ".gemini"] {
                 let root = home_root.join(sensitive);
-                if candidate == root || candidate.starts_with(&root) {
+                if candidate == root || candidate.starts_with(&root) || root.starts_with(candidate)
+                {
                     return Err(CopilotError::InvalidInput(format!(
                         "write/add_dir allowlist refuses sensitive directory {}",
                         root.display()
                     )));
                 }
             }
+        }
+    }
+    let isolated_gemini = crate::agy_session::default_isolated_gemini_dir();
+    let canon_isolated = resolve_canonical_with_missing_tail(&isolated_gemini)
+        .unwrap_or_else(|| isolated_gemini.clone());
+    for iso_root in [&isolated_gemini, &canon_isolated] {
+        if candidate == iso_root
+            || candidate.starts_with(iso_root)
+            || iso_root.starts_with(candidate)
+        {
+            return Err(CopilotError::InvalidInput(
+                "write/add_dir allowlist must not target or encompass Copilot's isolated gemini config directory"
+                    .into(),
+            ));
         }
     }
     let touches_isolated = candidate.components().any(|c| {

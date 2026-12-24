@@ -35,8 +35,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::copilot::{
-    AllowlistMutationOp, AllowlistMutationTarget, HudControlAction, HudControlRequest,
-    default_hud_control_socket_path, persist_sandbox_allowlist_mutation, send_hud_control_request,
+    AllowlistMutationOp, AllowlistMutationTarget, COPILOT_SANDBOX_MODE_ENV, HudControlAction,
+    HudControlRequest, default_hud_control_socket_path, persist_sandbox_allowlist_mutation,
+    send_hud_control_request,
 };
 
 const MAX_REMINDER_DELAY_SECS: i64 = 365 * 24 * 3600;
@@ -649,11 +650,18 @@ impl CopilotMcp {
     }
 
     fn effective_live_config(&self) -> CopilotConfig {
-        load_layered_copilot_config(Some(&self.config.memory_dir))
+        let mut cfg = load_layered_copilot_config(Some(&self.config.memory_dir))
             .ok()
             .flatten()
             .map(|l| l.config)
-            .unwrap_or_else(|| self.config.clone())
+            .unwrap_or_else(|| self.config.clone());
+        if let Ok(raw_mode) = std::env::var(COPILOT_SANDBOX_MODE_ENV)
+            && let Ok(mode) = raw_mode.parse::<desktop_copilot::SandboxMode>()
+        {
+            cfg.sandbox_mode = mode;
+            cfg.unsafe_skip_permissions = mode.is_bypass();
+        }
+        cfg
     }
 
     async fn handle_fleet_status(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
@@ -773,7 +781,7 @@ impl CopilotMcp {
                             tags.push("hub");
                         }
                         tags.push(if p.online { "online" } else { "offline" });
-                        let ip = p.tailscale_ip.as_deref().unwrap_or("-");
+                        let ip = p.display_ip().unwrap_or("-");
                         let os = p.os.as_deref().unwrap_or("-");
                         let _ = write!(
                             out,
@@ -901,10 +909,20 @@ impl CopilotMcp {
 pub(crate) struct TailscalePeerSummary {
     pub hostname: String,
     pub dns_name: Option<String>,
-    pub tailscale_ip: Option<String>,
+    pub tailscale_ips: Vec<String>,
     pub os: Option<String>,
     pub online: bool,
     pub is_self: bool,
+}
+
+impl TailscalePeerSummary {
+    pub(crate) fn display_ip(&self) -> Option<&str> {
+        self.tailscale_ips
+            .iter()
+            .find(|ip| ip.contains('.'))
+            .or_else(|| self.tailscale_ips.first())
+            .map(String::as_str)
+    }
 }
 
 pub(crate) fn parse_tailscale_status_json(raw: &str) -> Result<Vec<TailscalePeerSummary>, String> {
@@ -950,16 +968,18 @@ fn parse_tailscale_node(node: &Value, is_self: bool) -> Option<TailscalePeerSumm
                 .and_then(|d| d.split('.').next())
                 .map(ToString::to_string)
         })?;
-    let tailscale_ip = obj
+    let tailscale_ips: Vec<String> = obj
         .get("TailscaleIPs")
         .and_then(Value::as_array)
-        .and_then(|ips| {
+        .map(|ips| {
             ips.iter()
                 .filter_map(Value::as_str)
-                .find(|ip| ip.contains('.'))
-                .or_else(|| ips.first().and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-        });
+                .collect()
+        })
+        .unwrap_or_default();
     let os = obj
         .get("OS")
         .and_then(Value::as_str)
@@ -973,7 +993,7 @@ fn parse_tailscale_node(node: &Value, is_self: bool) -> Option<TailscalePeerSumm
     Some(TailscalePeerSummary {
         hostname,
         dns_name,
-        tailscale_ip,
+        tailscale_ips,
         os,
         online,
         is_self,
@@ -1001,9 +1021,9 @@ pub(crate) fn match_tailscale_peer_for_url<'a>(
 ) -> Option<&'a TailscalePeerSummary> {
     let host = extract_url_host(url)?.trim().trim_end_matches('.');
     peers.iter().find(|p| {
-        p.tailscale_ip
-            .as_deref()
-            .is_some_and(|ip| ip.eq_ignore_ascii_case(host))
+        p.tailscale_ips
+            .iter()
+            .any(|ip| ip.eq_ignore_ascii_case(host))
             || p.hostname.eq_ignore_ascii_case(host)
             || p.dns_name
                 .as_deref()
@@ -1024,42 +1044,36 @@ fn resolve_tailscale_cli_candidates() -> Vec<PathBuf> {
 }
 
 async fn query_tailscale_peers_async() -> Result<Vec<TailscalePeerSummary>, String> {
-    let task = tokio::task::spawn_blocking(|| {
-        let mut last_err = "tailscale CLI not found".to_string();
-        for bin in resolve_tailscale_cli_candidates() {
-            match std::process::Command::new(&bin)
-                .args(["status", "--json"])
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    return parse_tailscale_status_json(&stdout);
-                }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    last_err = if stderr.is_empty() {
-                        format!("{} exited with status {}", bin.display(), out.status)
-                    } else {
-                        stderr
-                    };
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    last_err = format!("failed running {}: {err}", bin.display());
-                }
+    let mut last_err = "tailscale CLI not found".to_string();
+    for bin in resolve_tailscale_cli_candidates() {
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(["status", "--json"]).kill_on_drop(true);
+        match tokio::time::timeout(TAILSCALE_STATUS_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return parse_tailscale_status_json(&stdout);
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_err = if stderr.is_empty() {
+                    format!("{} exited with status {}", bin.display(), out.status)
+                } else {
+                    stderr
+                };
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(Err(err)) => {
+                last_err = format!("failed running {}: {err}", bin.display());
+            }
+            Err(_) => {
+                return Err(format!(
+                    "tailscale status timed out after {}ms",
+                    TAILSCALE_STATUS_TIMEOUT.as_millis()
+                ));
             }
         }
-        Err(last_err)
-    });
-
-    match tokio::time::timeout(TAILSCALE_STATUS_TIMEOUT, task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => Err(format!("tailscale probe join error: {err}")),
-        Err(_) => Err(format!(
-            "tailscale status timed out after {}ms",
-            TAILSCALE_STATUS_TIMEOUT.as_millis()
-        )),
     }
+    Err(last_err)
 }
 
 fn append_episode_lines(out: &mut String, episodes: impl IntoIterator<Item = EpisodicRecord>) {
@@ -2040,12 +2054,16 @@ mod tests {
         assert_eq!(peers.len(), 3);
         assert!(peers[0].is_self);
         assert_eq!(peers[0].hostname, "mac-a");
-        assert_eq!(peers[0].tailscale_ip.as_deref(), Some("100.64.0.10"));
+        assert_eq!(peers[0].display_ip(), Some("100.64.0.10"));
 
         let matched =
             match_tailscale_peer_for_url("http://100.64.0.2:9488", &peers).expect("match hub IP");
         assert_eq!(matched.hostname, "hub-vps");
         assert!(matched.online);
+
+        let matched_v6 =
+            match_tailscale_peer_for_url("http://[fd7a::2]:9488", &peers).expect("match hub IPv6");
+        assert_eq!(matched_v6.hostname, "hub-vps");
 
         let matched_dns = match_tailscale_peer_for_url("https://mac-b.example.ts.net:9487", &peers)
             .expect("match DNSName");
@@ -2231,6 +2249,56 @@ mod tests {
             .await
             .expect("allowlist remove dir");
         assert!(removed_dir[0].as_text().unwrap().text.contains("removed `"));
+
+        // Also verify lower-layer preservation & non-resurrection when legacy copilot.toml defines sandbox_allow.
+        let legacy_path = tmp.path().join("agent-desktop").join("copilot.toml");
+        std::fs::write(&legacy_path, "sandbox_allow = [\"command(ps)\"]\n").unwrap();
+        // Reset local_path without sandbox_allow so it inherits from legacy layer.
+        std::fs::write(
+            &local_path,
+            format!(
+                "[hub]\nrole = \"spoke\"\nhost_alias = \"mac-a\"\nurl = \"http://{addr}\"\ntoken = \"fleet-status-test-token\"\n"
+            ),
+        )
+        .unwrap();
+        mcp.dispatch(
+            "allowlist",
+            json!({ "action": "add", "rule": "command(gh)" }),
+        )
+        .await
+        .expect("add over legacy layer");
+        let after_add = mcp
+            .dispatch("allowlist", json!({ "action": "list" }))
+            .await
+            .unwrap();
+        let after_add_txt = after_add[0].as_text().unwrap().text.as_str();
+        assert!(after_add_txt.contains("command(ps)"));
+        assert!(after_add_txt.contains("command(gh)"));
+
+        // Removing both must persist an empty array so command(ps) does not resurrect from legacy.
+        mcp.dispatch(
+            "allowlist",
+            json!({ "action": "remove", "rule": "command(ps)" }),
+        )
+        .await
+        .unwrap();
+        mcp.dispatch(
+            "allowlist",
+            json!({ "action": "remove", "rule": "command(gh)" }),
+        )
+        .await
+        .unwrap();
+        let after_clear = mcp
+            .dispatch("allowlist", json!({ "action": "list" }))
+            .await
+            .unwrap();
+        assert!(
+            after_clear[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("sandbox_allow: (none)")
+        );
 
         let _ = shutdown_tx.send(true);
         hub_handle.shutdown().await;
