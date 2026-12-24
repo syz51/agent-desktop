@@ -392,7 +392,14 @@ impl HubStore {
                         .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"))
                         .unwrap_or(origin);
                     let target_host = match rem.target_host.as_deref() {
-                        Some(raw) => crate::types::validate_target_host(raw)?,
+                        Some(raw) => {
+                            let validated = crate::types::validate_target_host(raw)?;
+                            if validated.eq_ignore_ascii_case("local") {
+                                origin_host.to_string()
+                            } else {
+                                validated
+                            }
+                        }
                         None => DEFAULT_REMINDER_TARGET_HOST.to_string(),
                     };
                     tx.execute(
@@ -1828,5 +1835,34 @@ mod tests {
         let snap = store.snapshot().unwrap();
         assert_eq!(snap.reminders.len(), 1);
         assert_eq!(snap.reminders[0].target_host.as_deref(), Some("active"));
+
+        let local_rem = ReminderRecord {
+            id: 3,
+            uid: Some("local-target-uid".into()),
+            created_at: t0(),
+            fire_at: t0() + ChronoDuration::seconds(60),
+            title: "Local".into(),
+            message: "Should resolve to origin host".into(),
+            wake_prompt: None,
+            status: ReminderStatus::Pending,
+            fired_at: None,
+            origin_host: Some("mac-a".into()),
+            target_host: Some("local".into()),
+            hub_seq: None,
+        };
+        store
+            .apply_push_batch(HubPushBatch {
+                origin_host: "mac-a".into(),
+                reminders: vec![local_rem],
+                ..HubPushBatch::default()
+            })
+            .expect("local target_host resolves to origin_host");
+        let snap2 = store.snapshot().unwrap();
+        let resolved = snap2
+            .reminders
+            .iter()
+            .find(|r| r.uid.as_deref() == Some("local-target-uid"))
+            .unwrap();
+        assert_eq!(resolved.target_host.as_deref(), Some("mac-a"));
     }
 }

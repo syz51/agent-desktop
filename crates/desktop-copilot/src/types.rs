@@ -1766,29 +1766,19 @@ pub fn load_layered_copilot_config(
 /// `copilot.toml` only when split files are not in use.
 #[must_use]
 pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> PathBuf {
-    let default_mem = CopilotConfig::default().memory_dir;
-    let config_root = resolve_config_root(memory_dir_override, &default_mem);
-
-    let local_path = config_root.join(LOCAL_CONFIG_FILENAME);
-    let shared_path = config_root.join(SHARED_CONFIG_FILENAME);
-    if local_path.is_file() || shared_path.is_file() {
-        return local_path;
+    let paths = resolve_copilot_config_paths(memory_dir_override);
+    if paths.local_path.is_file() || paths.shared_path.is_file() {
+        return paths.local_path;
     }
-
-    let legacy_in_mem = match memory_dir_override {
-        Some(dir) => (dir != config_root).then(|| dir.join(LEGACY_CONFIG_FILENAME)),
-        None => Some(default_mem.join(LEGACY_CONFIG_FILENAME)),
-    };
-    if let Some(legacy_mem) = legacy_in_mem
+    if let Some(legacy_mem) = paths.legacy_in_memory_dir
         && legacy_mem.is_file()
     {
         return legacy_mem;
     }
-    let legacy_root = config_root.join(LEGACY_CONFIG_FILENAME);
-    if legacy_root.is_file() {
-        return legacy_root;
+    if paths.legacy_path.is_file() {
+        return paths.legacy_path;
     }
-    local_path
+    paths.local_path
 }
 
 /// Resolve the synced shared config path (`copilot.shared.toml`) using the exact
@@ -1796,8 +1786,7 @@ pub fn resolve_local_config_write_path(memory_dir_override: Option<&Path>) -> Pa
 /// `agent-desktop/` for standard `.../agent-desktop/copilot` layouts).
 #[must_use]
 pub fn resolve_shared_config_path(memory_dir_override: Option<&Path>) -> PathBuf {
-    let default_mem = CopilotConfig::default().memory_dir;
-    resolve_config_root(memory_dir_override, &default_mem).join(SHARED_CONFIG_FILENAME)
+    resolve_copilot_config_paths(memory_dir_override).shared_path
 }
 
 fn resolve_config_root(memory_dir_override: Option<&Path>, default_mem: &Path) -> PathBuf {

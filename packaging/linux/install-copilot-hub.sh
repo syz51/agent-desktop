@@ -166,12 +166,24 @@ install_atomic "${REPO_ROOT}/packaging/linux/backup-copilot-hub.sh" "${BIN_DIR}/
 echo "Installed ${BIN_DIR}/desktop and ${BIN_DIR}/backup-copilot-hub.sh"
 
 umask 077
+CONFIG_PARENT="$(dirname "${CONFIG_DIR}")"
+CONFIG_PARENT_EXISTED="0"
+if [[ -d "${CONFIG_PARENT}" ]]; then
+  CONFIG_PARENT_EXISTED="1"
+fi
 mkdir -p "${CONFIG_DIR}"
 chmod 0700 "${CONFIG_DIR}"
 
 TOKEN_DIR="$(dirname "${TOKEN_FILE}")"
-mkdir -p "${TOKEN_DIR}"
-chmod 0700 "${TOKEN_DIR}"
+TOKEN_DIR_EXISTED="0"
+if [[ -d "${TOKEN_DIR}" ]]; then
+  TOKEN_DIR_EXISTED="1"
+else
+  mkdir -p "${TOKEN_DIR}"
+fi
+if [[ "${TOKEN_DIR}" == "${CONFIG_DIR}" || "${TOKEN_DIR_EXISTED}" == "0" ]]; then
+  chmod 0700 "${TOKEN_DIR}"
+fi
 
 if [[ ! -f "${TOKEN_FILE}" ]]; then
   TMP_TOKEN="${TOKEN_FILE}.new.$$"
@@ -195,6 +207,18 @@ if [[ ! -f "${LOCAL_CONFIG}" ]] || ! grep -Eq '^[[:space:]]*\[hub\][[:space:]]*$
   echo "Initialized Hub config in ${LOCAL_CONFIG}"
 else
   echo "Existing [hub] section detected in ${LOCAL_CONFIG}; preserving existing config."
+fi
+
+if [[ "${SCOPE}" == "system" ]] && [[ "$(id -u)" -eq 0 ]] && [[ "${SERVICE_USER}" != "root" ]]; then
+  SERVICE_GROUP="$(id -gn "${SERVICE_USER}")"
+  if [[ "${CONFIG_PARENT_EXISTED}" == "0" ]]; then
+    chown "${SERVICE_USER}:${SERVICE_GROUP}" "${CONFIG_PARENT}"
+  fi
+  chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${CONFIG_DIR}"
+  if [[ "${TOKEN_DIR_EXISTED}" == "0" ]]; then
+    chown "${SERVICE_USER}:${SERVICE_GROUP}" "${TOKEN_DIR}"
+  fi
+  chown "${SERVICE_USER}:${SERVICE_GROUP}" "${TOKEN_FILE}"
 fi
 
 render_system_service() {

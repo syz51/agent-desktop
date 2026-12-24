@@ -184,10 +184,13 @@ impl CopilotMcp {
         };
 
         let target = validate_target_host(raw_target).map_err(|e| e.to_string())?;
-        let local_alias = self.config.normalize_host(&self.config.default_host);
-        let is_local_target = target.eq_ignore_ascii_case(&local_alias)
-            || (self.config.canonical_host_alias().is_none()
-                && target.eq_ignore_ascii_case("local"));
+        let local_alias = self
+            .config
+            .canonical_host_alias()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.config.normalize_host(&self.config.default_host));
+        let is_local_target =
+            target.eq_ignore_ascii_case("local") || target.eq_ignore_ascii_case(&local_alias);
 
         if self.config.hub.role == HubRole::Spoke && self.config.hub.normalized_url().is_some() {
             if is_local_target {
@@ -1393,6 +1396,13 @@ mod tests {
         assert!(standalone_err.contains("fleet init --role spoke"));
 
         // 4. Connect Spoke B (`mac-b`) to Hub stream -> MCP notify(target_host: "mac-b") delivers live!
+        //    Also set `default_host = "mac-b"` on Spoke A to verify `hub.host_alias` ("mac-a")
+        //    still governs origin_host and local-vs-remote routing.
+        let mut cfg_a_remote_default = cfg_a.clone();
+        cfg_a_remote_default.default_host = "mac-b".into();
+        let mcp_a_remote_default =
+            CopilotMcp::with_clock(cfg_a_remote_default, clock.clone(), None);
+
         let dir_b = TempDir::new().unwrap();
         let mut cfg_b = CopilotConfig::with_memory_dir(dir_b.path());
         cfg_b.hub = HubConfig {
@@ -1414,7 +1424,7 @@ mod tests {
         let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let live_res = mcp_a
+        let live_res = mcp_a_remote_default
             .dispatch(
                 "notify",
                 json!({

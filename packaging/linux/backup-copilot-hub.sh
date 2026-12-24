@@ -102,8 +102,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Use SQLite online backup API with a 5s busy timeout (WAL-safe, never raw cp).
-sqlite3 -bail "${HUB_DB}" ".timeout 5000" ".backup '${TMP_BACKUP}'"
+# Use SQLite online backup API with a 5s busy timeout (WAL-safe, never raw cp; `-cmd` works on all SQLite 3 versions).
+sqlite3 -bail -cmd ".timeout 5000" "${HUB_DB}" ".backup '${TMP_BACKUP}'"
 chmod 0600 "${TMP_BACKUP}"
 
 if [[ "${COMPRESS}" == "1" ]]; then

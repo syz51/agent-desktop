@@ -1875,9 +1875,20 @@ impl MemoryStore {
             message
         };
         let wake_prompt = input.wake_prompt.as_deref().and_then(non_empty_trimmed);
-        let origin_host = self.config.normalize_host(&self.config.default_host);
+        let origin_host = self
+            .config
+            .canonical_host_alias()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.config.normalize_host(&self.config.default_host));
         let target_host = match input.target_host.as_deref() {
-            Some(raw) => crate::types::validate_target_host(raw)?,
+            Some(raw) => {
+                let validated = crate::types::validate_target_host(raw)?;
+                if validated.eq_ignore_ascii_case("local") {
+                    origin_host.clone()
+                } else {
+                    validated
+                }
+            }
             None => crate::types::DEFAULT_REMINDER_TARGET_HOST.to_string(),
         };
         let uid = uuid::Uuid::new_v4().to_string();
@@ -5213,6 +5224,23 @@ mod tests {
             })
             .expect("MemoryStore::add_reminder normalizes ACTIVE");
         assert_eq!(normalized.target_host.as_deref(), Some("active"));
+
+        // When hub.host_alias is configured, target_host = "local" normalizes to the host alias.
+        let mut spoke_cfg = CopilotConfig::with_memory_dir(tmp.path().join("spoke"));
+        spoke_cfg.hub.host_alias = Some("mac-a".into());
+        spoke_cfg.default_host = "mac-b".into();
+        let spoke_store = MemoryStore::new(spoke_cfg, clock);
+        let local_target = spoke_store
+            .add_reminder(ReminderInput {
+                title: "Local alias".into(),
+                message: "Stay on mac-a".into(),
+                fire_at: base + Duration::seconds(60),
+                wake_prompt: None,
+                target_host: Some("local".into()),
+            })
+            .expect("MemoryStore::add_reminder normalizes local to host_alias");
+        assert_eq!(local_target.origin_host.as_deref(), Some("mac-a"));
+        assert_eq!(local_target.target_host.as_deref(), Some("mac-a"));
     }
 
     #[test]
