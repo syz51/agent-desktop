@@ -497,7 +497,8 @@ desktop copilot stop
 desktop copilot restart
 
 # Fleet-wide Copilot Hub & Spoke commands (Tailscale HTTP + NDJSON sync)
-desktop copilot hub --bind tailscale --port 9488 --token-file ~/.config/agent-desktop/token
+desktop copilot hub --bind tailscale --port 9488 --token-file ~/.config/agent-desktop/hub-token
+desktop copilot fleet init --role spoke --hub-url http://<hub-tailscale-ip>:9488 --host-alias mac-a --token-file ~/.config/agent-desktop/hub-token
 desktop copilot fleet status [--json]
 desktop copilot fleet sync [--json]
 ```
@@ -506,8 +507,9 @@ desktop copilot fleet sync [--json]
 
 To make `desktop-copilot` operate as one unified collaborator across a multi-machine fleet (`mac-a`, `mac-b`, headless Linux servers) with **0 ms network wait on interactive HUD turns**:
 
-- **Layered split configuration:** Loads `copilot.toml` (legacy fallback) → `copilot.shared.toml` (synced portable preferences) → `copilot.local.toml` (host-local overrides, always wins; HUD `[tts].enabled` toggles persist strictly here so muting one machine never mutes another).
-- **Always-on Tailscale Hub (`desktop copilot hub`):** Pure-Rust Axum HTTP + NDJSON push server (`hub.db` SQLite WAL, `0600`) reusing `desktop-core::tailscale` (`detect_tailscale_ipv4` + `TailscaleWhoisCache`) and constant-time SHA-256 bearer token auth over `/v1/copilot/{health,snapshot,delta,docs,push,stream}`. Keeps Tier 1 `desktopd` completely decoupled from Copilot/LLM state.
+- **Layered split configuration & onboarding (`desktop copilot fleet init`):** Loads `copilot.toml` (legacy fallback) → `copilot.shared.toml` (synced portable preferences) → `copilot.local.toml` (host-local overrides, always wins; HUD `[tts].enabled` toggles persist strictly here so muting one machine never mutes another). `desktop copilot fleet init` safely splits an existing legacy `copilot.toml` into `copilot.shared.toml` + `copilot.local.toml` (preserving `copilot.toml.bak`, supporting `--dry-run`, and validating the merged result before writing).
+- **Always-on Tailscale Hub (`desktop copilot hub` + `packaging/linux/`):** Pure-Rust Axum HTTP + NDJSON push server (`hub.db` SQLite WAL, `0600`) reusing `desktop-core::tailscale` (`detect_tailscale_ipv4` + `TailscaleWhoisCache`) and constant-time SHA-256 bearer token auth over `/v1/copilot/{health,snapshot,delta,docs,push,notify,stream}`. Keeps Tier 1 `desktopd` completely decoupled from Copilot/LLM state. Linux systemd unit templates, an online SQLite WAL backup script + timer (`backup-copilot-hub.sh`, `agent-desktop-copilot-hub-backup.{service,timer}`), and an installer (`install-copilot-hub.sh --user|--system`) live in `packaging/linux/`.
+- **Explicit `target_host` routing on `copilot` MCP `reminder` and `notify`:** Both `reminder(action: "add", target_host?)` and `notify(..., target_host?)` accept `"active"` (follow-me to the most recently active unlocked spoke) or an explicit host alias validated at every boundary (`validate_target_host`). Spoke `notify` routes remote or `"active"` alerts via `POST /v1/copilot/notify` (delivering live over `/v1/copilot/stream` or durably queuing in `hub_pending_deliveries` until the host reconnects/unlocks, with clean local fallback if Hub is unreachable for `"active"`).
 - **Versioned document sync with deterministic merge:** Syncs `profile.md`, `playbooks/<slug>.md`, and `copilot.shared.toml` via optimistic CAS (`expected_rev`) against a real local mirror under `~/.config/agent-desktop/copilot/` so `agy acp --add-dir` and offline boots work with zero latency. Concurrent `profile.md` `## Standing Rules` bullet additions merge cleanly via case-insensitive union; divergent prose or playbook conflicts fall back to LWW while preserving a `.conflict-<host>-<ts>.md` copy and alerting the HUD.
 - **Hub-canonical runtime state + local FTS5 replica + outbox:**
   - `episodes` and `events` carry global `uid`, normalized `origin_host` (never bare `"local"`), and monotonic `hub_seq`; local `history.db` serves FTS5 `history_search` in < 5 ms even offline, flushing unsynced rows asynchronously via outbox.

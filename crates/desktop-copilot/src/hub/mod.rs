@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::notify::NotificationRequest;
 use crate::types::{
     ActionLogEntry, BackgroundEventRecord, EpisodicRecord, FleetHostMeta, ReminderRecord,
     TrackedThread,
@@ -224,6 +225,23 @@ pub struct HubHealth {
     pub pending_reminders: usize,
 }
 
+/// Request sent to `POST /v1/copilot/notify` to deliver or queue a notification on a target host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubNotifyRequest {
+    pub origin_host: String,
+    pub target_host: String,
+    pub notification: NotificationRequest,
+}
+
+/// Response returned by `POST /v1/copilot/notify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubNotifyResponse {
+    pub delivered: bool,
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_target: Option<String>,
+}
+
 /// Undelivered reminder/notification queued on Hub while target hosts were asleep/locked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedDelivery {
@@ -256,6 +274,12 @@ pub enum HubStreamEvent {
         fired_at: DateTime<Utc>,
         resolved_target: String,
         hub_seq: i64,
+    },
+    Notification {
+        notification: NotificationRequest,
+        origin_host: String,
+        resolved_target: String,
+        sent_at: DateTime<Utc>,
     },
     PresenceUpdated {
         presence: HostPresence,

@@ -32,11 +32,11 @@ pub use desktop_core::{Clock, SystemClock};
 pub use hub::{
     DOC_KEY_PLAYBOOK_PREFIX, DOC_KEY_PROFILE, DOC_KEY_SHARED_CONFIG, DocMergeOutcome,
     FleetContextState, HostPresence, HubDeliveryEvent, HubDelta, HubDoc, HubDocPushRequest,
-    HubDocPushResponse, HubHealth, HubPushAck, HubPushBatch, HubServerHandle, HubSnapshot,
-    HubStore, HubStreamEvent, HubSyncClient, HubSyncHandle, HubSyncStatus, HubSyncWorker,
-    QueuedDelivery, bind_hub_http, merge_profile_markdown, merge_shared_toml,
-    parse_playbook_doc_key, playbook_doc_key, serve_hub_http, sha256_hex, supervise_hub_http,
-    validate_doc_key,
+    HubDocPushResponse, HubHealth, HubNotifyRequest, HubNotifyResponse, HubPushAck, HubPushBatch,
+    HubServerHandle, HubSnapshot, HubStore, HubStreamEvent, HubSyncClient, HubSyncHandle,
+    HubSyncStatus, HubSyncWorker, QueuedDelivery, bind_hub_http, merge_profile_markdown,
+    merge_shared_toml, parse_playbook_doc_key, playbook_doc_key, serve_hub_http, sha256_hex,
+    supervise_hub_http, validate_doc_key,
 };
 pub use memory::{
     MemoryStore, ProfileUpdate, is_excluded_recent_file_path, is_subagent_thread_id,
@@ -79,7 +79,7 @@ pub use tts::{
 };
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
-    CopilotError, CopilotWatcherConfig, DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
+    CopilotConfigPaths, CopilotError, CopilotWatcherConfig, DEFAULT_AUTO_RESET_CONTEXT_TOKENS,
     DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_COPILOT_MODEL,
     DEFAULT_DICTATION_HOTKEY, DEFAULT_DICTATION_PASTE_SETTLE_MS, DEFAULT_HOST, DEFAULT_HOTKEY,
     DEFAULT_HUB_CONNECT_TIMEOUT_MS, DEFAULT_HUB_PORT, DEFAULT_HUB_SYNC_INTERVAL_SECS,
@@ -110,7 +110,8 @@ pub use types::{
     WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir, display_model_name,
     format_dictated_text, hotkeys_conflict, is_local_t3_environment_id,
     load_layered_copilot_config, merge_toml_tables, parse_double_tap_modifier_hotkey,
-    resolve_executable, resolve_local_config_write_path, resolve_shared_config_path,
+    resolve_copilot_config_paths, resolve_executable, resolve_local_config_write_path,
+    resolve_shared_config_path, split_legacy_copilot_toml, validate_target_host,
 };
 pub use watcher::{
     DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS, DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS,
@@ -925,5 +926,198 @@ capabilities = ["always-on", "macos-gui"]
             format_dictated_text("  Hello world  ", true),
             Some("Hello world ".to_string())
         );
+    }
+
+    #[test]
+    fn validate_target_host_accepts_valid_aliases_and_rejects_bad_inputs() {
+        assert_eq!(validate_target_host("active").unwrap(), "active");
+        assert_eq!(validate_target_host("  ACTIVE ").unwrap(), "active");
+        assert_eq!(validate_target_host("mac-a").unwrap(), "mac-a");
+        assert_eq!(validate_target_host("  mac_b.01  ").unwrap(), "mac_b.01");
+        assert_eq!(validate_target_host("0node").unwrap(), "0node");
+        let max_len = "a".repeat(64);
+        assert_eq!(validate_target_host(&max_len).unwrap(), max_len);
+
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "   ",
+            "mac a",
+            "mac\ta",
+            "mac\na",
+            "mac\0a",
+            "mac/b",
+            "../etc",
+            "-mac",
+            "_mac",
+            ".mac",
+            "mac:9488",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    validate_target_host(bad),
+                    Err(CopilotError::InvalidInput(_))
+                ),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn split_legacy_copilot_toml_separates_all_shared_and_local_fields_losslessly() {
+        let legacy_src = r#"
+idle_reset_secs = 900
+max_action_log = 20
+default_effort = "high"
+default_host = "mac-a"
+hotkey = "cmd+shift+space"
+memory_dir = "/tmp/custom-copilot"
+agy_bin = "/usr/local/bin/agy"
+t3_bin = "/usr/local/bin/t3"
+board_bin = "/usr/local/bin/board"
+unsafe_skip_permissions = false
+model = "gemini-4-neon"
+smart_model = "gemini-4-carbon"
+auto_reset_context_tokens = 150000
+http_mcp_settle_ms = 1200
+cli_timeout_secs = 45
+cli_max_output_bytes = 32768
+notify_on_thread_events = false
+extra_add_dirs = ["/tmp/repo-a"]
+custom_unknown_top = "keep-me"
+
+[watcher]
+notify_on_settle_default = true
+unknown_watcher_key = 7
+
+[tts]
+enabled = true
+model = "mlx-community/OmniVoice-bf16"
+steps = 10
+normalize_digits = false
+idle_unload_secs = 300
+voice_dir = "/tmp/voice"
+voice_design_instruct = "warm, concise"
+uv_bin = "/usr/local/bin/uv"
+python_version = "3.12"
+min_clause_chars = 16
+sample_rate = 24000
+spoken_mode = "verbatim"
+max_fallback_chars = 300
+ack_mode = "llm_only"
+ack_fallback_delay_ms = 1200
+ack_max_age_ms = 2000
+progress_cooldown_secs = 5
+unknown_tts_key = "preserve"
+
+[stt]
+enabled = false
+auto_submit = false
+filter_filler_utterances = false
+hotkey = "double_option"
+mode = "toggle"
+models_dir = "/tmp/models"
+threads = 6
+idle_unload_secs = 420
+vad_threshold_percent = 35
+min_silence_ms = 900
+pause_grace_ms = 450
+min_speech_ms = 250
+max_speech_ms = 12000
+preroll_ms = 350
+
+[dictation]
+enabled = true
+hotkey = "double_control"
+mode = "push_to_talk"
+insert_method = "type"
+restore_clipboard = false
+paste_settle_ms = 250
+trailing_space = true
+
+[hub]
+role = "standalone"
+host_alias = "mac-a"
+
+[fleet_meta.mac-a]
+hostname = "Workstation-A"
+t3_environment_id = "env-a"
+"#;
+
+        let legacy: toml::Table = toml::from_str(legacy_src).expect("parse legacy toml");
+        let (shared, local) = split_legacy_copilot_toml(&legacy);
+
+        // Shared keys landed in shared, NOT local.
+        for k in [
+            "model",
+            "smart_model",
+            "default_effort",
+            "idle_reset_secs",
+            "auto_reset_context_tokens",
+            "notify_on_thread_events",
+        ] {
+            assert!(shared.contains_key(k), "shared should contain {k}");
+            assert!(!local.contains_key(k), "local must not contain {k}");
+        }
+        // Local + unknown keys landed in local, NOT shared.
+        for k in [
+            "hotkey",
+            "extra_add_dirs",
+            "memory_dir",
+            "agy_bin",
+            "t3_bin",
+            "board_bin",
+            "hub",
+            "fleet_meta",
+            "custom_unknown_top",
+        ] {
+            assert!(local.contains_key(k), "local should contain {k}");
+            assert!(!shared.contains_key(k), "shared must not contain {k}");
+        }
+
+        // Section-level spot checks: hardware/paths/enablement stay local, portable UX syncs.
+        let tts_shared = shared["tts"].as_table().unwrap();
+        let tts_local = local["tts"].as_table().unwrap();
+        assert!(tts_shared.contains_key("spoken_mode"));
+        assert!(tts_shared.contains_key("ack_fallback_delay_ms"));
+        assert!(tts_shared.contains_key("voice_design_instruct"));
+        assert!(tts_local.contains_key("enabled"));
+        assert!(tts_local.contains_key("steps"));
+        assert!(tts_local.contains_key("voice_dir"));
+        assert!(tts_local.contains_key("unknown_tts_key"));
+
+        let stt_shared = shared["stt"].as_table().unwrap();
+        let stt_local = local["stt"].as_table().unwrap();
+        assert!(stt_shared.contains_key("mode"));
+        assert!(stt_shared.contains_key("pause_grace_ms"));
+        assert!(stt_local.contains_key("enabled"));
+        assert!(stt_local.contains_key("hotkey"));
+        assert!(stt_local.contains_key("models_dir"));
+        assert!(stt_local.contains_key("threads"));
+
+        let dict_shared = shared["dictation"].as_table().unwrap();
+        let dict_local = local["dictation"].as_table().unwrap();
+        assert!(dict_shared.contains_key("insert_method"));
+        assert!(dict_shared.contains_key("trailing_space"));
+        assert!(dict_local.contains_key("enabled"));
+        assert!(dict_local.contains_key("hotkey"));
+
+        // Lossless merge round-trip: shared + local == exact legacy table!
+        let mut remerged = shared.clone();
+        merge_toml_tables(&mut remerged, local.clone());
+        assert_eq!(remerged, legacy);
+
+        // And both deserialize to the exact same CopilotConfig!
+        let cfg_legacy: CopilotConfig = toml::from_str(&toml::to_string(&legacy).unwrap()).unwrap();
+        let cfg_remerged: CopilotConfig =
+            toml::from_str(&toml::to_string(&remerged).unwrap()).unwrap();
+        assert_eq!(cfg_remerged, cfg_legacy);
+
+        // Ensure empty sub-tables are omitted when a section only contains local keys.
+        let local_only: toml::Table = toml::from_str("[tts]\nenabled = true\n").unwrap();
+        let (s2, l2) = split_legacy_copilot_toml(&local_only);
+        assert!(!s2.contains_key("tts"));
+        assert!(l2.contains_key("tts"));
     }
 }

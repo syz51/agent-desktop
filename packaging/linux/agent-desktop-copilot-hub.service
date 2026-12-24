@@ -1,0 +1,15 @@
+[Unit]
+Description=agent-desktop Fleet Copilot Hub (Tailscale HTTP + NDJSON sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/desktop copilot hub
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+EnvironmentFile=-%h/.config/agent-desktop/copilot-hub.env
+
+[Install]
+WantedBy=default.target

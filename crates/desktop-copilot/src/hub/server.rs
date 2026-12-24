@@ -24,8 +24,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::hub::store::HubStore;
-use crate::hub::{HubDocPushRequest, HubHealth, HubPushBatch, HubStreamEvent};
-use crate::types::{CopilotError, DEFAULT_REMINDER_TARGET_HOST, HubConfig};
+use crate::hub::{
+    HubDocPushRequest, HubHealth, HubNotifyRequest, HubNotifyResponse, HubPushBatch, HubStreamEvent,
+};
+use crate::notify::{NotificationRequest, sanitize_notification};
+use crate::types::{CopilotError, DEFAULT_REMINDER_TARGET_HOST, HubConfig, validate_target_host};
 
 const MAX_HUB_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const STREAM_BROADCAST_CAPACITY: usize = 256;
@@ -223,6 +226,7 @@ pub async fn bind_hub_http(
         .route("/v1/copilot/delta", get(handle_delta))
         .route("/v1/copilot/docs", post(handle_push_doc))
         .route("/v1/copilot/push", post(handle_push_batch))
+        .route("/v1/copilot/notify", post(handle_notify))
         .route("/v1/copilot/stream", get(handle_stream))
         .layer(DefaultBodyLimit::max(MAX_HUB_HTTP_BODY_BYTES))
         .with_state(state);
@@ -636,6 +640,88 @@ async fn handle_push_batch(
     ))
 }
 
+async fn handle_notify(
+    State(state): State<Arc<HubState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<HubNotifyRequest>,
+) -> Result<Json<HubNotifyResponse>, (StatusCode, Json<Value>)> {
+    verify_auth(&state, peer, &headers).await?;
+    let target_host = validate_target_host(&req.target_host).map_err(hub_err_response)?;
+    let clean = sanitize_notification(&req.notification).map_err(hub_err_response)?;
+    let notification = NotificationRequest {
+        title: clean.title,
+        body: clean.body,
+        subtitle: clean.subtitle,
+        sound: clean.sound,
+        toast: req.notification.toast,
+        badge: req.notification.badge,
+    };
+    let origin_host = req.origin_host.trim();
+    let origin_host = if origin_host.is_empty() {
+        "unknown".to_string()
+    } else {
+        origin_host.to_string()
+    };
+
+    let connected = state.connected_host_list();
+    let store = Arc::clone(&state.store);
+    let target_for_resolve = target_host.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        store.resolve_delivery_target(&target_for_resolve, &connected)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?
+    .map_err(hub_err_response)?;
+
+    let sent_at = state.clock.now();
+    if let Some(resolved_alias) = resolved
+        && state.is_host_connected(&resolved_alias)
+    {
+        let ev = HubStreamEvent::Notification {
+            notification,
+            origin_host,
+            resolved_target: resolved_alias.clone(),
+            sent_at,
+        };
+        let _ = state.events_tx.send(ev);
+        return Ok(Json(HubNotifyResponse {
+            delivered: true,
+            queued: false,
+            resolved_target: Some(resolved_alias),
+        }));
+    }
+
+    let ev = HubStreamEvent::Notification {
+        notification,
+        origin_host,
+        resolved_target: target_host.clone(),
+        sent_at,
+    };
+    let queue_store = Arc::clone(&state.store);
+    let target_for_queue = target_host.clone();
+    tokio::task::spawn_blocking(move || queue_store.enqueue_delivery(&target_for_queue, &ev))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?
+        .map_err(hub_err_response)?;
+
+    Ok(Json(HubNotifyResponse {
+        delivered: false,
+        queued: true,
+        resolved_target: None,
+    }))
+}
+
 fn rewrite_resolved_target(event: HubStreamEvent, host_alias: &str) -> HubStreamEvent {
     match event {
         HubStreamEvent::ReminderFired {
@@ -648,6 +734,17 @@ fn rewrite_resolved_target(event: HubStreamEvent, host_alias: &str) -> HubStream
             fired_at,
             resolved_target: host_alias.to_string(),
             hub_seq,
+        },
+        HubStreamEvent::Notification {
+            notification,
+            origin_host,
+            resolved_target: _,
+            sent_at,
+        } => HubStreamEvent::Notification {
+            notification,
+            origin_host,
+            resolved_target: host_alias.to_string(),
+            sent_at,
         },
         other => other,
     }
@@ -744,7 +841,17 @@ async fn handle_stream(
                     }
                     recv = rx.recv() => {
                         match recv {
-                            Ok(ev) => return Some((encode_ndjson_chunk(&ev), (init, rx, hb, shutdown, guard))),
+                            Ok(ev) => {
+                                if let HubStreamEvent::Notification {
+                                    ref resolved_target,
+                                    ..
+                                } = ev
+                                    && !resolved_target.eq_ignore_ascii_case(&guard.host)
+                                {
+                                    continue;
+                                }
+                                return Some((encode_ndjson_chunk(&ev), (init, rx, hb, shutdown, guard)));
+                            }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 let seq = guard.state.store.current_seq().unwrap_or(0);
                                 let ev = HubStreamEvent::Delta {

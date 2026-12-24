@@ -1,0 +1,8 @@
+[Unit]
+Description=agent-desktop Fleet Copilot Hub online SQLite WAL backup
+After=agent-desktop-copilot-hub.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/backup-copilot-hub.sh
+EnvironmentFile=-%h/.config/agent-desktop/copilot-hub.env

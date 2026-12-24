@@ -21,10 +21,12 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::hub::merge::{DocMergeOutcome, merge_profile_markdown, merge_shared_toml, sha256_hex};
 use crate::hub::{
     DOC_KEY_PROFILE, DOC_KEY_SHARED_CONFIG, FleetContextState, HostPresence, HubDelta, HubDoc,
-    HubDocPushRequest, HubDocPushResponse, HubHealth, HubPushAck, HubPushBatch, HubSnapshot,
-    HubStreamEvent, parse_playbook_doc_key, playbook_doc_key,
+    HubDocPushRequest, HubDocPushResponse, HubHealth, HubNotifyRequest, HubNotifyResponse,
+    HubPushAck, HubPushBatch, HubSnapshot, HubStreamEvent, parse_playbook_doc_key,
+    playbook_doc_key,
 };
 use crate::memory::{DEFAULT_PROFILE_TEMPLATE, MemoryStore};
+use crate::notify::NotificationRequest;
 use crate::types::{CopilotConfig, CopilotError, HubRole, ReminderRecord};
 
 const MAX_OUTBOX_BATCH: usize = 100;
@@ -64,6 +66,11 @@ pub enum HubDeliveryEvent {
     ReminderFired {
         reminder: ReminderRecord,
         fired_at: DateTime<Utc>,
+    },
+    /// Hub-routed notification targeted to this host for delivery.
+    Notification {
+        notification: NotificationRequest,
+        origin_host: String,
     },
     /// Tracked thread state changed from another host; HUD should refresh its badge count.
     ThreadsUpdated,
@@ -193,6 +200,22 @@ impl HubSyncClient {
             .post(&url)
             .bearer_auth(&self.token)
             .json(batch)
+            .send()
+            .await
+            .map_err(|err| CopilotError::Hub(format!("POST {url}: {err}")))?;
+        decode_json_response(resp, &url).await
+    }
+
+    pub async fn send_notification(
+        &self,
+        req: &HubNotifyRequest,
+    ) -> Result<HubNotifyResponse, CopilotError> {
+        let url = format!("{}/v1/copilot/notify", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(req)
             .send()
             .await
             .map_err(|err| CopilotError::Hub(format!("POST {url}: {err}")))?;
@@ -1005,6 +1028,19 @@ impl HubSyncWorker {
                                                 });
                                             }
                                         }
+                                        Ok(Some(HubStreamEvent::Notification {
+                                            notification,
+                                            origin_host,
+                                            resolved_target,
+                                            ..
+                                        })) => {
+                                            if resolved_target.eq_ignore_ascii_case(&alias) {
+                                                let _ = delivery_tx.send(HubDeliveryEvent::Notification {
+                                                    notification,
+                                                    origin_host,
+                                                });
+                                            }
+                                        }
                                         Ok(Some(HubStreamEvent::PresenceUpdated { presence })) => {
                                             if let Ok(mut st) = self.status.lock() {
                                                 if let Some(existing) = st
@@ -1621,6 +1657,217 @@ mod tests {
         assert_eq!(got_rem.0.title, "Offline Reminder");
         assert_eq!(got_rem.1, "mac-b");
 
+        let _ = shutdown_tx.send(true);
+        hub_handle.shutdown().await;
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn hub_notify_routes_live_active_explicit_and_offline_queued_deliveries() {
+        let clock = Arc::new(MockClock::new(t0()));
+        let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
+        let hub_cfg = HubConfig {
+            role: HubRole::Hub,
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("notify-route-test-token".into()),
+            require_tailscale: false,
+            ..HubConfig::default()
+        };
+        let (listener, addr, router, hub_handle) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
+                .await
+                .unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_hub_http(listener, router, shutdown_rx).await;
+        });
+        let hub_url = format!("http://{addr}");
+
+        let client_a = HubSyncClient::new(
+            hub_url.clone(),
+            "notify-route-test-token".into(),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+
+        // Connect Spoke A (locked) and Spoke B (unlocked, most recently active).
+        let dir_a = TempDir::new().unwrap();
+        let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
+        cfg_a.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(hub_url.clone()),
+            token: Some("notify-route-test-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
+        let worker_a = HubSyncWorker::new(
+            cfg_a.clone(),
+            dir_a.path().join(SHARED_CONFIG_FILENAME),
+            mem_a,
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_a).unwrap(),
+        );
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let (handle_a, mut rx_a) = worker_a.spawn(stop_a);
+        handle_a.report_presence(true, false, t0());
+
+        let dir_b = TempDir::new().unwrap();
+        let mut cfg_b = CopilotConfig::with_memory_dir(dir_b.path());
+        cfg_b.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-b".into()),
+            url: Some(hub_url.clone()),
+            token: Some("notify-route-test-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
+        let worker_b = HubSyncWorker::new(
+            cfg_b.clone(),
+            dir_b.path().join(SHARED_CONFIG_FILENAME),
+            mem_b,
+            clock.clone(),
+            HubSyncClient::from_config(&cfg_b).unwrap(),
+        );
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
+        handle_b.report_presence(false, true, t0() + ChronoDuration::seconds(10));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Validation: invalid target_host rejected (400).
+        let bad_resp = client_a
+            .send_notification(&HubNotifyRequest {
+                origin_host: "mac-a".into(),
+                target_host: "../bad".into(),
+                notification: NotificationRequest {
+                    title: "Bad".into(),
+                    body: "Should fail".into(),
+                    subtitle: None,
+                    sound: false,
+                    toast: false,
+                    badge: true,
+                },
+            })
+            .await;
+        assert!(bad_resp.is_err());
+
+        // 2. Live `"active"` routing picks unlocked `mac-b` over locked `mac-a`.
+        let active_resp = client_a
+            .send_notification(&HubNotifyRequest {
+                origin_host: "mac-a".into(),
+                target_host: "active".into(),
+                notification: NotificationRequest {
+                    title: "CI Green".into(),
+                    body: "PR #106 passed all checks".into(),
+                    subtitle: None,
+                    sound: true,
+                    toast: true,
+                    badge: true,
+                },
+            })
+            .await
+            .expect("send active notification");
+        assert!(active_resp.delivered);
+        assert!(!active_resp.queued);
+        assert_eq!(active_resp.resolved_target.as_deref(), Some("mac-b"));
+
+        let delivered_b = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx_b.recv().await {
+                    Some(HubDeliveryEvent::Notification {
+                        notification,
+                        origin_host,
+                    }) => break (notification, origin_host),
+                    Some(_) => continue,
+                    None => panic!("spoke B channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("spoke B should receive live HubDeliveryEvent::Notification");
+        assert_eq!(delivered_b.0.title, "CI Green");
+        assert_eq!(delivered_b.1, "mac-a");
+
+        // Ensure locked non-target `mac-a` did NOT receive `mac-b`'s notification.
+        let leaked = tokio::time::timeout(Duration::from_millis(120), async {
+            while let Some(ev) = rx_a.recv().await {
+                if matches!(ev, HubDeliveryEvent::Notification { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !leaked,
+            "notification targeted to mac-b must not leak to mac-a"
+        );
+
+        // 3. Offline explicit host (`mac-c`) is durably queued and drained upon reconnect!
+        let queued_resp = client_a
+            .send_notification(&HubNotifyRequest {
+                origin_host: "mac-a".into(),
+                target_host: "mac-c".into(),
+                notification: NotificationRequest {
+                    title: "Queued Ping".into(),
+                    body: "Deliver when mac-c connects".into(),
+                    subtitle: Some("Fleet".into()),
+                    sound: false,
+                    toast: true,
+                    badge: true,
+                },
+            })
+            .await
+            .expect("queue notification for offline mac-c");
+        assert!(!queued_resp.delivered);
+        assert!(queued_resp.queued);
+        assert_eq!(queued_resp.resolved_target, None);
+
+        // Now Spoke C connects -> receives queued notification immediately!
+        let dir_c = TempDir::new().unwrap();
+        let mut cfg_c = CopilotConfig::with_memory_dir(dir_c.path());
+        cfg_c.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-c".into()),
+            url: Some(hub_url),
+            token: Some("notify-route-test-token".into()),
+            ..HubConfig::default()
+        };
+        let mem_c = Arc::new(MemoryStore::new(cfg_c.clone(), clock.clone()));
+        let worker_c = HubSyncWorker::new(
+            cfg_c.clone(),
+            dir_c.path().join(SHARED_CONFIG_FILENAME),
+            mem_c,
+            clock,
+            HubSyncClient::from_config(&cfg_c).unwrap(),
+        );
+        let stop_c = Arc::new(AtomicBool::new(false));
+        let (handle_c, mut rx_c) = worker_c.spawn(stop_c);
+
+        let drained_c = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx_c.recv().await {
+                    Some(HubDeliveryEvent::Notification {
+                        notification,
+                        origin_host,
+                    }) => break (notification, origin_host),
+                    Some(_) => continue,
+                    None => panic!("spoke C channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("spoke C should receive queued notification on reconnect");
+        assert_eq!(drained_c.0.title, "Queued Ping");
+        assert_eq!(drained_c.0.subtitle.as_deref(), Some("Fleet"));
+        assert_eq!(drained_c.1, "mac-a");
+
+        handle_a.request_shutdown();
+        handle_b.request_shutdown();
+        handle_c.request_shutdown();
         let _ = shutdown_tx.send(true);
         hub_handle.shutdown().await;
         let _ = server_task.await;

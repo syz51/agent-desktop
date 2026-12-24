@@ -10,14 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use desktop_copilot::{
-    AgyStreamSession, CopilotConfig, DesktopCallFuture, DesktopTransport, DictationInsertMethod,
-    FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient, HubSyncWorker, LlmEffort,
-    McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest, ReminderInput, RuntimeIdentity,
-    StreamTurnEvent, StreamTurnOptions, SystemClock, display_model_name, format_dictated_text,
-    format_tool_activity_line, inspect_stt_models, inspect_voice_refs, is_local_stt_compiled,
-    load_layered_copilot_config, resolve_local_config_write_path, resolve_shared_config_path,
+    AgyStreamSession, CopilotConfig, DEFAULT_HUB_PORT, DesktopCallFuture, DesktopTransport,
+    DictationInsertMethod, FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient,
+    HubSyncWorker, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
+    ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
+    display_model_name, format_dictated_text, format_tool_activity_line, inspect_stt_models,
+    inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config, merge_toml_tables,
+    resolve_copilot_config_paths, resolve_local_config_write_path, resolve_shared_config_path,
     sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
-    supervise_hub_http, synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file,
+    split_legacy_copilot_toml, supervise_hub_http, synthesize_and_test_tts, transcribe_live_mic,
+    transcribe_wav_file, validate_target_host,
 };
 #[cfg(target_os = "macos")]
 use desktop_copilot::{DictationConfig, HubDeliveryEvent, TtsAckMode};
@@ -3937,6 +3939,461 @@ pub async fn run_copilot_fleet_sync(
     Ok(())
 }
 
+/// Options for `desktop copilot fleet init`.
+#[derive(Debug, Clone, Default)]
+pub struct CopilotFleetInitOptions {
+    pub role: Option<HubRole>,
+    pub hub_url: Option<String>,
+    pub host_alias: Option<String>,
+    pub token_file: Option<String>,
+    pub bind: Option<String>,
+    pub port: Option<u16>,
+    pub no_require_tailscale: bool,
+    pub dry_run: bool,
+    pub force: bool,
+    pub memory_dir: Option<PathBuf>,
+}
+
+/// Structured result of planning or applying `desktop copilot fleet init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotFleetInitReport {
+    pub role: HubRole,
+    pub dry_run: bool,
+    pub shared_path: PathBuf,
+    pub local_path: PathBuf,
+    pub migrated_legacy_paths: Vec<PathBuf>,
+    pub backup_paths: Vec<PathBuf>,
+    pub shared_toml: String,
+    pub local_toml: String,
+}
+
+fn validate_fleet_hub_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid --hub-url {raw:?}: URL must start with http:// or https://")
+        })?;
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!(
+            "invalid --hub-url {raw:?}: URL must not contain whitespace or control characters"
+        );
+    }
+    let host_part = rest.split('/').next().unwrap_or("");
+    if host_part.is_empty() {
+        anyhow::bail!("invalid --hub-url {raw:?}: missing host");
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+fn read_toml_table_if_exists(path: &Path) -> Result<Option<toml::Table>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed reading {}", path.display()))?;
+    let tbl: toml::Table =
+        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
+    Ok(Some(tbl))
+}
+
+fn write_private_toml_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("copilot.toml");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content.as_bytes())
+        .with_context(|| format!("failed writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed setting 0600 permissions on {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!(
+            "failed moving {} to {}: {err}",
+            tmp.display(),
+            path.display()
+        )
+    })
+}
+
+/// Core testable implementation of `desktop copilot fleet init`: validates flags, splits any
+/// legacy `copilot.toml` into `copilot.shared.toml` + `copilot.local.toml`, applies `[hub]`
+/// overrides, validates the merged `CopilotConfig`, and atomically writes files + `.bak` rename
+/// unless `opts.dry_run` is `true`.
+pub fn plan_and_apply_fleet_init(opts: &CopilotFleetInitOptions) -> Result<CopilotFleetInitReport> {
+    let role = opts.role.unwrap_or_else(|| {
+        if opts.hub_url.is_some() {
+            HubRole::Spoke
+        } else {
+            HubRole::Standalone
+        }
+    });
+
+    let hub_url = opts
+        .hub_url
+        .as_deref()
+        .map(validate_fleet_hub_url)
+        .transpose()?;
+
+    let host_alias = if let Some(raw) = opts.host_alias.as_deref() {
+        let validated =
+            validate_target_host(raw).map_err(|e| anyhow::anyhow!("invalid --host-alias: {e}"))?;
+        if validated.eq_ignore_ascii_case("active") {
+            anyhow::bail!(
+                "invalid --host-alias {raw:?}: \"active\" is reserved for follow-me routing; pick a unique host alias (e.g. \"mac-a\")"
+            );
+        }
+        if validated.eq_ignore_ascii_case("local") {
+            anyhow::bail!(
+                "invalid --host-alias {raw:?}: \"local\" is ambiguous across a fleet; pick a unique host alias (e.g. \"mac-a\")"
+            );
+        }
+        Some(validated)
+    } else {
+        None
+    };
+
+    let token_file = if let Some(raw) = opts.token_file.as_deref() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--token-file must not be empty");
+        }
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
+
+    let bind = if let Some(raw) = opts.bind.as_deref() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--bind must not be empty");
+        }
+        if !trimmed.eq_ignore_ascii_case("tailscale") {
+            trimmed.parse::<std::net::IpAddr>().map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid --bind {raw:?}: expected \"tailscale\" or an IP address ({err})"
+                )
+            })?;
+        }
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
+
+    if opts.port == Some(0) {
+        anyhow::bail!("--port must be within 1..=65535");
+    }
+
+    let paths = resolve_copilot_config_paths(opts.memory_dir.as_deref());
+    let mut legacy_sources = Vec::new();
+    let mut legacy_merged = toml::Table::new();
+    if let Some(ref mem_legacy) = paths.legacy_in_memory_dir
+        && let Some(tbl) = read_toml_table_if_exists(mem_legacy)?
+    {
+        merge_toml_tables(&mut legacy_merged, tbl);
+        legacy_sources.push(mem_legacy.clone());
+    }
+    if let Some(tbl) = read_toml_table_if_exists(&paths.legacy_path)? {
+        merge_toml_tables(&mut legacy_merged, tbl);
+        legacy_sources.push(paths.legacy_path.clone());
+    }
+
+    let existing_shared = read_toml_table_if_exists(&paths.shared_path)?;
+    let existing_local = read_toml_table_if_exists(&paths.local_path)?;
+
+    if !opts.force
+        && let Some(toml::Value::Table(existing_hub)) =
+            existing_local.as_ref().and_then(|t| t.get("hub"))
+    {
+        let mut conflicts = Vec::new();
+        if let Some(cur) = existing_hub.get("role").and_then(toml::Value::as_str)
+            && !cur.eq_ignore_ascii_case(role.as_str())
+        {
+            conflicts.push(format!("hub.role ({cur:?} -> {:?})", role.as_str()));
+        }
+        if let Some(ref new_url) = hub_url
+            && let Some(cur) = existing_hub.get("url").and_then(toml::Value::as_str)
+            && cur.trim().trim_end_matches('/') != new_url.as_str()
+        {
+            conflicts.push(format!("hub.url ({cur:?} -> {new_url:?})"));
+        }
+        if let Some(ref new_alias) = host_alias
+            && let Some(cur) = existing_hub.get("host_alias").and_then(toml::Value::as_str)
+            && cur.trim() != new_alias.as_str()
+        {
+            conflicts.push(format!("hub.host_alias ({cur:?} -> {new_alias:?})"));
+        }
+        if let Some(ref new_tf) = token_file
+            && let Some(cur) = existing_hub.get("token_file").and_then(toml::Value::as_str)
+            && cur.trim() != new_tf.as_str()
+        {
+            conflicts.push(format!("hub.token_file ({cur:?} -> {new_tf:?})"));
+        }
+        if let Some(ref new_bind) = bind
+            && let Some(cur) = existing_hub.get("bind").and_then(toml::Value::as_str)
+            && cur.trim() != new_bind.as_str()
+        {
+            conflicts.push(format!("hub.bind ({cur:?} -> {new_bind:?})"));
+        }
+        if let Some(new_port) = opts.port
+            && let Some(cur) = existing_hub.get("port").and_then(toml::Value::as_integer)
+            && cur != i64::from(new_port)
+        {
+            conflicts.push(format!("hub.port ({cur} -> {new_port})"));
+        }
+        if opts.no_require_tailscale
+            && existing_hub
+                .get("require_tailscale")
+                .and_then(toml::Value::as_bool)
+                == Some(true)
+        {
+            conflicts.push("hub.require_tailscale (true -> false)".to_string());
+        }
+        if !conflicts.is_empty() {
+            anyhow::bail!(
+                "refusing to overwrite conflicting [hub] settings in {}: {} (re-run with --force to overwrite)",
+                paths.local_path.display(),
+                conflicts.join(", ")
+            );
+        }
+    }
+
+    let (planned_shared, mut planned_local) = if !legacy_sources.is_empty() {
+        let (legacy_shared, legacy_local) = split_legacy_copilot_toml(&legacy_merged);
+        let shared = match existing_shared {
+            Some(existing) if opts.force => {
+                let mut out = existing;
+                merge_toml_tables(&mut out, legacy_shared);
+                out
+            }
+            Some(existing) => {
+                let mut out = legacy_shared;
+                merge_toml_tables(&mut out, existing);
+                out
+            }
+            None => legacy_shared,
+        };
+        let local = match existing_local {
+            Some(existing) if opts.force => {
+                let mut out = existing;
+                merge_toml_tables(&mut out, legacy_local);
+                out
+            }
+            Some(existing) => {
+                let mut out = legacy_local;
+                merge_toml_tables(&mut out, existing);
+                out
+            }
+            None => legacy_local,
+        };
+        (shared, local)
+    } else {
+        (
+            existing_shared.unwrap_or_default(),
+            existing_local.unwrap_or_default(),
+        )
+    };
+
+    let hub_entry = planned_local
+        .entry("hub".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !hub_entry.is_table() {
+        *hub_entry = toml::Value::Table(toml::Table::new());
+    }
+    let hub_tbl = hub_entry
+        .as_table_mut()
+        .expect("hub entry initialized as TOML table");
+    hub_tbl.insert(
+        "role".to_string(),
+        toml::Value::String(role.as_str().to_string()),
+    );
+    if let Some(url) = hub_url {
+        hub_tbl.insert("url".to_string(), toml::Value::String(url));
+    }
+    if let Some(alias) = host_alias {
+        hub_tbl.insert("host_alias".to_string(), toml::Value::String(alias));
+    }
+    if let Some(tf) = token_file {
+        hub_tbl.insert("token_file".to_string(), toml::Value::String(tf));
+    }
+    if let Some(b) = bind {
+        hub_tbl.insert("bind".to_string(), toml::Value::String(b));
+    } else if role == HubRole::Hub && !hub_tbl.contains_key("bind") {
+        hub_tbl.insert(
+            "bind".to_string(),
+            toml::Value::String("tailscale".to_string()),
+        );
+    }
+    if let Some(p) = opts.port {
+        hub_tbl.insert("port".to_string(), toml::Value::Integer(i64::from(p)));
+    } else if role == HubRole::Hub && !hub_tbl.contains_key("port") {
+        hub_tbl.insert(
+            "port".to_string(),
+            toml::Value::Integer(i64::from(DEFAULT_HUB_PORT)),
+        );
+    }
+    if opts.no_require_tailscale {
+        hub_tbl.insert("require_tailscale".to_string(), toml::Value::Boolean(false));
+    }
+
+    if role == HubRole::Spoke
+        && hub_tbl
+            .get("url")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        anyhow::bail!(
+            "`--role spoke` requires `--hub-url <URL>` (or an existing `[hub].url` in {})",
+            paths.local_path.display()
+        );
+    }
+
+    // Validate the planned merged config in memory before writing anything to disk.
+    let mut merged_preview = planned_shared.clone();
+    merge_toml_tables(&mut merged_preview, planned_local.clone());
+    let merged_serialized =
+        toml::to_string(&merged_preview).context("failed serializing merged config preview")?;
+    let mut preview_cfg: CopilotConfig =
+        toml::from_str(&merged_serialized).context("planned fleet config failed to parse")?;
+    if let Some(ref dir) = opts.memory_dir {
+        let rerooted = CopilotConfig::with_memory_dir(dir);
+        preview_cfg.memory_dir = rerooted.memory_dir;
+        preview_cfg.profile_path = rerooted.profile_path;
+        preview_cfg.playbooks_dir = rerooted.playbooks_dir;
+        preview_cfg.desk_state_path = rerooted.desk_state_path;
+        preview_cfg.history_db_path = rerooted.history_db_path;
+    }
+    preview_cfg
+        .validate()
+        .map_err(|e| anyhow::anyhow!("planned fleet config failed validation: {e}"))?;
+
+    let shared_body = if planned_shared.is_empty() {
+        String::new()
+    } else {
+        toml::to_string_pretty(&planned_shared).context("failed formatting copilot.shared.toml")?
+    };
+    let shared_toml = format!(
+        "# Synced Fleet Copilot shared preferences (managed by desktop copilot fleet)\n{shared_body}"
+    );
+    let local_body =
+        toml::to_string_pretty(&planned_local).context("failed formatting copilot.local.toml")?;
+    let local_toml = format!(
+        "# Host-local Fleet Copilot overrides (never synced across machines)\n{local_body}"
+    );
+
+    let backup_paths: Vec<PathBuf> = legacy_sources
+        .iter()
+        .map(|p| {
+            let mut os = p.as_os_str().to_os_string();
+            os.push(".bak");
+            PathBuf::from(os)
+        })
+        .collect();
+
+    if !opts.dry_run {
+        write_private_toml_atomic(&paths.shared_path, &shared_toml)?;
+        write_private_toml_atomic(&paths.local_path, &local_toml)?;
+        for (src, dst) in legacy_sources.iter().zip(backup_paths.iter()) {
+            std::fs::rename(src, dst).with_context(|| {
+                format!(
+                    "failed renaming legacy config {} -> {}",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
+        }
+
+        // Verify the final layered config on disk loads and validates cleanly.
+        let loaded = load_layered_copilot_config(opts.memory_dir.as_deref())
+            .map_err(|e| anyhow::anyhow!("post-init config reload failed: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("post-init config reload returned no config files"))?;
+        loaded
+            .config
+            .validate()
+            .map_err(|e| anyhow::anyhow!("post-init config validation failed: {e}"))?;
+    }
+
+    Ok(CopilotFleetInitReport {
+        role,
+        dry_run: opts.dry_run,
+        shared_path: paths.shared_path,
+        local_path: paths.local_path,
+        migrated_legacy_paths: legacy_sources,
+        backup_paths,
+        shared_toml,
+        local_toml,
+    })
+}
+
+/// CLI handler for `desktop copilot fleet init`.
+pub fn run_copilot_fleet_init(opts: &CopilotFleetInitOptions, json_out: bool) -> Result<()> {
+    let report = plan_and_apply_fleet_init(opts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    if report.dry_run {
+        println!("Dry run (no files modified) — planned Fleet Copilot configuration:");
+        println!(
+            "\n=== {} ===\n{}",
+            report.shared_path.display(),
+            report.shared_toml
+        );
+        println!(
+            "=== {} ===\n{}",
+            report.local_path.display(),
+            report.local_toml
+        );
+        for (src, dst) in report
+            .migrated_legacy_paths
+            .iter()
+            .zip(report.backup_paths.iter())
+        {
+            println!(
+                "Would rename legacy config: {} -> {}",
+                src.display(),
+                dst.display()
+            );
+        }
+        return Ok(());
+    }
+
+    println!(
+        "Initialized Fleet Copilot configuration (role={}):",
+        report.role
+    );
+    println!("  shared: {}", report.shared_path.display());
+    println!("  local:  {}", report.local_path.display());
+    for (src, dst) in report
+        .migrated_legacy_paths
+        .iter()
+        .zip(report.backup_paths.iter())
+    {
+        println!("  backup: {} -> {}", src.display(), dst.display());
+    }
+    Ok(())
+}
+
 /// List recently persisted background events stored in `history.db` (`events`
 /// table) for post-hoc investigation.
 pub fn run_memory_events(
@@ -6850,6 +7307,20 @@ async fn run_hud_coordinator(
                             }
                         }
                     }
+                    HubDeliveryEvent::Notification {
+                        mut notification,
+                        origin_host,
+                    } => {
+                        tracing::info!(
+                            origin = %origin_host,
+                            title = %notification.title,
+                            "fleet hub notification received"
+                        );
+                        if notification.subtitle.is_none() && !origin_host.trim().is_empty() {
+                            notification.subtitle = Some(format!("From {}", origin_host.trim()));
+                        }
+                        dispatch_hud_notification(&hud, notification);
+                    }
                     HubDeliveryEvent::ThreadsUpdated => {
                         let tracked = memory
                             .load_desk_state()
@@ -9575,5 +10046,208 @@ done
         .expect("write disabled toml");
         let disabled = reload_copilot_config_from_disk(&loaded, &base_overrides);
         assert!(!disabled.stt.filter_filler_utterances);
+    }
+
+    #[test]
+    fn fleet_init_splits_legacy_config_roundtrips_and_enforces_validation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mem_dir = tmp.path().join("agent-desktop").join("copilot");
+        let cfg_root = tmp.path().join("agent-desktop");
+        std::fs::create_dir_all(&mem_dir).expect("mkdir");
+
+        let legacy_path = cfg_root.join("copilot.toml");
+        std::fs::write(
+            &legacy_path,
+            r#"
+model = "gemini-4-neon"
+smart_model = "gemini-4-carbon"
+default_effort = "medium"
+idle_reset_secs = 900
+auto_reset_context_tokens = 140000
+notify_on_thread_events = false
+hotkey = "cmd+shift+space"
+extra_add_dirs = ["/tmp/work-repo"]
+
+[watcher]
+notify_on_settle_default = true
+
+[tts]
+enabled = true
+steps = 10
+spoken_mode = "verbatim"
+max_fallback_chars = 320
+ack_mode = "llm_only"
+ack_fallback_delay_ms = 1400
+ack_max_age_ms = 3000
+progress_cooldown_secs = 6
+voice_design_instruct = "clear, concise"
+
+[stt]
+enabled = true
+hotkey = "double_option"
+mode = "toggle"
+auto_submit = false
+filter_filler_utterances = false
+threads = 6
+min_silence_ms = 850
+pause_grace_ms = 400
+
+[dictation]
+enabled = true
+hotkey = "double_control"
+mode = "push_to_talk"
+insert_method = "type"
+restore_clipboard = false
+paste_settle_ms = 240
+trailing_space = true
+"#,
+        )
+        .expect("write legacy copilot.toml");
+
+        let before = load_layered_copilot_config(Some(&mem_dir))
+            .expect("load legacy")
+            .expect("legacy present")
+            .config;
+
+        // Rejects "active" and "local" as --host-alias.
+        for bad_alias in ["active", "ACTIVE", "local", "../bad"] {
+            let err = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+                role: Some(HubRole::Spoke),
+                hub_url: Some("http://100.64.0.10:9488".into()),
+                host_alias: Some(bad_alias.into()),
+                memory_dir: Some(mem_dir.clone()),
+                ..Default::default()
+            })
+            .expect_err("invalid host_alias must fail");
+            assert!(err.to_string().contains("host-alias"));
+        }
+
+        // Rejects invalid --hub-url (missing scheme / whitespace).
+        for bad_url in [
+            "100.64.0.10:9488",
+            "ftp://100.64.0.10:9488",
+            "http://bad host:9488",
+            "http://",
+        ] {
+            let err = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+                role: Some(HubRole::Spoke),
+                hub_url: Some(bad_url.into()),
+                host_alias: Some("mac-a".into()),
+                memory_dir: Some(mem_dir.clone()),
+                ..Default::default()
+            })
+            .expect_err("invalid hub_url must fail");
+            assert!(err.to_string().contains("hub-url"));
+        }
+
+        // Rejects --role spoke without --hub-url when none exists yet.
+        assert!(
+            plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+                role: Some(HubRole::Spoke),
+                host_alias: Some("mac-a".into()),
+                memory_dir: Some(mem_dir.clone()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // --dry-run produces planned split files without touching disk.
+        let dry = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: Some(HubRole::Spoke),
+            hub_url: Some("http://100.64.0.10:9488/".into()),
+            host_alias: Some("mac-a".into()),
+            token_file: Some("~/.config/agent-desktop/hub-token".into()),
+            dry_run: true,
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("dry run init");
+        assert!(dry.dry_run);
+        assert!(legacy_path.is_file(), "dry-run must not rename legacy file");
+        assert!(!cfg_root.join("copilot.shared.toml").exists());
+        assert!(!cfg_root.join("copilot.local.toml").exists());
+        assert!(dry.shared_toml.contains("gemini-4-neon"));
+        assert!(dry.local_toml.contains("host_alias = \"mac-a\""));
+
+        // Apply migration!
+        let applied = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: None, // defaults to spoke because hub_url is set
+            hub_url: Some("http://100.64.0.10:9488/".into()),
+            host_alias: Some("mac-a".into()),
+            token_file: Some("~/.config/agent-desktop/hub-token".into()),
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("apply fleet init");
+        assert_eq!(applied.role, HubRole::Spoke);
+        assert!(
+            !legacy_path.exists(),
+            "legacy copilot.toml should be renamed"
+        );
+        assert!(
+            cfg_root.join("copilot.toml.bak").is_file(),
+            "copilot.toml.bak must be preserved"
+        );
+        assert!(cfg_root.join("copilot.shared.toml").is_file());
+        assert!(cfg_root.join("copilot.local.toml").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for p in [
+                cfg_root.join("copilot.shared.toml"),
+                cfg_root.join("copilot.local.toml"),
+            ] {
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} must be 0600", p.display());
+            }
+        }
+
+        // Round-trip: layered config loads back with identical non-hub settings + new [hub].
+        let after = load_layered_copilot_config(Some(&mem_dir))
+            .expect("load layered after split")
+            .expect("layered present")
+            .config;
+        let mut expected = before;
+        expected.hub.role = HubRole::Spoke;
+        expected.hub.url = Some("http://100.64.0.10:9488".into());
+        expected.hub.host_alias = Some("mac-a".into());
+        expected.hub.token_file = Some("~/.config/agent-desktop/hub-token".into());
+        assert_eq!(after, expected);
+
+        // Conflicting [hub] settings fail without --force.
+        let conflict = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: Some(HubRole::Hub),
+            host_alias: Some("hub".into()),
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect_err("conflicting [hub] settings must require --force");
+        assert!(conflict.to_string().contains("--force"));
+
+        // With --force, overwrites [hub] while preserving unrelated local keys (e.g. hotkey, tts.enabled).
+        let forced = plan_and_apply_fleet_init(&CopilotFleetInitOptions {
+            role: Some(HubRole::Hub),
+            host_alias: Some("hub".into()),
+            bind: Some("127.0.0.1".into()),
+            port: Some(9599),
+            no_require_tailscale: true,
+            force: true,
+            memory_dir: Some(mem_dir.clone()),
+            ..Default::default()
+        })
+        .expect("force overwrite [hub]");
+        assert_eq!(forced.role, HubRole::Hub);
+        let reloaded = load_layered_copilot_config(Some(&mem_dir))
+            .unwrap()
+            .unwrap()
+            .config;
+        assert_eq!(reloaded.hub.role, HubRole::Hub);
+        assert_eq!(reloaded.hub.host_alias.as_deref(), Some("hub"));
+        assert_eq!(reloaded.hub.bind, "127.0.0.1");
+        assert_eq!(reloaded.hub.port, 9599);
+        assert!(!reloaded.hub.require_tailscale);
+        assert_eq!(reloaded.hotkey.as_deref(), Some("cmd+shift+space"));
+        assert!(reloaded.tts.enabled);
     }
 }
