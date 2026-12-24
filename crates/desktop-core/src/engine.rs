@@ -31,8 +31,8 @@ use crate::kill_switch::PauseReason;
 use crate::policy::{PolicyStore, check_app_policy};
 use crate::stream_hub::{StreamHub, StreamSubscription};
 use crate::tree::{
-    collect_annotate_boxes, compute_snapshot_diff, find_in_snapshot,
-    snapshot_structural_fingerprint,
+    collect_annotate_boxes, compute_snapshot_diff_with_aliases, find_in_snapshot,
+    rewrite_snapshot_refs, snapshot_structural_fingerprint,
 };
 
 /// Threshold above which non-`act` RPCs (`snapshot`, `find`, `screenshot`, `read_text`, `menu`,
@@ -2680,9 +2680,22 @@ impl DesktopEngine {
                         .ok(),
                 };
                 if after == PostAction::Diff {
-                    let diff = snap
-                        .as_ref()
-                        .map(|s| compute_snapshot_diff(base_snapshot, s));
+                    let diff = snap.map(|mut s| {
+                        let (diff, unchanged_aliases) =
+                            compute_snapshot_diff_with_aliases(base_snapshot, &s);
+                        if !unchanged_aliases.is_empty() {
+                            self.backend
+                                .alias_snapshot_refs(&s.snapshot_id, &unchanged_aliases);
+                            let new_to_old: HashMap<String, String> = unchanged_aliases
+                                .into_iter()
+                                .map(|(old_ref, new_ref)| (new_ref, old_ref))
+                                .collect();
+                            rewrite_snapshot_refs(&mut s, &new_to_old);
+                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.last_snapshot = Some(s);
+                        }
+                        diff
+                    });
                     (None, diff, None)
                 } else {
                     (snap, None, None)
@@ -8207,5 +8220,183 @@ mod tests {
         };
         assert_eq!(denied_dry.completed, 0);
         assert_eq!(denied_dry.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn post_action_diff_preserves_unchanged_refs_across_four_plus_diffs_and_query_batches() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.enable_lru_refs();
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // 1. Capture baseline s1: @e1 window, @e2 textfield "Secret", @e3 button "Save".
+        let s1 = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Snapshot(s) => s,
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+        assert_eq!(s1.snapshot_id, "s1");
+        let save_ref = s1
+            .root
+            .children
+            .iter()
+            .find(|c| c.title.as_deref() == Some("Save"))
+            .unwrap()
+            .ref_id
+            .clone();
+        assert_eq!(save_ref, "@e3");
+
+        // 2. Run 5 consecutive `after: "diff"` turns (strictly > 3-slot SnapshotRefLru capacity).
+        //    Baseline s1 is evicted from the 3-slot LRU, yet unchanged `@e3` stays valid via aliasing!
+        for turn in 0..5 {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::Key {
+                            combo: "Return".into(),
+                            repeat: 1,
+                            confirm: false,
+                        }],
+                        after: PostAction::Diff,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(res.completed, 1, "turn {turn} failed");
+            let diff = res.diff.expect("after=diff must return SnapshotDiff");
+            assert!(diff.added.is_empty());
+            assert!(diff.changed.is_empty());
+            assert!(diff.removed.is_empty());
+            assert_eq!(diff.unchanged_count, 3);
+        }
+
+        // Verify s1 itself aged out of the 3-slot LRU, yet bare `@e3` STILL resolves and clicks!
+        assert_eq!(
+            backend.resolve_ref("s1:@e3").unwrap_err().code,
+            ErrorCode::StaleRef,
+            "s1 must have been evicted from the 3-slot LRU"
+        );
+        let click_unchanged = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: save_ref.clone(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(click_unchanged.completed, 1);
+        assert!(click_unchanged.error.is_none());
+
+        // 3. Mixed batch with 2 Target::Query steps + after: "diff" (pushes 3 new LRU slots in 1 call)
+        //    must STILL carry forward unchanged `@e3` so a subsequent `click(ref: "@e3")` succeeds.
+        let mixed = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::SetText {
+                            ref_id: None,
+                            query: Some("Secret".into()),
+                            role: Some("textfield".into()),
+                            app: None,
+                            window_id: None,
+                            timeout_ms: Some(500),
+                            text: "mixed-query".into(),
+                            replace: true,
+                            submit: false,
+                            method: desktop_proto::TextMethod::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Click {
+                            target: Target::Query {
+                                query: "Save".into(),
+                                role: Some("button".into()),
+                                app: None,
+                                window_id: None,
+                                timeout_ms: Some(500),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: desktop_proto::ClickMode::Auto,
+                            confirm: false,
+                        },
+                    ],
+                    after: PostAction::Diff,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(mixed.completed, 2);
+        assert!(mixed.diff.is_some());
+
+        let click_after_mixed = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref { ref_id: save_ref },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::None,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(click_after_mixed.completed, 1);
+        assert!(click_after_mixed.error.is_none());
     }
 }

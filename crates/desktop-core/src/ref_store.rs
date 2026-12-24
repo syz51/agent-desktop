@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 /// does not immediately invalidate earlier `@eN` element refs.
 pub const DEFAULT_REF_SNAPSHOT_CAPACITY: usize = 3;
 
+#[derive(Debug)]
 struct SnapshotSlot<T> {
     snapshot_id: String,
     refs: HashMap<String, T>,
@@ -15,6 +16,7 @@ struct SnapshotSlot<T> {
 /// [`Self::alloc_ref_start`], so multi-app snapshots do not shadow each other's `@eN` refs while
 /// both remain in the LRU window. Looking up a ref promotes its owning snapshot to
 /// most-recently-used; inserting beyond capacity evicts the least-recently-used snapshot.
+#[derive(Debug)]
 pub struct SnapshotRefLru<T> {
     capacity: usize,
     next_ref_seq: usize,
@@ -108,6 +110,34 @@ impl<T> SnapshotRefLru<T> {
         }
         self.slots.back().and_then(|s| s.refs.get(ref_id))
     }
+
+    /// Copy live ref entries from `new_ref_id` under `old_ref_id` inside `snapshot_id`'s slot so
+    /// unchanged elements from prior diffed snapshots remain resolvable even after earlier slots
+    /// are evicted from the bounded LRU window.
+    pub fn alias_refs(&mut self, snapshot_id: &str, aliases: &[(String, String)])
+    where
+        T: Clone,
+    {
+        if aliases.is_empty() {
+            return;
+        }
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .rev()
+            .find(|s| s.snapshot_id == snapshot_id)
+        else {
+            return;
+        };
+        for (old_ref, new_ref) in aliases {
+            if old_ref == new_ref || slot.refs.contains_key(old_ref) {
+                continue;
+            }
+            if let Some(entry) = slot.refs.get(new_ref).cloned() {
+                slot.refs.insert(old_ref.clone(), entry);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +221,24 @@ mod tests {
         lru.insert("s1", single_map("@e1", "new"));
         assert_eq!(lru.len(), 1);
         assert_eq!(lru.get("@e1").map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn alias_refs_preserves_unchanged_ids_across_lru_eviction() {
+        let mut lru: SnapshotRefLru<String> = SnapshotRefLru::with_capacity(3);
+        lru.insert("s1", single_map("@e1", "Save-v1"));
+        lru.insert("s2", single_map("@e2", "Save-v2"));
+        lru.alias_refs("s2", &[("@e1".into(), "@e2".into())]);
+        lru.insert("s3", single_map("@e3", "Save-v3"));
+        lru.alias_refs("s3", &[("@e1".into(), "@e3".into())]);
+        lru.insert("s4", single_map("@e4", "Save-v4"));
+        lru.alias_refs("s4", &[("@e1".into(), "@e4".into())]);
+        lru.insert("s5", single_map("@e5", "Save-v5"));
+        lru.alias_refs("s5", &[("@e1".into(), "@e5".into())]);
+
+        // s1 and s2 were evicted from the 3-slot LRU, yet @e1 resolves to the freshest entry.
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.get("s1:@e1"), None);
+        assert_eq!(lru.get("@e1").map(String::as_str), Some("Save-v5"));
     }
 }

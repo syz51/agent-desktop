@@ -1134,6 +1134,17 @@ fn collect_diff_entries(
 /// Compute a compact structural delta between an optional previous snapshot and a new snapshot.
 #[must_use]
 pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> SnapshotDiff {
+    compute_snapshot_diff_with_aliases(prev, next).0
+}
+
+/// Compute a compact structural delta between an optional previous snapshot and a new snapshot,
+/// also returning `(prev_ref_id, next_ref_id)` pairs for every unchanged node so the engine can
+/// carry forward unchanged `@eN` ref IDs into the new snapshot's `SnapshotRefLru` slot.
+#[must_use]
+pub fn compute_snapshot_diff_with_aliases(
+    prev: Option<&Snapshot>,
+    next: &Snapshot,
+) -> (SnapshotDiff, Vec<(String, String)>) {
     let same_target = prev.is_some_and(|p| {
         p.app.canonical_key() == next.app.canonical_key()
             && (p.window_id.is_none() || next.window_id.is_none() || p.window_id == next.window_id)
@@ -1150,7 +1161,7 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
         &mut next_entries,
     );
 
-    let mut prev_map: HashMap<DiffNodeKey, (DiffNodeState, String)> = HashMap::new();
+    let mut prev_map: HashMap<DiffNodeKey, (DiffNodeState, String, String)> = HashMap::new();
     let mut prev_order: Vec<DiffNodeKey> = Vec::new();
     if let Some(p) = base {
         let mut prev_entries = Vec::new();
@@ -1168,21 +1179,25 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
                 format!("{} {:?}", key.role, sanitize_text(&key.display_name, 48))
             };
             prev_order.push(key.clone());
-            prev_map.insert(key, (state, summary));
+            prev_map.insert(key, (state, summary, node.ref_id));
         }
     }
 
     let mut added = Vec::new();
     let mut changed = Vec::new();
+    let mut unchanged_aliases = Vec::new();
     let mut unchanged_count = 0usize;
     let mut seen_in_next = std::collections::HashSet::with_capacity(next_entries.len());
 
     for (key, state, diff_node) in next_entries {
         seen_in_next.insert(key.clone());
         match prev_map.get(&key) {
-            Some((prev_state, _)) => {
+            Some((prev_state, _, prev_ref_id)) => {
                 if *prev_state == state {
                     unchanged_count += 1;
+                    if *prev_ref_id != diff_node.ref_id {
+                        unchanged_aliases.push((prev_ref_id.clone(), diff_node.ref_id));
+                    }
                 } else {
                     changed.push(diff_node);
                 }
@@ -1195,7 +1210,7 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
     let mut extra_removed = 0usize;
     for key in prev_order {
         if !seen_in_next.contains(&key)
-            && let Some((_, summary)) = prev_map.get(&key)
+            && let Some((_, summary, _)) = prev_map.get(&key)
         {
             if removed.len() < MAX_DIFF_REMOVED_ITEMS {
                 removed.push(summary.clone());
@@ -1208,7 +1223,7 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
         removed.push(format!("... (+{extra_removed} more removed)"));
     }
 
-    SnapshotDiff {
+    let diff = SnapshotDiff {
         snapshot_id: next.snapshot_id.clone(),
         base_snapshot_id: base.map(|p| p.snapshot_id.clone()),
         app: next.app.clone(),
@@ -1222,6 +1237,23 @@ pub fn compute_snapshot_diff(prev: Option<&Snapshot>, next: &Snapshot) -> Snapsh
         added,
         changed,
         removed,
+    };
+    (diff, unchanged_aliases)
+}
+
+/// Rewrite `UiNode.ref_id` values in `snapshot` according to `new_to_old` so carried-forward
+/// unchanged ref IDs persist into subsequent `PostAction::Diff` baselines.
+pub fn rewrite_snapshot_refs(snapshot: &mut Snapshot, new_to_old: &HashMap<String, String>) {
+    fn visit(node: &mut UiNode, map: &HashMap<String, String>) {
+        if let Some(old_ref) = map.get(&node.ref_id) {
+            node.ref_id = old_ref.clone();
+        }
+        for child in &mut node.children {
+            visit(child, map);
+        }
+    }
+    if !new_to_old.is_empty() {
+        visit(&mut snapshot.root, new_to_old);
     }
 }
 

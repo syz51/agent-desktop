@@ -132,6 +132,14 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
         act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]["confirm"]["type"],
         "boolean"
     );
+    assert_eq!(
+        act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]["until"]["properties"]
+            ["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
 
     let wait_tool = tools.iter().find(|t| t["name"] == "wait").unwrap();
     let wait_kinds: Vec<&str> =

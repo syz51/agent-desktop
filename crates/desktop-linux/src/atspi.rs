@@ -104,6 +104,13 @@ impl LinuxRefStore {
             .insert(snapshot_id, entries);
     }
 
+    pub fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alias_refs(snapshot_id, aliases);
+    }
+
     pub fn get(&self, ref_id: &str) -> Result<AtSpiRefEntry, RpcError> {
         let mut lru = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         lru.get(ref_id).cloned().ok_or_else(|| {
@@ -347,6 +354,27 @@ pub fn take_atspi_snapshot(
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
     redact_passwords: bool,
+) -> Result<AtSpiSnapshotResult, RpcError> {
+    take_atspi_snapshot_inner(store, params, fallback_window, redact_passwords, true)
+}
+
+/// Take an ephemeral AT-SPI2 accessibility snapshot without inserting refs into `store`, so
+/// internal `WaitCondition::Settled` polling never evicts caller-held `@eN` refs.
+pub fn take_atspi_snapshot_ephemeral(
+    store: &LinuxRefStore,
+    params: &SnapshotParams,
+    fallback_window: Option<&WindowInfo>,
+    redact_passwords: bool,
+) -> Result<AtSpiSnapshotResult, RpcError> {
+    take_atspi_snapshot_inner(store, params, fallback_window, redact_passwords, false)
+}
+
+fn take_atspi_snapshot_inner(
+    store: &LinuxRefStore,
+    params: &SnapshotParams,
+    fallback_window: Option<&WindowInfo>,
+    redact_passwords: bool,
+    store_refs: bool,
 ) -> Result<AtSpiSnapshotResult, RpcError> {
     let started = Instant::now();
     let max_depth = params.max_depth.unwrap_or(DEFAULT_MAX_DEPTH).min(48);
@@ -609,14 +637,23 @@ pub fn take_atspi_snapshot(
             }
         }
 
-        let mut output =
-            builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count));
-        for (ref_id, entry) in &mut output.refs {
-            entry.ref_id.clone_from(ref_id);
+        let mut output = if store_refs {
+            builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count))
+        } else {
+            builder.finish_with_seq(fallback_root, |_| 1)
+        };
+        if store_refs {
+            for (ref_id, entry) in &mut output.refs {
+                entry.ref_id.clone_from(ref_id);
+            }
         }
 
         let snapshot = Snapshot {
-            snapshot_id: format!("snap_{}", Uuid::new_v4().simple()),
+            snapshot_id: if store_refs {
+                format!("snap_{}", Uuid::new_v4().simple())
+            } else {
+                "ephemeral".into()
+            },
             app: app_info,
             window_id,
             window_title,
@@ -632,7 +669,9 @@ pub fn take_atspi_snapshot(
 
     match result {
         Some((snapshot, entries)) => {
-            store.insert(snapshot.snapshot_id.clone(), entries);
+            if store_refs {
+                store.insert(snapshot.snapshot_id.clone(), entries);
+            }
             Ok(AtSpiSnapshotResult::Snapshot(Box::new(snapshot)))
         }
         None => Ok(AtSpiSnapshotResult::Unavailable),
@@ -645,8 +684,30 @@ pub fn fallback_window_snapshot(
     windows: &[WindowInfo],
     params: &SnapshotParams,
 ) -> Snapshot {
+    fallback_window_snapshot_inner(store, windows, params, true)
+}
+
+/// Ephemeral X11 fallback snapshot that does not allocate or evict `LinuxRefStore` slots.
+pub fn fallback_window_snapshot_ephemeral(
+    store: &LinuxRefStore,
+    windows: &[WindowInfo],
+    params: &SnapshotParams,
+) -> Snapshot {
+    fallback_window_snapshot_inner(store, windows, params, false)
+}
+
+fn fallback_window_snapshot_inner(
+    store: &LinuxRefStore,
+    windows: &[WindowInfo],
+    params: &SnapshotParams,
+    store_refs: bool,
+) -> Snapshot {
     let mut entries = HashMap::new();
-    let ref_id = format!("@e{}", store.alloc_ref_start(1));
+    let ref_id = if store_refs {
+        format!("@e{}", store.alloc_ref_start(1))
+    } else {
+        "@e1".into()
+    };
     let chosen = params
         .window_id
         .and_then(|wid| windows.iter().find(|w| w.id == wid))
@@ -732,8 +793,13 @@ pub fn fallback_window_snapshot(
         (app, None, None, None, root)
     };
 
-    let snapshot_id = format!("snap_{}", Uuid::new_v4().simple());
-    store.insert(snapshot_id.clone(), entries);
+    let snapshot_id = if store_refs {
+        let id = format!("snap_{}", Uuid::new_v4().simple());
+        store.insert(id.clone(), entries);
+        id
+    } else {
+        "ephemeral".into()
+    };
     Snapshot {
         snapshot_id,
         app,
@@ -1494,5 +1560,65 @@ mod tests {
             11,
             "concurrently installed healthy connection must stay cached"
         );
+    }
+
+    #[test]
+    fn linux_ephemeral_snapshot_and_alias_refs_preserve_lru_slots() {
+        let store = LinuxRefStore::with_capacity(3);
+        let win = WindowInfo {
+            id: 42,
+            title: "Editor".into(),
+            app: AppInfo {
+                name: "Code".into(),
+                bundle_id: Some("code".into()),
+                pid: Some(100),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: true,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let s1 = fallback_window_snapshot(
+            &store,
+            std::slice::from_ref(&win),
+            &SnapshotParams::default(),
+        );
+        assert_eq!(s1.root.ref_id, "@e1");
+        assert!(store.get("@e1").is_ok());
+
+        // 5 ephemeral snapshots must NOT evict s1 or advance the ref sequence.
+        for _ in 0..5 {
+            let eph = fallback_window_snapshot_ephemeral(
+                &store,
+                std::slice::from_ref(&win),
+                &SnapshotParams::default(),
+            );
+            assert_eq!(eph.snapshot_id, "ephemeral");
+        }
+        assert!(store.get("@e1").is_ok());
+
+        // 4 real snapshots with alias_snapshot_refs keep "@e1" resolvable past the 3-slot LRU.
+        for _ in 0..4 {
+            let next = fallback_window_snapshot(
+                &store,
+                std::slice::from_ref(&win),
+                &SnapshotParams::default(),
+            );
+            store.alias_snapshot_refs(
+                &next.snapshot_id,
+                &[("@e1".into(), next.root.ref_id.clone())],
+            );
+        }
+        assert!(store.get("@e1").is_ok());
     }
 }

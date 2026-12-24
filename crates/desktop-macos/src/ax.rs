@@ -894,6 +894,13 @@ impl AxRefStore {
             .insert(snapshot_id, map);
     }
 
+    pub fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+        self.refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alias_refs(snapshot_id, aliases);
+    }
+
     pub fn get(&self, ref_id: &str) -> Result<LiveRef, RpcError> {
         let mut guard = self.refs.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(ref_id).cloned().ok_or_else(|| {
