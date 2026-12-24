@@ -14,10 +14,11 @@ use desktop_copilot::{
     DictationInsertMethod, FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient,
     HubSyncWorker, LlmEffort, McpEnvVar, McpServerSpec, MemoryStore, NotificationRequest,
     ReminderInput, RuntimeIdentity, StreamTurnEvent, StreamTurnOptions, SystemClock,
-    display_model_name, format_dictated_text, format_tool_activity_line, inspect_stt_models,
-    inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config, merge_toml_tables,
-    resolve_copilot_config_paths, resolve_local_config_write_path, resolve_shared_config_path,
-    sanitize_notification, send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts,
+    TtsSetupOptions, display_model_name, format_dictated_text, format_tool_activity_line,
+    inspect_stt_models, inspect_tts_venv, inspect_voice_refs, is_local_stt_compiled,
+    load_layered_copilot_config, merge_toml_tables, resolve_copilot_config_paths,
+    resolve_local_config_write_path, resolve_shared_config_path, sanitize_notification,
+    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts_with_options,
     split_legacy_copilot_toml, supervise_hub_http, synthesize_and_test_tts, transcribe_live_mic,
     transcribe_wav_file, validate_target_host,
 };
@@ -159,10 +160,14 @@ pub fn persist_tts_enabled(memory_dir: Option<&Path>, enabled: bool) -> Result<P
 }
 
 /// Handler for `desktop copilot voice setup`: provisions and verifies local
-/// OmniVoice 4-bit MLX TTS and SenseVoice INT8 + Silero VAD STT runtimes/models.
+/// OmniVoice 4-bit MLX TTS (including persistent `tts-venv`) and SenseVoice INT8
+/// + Silero VAD STT runtimes/models.
+#[allow(clippy::too_many_arguments)]
 pub fn run_voice_setup(
     cfg: &CopilotConfig,
     skip_model_download: bool,
+    check_only: bool,
+    force: bool,
     stt_only: bool,
     tts_only: bool,
     models_dir_override: Option<&Path>,
@@ -171,9 +176,23 @@ pub fn run_voice_setup(
     if stt_only && tts_only {
         anyhow::bail!("cannot combine `--stt-only` and `--tts-only`");
     }
+    if check_only && force {
+        anyhow::bail!("cannot combine `--check-only` and `--force`");
+    }
+    if force && (skip_model_download || stt_only) {
+        anyhow::bail!("cannot combine `--force` with `--skip-model-download` or `--stt-only`");
+    }
 
     let tts_report = if !stt_only {
-        Some(setup_and_verify_tts(&cfg.tts, skip_model_download, None)?)
+        Some(setup_and_verify_tts_with_options(
+            &cfg.tts,
+            TtsSetupOptions {
+                skip_model_download: skip_model_download || check_only,
+                check_only,
+                force_venv: force,
+            },
+            None,
+        )?)
     } else {
         None
     };
@@ -184,10 +203,14 @@ pub fn run_voice_setup(
             stt_cfg.models_dir = dir.to_path_buf();
         }
         stt_cfg.validate()?;
-        Some(setup_and_verify_stt_models(
-            &stt_cfg.models_dir,
-            skip_model_download,
-        )?)
+        if check_only {
+            Some(inspect_stt_models(&stt_cfg.models_dir))
+        } else {
+            Some(setup_and_verify_stt_models(
+                &stt_cfg.models_dir,
+                skip_model_download,
+            )?)
+        }
     } else {
         None
     };
@@ -210,6 +233,21 @@ pub fn run_voice_setup(
         );
         println!("  python:      {}", report.python_version);
         println!("  model:       {}", report.model);
+        println!(
+            "  tts venv:    {} ({}, mode={}{})",
+            report.venv_dir.display(),
+            if report.venv_ready {
+                "ready"
+            } else {
+                "absent (fallback)"
+            },
+            report.launch_mode,
+            if report.venv_provisioned {
+                ", provisioned"
+            } else {
+                ""
+            }
+        );
         println!("  voice dir:   {}", report.voice_refs.voice_dir.display());
         println!("  voice mode:  {}", report.voice_refs.mode);
         if let Some(ref ready) = report.worker_ready {
@@ -217,6 +255,8 @@ pub fn run_voice_setup(
                 "  worker:      verified ({}, {} Hz, refs={:?}, load={}ms)",
                 ready.mode, ready.sample_rate, ready.refs_loaded, ready.load_ms
             );
+        } else if report.check_only {
+            println!("  worker:      skipped (--check-only)");
         } else if report.skipped_model_download {
             println!("  worker:      skipped (--skip-model-download)");
         }
@@ -269,6 +309,8 @@ pub fn run_voice_setup(
             "  status:      {}",
             if report.all_ready {
                 "ready"
+            } else if check_only {
+                "incomplete (--check-only)"
             } else if skip_model_download {
                 "incomplete (--skip-model-download)"
             } else {
@@ -429,22 +471,33 @@ pub fn run_voice_test(
     Ok(())
 }
 
-/// Handler for `desktop copilot voice status`: read-only summary of TTS & STT config and models.
-pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
+/// Build the read-only JSON payload reported by `desktop copilot voice status`.
+#[must_use]
+pub fn build_voice_status_payload(cfg: &CopilotConfig) -> serde_json::Value {
     let refs = inspect_voice_refs(&cfg.tts.voice_dir);
+    let tts_venv = inspect_tts_venv(&cfg.tts.effective_venv_dir());
     let stt_models = inspect_stt_models(&cfg.stt.models_dir);
-    let payload = serde_json::json!({
+    serde_json::json!({
         "tts": cfg.tts,
+        "tts_venv": tts_venv,
         "voice_refs": refs,
         "stt": cfg.stt,
         "dictation": cfg.dictation,
         "stt_models": stt_models,
         "local_stt_compiled": is_local_stt_compiled(),
-    });
+    })
+}
+
+/// Handler for `desktop copilot voice status`: read-only summary of TTS & STT config and models.
+pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     if json_out {
+        let payload = build_voice_status_payload(cfg);
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
+    let refs = inspect_voice_refs(&cfg.tts.voice_dir);
+    let tts_venv = inspect_tts_venv(&cfg.tts.effective_venv_dir());
+    let stt_models = inspect_stt_models(&cfg.stt.models_dir);
     println!("Copilot Voice Status — TTS (OmniVoice 4-bit MLX)");
     println!("  enabled:            {}", cfg.tts.enabled);
     println!("  spoken_mode:        {:?}", cfg.tts.spoken_mode);
@@ -454,6 +507,11 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("  normalize_digits:   {}", cfg.tts.normalize_digits);
     println!("  idle_unload_secs:   {}", cfg.tts.idle_unload_secs);
     println!("  uv_bin:             {}", cfg.tts.uv_bin.display());
+    println!("  venv_dir:           {}", tts_venv.venv_dir.display());
+    println!(
+        "  venv_ready:         {} ({})",
+        tts_venv.venv_ready, tts_venv.launch_mode
+    );
     println!("  voice_dir:          {}", refs.voice_dir.display());
     println!("  voice_mode:         {}", refs.mode);
     for warn in &refs.warnings {
@@ -10249,5 +10307,51 @@ trailing_space = true
         assert!(!reloaded.hub.require_tailscale);
         assert_eq!(reloaded.hotkey.as_deref(), Some("cmd+shift+space"));
         assert!(reloaded.tts.enabled);
+    }
+
+    #[test]
+    fn voice_status_and_check_only_setup_report_tts_venv_readiness() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let venv_dir = dir.path().join("tts-venv");
+        let voice_dir = dir.path().join("voice");
+        let models_dir = dir.path().join("models");
+
+        let mut cfg = CopilotConfig::with_memory_dir(dir.path().join("copilot"));
+        cfg.tts.venv_dir = Some(venv_dir.clone());
+        cfg.tts.voice_dir = voice_dir.clone();
+        cfg.tts.uv_bin = PathBuf::from("/nonexistent/uv");
+        cfg.stt.models_dir = models_dir.clone();
+
+        // Absent venv state in voice status payload.
+        let absent_payload = build_voice_status_payload(&cfg);
+        assert_eq!(
+            absent_payload["tts_venv"]["venv_dir"].as_str(),
+            Some(venv_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(absent_payload["tts_venv"]["venv_ready"], false);
+        assert_eq!(
+            absent_payload["tts_venv"]["launch_mode"],
+            "uv_ephemeral_fallback"
+        );
+
+        // `run_voice_setup --check-only` must succeed without creating any directories.
+        run_voice_setup(&cfg, false, true, false, false, false, None, true)
+            .expect("check-only voice setup should succeed");
+        assert!(!voice_dir.exists());
+        assert!(!venv_dir.exists());
+        assert!(!models_dir.exists());
+
+        // Ready venv state in voice status payload once Python binary exists.
+        let venv_python = desktop_copilot::tts_venv_python_path(&venv_dir);
+        std::fs::create_dir_all(venv_python.parent().expect("parent")).expect("mkdir bin");
+        std::fs::write(&venv_python, "#!/bin/sh\n").expect("write stub python");
+
+        let ready_payload = build_voice_status_payload(&cfg);
+        assert_eq!(ready_payload["tts_venv"]["venv_ready"], true);
+        assert_eq!(ready_payload["tts_venv"]["launch_mode"], "persistent_venv");
+        assert_eq!(
+            ready_payload["tts_venv"]["python_path"].as_str(),
+            Some(venv_python.to_string_lossy().as_ref())
+        );
     }
 }

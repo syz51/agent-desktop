@@ -1049,10 +1049,18 @@ pub struct TtsConfig {
     /// Voice Design fallback instruction when private reference clips are absent.
     #[serde(default = "default_tts_voice_design_instruct")]
     pub voice_design_instruct: String,
-    /// Path to `uv` used to launch the Python 3.12 MLX OmniVoice worker.
+    /// Path to `uv` used to launch/provision the Python 3.12 MLX OmniVoice worker.
     #[serde(default = "default_uv_bin")]
     pub uv_bin: PathBuf,
-    /// Python version passed to `uv run --python <version>` (default `"3.12"`).
+    /// Optional path to the persistent Python virtual environment for OmniVoice MLX
+    /// (default `~/.local/share/agent-desktop/tts-venv`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_expanded_path"
+    )]
+    pub venv_dir: Option<PathBuf>,
+    /// Python version passed to `uv venv` / `uv run --python <version>` (default `"3.12"`).
     #[serde(default = "default_tts_python_version")]
     pub python_version: String,
     /// Coalesce streaming clauses shorter than this many characters before synthesizing.
@@ -1124,6 +1132,17 @@ fn default_uv_bin() -> PathBuf {
     resolve_executable(&configured, "uv", &default_uv_candidates(&home))
 }
 
+/// Resolve the default persistent OmniVoice TTS Python virtual environment directory
+/// (`~/.local/share/agent-desktop/tts-venv`), consistent with [`default_stt_models_dir`].
+#[must_use]
+pub fn default_tts_venv_dir() -> PathBuf {
+    default_home_dir()
+        .join(".local")
+        .join("share")
+        .join("agent-desktop")
+        .join("tts-venv")
+}
+
 fn default_tts_python_version() -> String {
     DEFAULT_TTS_PYTHON_VERSION.to_string()
 }
@@ -1163,6 +1182,7 @@ impl Default for TtsConfig {
             voice_dir: default_tts_voice_dir(),
             voice_design_instruct: default_tts_voice_design_instruct(),
             uv_bin: default_uv_bin(),
+            venv_dir: None,
             python_version: default_tts_python_version(),
             min_clause_chars: DEFAULT_TTS_MIN_CLAUSE_CHARS,
             sample_rate: DEFAULT_TTS_SAMPLE_RATE,
@@ -1177,6 +1197,13 @@ impl Default for TtsConfig {
 }
 
 impl TtsConfig {
+    /// Resolve the persistent OmniVoice TTS virtual environment directory (`venv_dir`
+    /// if configured, else [`default_tts_venv_dir`]).
+    #[must_use]
+    pub fn effective_venv_dir(&self) -> PathBuf {
+        self.venv_dir.clone().unwrap_or_else(default_tts_venv_dir)
+    }
+
     /// Idle unload timeout as a [`Duration`].
     #[must_use]
     pub fn idle_unload_duration(&self) -> Duration {
@@ -1221,6 +1248,9 @@ impl TtsConfig {
         }
         validate_non_empty_path("tts.voice_dir", &self.voice_dir)?;
         validate_non_empty_path("tts.uv_bin", &self.uv_bin)?;
+        if let Some(ref venv_dir) = self.venv_dir {
+            validate_non_empty_path("tts.venv_dir", venv_dir)?;
+        }
         if self.voice_design_instruct.trim().is_empty() {
             return Err(CopilotError::Config(
                 "tts.voice_design_instruct must not be empty".into(),
