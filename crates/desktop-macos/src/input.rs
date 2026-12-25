@@ -10,7 +10,10 @@ use desktop_proto::{
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 
-use crate::ax::{AxRefStore, require_accessibility};
+use crate::ax::{
+    AxRefStore, FocusedInputState, FocusedTextTarget, inspect_focused_text_target,
+    require_accessibility, set_clipboard,
+};
 use crate::ffi::{
     self, CGEventRef, CGPoint, CfOwned, K_CG_EVENT_FLAG_MASK_ALTERNATE,
     K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SECONDARY_FN,
@@ -1226,6 +1229,139 @@ pub enum TextInsertMethod {
     Type,
 }
 
+/// Outcome classification for standalone dictation delivery at the focused cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictationInsertOutcomeKind {
+    /// Text was inserted into the focused target via `Paste` or `Type`.
+    Inserted,
+    /// No editable text input was focused; skipped synthetic `Cmd+V`/typing and kept the dictated
+    /// text on `NSPasteboard` without restoring the previous clipboard.
+    KeptOnClipboard,
+    /// Direct cursor insertion failed (e.g. Accessibility unavailable or pasteboard failure).
+    Failed,
+}
+
+/// Structured result of delivering standalone dictated text, preserving target metadata and
+/// clipboard-recovery state across inserted, unfocused-fallback, and failure paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictationInsertOutcome {
+    pub kind: DictationInsertOutcomeKind,
+    pub detail: String,
+    pub target: FocusedTextTarget,
+    /// True when the dictated text remains on the system clipboard for immediate `Cmd+V` recovery.
+    pub on_clipboard: bool,
+    /// Underlying error string when [`Self::kind`] is [`DictationInsertOutcomeKind::Failed`].
+    pub error: Option<String>,
+}
+
+/// Deliver standalone dictated `text` safely:
+/// - Inspects the focused macOS application, window, and UI element editability first.
+/// - When [`FocusedInputState::NotEditable`] is detected (e.g. Finder desktop, button, list,
+///   read-only web page body), avoids pasting/typing into nothing and instead places `text` onto
+///   the clipboard without restoring the previous clipboard (`KeptOnClipboard`).
+/// - When [`FocusedInputState::Editable`] or [`FocusedInputState::Unknown`] (e.g. custom GPU
+///   terminals/editors or unhydrated Electron views), inserts via `method` and falls back to
+///   keeping `text` on the clipboard if direct insertion fails.
+#[must_use]
+pub fn insert_dictated_text_at_cursor(
+    text: &str,
+    method: TextInsertMethod,
+) -> DictationInsertOutcome {
+    if text.is_empty() {
+        return DictationInsertOutcome {
+            kind: DictationInsertOutcomeKind::Inserted,
+            detail: "empty".to_string(),
+            target: FocusedTextTarget::default(),
+            on_clipboard: false,
+            error: None,
+        };
+    }
+    let target = inspect_focused_text_target();
+    deliver_dictation_with(text, method, target, insert_text_at_cursor, set_clipboard)
+}
+
+fn deliver_dictation_with<FInsert, FClipboard>(
+    text: &str,
+    method: TextInsertMethod,
+    target: FocusedTextTarget,
+    mut insert_fn: FInsert,
+    mut clipboard_fn: FClipboard,
+) -> DictationInsertOutcome
+where
+    FInsert: FnMut(&str, TextInsertMethod) -> Result<String, RpcError>,
+    FClipboard: FnMut(&str) -> Result<(), RpcError>,
+{
+    if text.is_empty() {
+        return DictationInsertOutcome {
+            kind: DictationInsertOutcomeKind::Inserted,
+            detail: "empty".to_string(),
+            target,
+            on_clipboard: false,
+            error: None,
+        };
+    }
+
+    if target.input_state == FocusedInputState::NotEditable {
+        let chars = text.chars().count();
+        let role_desc = target
+            .focused_role
+            .as_deref()
+            .unwrap_or("no focused element");
+        return match clipboard_fn(text) {
+            Ok(()) => DictationInsertOutcome {
+                kind: DictationInsertOutcomeKind::KeptOnClipboard,
+                detail: format!(
+                    "no text input focused ({role_desc}); kept {chars} chars on clipboard"
+                ),
+                target,
+                on_clipboard: true,
+                error: None,
+            },
+            Err(err) => DictationInsertOutcome {
+                kind: DictationInsertOutcomeKind::Failed,
+                detail: format!("no text input focused ({role_desc}) and clipboard write failed"),
+                target,
+                on_clipboard: false,
+                error: Some(err.to_string()),
+            },
+        };
+    }
+
+    match insert_fn(text, method) {
+        Ok(detail) => {
+            let on_clipboard = matches!(
+                method,
+                TextInsertMethod::Paste {
+                    restore_clipboard: false,
+                    ..
+                }
+            );
+            DictationInsertOutcome {
+                kind: DictationInsertOutcomeKind::Inserted,
+                detail,
+                target,
+                on_clipboard,
+                error: None,
+            }
+        }
+        Err(err) => {
+            let copied = clipboard_fn(text).is_ok();
+            let detail = if copied {
+                "direct insert failed; kept on clipboard".to_string()
+            } else {
+                "direct insert failed".to_string()
+            };
+            DictationInsertOutcome {
+                kind: DictationInsertOutcomeKind::Failed,
+                detail,
+                target,
+                on_clipboard: copied,
+                error: Some(err.to_string()),
+            }
+        }
+    }
+}
+
 /// Insert `text` directly at the current cursor position in whatever macOS application currently
 /// holds keyboard focus, without stealing focus or moving the pointer.
 ///
@@ -1906,6 +2042,126 @@ mod tests {
         let res_type =
             insert_text_at_cursor("", TextInsertMethod::Type).expect("empty type should succeed");
         assert_eq!(res_type, "empty");
+    }
+
+    #[test]
+    fn deliver_dictation_handles_editable_unfocused_unknown_and_failed_paths() {
+        let paste_restore = TextInsertMethod::Paste {
+            restore_clipboard: true,
+            settle_ms: 180,
+        };
+        let paste_keep = TextInsertMethod::Paste {
+            restore_clipboard: false,
+            settle_ms: 180,
+        };
+
+        // 1. Editable target inserts normally and respects restore_clipboard.
+        let mut insert_called = false;
+        let mut clip_called = false;
+        let editable_target = FocusedTextTarget {
+            app_name: Some("Notes".into()),
+            bundle_id: Some("com.apple.Notes".into()),
+            window_title: Some("Draft".into()),
+            input_state: FocusedInputState::Editable,
+            focused_role: Some("AXTextArea".into()),
+        };
+        let ok = deliver_dictation_with(
+            "hello",
+            paste_restore,
+            editable_target.clone(),
+            |text, _| {
+                insert_called = true;
+                Ok(format!("pasted {} chars", text.chars().count()))
+            },
+            |_| {
+                clip_called = true;
+                Ok(())
+            },
+        );
+        assert!(insert_called);
+        assert!(!clip_called);
+        assert_eq!(ok.kind, DictationInsertOutcomeKind::Inserted);
+        assert!(!ok.on_clipboard);
+        assert_eq!(ok.target.app_name.as_deref(), Some("Notes"));
+
+        // 1b. Paste with restore_clipboard=false reports on_clipboard=true.
+        let ok_keep = deliver_dictation_with(
+            "hello",
+            paste_keep,
+            editable_target.clone(),
+            |_, _| Ok("pasted 5 chars".into()),
+            |_| Ok(()),
+        );
+        assert_eq!(ok_keep.kind, DictationInsertOutcomeKind::Inserted);
+        assert!(ok_keep.on_clipboard);
+
+        // 2. NotEditable skips insertion and keeps text on clipboard without restoring.
+        let mut insert_called = false;
+        let mut copied_text = None;
+        let unfocused = FocusedTextTarget {
+            app_name: Some("Finder".into()),
+            bundle_id: Some("com.apple.finder".into()),
+            window_title: None,
+            input_state: FocusedInputState::NotEditable,
+            focused_role: Some("AXDesktop".into()),
+        };
+        let fallback = deliver_dictation_with(
+            "don't lose this",
+            paste_restore,
+            unfocused,
+            |_, _| {
+                insert_called = true;
+                Ok("should not run".into())
+            },
+            |text| {
+                copied_text = Some(text.to_string());
+                Ok(())
+            },
+        );
+        assert!(!insert_called, "must not paste/type when NotEditable");
+        assert_eq!(copied_text.as_deref(), Some("don't lose this"));
+        assert_eq!(fallback.kind, DictationInsertOutcomeKind::KeptOnClipboard);
+        assert!(fallback.on_clipboard);
+        assert!(fallback.error.is_none());
+
+        // 3. Unknown target (e.g. Ghostty / unhydrated Electron) still attempts insertion.
+        let mut insert_called = false;
+        let unknown = FocusedTextTarget {
+            app_name: Some("Ghostty".into()),
+            bundle_id: Some("com.mitchellh.ghostty".into()),
+            window_title: Some("zsh".into()),
+            input_state: FocusedInputState::Unknown,
+            focused_role: Some("AXWindow".into()),
+        };
+        let unknown_res = deliver_dictation_with(
+            "cargo test",
+            paste_restore,
+            unknown,
+            |_, _| {
+                insert_called = true;
+                Ok("pasted 10 chars".into())
+            },
+            |_| Ok(()),
+        );
+        assert!(insert_called);
+        assert_eq!(unknown_res.kind, DictationInsertOutcomeKind::Inserted);
+
+        // 4. Failed direct insertion falls back to best-effort clipboard copy so text isn't lost.
+        let mut fallback_clip = None;
+        let failed = deliver_dictation_with(
+            "important thought",
+            paste_restore,
+            editable_target,
+            |_, _| Err(RpcError::new(ErrorCode::PermissionDenied, "no AX")),
+            |text| {
+                fallback_clip = Some(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(fallback_clip.as_deref(), Some("important thought"));
+        assert_eq!(failed.kind, DictationInsertOutcomeKind::Failed);
+        assert!(failed.on_clipboard);
+        assert!(failed.error.as_deref().unwrap().contains("no AX"));
     }
 
     #[test]

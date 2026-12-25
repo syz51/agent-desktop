@@ -721,6 +721,8 @@ pub enum HudCommand {
     CancelVoiceInput,
     /// User triggered Stop (HUD button or menu bar item).
     StopActiveTurn,
+    /// User clicked "Clear History" in the "Recent Dictations" menu-bar submenu.
+    ClearDictationHistory,
     /// User triggered hard self-restart of the Copilot HUD from the menu bar.
     ///
     /// Receivers should cleanly drain any active turn/prewarm/overlays, terminate child
@@ -751,6 +753,19 @@ pub enum HudShutdownAction {
         fallback_exit_code: i32,
     },
 }
+
+/// Compact dictation history item rendered in the macOS menu-bar "Recent Dictations" submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudDictationHistoryItem {
+    /// Entry identifier for display/logging.
+    pub id: u64,
+    /// Compact menu-item label (e.g. `"[clipboard] Notes · Hello world…"`).
+    pub label: String,
+    /// Full dictated text copied to `NSPasteboard` when clicked.
+    pub text: String,
+}
+
+const MAX_HUD_DICTATION_HISTORY_MENU_ITEMS: usize = 10;
 
 /// Status snapshot pushed from the Copilot runtime via [`HudHandle::set_status`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1065,6 +1080,19 @@ impl HudHandle {
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 show_toast_on_main(mtm, &title, &body);
+            }
+        });
+    }
+
+    /// Update the macOS menu-bar "Recent Dictations" recovery submenu (newest first, up to 10
+    /// items). Safe to call from any thread.
+    pub fn set_dictation_history(&self, items: Vec<HudDictationHistoryItem>) {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_dictation_history_on_main(mtm, items);
             }
         });
     }
@@ -6168,6 +6196,38 @@ define_class!(
         }
 
         #[allow(non_snake_case)]
+        #[unsafe(method(onCopyDictationItem:))]
+        fn on_copy_dictation_item(&self, sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            let Some(sender) = sender else {
+                return;
+            };
+            let Some(item) = sender.downcast_ref::<NSMenuItem>() else {
+                return;
+            };
+            let Ok(idx) = usize::try_from(item.tag()) else {
+                return;
+            };
+            if let Some(mtm) = MainThreadMarker::new() {
+                copy_dictation_history_item_on_main(mtm, idx);
+            }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(onClearDictationHistory:))]
+        fn on_clear_dictation_history(&self, _sender: Option<&AnyObject>) {
+            if is_current_event_synthetic() {
+                return;
+            }
+            let _ = self
+                .ivars()
+                .command_tx
+                .send(HudCommand::ClearDictationHistory);
+        }
+
+        #[allow(non_snake_case)]
         #[unsafe(method(onCenterWindow:))]
         fn on_center_window(&self, _sender: Option<&AnyObject>) {
             if is_current_event_synthetic() {
@@ -6412,6 +6472,9 @@ struct HudState {
     menu_stop_tts_item: Retained<NSMenuItem>,
     menu_voice_item: Retained<NSMenuItem>,
     menu_dictation_item: Retained<NSMenuItem>,
+    menu_dictation_history_item: Retained<NSMenuItem>,
+    menu_dictation_history_submenu: Retained<NSMenu>,
+    dictation_history_items: Vec<HudDictationHistoryItem>,
     menu_pin_item: Retained<NSMenuItem>,
     /// Retained explicitly because AppKit targets and delegates are weak/unretained.
     _target: Retained<HudActionTarget>,
@@ -7044,6 +7107,15 @@ pub fn install_hud_on_main(
     menu_dictation_item.setEnabled(config.dictation_enabled);
     menu.addItem(&menu_dictation_item);
 
+    let menu_dictation_history_item = make_menu_item(mtm, "Recent Dictations", None, None);
+    let menu_dictation_history_submenu =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Recent Dictations"));
+    menu_dictation_history_submenu.setAutoenablesItems(false);
+    populate_dictation_history_submenu(mtm, &menu_dictation_history_submenu, &[], target_obj);
+    menu_dictation_history_item.setSubmenu(Some(&menu_dictation_history_submenu));
+    menu_dictation_history_item.setEnabled(true);
+    menu.addItem(&menu_dictation_history_item);
+
     let menu_pin_item = make_menu_item(
         mtm,
         "Pin Floating Window",
@@ -7429,6 +7501,9 @@ pub fn install_hud_on_main(
         menu_stop_tts_item,
         menu_voice_item,
         menu_dictation_item,
+        menu_dictation_history_item,
+        menu_dictation_history_submenu,
+        dictation_history_items: Vec::new(),
         menu_pin_item,
         _target: target,
         hotkey_swallow,
@@ -10485,6 +10560,136 @@ fn clear_unread_badge_on_main(mtm: MainThreadMarker) {
     });
 }
 
+fn normalize_hud_dictation_history_items(
+    items: Vec<HudDictationHistoryItem>,
+) -> Vec<HudDictationHistoryItem> {
+    items
+        .into_iter()
+        .filter(|item| !item.text.trim().is_empty())
+        .take(MAX_HUD_DICTATION_HISTORY_MENU_ITEMS)
+        .collect()
+}
+
+fn format_dictation_toast_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = collapsed.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn clear_menu_item_targets(menu: &NSMenu) {
+    for item in menu.itemArray() {
+        // SAFETY: Clearing unretained menu item target and action before removing or tearing down.
+        unsafe {
+            item.setTarget(None);
+            item.setAction(None);
+        }
+    }
+}
+
+fn populate_dictation_history_submenu(
+    mtm: MainThreadMarker,
+    submenu: &NSMenu,
+    items: &[HudDictationHistoryItem],
+    target_obj: &AnyObject,
+) {
+    clear_menu_item_targets(submenu);
+    submenu.removeAllItems();
+
+    if items.is_empty() {
+        let empty = make_menu_item(mtm, "No recent dictations", None, None);
+        empty.setEnabled(false);
+        submenu.addItem(&empty);
+        return;
+    }
+
+    let copy_last = make_menu_item(
+        mtm,
+        "Copy Last Dictation",
+        Some(sel!(onCopyDictationItem:)),
+        Some(target_obj),
+    );
+    copy_last.setTag(0);
+    submenu.addItem(&copy_last);
+    submenu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    for (idx, entry) in items.iter().enumerate() {
+        let label = if entry.label.trim().is_empty() {
+            format_dictation_toast_preview(&entry.text, 56)
+        } else {
+            entry.label.clone()
+        };
+        let menu_item = make_menu_item(
+            mtm,
+            &label,
+            Some(sel!(onCopyDictationItem:)),
+            Some(target_obj),
+        );
+        menu_item.setTag(idx as isize);
+        let tip = format_dictation_toast_preview(&entry.text, 240);
+        menu_item.setToolTip(Some(&NSString::from_str(&tip)));
+        submenu.addItem(&menu_item);
+    }
+
+    submenu.addItem(&NSMenuItem::separatorItem(mtm));
+    let clear_item = make_menu_item(
+        mtm,
+        "Clear History",
+        Some(sel!(onClearDictationHistory:)),
+        Some(target_obj),
+    );
+    submenu.addItem(&clear_item);
+}
+
+fn set_dictation_history_on_main(mtm: MainThreadMarker, items: Vec<HudDictationHistoryItem>) {
+    let normalized = normalize_hud_dictation_history_items(items);
+    HUD_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        st.dictation_history_items = normalized;
+        let target_obj: &AnyObject = &st._target;
+        populate_dictation_history_submenu(
+            mtm,
+            &st.menu_dictation_history_submenu,
+            &st.dictation_history_items,
+            target_obj,
+        );
+    });
+}
+
+fn copy_dictation_history_item_on_main(mtm: MainThreadMarker, idx: usize) {
+    let text = HUD_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let st = guard.as_ref()?;
+        st.dictation_history_items
+            .get(idx)
+            .map(|item| item.text.clone())
+    });
+    let Some(text) = text else {
+        return;
+    };
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    let ns_str = NSString::from_str(&text);
+    // SAFETY: `NSPasteboardTypeString` is a valid constant AppKit pasteboard type.
+    let ok = pasteboard.setString_forType(&ns_str, unsafe { NSPasteboardTypeString });
+    if ok {
+        let preview = format_dictation_toast_preview(&text, 90);
+        show_toast_on_main(mtm, "Copied dictation", &preview);
+    }
+}
+
 fn show_toast_on_main(mtm: MainThreadMarker, title: &str, body: &str) {
     let next_gen = TOAST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let panel_to_order_front = HUD_STATE.with(|slot| {
@@ -10593,13 +10798,10 @@ fn teardown_hud_on_main(_mtm: MainThreadMarker) {
             }
         }
         st._menu.cancelTracking();
-        for item in st._menu.itemArray() {
-            // SAFETY: Clearing unretained menu item target and action before dropping `st._target`.
-            unsafe {
-                item.setTarget(None);
-                item.setAction(None);
-            }
-        }
+        clear_menu_item_targets(&st.menu_dictation_history_submenu);
+        st.menu_dictation_history_submenu.removeAllItems();
+        st.menu_dictation_history_item.setSubmenu(None);
+        clear_menu_item_targets(&st._menu);
         st.status_item.setMenu(None);
         st.voice_pill_panel.orderOut(None);
         st.panel.orderOut(None);
@@ -13723,5 +13925,31 @@ mod tests {
                 auto_stop_on_pause: false
             })
         );
+    }
+
+    #[test]
+    fn dictation_history_menu_normalization_and_preview() {
+        let items: Vec<HudDictationHistoryItem> = (1..=15)
+            .map(|id| HudDictationHistoryItem {
+                id,
+                label: format!("item {id}"),
+                text: if id == 2 {
+                    "   ".to_string()
+                } else {
+                    format!("dictated {id}")
+                },
+            })
+            .collect();
+        let normalized = normalize_hud_dictation_history_items(items);
+        assert_eq!(normalized.len(), MAX_HUD_DICTATION_HISTORY_MENU_ITEMS);
+        assert_eq!(normalized[0].id, 1);
+        assert_eq!(normalized[1].id, 3);
+        assert_eq!(normalized[9].id, 11);
+
+        assert_eq!(
+            format_dictation_toast_preview("line 1\n\tline 2", 40),
+            "line 1 line 2"
+        );
+        assert_eq!(format_dictation_toast_preview("你好世界和平", 4), "你好世…");
     }
 }

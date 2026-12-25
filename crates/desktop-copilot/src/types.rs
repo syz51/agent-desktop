@@ -142,6 +142,18 @@ pub const DEFAULT_DICTATION_PASTE_SETTLE_MS: u64 = 180;
 pub const MIN_DICTATION_PASTE_SETTLE_MS: u64 = 50;
 /// Maximum permitted `dictation.paste_settle_ms`.
 pub const MAX_DICTATION_PASTE_SETTLE_MS: u64 = 1_500;
+/// Default filename for standalone dictation history JSONL in the state directory.
+pub const DEFAULT_DICTATION_HISTORY_FILENAME: &str = "dictation-history.jsonl";
+/// Environment variable overriding the standalone dictation history JSONL path.
+pub const DESKTOP_DICTATION_HISTORY_PATH_ENV: &str = "DESKTOP_DICTATION_HISTORY_PATH";
+/// Default maximum number of recent standalone dictation entries retained on disk.
+pub const DEFAULT_DICTATION_HISTORY_MAX_ENTRIES: usize = 200;
+/// Maximum permitted `dictation.history_max_entries`.
+pub const MAX_DICTATION_HISTORY_MAX_ENTRIES: usize = 5_000;
+/// Default retention window (days) for standalone dictation history.
+pub const DEFAULT_DICTATION_HISTORY_RETENTION_DAYS: u32 = 30;
+/// Maximum permitted `dictation.history_retention_days`.
+pub const MAX_DICTATION_HISTORY_RETENTION_DAYS: u32 = 3_650;
 /// Default idle unload timeout (seconds) for local SenseVoice + Silero VAD ONNX models (10 minutes).
 pub const DEFAULT_STT_IDLE_UNLOAD_SECS: u64 = 600;
 /// Default ONNX Runtime CPU thread count for SenseVoice decoding.
@@ -506,6 +518,22 @@ pub struct DictationConfig {
     /// Append a single trailing space after each non-empty dictated insertion.
     #[serde(default)]
     pub trailing_space: bool,
+    /// Maximum number of recent standalone dictation entries retained on disk (`0..=5000`,
+    /// default `200`; `0` disables history persistence).
+    #[serde(default = "default_dictation_history_max_entries")]
+    pub history_max_entries: usize,
+    /// Retention window in days for standalone dictation history (`0..=3650`, default `30`;
+    /// `0` disables age-based pruning).
+    #[serde(default = "default_dictation_history_retention_days")]
+    pub history_retention_days: u32,
+    /// Optional host-local override path for `dictation-history.jsonl` (defaults to
+    /// `~/.local/state/agent-desktop/dictation-history.jsonl`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_expanded_path"
+    )]
+    pub history_path: Option<PathBuf>,
 }
 
 fn default_dictation_hotkey() -> Option<String> {
@@ -514,6 +542,14 @@ fn default_dictation_hotkey() -> Option<String> {
 
 const fn default_dictation_paste_settle_ms() -> u64 {
     DEFAULT_DICTATION_PASTE_SETTLE_MS
+}
+
+const fn default_dictation_history_max_entries() -> usize {
+    DEFAULT_DICTATION_HISTORY_MAX_ENTRIES
+}
+
+const fn default_dictation_history_retention_days() -> u32 {
+    DEFAULT_DICTATION_HISTORY_RETENTION_DAYS
 }
 
 impl Default for DictationConfig {
@@ -526,6 +562,9 @@ impl Default for DictationConfig {
             restore_clipboard: true,
             paste_settle_ms: DEFAULT_DICTATION_PASTE_SETTLE_MS,
             trailing_space: false,
+            history_max_entries: DEFAULT_DICTATION_HISTORY_MAX_ENTRIES,
+            history_retention_days: DEFAULT_DICTATION_HISTORY_RETENTION_DAYS,
+            history_path: None,
         }
     }
 }
@@ -547,6 +586,25 @@ impl DictationConfig {
                 "dictation.paste_settle_ms must be within {MIN_DICTATION_PASTE_SETTLE_MS}..={MAX_DICTATION_PASTE_SETTLE_MS} (got {})",
                 self.paste_settle_ms
             )));
+        }
+        if self.history_max_entries > MAX_DICTATION_HISTORY_MAX_ENTRIES {
+            return Err(CopilotError::Config(format!(
+                "dictation.history_max_entries must be <= {MAX_DICTATION_HISTORY_MAX_ENTRIES} (got {})",
+                self.history_max_entries
+            )));
+        }
+        if self.history_retention_days > MAX_DICTATION_HISTORY_RETENTION_DAYS {
+            return Err(CopilotError::Config(format!(
+                "dictation.history_retention_days must be <= {MAX_DICTATION_HISTORY_RETENTION_DAYS} (got {})",
+                self.history_retention_days
+            )));
+        }
+        if let Some(path) = &self.history_path
+            && path.as_os_str().to_string_lossy().trim().is_empty()
+        {
+            return Err(CopilotError::Config(
+                "dictation.history_path must not be empty or whitespace".to_string(),
+            ));
         }
         Ok(())
     }
@@ -2118,6 +2176,8 @@ const SHARED_DICTATION_KEYS: &[&str] = &[
     "restore_clipboard",
     "paste_settle_ms",
     "trailing_space",
+    "history_max_entries",
+    "history_retention_days",
 ];
 
 /// Split a legacy monolithic `copilot.toml` table into `(shared, local)` tables

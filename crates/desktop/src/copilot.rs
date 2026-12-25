@@ -9,13 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
+#[cfg(any(target_os = "macos", test))]
+use desktop_copilot::NewDictationEntry;
 use desktop_copilot::{
     AgyStreamSession, CopilotConfig, DEFAULT_HUB_PORT, DesktopCallFuture, DesktopTransport,
-    DictationInsertMethod, FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient,
-    HubSyncWorker, LlmEffort, MAX_EXTRA_ADD_DIRS, MAX_SANDBOX_ALLOW_RULES, McpEnvVar,
-    McpServerSpec, MemoryStore, NotificationRequest, ReminderInput, RuntimeIdentity, SandboxMode,
-    StreamTurnEvent, StreamTurnOptions, SystemClock, TtsSetupOptions, display_model_name,
-    format_dictated_text, format_tool_activity_line, inspect_stt_models, inspect_tts_venv,
+    DictationDeliveryStatus, DictationHistoryEntry, DictationHistoryStore, DictationInsertMethod,
+    FleetPeerSummary, HostPresence, HubRole, HubStore, HubSyncClient, HubSyncWorker, LlmEffort,
+    MAX_EXTRA_ADD_DIRS, MAX_SANDBOX_ALLOW_RULES, McpEnvVar, McpServerSpec, MemoryStore,
+    NotificationRequest, ReminderInput, RuntimeIdentity, SandboxMode, StreamTurnEvent,
+    StreamTurnOptions, SystemClock, TtsSetupOptions, display_model_name, format_dictated_text,
+    format_dictation_preview, format_tool_activity_line, inspect_stt_models, inspect_tts_venv,
     inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config, merge_toml_tables,
     resolve_copilot_config_paths, resolve_local_config_write_path, resolve_shared_config_path,
     sanitize_notification, send_os_notification, setup_and_verify_stt_models,
@@ -785,14 +788,101 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!("  restore_clipboard:  {}", cfg.dictation.restore_clipboard);
     println!("  paste_settle_ms:    {}", cfg.dictation.paste_settle_ms);
     println!("  trailing_space:     {}", cfg.dictation.trailing_space);
+    println!(
+        "  history_max:        {}",
+        cfg.dictation.history_max_entries
+    );
+    println!(
+        "  history_retention:  {}d",
+        cfg.dictation.history_retention_days
+    );
     Ok(())
+}
+
+/// Format a compact menu-bar label for a persisted standalone dictation entry.
+#[must_use]
+pub fn format_dictation_menu_label(entry: &DictationHistoryEntry) -> String {
+    let preview = format_dictation_preview(&entry.text, 52);
+    let prefix = match entry.delivery {
+        DictationDeliveryStatus::Inserted => "",
+        DictationDeliveryStatus::KeptOnClipboard => "[clipboard] ",
+        DictationDeliveryStatus::Failed => "[failed] ",
+    };
+    match entry.app.as_deref().filter(|a| !a.trim().is_empty()) {
+        Some(app) => format!("{prefix}{app} · {preview}"),
+        None => format!("{prefix}{preview}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_hud_dictation_history(hud: &desktop_macos::HudHandle, store: &DictationHistoryStore) {
+    match store.list(10, None) {
+        Ok(entries) => {
+            let items = entries
+                .iter()
+                .map(|entry| desktop_macos::HudDictationHistoryItem {
+                    id: entry.id,
+                    label: format_dictation_menu_label(entry),
+                    text: entry.text.clone(),
+                })
+                .collect();
+            hud.set_dictation_history(items);
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %store.path().display(),
+                error = %err,
+                "failed refreshing HUD Recent Dictations menu"
+            );
+        }
+    }
+}
+
+fn write_text_to_system_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        desktop_macos::set_clipboard(text)
+            .map_err(|err| anyhow::anyhow!("failed writing to macOS clipboard: {err}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!(
+            "no system clipboard utility (`wl-copy`, `xclip`, or `xsel`) available; re-run with `--stdout`"
+        )
+    }
 }
 
 /// Standalone CLI handler for `desktop dictate`: inspect dictation config/readiness (`--status`)
 /// or record one local speech utterance via SenseVoice + Silero VAD and insert it directly at the
-/// focused cursor (without opening or sending anything to Copilot HUD).
+/// focused cursor (without opening or sending anything to Copilot HUD), with persistent history
+/// and unfocused clipboard fallback so speech is never silently lost.
 #[allow(clippy::too_many_arguments)]
-pub fn run_dictate(
+pub async fn run_dictate(
     cfg: &CopilotConfig,
     status_only: bool,
     dry_run: bool,
@@ -801,6 +891,7 @@ pub fn run_dictate(
     no_restore_clipboard: bool,
     trailing_space_override: Option<bool>,
     models_dir_override: Option<&Path>,
+    history_path_override: Option<&Path>,
     json_out: bool,
 ) -> Result<()> {
     let mut stt_cfg = cfg.stt.clone();
@@ -821,10 +912,15 @@ pub fn run_dictate(
     }
     dict_cfg.validate()?;
 
+    let history_store = DictationHistoryStore::from_config(&dict_cfg, history_path_override);
+
     if status_only {
         let stt_models = inspect_stt_models(&stt_cfg.models_dir);
+        let history_entries = history_store.count().unwrap_or(0);
         let payload = serde_json::json!({
             "dictation": dict_cfg,
+            "history_path": history_store.path(),
+            "history_entries": history_entries,
             "stt_models": stt_models,
             "local_stt_compiled": is_local_stt_compiled(),
         });
@@ -843,6 +939,11 @@ pub fn run_dictate(
         println!("  restore_clipboard:  {}", dict_cfg.restore_clipboard);
         println!("  paste_settle_ms:    {}", dict_cfg.paste_settle_ms);
         println!("  trailing_space:     {}", dict_cfg.trailing_space);
+        println!("  history_path:       {}", history_store.path().display());
+        println!(
+            "  history_entries:    {} (max {}, retention {}d)",
+            history_entries, dict_cfg.history_max_entries, dict_cfg.history_retention_days
+        );
         println!("  local_stt_compiled: {}", stt_models.local_stt_compiled);
         println!("  models_dir:         {}", stt_models.models_dir.display());
         println!("  models_ready:       {}", stt_models.all_ready);
@@ -868,31 +969,113 @@ pub fn run_dictate(
     let report = transcribe_live_mic(&stt_cfg, secs as f64)?;
     let formatted = format_dictated_text(&report.text, dict_cfg.trailing_space);
 
-    let insert_detail: Option<String> = match (dry_run, formatted.as_deref()) {
-        (true, _) | (_, None) => None,
-        (false, Some(text)) => {
-            #[cfg(target_os = "macos")]
-            {
-                let detail =
-                    desktop_macos::insert_text_at_cursor(text, to_macos_insert_method(&dict_cfg))
-                        .map_err(|err| anyhow::anyhow!("failed inserting dictated text: {err}"))?;
-                Some(detail)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = text;
-                anyhow::bail!(
-                    "direct cursor insertion via `desktop dictate` is currently macOS-only (re-run with `--dry-run` to print recognized text)"
-                );
+    struct CliDictationDelivery {
+        delivery: Option<DictationDeliveryStatus>,
+        insert_detail: Option<String>,
+        on_clipboard: bool,
+        target_app: Option<String>,
+        target_window: Option<String>,
+        history_id: Option<u64>,
+        insert_error: Option<String>,
+    }
+
+    let delivered = if !dry_run && let Some(text) = formatted.as_deref() {
+        #[cfg(target_os = "macos")]
+        {
+            let outcome = desktop_macos::insert_dictated_text_at_cursor(
+                text,
+                to_macos_insert_method(&dict_cfg),
+            );
+            let status = match outcome.kind {
+                desktop_macos::DictationInsertOutcomeKind::Inserted => {
+                    DictationDeliveryStatus::Inserted
+                }
+                desktop_macos::DictationInsertOutcomeKind::KeptOnClipboard => {
+                    DictationDeliveryStatus::KeptOnClipboard
+                }
+                desktop_macos::DictationInsertOutcomeKind::Failed => {
+                    DictationDeliveryStatus::Failed
+                }
+            };
+            let target_app = outcome.target.app_name.clone();
+            let target_window = outcome.target.window_title.clone();
+            let on_clipboard = outcome.on_clipboard;
+            let insert_detail = Some(outcome.detail.clone());
+            let insert_error = outcome.error.clone();
+
+            let history_id = match history_store.record(NewDictationEntry {
+                text: text.to_string(),
+                app: outcome.target.app_name,
+                bundle_id: outcome.target.bundle_id,
+                window_title: outcome.target.window_title,
+                delivery: status,
+                insert_method: Some(dict_cfg.insert_method),
+                detail: Some(outcome.detail),
+            }) {
+                Ok(Some(saved)) => {
+                    #[cfg(unix)]
+                    let _ = send_hud_control(
+                        &default_hud_control_socket_path(),
+                        HudControlAction::DictationHistoryChanged,
+                    )
+                    .await;
+                    Some(saved.id)
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed persisting CLI dictation history entry");
+                    None
+                }
+            };
+            CliDictationDelivery {
+                delivery: Some(status),
+                insert_detail,
+                on_clipboard,
+                target_app,
+                target_window,
+                history_id,
+                insert_error,
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
+            anyhow::bail!(
+                "direct cursor insertion via `desktop dictate` is currently macOS-only (re-run with `--dry-run` to print recognized text)"
+            );
+        }
+    } else {
+        CliDictationDelivery {
+            delivery: None,
+            insert_detail: None,
+            on_clipboard: false,
+            target_app: None,
+            target_window: None,
+            history_id: None,
+            insert_error: None,
+        }
     };
+    let CliDictationDelivery {
+        delivery,
+        insert_detail,
+        on_clipboard,
+        target_app,
+        target_window,
+        history_id,
+        insert_error,
+    } = delivered;
 
     if json_out {
         let payload = serde_json::json!({
             "text": formatted.as_deref().unwrap_or(""),
-            "inserted": insert_detail.is_some(),
+            "inserted": delivery == Some(DictationDeliveryStatus::Inserted),
+            "delivery": delivery,
+            "on_clipboard": on_clipboard,
             "insert_detail": insert_detail,
+            "error": insert_error,
+            "app": target_app,
+            "window_title": target_window,
+            "history_id": history_id,
             "dry_run": dry_run,
             "audio_ms": report.audio_ms,
             "decode_ms": report.decode_ms,
@@ -900,18 +1083,198 @@ pub fn run_dictate(
             "segments": report.segments.len(),
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
+        if let Some(err) = insert_error {
+            anyhow::bail!("failed inserting dictated text: {err}");
+        }
         return Ok(());
     }
 
-    match (formatted.as_deref(), insert_detail.as_deref()) {
+    match (formatted.as_deref(), delivery) {
         (None, _) => println!("No speech detected."),
-        (Some(text), Some(detail)) => {
-            println!("Dictated ({detail}, {}ms decode): {text}", report.decode_ms);
+        (Some(text), None) => println!("{text}"),
+        (Some(text), Some(DictationDeliveryStatus::Inserted)) => {
+            let detail = insert_detail.as_deref().unwrap_or("inserted");
+            let id_note = history_id.map_or(String::new(), |id| format!("; saved #{id}"));
+            println!(
+                "Dictated ({detail}, {}ms decode{id_note}): {text}",
+                report.decode_ms
+            );
         }
-        (Some(text), None) => {
-            println!("{text}");
+        (Some(text), Some(DictationDeliveryStatus::KeptOnClipboard)) => {
+            let id_note = history_id.map_or(String::new(), |id| format!("; saved #{id}"));
+            println!(
+                "No text input focused — copied to clipboard (press Cmd+V to paste{id_note}): {text}"
+            );
+        }
+        (Some(_), Some(DictationDeliveryStatus::Failed)) => {
+            let err = insert_error.as_deref().unwrap_or("unknown insert error");
+            let recovery = match (on_clipboard, history_id) {
+                (true, Some(id)) => format!("copied to clipboard & saved #{id}"),
+                (true, None) => "copied to clipboard".to_string(),
+                (false, Some(id)) => format!("saved #{id} (`desktop dictate copy {id}`)"),
+                (false, None) => "not persisted".to_string(),
+            };
+            anyhow::bail!("failed inserting dictated text ({recovery}): {err}");
         }
     }
+    Ok(())
+}
+
+/// CLI handler for `desktop dictate history`: list recent persisted standalone dictations
+/// (newest first), optionally filtered by substring search.
+pub fn run_dictate_history(
+    cfg: &CopilotConfig,
+    history_path_override: Option<&Path>,
+    limit: usize,
+    search: Option<&str>,
+    full: bool,
+    json_out: bool,
+) -> Result<()> {
+    let store = DictationHistoryStore::from_config(&cfg.dictation, history_path_override);
+    let entries = store.list(limit, search)?;
+    if json_out {
+        let payload = serde_json::json!({
+            "history_path": store.path(),
+            "count": entries.len(),
+            "entries": entries,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
+            println!("No dictation history entries matching {q:?}.");
+        } else {
+            println!("No dictation history recorded yet.");
+        }
+        return Ok(());
+    }
+    for entry in &entries {
+        let local_ts = entry
+            .timestamp
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S");
+        let target = match (entry.app.as_deref(), entry.window_title.as_deref()) {
+            (Some(app), Some(win)) => format!("{app} ({})", format_dictation_preview(win, 32)),
+            (Some(app), None) => app.to_string(),
+            (None, Some(win)) => format_dictation_preview(win, 32),
+            (None, None) => "-".to_string(),
+        };
+        if full {
+            println!(
+                "#{}  {}  [{}]  {}",
+                entry.id, local_ts, entry.delivery, target
+            );
+            println!("  {}", entry.text);
+        } else {
+            let preview = format_dictation_preview(&entry.text, 96);
+            println!(
+                "#{}  {}  [{}]  {}  {}",
+                entry.id, local_ts, entry.delivery, target, preview
+            );
+        }
+    }
+    Ok(())
+}
+
+/// CLI handler for `desktop dictate copy [ID]`: copy the newest (or specified) dictation entry
+/// to the system clipboard, or print raw text with `--stdout`.
+pub fn run_dictate_copy(
+    cfg: &CopilotConfig,
+    history_path_override: Option<&Path>,
+    id: Option<u64>,
+    stdout_only: bool,
+    json_out: bool,
+) -> Result<()> {
+    let store = DictationHistoryStore::from_config(&cfg.dictation, history_path_override);
+    let entry = match id {
+        Some(target_id) => store.get(target_id)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "dictation entry #{target_id} not found (run `desktop dictate history` to list available entries)"
+            )
+        })?,
+        None => store.latest()?.ok_or_else(|| {
+            anyhow::anyhow!("no dictation history recorded yet")
+        })?,
+    };
+
+    if !stdout_only {
+        write_text_to_system_clipboard(&entry.text)?;
+    }
+
+    if json_out {
+        let payload = serde_json::json!({
+            "entry": entry,
+            "copied_to_clipboard": !stdout_only,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    if stdout_only {
+        println!("{}", entry.text);
+    } else {
+        println!(
+            "Copied dictation #{} ({} chars) to clipboard: {}",
+            entry.id,
+            entry.text.chars().count(),
+            format_dictation_preview(&entry.text, 80)
+        );
+    }
+    Ok(())
+}
+
+/// CLI handler for `desktop dictate clear`: remove all persisted standalone dictation entries.
+pub async fn run_dictate_clear(
+    cfg: &CopilotConfig,
+    history_path_override: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    let default_sock = default_hud_control_socket_path();
+    #[cfg(unix)]
+    let sock = Some(default_sock.as_path());
+    #[cfg(not(unix))]
+    let sock: Option<&Path> = None;
+    run_dictate_clear_with_socket(cfg, history_path_override, sock, json_out).await
+}
+
+async fn run_dictate_clear_with_socket(
+    cfg: &CopilotConfig,
+    history_path_override: Option<&Path>,
+    control_sock_path: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let store = DictationHistoryStore::from_config(&cfg.dictation, history_path_override);
+    let cleared = store.clear()?;
+    #[cfg(unix)]
+    let hud_notified = match control_sock_path {
+        Some(sock) => send_hud_control(sock, HudControlAction::DictationHistoryChanged)
+            .await
+            .is_ok_and(|r| r.ok),
+        None => false,
+    };
+    #[cfg(not(unix))]
+    let hud_notified = {
+        let _ = control_sock_path;
+        false
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "history_path": store.path(),
+                "cleared": cleared,
+                "hud_notified": hud_notified,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "Cleared {cleared} dictation history entr{}.",
+        if cleared == 1 { "y" } else { "ies" }
+    );
     Ok(())
 }
 
@@ -1020,6 +1383,8 @@ pub enum HudControlAction {
     /// Immediately silence active TTS playback (`barge_in`) without muting `tts.enabled`
     /// or interrupting the Copilot session.
     StopSpeaking,
+    /// Refresh the HUD menu-bar "Recent Dictations" recovery submenu from `dictation-history.jsonl`.
+    DictationHistoryChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5437,7 +5802,8 @@ fn classify_mac_hud_command_tts_action(
         | MacHudCommand::StartDictation { .. }
         | MacHudCommand::SetVoiceAutoStop(_)
         | MacHudCommand::StopVoiceInput
-        | MacHudCommand::CancelVoiceInput => false,
+        | MacHudCommand::CancelVoiceInput
+        | MacHudCommand::ClearDictationHistory => false,
         MacHudCommand::SelectModel(slug) => !slug.trim().eq_ignore_ascii_case(active_model),
     };
     let tts_action = if triggers_barge_in || interrupts_turn {
@@ -6071,32 +6437,151 @@ async fn run_hud_coordinator(
         })
     };
     // Serialize standalone dictation cursor insertions through a single FIFO worker so back-to-back
-    // utterances never race on NSPasteboard save/restore or interleave typed CGEvents.
-    let (dictation_insert_tx, mut dictation_insert_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(String, desktop_macos::TextInsertMethod)>();
+    // utterances never race on NSPasteboard save/restore or interleave typed CGEvents, while
+    // persisting every utterance to `dictation-history.jsonl` and updating the HUD menu bar.
+    let dictation_history_store = Arc::new(Mutex::new(DictationHistoryStore::from_config(
+        &active_cfg.dictation,
+        None,
+    )));
+    let (dictation_insert_tx, mut dictation_insert_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        String,
+        DictationInsertMethod,
+        desktop_macos::TextInsertMethod,
+    )>();
     let dictation_insert_task = {
         let hud_ref = hud.clone();
+        let history_shared = Arc::clone(&dictation_history_store);
         tokio::spawn(async move {
-            while let Some((insert_text, insert_method)) = dictation_insert_rx.recv().await {
+            while let Some((insert_text, cfg_method, insert_method)) =
+                dictation_insert_rx.recv().await
+            {
+                let store = history_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let text_for_worker = insert_text.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    desktop_macos::insert_text_at_cursor(&insert_text, insert_method)
+                    let outcome = desktop_macos::insert_dictated_text_at_cursor(
+                        &text_for_worker,
+                        insert_method,
+                    );
+                    let delivery = match outcome.kind {
+                        desktop_macos::DictationInsertOutcomeKind::Inserted => {
+                            DictationDeliveryStatus::Inserted
+                        }
+                        desktop_macos::DictationInsertOutcomeKind::KeptOnClipboard => {
+                            DictationDeliveryStatus::KeptOnClipboard
+                        }
+                        desktop_macos::DictationInsertOutcomeKind::Failed => {
+                            DictationDeliveryStatus::Failed
+                        }
+                    };
+                    let save_res = store.record(NewDictationEntry {
+                        text: text_for_worker,
+                        app: outcome.target.app_name.clone(),
+                        bundle_id: outcome.target.bundle_id.clone(),
+                        window_title: outcome.target.window_title.clone(),
+                        delivery,
+                        insert_method: Some(cfg_method),
+                        detail: Some(outcome.detail.clone()),
+                    });
+                    (outcome, save_res, store)
                 })
                 .await;
+
                 match res {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            error = %err,
-                            "failed inserting dictated text at focused cursor"
-                        );
-                        hud_ref.show_toast("Dictation insert failed", &err.to_string());
+                    Ok((outcome, save_res, store)) => {
+                        let saved_to_history = match &save_res {
+                            Ok(Some(_)) => {
+                                sync_hud_dictation_history(&hud_ref, &store);
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed persisting standalone dictation history entry"
+                                );
+                                false
+                            }
+                        };
+                        match outcome.kind {
+                            desktop_macos::DictationInsertOutcomeKind::Inserted => {}
+                            desktop_macos::DictationInsertOutcomeKind::KeptOnClipboard => {
+                                tracing::info!(
+                                    app = ?outcome.target.app_name,
+                                    role = ?outcome.target.focused_role,
+                                    saved_to_history,
+                                    "no text input focused during dictation; kept text on clipboard"
+                                );
+                                let preview = format_dictation_preview(&insert_text, 72);
+                                hud_ref.show_toast(
+                                    "Dictation copied (no input focused)",
+                                    &format!("{preview} — Press ⌘V to paste"),
+                                );
+                            }
+                            desktop_macos::DictationInsertOutcomeKind::Failed => {
+                                let err_msg =
+                                    outcome.error.as_deref().unwrap_or(outcome.detail.as_str());
+                                tracing::warn!(
+                                    error = %err_msg,
+                                    on_clipboard = outcome.on_clipboard,
+                                    saved_to_history,
+                                    "failed inserting dictated text at focused cursor"
+                                );
+                                let (title, body) = match (outcome.on_clipboard, saved_to_history) {
+                                    (true, true) => (
+                                        "Dictation insert failed (copied)",
+                                        format!("Saved to clipboard & history — {err_msg}"),
+                                    ),
+                                    (true, false) => (
+                                        "Dictation insert failed (copied)",
+                                        format!("Copied to clipboard (press ⌘V) — {err_msg}"),
+                                    ),
+                                    (false, true) => (
+                                        "Dictation insert failed (saved)",
+                                        format!(
+                                            "Saved to history (`desktop dictate copy`) — {err_msg}"
+                                        ),
+                                    ),
+                                    (false, false) => {
+                                        ("Dictation insert failed", err_msg.to_string())
+                                    }
+                                };
+                                hud_ref.show_toast(title, &body);
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
                             "dictation cursor insertion task panicked or cancelled"
                         );
-                        hud_ref.show_toast("Dictation insert failed", &err.to_string());
+                        let store = history_shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let saved_to_history = matches!(
+                            store.record(NewDictationEntry {
+                                text: insert_text,
+                                app: None,
+                                bundle_id: None,
+                                window_title: None,
+                                delivery: DictationDeliveryStatus::Failed,
+                                insert_method: Some(cfg_method),
+                                detail: Some(format!("worker error: {err}")),
+                            }),
+                            Ok(Some(_))
+                        );
+                        if saved_to_history {
+                            sync_hud_dictation_history(&hud_ref, &store);
+                            hud_ref.show_toast(
+                                "Dictation insert failed (saved)",
+                                &format!("Saved to history — {err}"),
+                            );
+                        } else {
+                            hud_ref.show_toast("Dictation insert failed", &err.to_string());
+                        }
                     }
                 }
             }
@@ -6134,7 +6619,15 @@ async fn run_hud_coordinator(
         }
     };
 
-    // Publish initial idle status with active model and 0 context/cached tokens.
+    // Publish initial idle status with active model and 0 context/cached tokens, and populate the
+    // menu-bar "Recent Dictations" recovery submenu from disk.
+    {
+        let initial_store = dictation_history_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        sync_hud_dictation_history(&hud, &initial_store);
+    }
     let initial_tracked = memory
         .load_desk_state()
         .map(|s| count_active_tracked_threads(&s.active_threads))
@@ -6571,6 +7064,14 @@ async fn run_hud_coordinator(
             stt.update_config(active_cfg.stt.clone());
             stt_enabled_shared.store(active_cfg.stt.enabled, Ordering::Release);
             dictation_enabled_shared.store(active_cfg.dictation.enabled, Ordering::Release);
+            {
+                let refreshed_store =
+                    DictationHistoryStore::from_config(&active_cfg.dictation, None);
+                if let Ok(mut guard) = dictation_history_store.lock() {
+                    *guard = refreshed_store.clone();
+                }
+                sync_hud_dictation_history(&hud, &refreshed_store);
+            }
             if let Ok(mut guard) = active_model_shared.lock() {
                 *guard = session.model();
             }
@@ -7414,6 +7915,31 @@ async fn run_hud_coordinator(
                         prompt_gate.clear_any(|| hud.clear_permission_prompt());
                         spawn_oob_stop(&control_client, &host);
                     }
+                    MacHudCommand::ClearDictationHistory => {
+                        let store = dictation_history_store
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        match store.clear() {
+                            Ok(cleared) => {
+                                hud.set_dictation_history(Vec::new());
+                                hud.show_toast(
+                                    "Dictation history cleared",
+                                    &format!(
+                                        "Removed {cleared} saved dictation{}.",
+                                        if cleared == 1 { "" } else { "s" }
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed clearing standalone dictation history"
+                                );
+                                hud.show_toast("Failed clearing dictation history", &err.to_string());
+                            }
+                        }
+                    }
                     MacHudCommand::ResetContext => {
                         pending_control = None;
                         pending_wakeups.clear();
@@ -7484,7 +8010,11 @@ async fn run_hud_coordinator(
                             method = ?active_cfg.dictation.insert_method,
                             "standalone local dictation transcript ready; inserting at focused cursor"
                         );
-                        let _ = dictation_insert_tx.send((insert_text, insert_method));
+                        let _ = dictation_insert_tx.send((
+                            insert_text,
+                            active_cfg.dictation.insert_method,
+                            insert_method,
+                        ));
                     }
                     SttTarget::Copilot => {
                         match decide_stt_transcript_action(
@@ -7681,6 +8211,20 @@ async fn run_hud_coordinator(
                             deferred: false,
                             pid: my_pid,
                             message: "Stopped active Copilot TTS playback.".to_string(),
+                        });
+                    }
+                    HudControlAction::DictationHistoryChanged => {
+                        let store = dictation_history_store
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        sync_hud_dictation_history(&hud, &store);
+                        let _ = ctrl_cmd.reply_tx.send(HudControlResponse {
+                            ok: true,
+                            action: HudControlAction::DictationHistoryChanged,
+                            deferred: false,
+                            pid: my_pid,
+                            message: "Refreshed HUD Recent Dictations menu.".to_string(),
                         });
                     }
                     HudControlAction::Reload => {
@@ -11102,5 +11646,141 @@ trailing_space = true
             ),
             (HudCommandTtsAction::None, false)
         );
+        assert_eq!(
+            classify_mac_hud_command_tts_action(
+                &MacHudCommand::ClearDictationHistory,
+                "gemini-helium",
+                true,
+                true,
+            ),
+            (HudCommandTtsAction::None, false)
+        );
+    }
+
+    #[test]
+    fn format_dictation_menu_label_reflects_delivery_and_app() {
+        let now = chrono::Utc::now();
+        let inserted = DictationHistoryEntry {
+            id: 1,
+            timestamp: now,
+            text: "Hello world".into(),
+            app: Some("Notes".into()),
+            bundle_id: None,
+            window_title: None,
+            delivery: DictationDeliveryStatus::Inserted,
+            insert_method: Some(DictationInsertMethod::Paste),
+            detail: None,
+        };
+        assert_eq!(
+            format_dictation_menu_label(&inserted),
+            "Notes · Hello world"
+        );
+
+        let clip = DictationHistoryEntry {
+            delivery: DictationDeliveryStatus::KeptOnClipboard,
+            app: Some("Finder".into()),
+            text: "Saved when unfocused".into(),
+            ..inserted.clone()
+        };
+        assert_eq!(
+            format_dictation_menu_label(&clip),
+            "[clipboard] Finder · Saved when unfocused"
+        );
+
+        let failed_no_app = DictationHistoryEntry {
+            delivery: DictationDeliveryStatus::Failed,
+            app: None,
+            text: "Accessibility error fallback".into(),
+            ..inserted
+        };
+        assert_eq!(
+            format_dictation_menu_label(&failed_no_app),
+            "[failed] Accessibility error fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn dictate_history_copy_stdout_and_clear_cli_handlers_roundtrip() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let hist_path = tmp.path().join("dictation-history.jsonl");
+        let cfg = CopilotConfig::with_memory_dir(tmp.path());
+        let store = DictationHistoryStore::from_config(&cfg.dictation, Some(&hist_path));
+
+        let e1 = store
+            .record(NewDictationEntry {
+                text: "First line\nsecond line".into(),
+                app: Some("Notes".into()),
+                bundle_id: Some("com.apple.Notes".into()),
+                window_title: Some("Scratch".into()),
+                delivery: DictationDeliveryStatus::Inserted,
+                insert_method: Some(DictationInsertMethod::Paste),
+                detail: Some("pasted 22 chars".into()),
+            })
+            .unwrap()
+            .unwrap();
+        let e2 = store
+            .record(NewDictationEntry {
+                text: "Recovered unfocused speech".into(),
+                app: Some("Finder".into()),
+                bundle_id: Some("com.apple.finder".into()),
+                window_title: None,
+                delivery: DictationDeliveryStatus::KeptOnClipboard,
+                insert_method: Some(DictationInsertMethod::Paste),
+                detail: Some("no text input focused; kept 26 chars on clipboard".into()),
+            })
+            .unwrap()
+            .unwrap();
+
+        run_dictate_history(&cfg, Some(&hist_path), 10, Some("unfocused"), false, true)
+            .expect("history search json");
+        run_dictate_history(&cfg, Some(&hist_path), 10, None, true, false)
+            .expect("history full text");
+        run_dictate_copy(&cfg, Some(&hist_path), None, true, false).expect("copy latest --stdout");
+        run_dictate_copy(&cfg, Some(&hist_path), Some(e1.id), true, true)
+            .expect("copy by id --stdout --json");
+        assert!(
+            run_dictate_copy(&cfg, Some(&hist_path), Some(999), true, false).is_err(),
+            "missing entry id should error"
+        );
+        assert_eq!(store.latest().unwrap().unwrap().id, e2.id);
+
+        run_dictate_clear_with_socket(&cfg, Some(&hist_path), None, true)
+            .await
+            .expect("clear history");
+        assert_eq!(store.count().unwrap(), 0);
+        assert!(
+            run_dictate_copy(&cfg, Some(&hist_path), None, true, false).is_err(),
+            "copy latest on empty history should error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hud_control_socket_accepts_dictation_history_changed() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sock_path = tmp.path().join("hud-dictation-ctrl.sock");
+        let (_srv, mut rx) = HudControlServer::bind(sock_path.clone()).expect("bind socket");
+
+        let server_task = tokio::spawn(async move {
+            let cmd = rx.recv().await.expect("receive control command");
+            assert_eq!(
+                cmd.request.action,
+                HudControlAction::DictationHistoryChanged
+            );
+            let _ = cmd.reply_tx.send(HudControlResponse {
+                ok: true,
+                action: HudControlAction::DictationHistoryChanged,
+                deferred: false,
+                pid: std::process::id(),
+                message: "Refreshed".into(),
+            });
+        });
+
+        let resp = send_hud_control(&sock_path, HudControlAction::DictationHistoryChanged)
+            .await
+            .expect("send DictationHistoryChanged");
+        assert!(resp.ok);
+        assert_eq!(resp.action, HudControlAction::DictationHistoryChanged);
+        server_task.await.expect("server task");
     }
 }
