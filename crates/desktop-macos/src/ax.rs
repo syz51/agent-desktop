@@ -13,7 +13,7 @@ use desktop_core::tree::{
 };
 use desktop_core::{FastFindResult, ResolvedRef, SnapshotRefLru};
 use desktop_proto::{
-    AppInfo, ElementAction, ErrorCode, FindMatch, FindParams, FocusMode, ReadTextMode,
+    AppInfo, ElementAction, ErrorCode, FindMatch, FindParams, FocusMode, Point, ReadTextMode,
     ReadTextResult, Rect, RpcError, Snapshot, SnapshotParams, UiNode, WindowInfo,
     rendered_display_name,
 };
@@ -370,10 +370,65 @@ impl AxElement {
     }
 
     pub fn set_bool_true(&self, name: &str) -> Result<(), AXError> {
+        self.set_bool_attr(name, true)
+    }
+
+    pub fn set_bool_attr(&self, name: &str, value: bool) -> Result<(), AXError> {
         let attr = cf_string(name);
-        // SAFETY: `kCFBooleanTrue` is a static CoreFoundation singleton.
+        // SAFETY: `kCFBooleanTrue` and `kCFBooleanFalse` are static CoreFoundation singletons.
+        let cf_bool = unsafe {
+            if value {
+                ffi::kCFBooleanTrue
+            } else {
+                ffi::kCFBooleanFalse
+            }
+        };
+        // SAFETY: `self.as_raw()`, `attr`, and `cf_bool` are valid CF refs.
+        let err =
+            unsafe { ffi::AXUIElementSetAttributeValue(self.as_raw(), attr.as_ptr(), cf_bool) };
+        if err == K_AX_ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn set_position(&self, pos: Point) -> Result<(), AXError> {
+        let cg_pt = CGPoint { x: pos.x, y: pos.y };
+        // SAFETY: `AXValueCreate` returns an owned +1 `AXValueRef` encoding `cg_pt`.
+        let raw = unsafe {
+            ffi::AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&raw const cg_pt).cast::<c_void>())
+        };
+        // SAFETY: `raw` is a newly created +1 owned CF object (or null on failure).
+        let Some(val) = (unsafe { CfOwned::from_owned(raw) }) else {
+            return Err(-25200);
+        };
+        let attr = cf_string("AXPosition");
+        // SAFETY: `self.as_raw()`, `attr`, and `val` are valid CF refs.
         let err = unsafe {
-            ffi::AXUIElementSetAttributeValue(self.as_raw(), attr.as_ptr(), ffi::kCFBooleanTrue)
+            ffi::AXUIElementSetAttributeValue(self.as_raw(), attr.as_ptr(), val.as_ptr())
+        };
+        if err == K_AX_ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn set_size(&self, width: f64, height: f64) -> Result<(), AXError> {
+        let cg_sz = CGSize { width, height };
+        // SAFETY: `AXValueCreate` returns an owned +1 `AXValueRef` encoding `cg_sz`.
+        let raw = unsafe {
+            ffi::AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&raw const cg_sz).cast::<c_void>())
+        };
+        // SAFETY: `raw` is a newly created +1 owned CF object (or null on failure).
+        let Some(val) = (unsafe { CfOwned::from_owned(raw) }) else {
+            return Err(-25200);
+        };
+        let attr = cf_string("AXSize");
+        // SAFETY: `self.as_raw()`, `attr`, and `val` are valid CF refs.
+        let err = unsafe {
+            ffi::AXUIElementSetAttributeValue(self.as_raw(), attr.as_ptr(), val.as_ptr())
         };
         if err == K_AX_ERROR_SUCCESS {
             Ok(())
@@ -972,6 +1027,157 @@ pub fn raise_window_by_title(pid: i32, title: &str) -> bool {
         }
     }
     false
+}
+
+/// Apply `AXPosition` and/or `AXSize` with cross-display macOS WindowServer safeguards:
+/// 1. Shrink first when moving a window that is larger than the requested target size, so macOS
+///    does not clamp the move back onto the source display.
+/// 2. Set `AXPosition` to the target global origin.
+/// 3. Apply final `AXSize` if resizing.
+/// 4. Re-read live bounds and re-apply `AXPosition` (and `AXSize`) once if macOS clamped the
+///    first cross-display / mixed-DPI move at a display boundary.
+fn apply_ax_window_geometry(
+    current_bounds: Rect,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    window_id: u32,
+    mut set_pos: impl FnMut(Point) -> Result<(), AXError>,
+    mut set_size: impl FnMut(f64, f64) -> Result<(), AXError>,
+    mut read_bounds: impl FnMut() -> Option<Rect>,
+) -> Result<Option<Rect>, RpcError> {
+    if let (Some(_), Some((tw, th))) = (position, size)
+        && current_bounds.is_finite()
+        && (tw < current_bounds.width || th < current_bounds.height)
+    {
+        let pre_w = tw.min(current_bounds.width).max(1.0);
+        let pre_h = th.min(current_bounds.height).max(1.0);
+        let _ = set_size(pre_w, pre_h);
+    }
+
+    if let Some(pos) = position {
+        set_pos(pos).map_err(|code| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("failed to move window w{window_id} via Accessibility (AXError {code})"),
+                "Ensure the window is movable (not fullscreen or modal) and Accessibility permission is granted.",
+            )
+        })?;
+    }
+
+    if let Some((tw, th)) = size {
+        set_size(tw, th).map_err(|code| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("failed to resize window w{window_id} via Accessibility (AXError {code})"),
+                "Ensure the window is resizable (not fullscreen or fixed-size) and Accessibility permission is granted.",
+            )
+        })?;
+    }
+
+    let mut actual = read_bounds();
+    if let Some(pos) = position
+        && actual.is_some_and(|b| (b.x - pos.x).abs() > 2.0 || (b.y - pos.y).abs() > 2.0)
+    {
+        let _ = set_pos(pos);
+        if let Some((tw, th)) = size {
+            let _ = set_size(tw, th);
+        }
+        actual = read_bounds();
+    }
+    Ok(actual)
+}
+
+pub fn move_window(
+    window_id: u32,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    focus_mode: FocusMode,
+) -> Result<(WindowInfo, bool), RpcError> {
+    require_accessibility()?;
+    let mut win = windows::windows(None)?
+        .into_iter()
+        .find(|w| w.id == window_id)
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("window w{window_id} not found"),
+                "Call list_windows to inspect currently open window IDs.",
+            )
+        })?;
+    let pid = win.app.pid.ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::NotFound,
+            format!("{} has no active PID", win.app.name),
+        )
+    })? as i32;
+    let app_el = AxElement::application(pid);
+    app_el.set_timeout(0.5);
+    let win_el = pick_ax_window_for_info(&app_el, &win).ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::NotFound,
+            format!(
+                "accessibility window handle not found for w{window_id} ({})",
+                win.app.name
+            ),
+            "Ensure the window is open on the current Space (not minimized) and Accessibility permission is granted.",
+        )
+    })?;
+    win_el.set_timeout(0.5);
+
+    // Temporarily disable AXEnhancedUserInterface while repositioning/resizing so Electron/Chromium
+    // and Safari do not animate or ignore AXPosition/AXSize updates; restore unconditionally on exit.
+    struct EnhancedUiGuard<'a> {
+        app_el: &'a AxElement,
+        restore: bool,
+    }
+    impl Drop for EnhancedUiGuard<'_> {
+        fn drop(&mut self) {
+            if self.restore {
+                let _ = self.app_el.set_bool_attr("AXEnhancedUserInterface", true);
+            }
+        }
+    }
+    let was_enhanced = app_el.bool_attr("AXEnhancedUserInterface").unwrap_or(false);
+    if was_enhanced {
+        let _ = app_el.set_bool_attr("AXEnhancedUserInterface", false);
+    }
+    let enhanced_guard = EnhancedUiGuard {
+        app_el: &app_el,
+        restore: was_enhanced,
+    };
+
+    let updated_bounds = apply_ax_window_geometry(
+        win.bounds,
+        position,
+        size,
+        window_id,
+        |pos| win_el.set_position(pos),
+        |w, h| win_el.set_size(w, h),
+        || win_el.bounds_once(),
+    )?;
+    drop(enhanced_guard);
+
+    let used_background = focus_mode != FocusMode::Foreground;
+    if !used_background {
+        windows::activate_pid(pid);
+        let _ = win_el.perform_action("AXRaise");
+        let _ = win_el.set_bool_true("AXMain");
+    }
+
+    if let Some(b) = updated_bounds.filter(|r| !r.is_empty()) {
+        win.bounds = b;
+    } else if let Ok(all) = windows::windows(None)
+        && let Some(fresh) = all.into_iter().find(|w| w.id == window_id)
+    {
+        win = fresh;
+    }
+    if let Ok(displays) = windows::displays() {
+        win.display_index = displays
+            .iter()
+            .find(|d| d.bounds.contains(win.bounds.center()))
+            .map(|d| d.index);
+    }
+    Ok((win, used_background))
 }
 
 struct ResolvedWindowTarget {
@@ -4021,5 +4227,118 @@ mod tests {
             "path should preserve wrapper label: {:?}",
             matches[0].0.path
         );
+    }
+
+    #[test]
+    fn apply_ax_window_geometry_shrinks_before_move_and_retries_clamped_cross_display_move() {
+        let current = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 1600.0,
+            height: 1050.0,
+        };
+        let target_pos = Point {
+            x: -1728.0,
+            y: -1117.0,
+        };
+        let target_size = (1440.0, 900.0);
+        let ops = std::cell::RefCell::new(Vec::new());
+        let mut reads = 0usize;
+
+        let actual = apply_ax_window_geometry(
+            current,
+            Some(target_pos),
+            Some(target_size),
+            42,
+            |p| {
+                ops.borrow_mut().push(format!("pos:{:.0},{:.0}", p.x, p.y));
+                Ok(())
+            },
+            |w, h| {
+                ops.borrow_mut().push(format!("size:{w:.0}x{h:.0}"));
+                Ok(())
+            },
+            || {
+                reads += 1;
+                if reads == 1 {
+                    // Simulate macOS clamping the first cross-display move at the display edge.
+                    Some(Rect {
+                        x: -1440.0,
+                        y: -900.0,
+                        width: 1440.0,
+                        height: 900.0,
+                    })
+                } else {
+                    Some(Rect {
+                        x: target_pos.x,
+                        y: target_pos.y,
+                        width: target_size.0,
+                        height: target_size.1,
+                    })
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                "size:1440x900",
+                "pos:-1728,-1117",
+                "size:1440x900",
+                "pos:-1728,-1117",
+                "size:1440x900",
+            ]
+        );
+        assert_eq!(
+            actual,
+            Some(Rect {
+                x: -1728.0,
+                y: -1117.0,
+                width: 1440.0,
+                height: 900.0,
+            })
+        );
+    }
+
+    #[test]
+    fn apply_ax_window_geometry_skips_pre_shrink_when_growing_or_moving_only() {
+        let current = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let target_pos = Point {
+            x: -1628.0,
+            y: -1037.0,
+        };
+        let ops = std::cell::RefCell::new(Vec::new());
+        let actual = apply_ax_window_geometry(
+            current,
+            Some(target_pos),
+            None,
+            7,
+            |p| {
+                ops.borrow_mut().push(format!("pos:{:.0},{:.0}", p.x, p.y));
+                Ok(())
+            },
+            |w, h| {
+                ops.borrow_mut().push(format!("size:{w:.0}x{h:.0}"));
+                Ok(())
+            },
+            || {
+                Some(Rect {
+                    x: target_pos.x,
+                    y: target_pos.y,
+                    width: 800.0,
+                    height: 600.0,
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*ops.borrow(), vec!["pos:-1628,-1037"]);
+        assert_eq!(actual.unwrap().x, -1628.0);
     }
 }

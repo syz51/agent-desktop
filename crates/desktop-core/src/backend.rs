@@ -294,6 +294,22 @@ pub trait PlatformBackend: Send + Sync {
         ))
     }
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError>;
+    /// Move and/or resize a window to explicit global display points and optional `(width, height)`.
+    /// Returns `(updated_window_info, used_background)`.
+    fn move_window(
+        &self,
+        window_id: u32,
+        position: Option<Point>,
+        size: Option<(f64, f64)>,
+        focus_mode: FocusMode,
+    ) -> Result<(WindowInfo, bool), RpcError> {
+        let _ = (window_id, position, size, focus_mode);
+        Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "move_window is not supported on this backend",
+            "Upgrade desktopd on the target host.",
+        ))
+    }
 
     fn snapshot(
         &self,

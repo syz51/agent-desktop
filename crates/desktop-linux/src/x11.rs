@@ -458,6 +458,62 @@ impl X11Session {
         })
     }
 
+    pub fn move_window(
+        &self,
+        window_id: u32,
+        position: Option<Point>,
+        size: Option<(f64, f64)>,
+        focus_mode: FocusMode,
+    ) -> Result<(WindowInfo, bool), RpcError> {
+        let mut win = self
+            .windows(None)?
+            .into_iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("window w{window_id} not found on X11 display"),
+                    "Call list_windows to inspect currently open windows.",
+                )
+            })?;
+
+        let mut aux = ConfigureWindowAux::new();
+        if let Some(pos) = position {
+            aux = aux.x(pos.x.round() as i32).y(pos.y.round() as i32);
+            win.bounds.x = pos.x;
+            win.bounds.y = pos.y;
+        }
+        if let Some((w, h)) = size {
+            let wi = (w.round() as u32).max(1);
+            let hi = (h.round() as u32).max(1);
+            aux = aux.width(wi).height(hi);
+            win.bounds.width = f64::from(wi);
+            win.bounds.height = f64::from(hi);
+        }
+        self.conn
+            .configure_window(window_id, &aux)
+            .map_err(x11_err)?;
+        self.conn.flush().map_err(x11_err)?;
+
+        let used_background = focus_mode != FocusMode::Foreground;
+        if !used_background {
+            let _ = self.focus_window(window_id);
+        }
+
+        if let Ok(wins) = self.windows(None)
+            && let Some(fresh) = wins.into_iter().find(|w| w.id == window_id)
+        {
+            return Ok((fresh, used_background));
+        }
+        if let Ok(displays) = self.displays() {
+            win.display_index = displays
+                .iter()
+                .find(|d| d.bounds.contains(win.bounds.center()))
+                .map(|d| d.index);
+        }
+        Ok((win, used_background))
+    }
+
     pub fn screen_state(&self) -> ScreenState {
         let root = self.root();
         if let Ok(cookie) = screensaver::query_info(&self.conn, root)

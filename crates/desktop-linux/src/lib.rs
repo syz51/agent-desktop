@@ -625,6 +625,16 @@ impl PlatformBackend for LinuxBackend {
         self.with_x11_action(|conn, _| conn.focus_window(window_id))
     }
 
+    fn move_window(
+        &self,
+        window_id: u32,
+        position: Option<Point>,
+        size: Option<(f64, f64)>,
+        focus_mode: FocusMode,
+    ) -> Result<(WindowInfo, bool), RpcError> {
+        self.with_x11_action(|conn, _| conn.move_window(window_id, position, size, focus_mode))
+    }
+
     fn snapshot(
         &self,
         params: &SnapshotParams,

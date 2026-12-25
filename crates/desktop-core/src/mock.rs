@@ -80,6 +80,14 @@ pub enum MockConfirmOutcome {
     Stop,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedMoveWindow {
+    pub window_id: u32,
+    pub position: Option<Point>,
+    pub size: Option<(f64, f64)>,
+    pub focus_mode: FocusMode,
+}
+
 #[derive(Debug, Default)]
 pub struct MockState {
     pub screen_state: Option<ScreenState>,
@@ -121,6 +129,9 @@ pub struct MockState {
     pub ui_event_waits: Vec<Option<u32>>,
     pub hover_calls: Vec<(Point, FocusMode)>,
     pub scroll_ref_calls: Vec<(String, ScrollDirection, u32, FocusMode)>,
+    pub drag_calls: Vec<(Point, Point, FocusMode)>,
+    pub move_window_calls: Vec<RecordedMoveWindow>,
+    pub extra_displays: Vec<DisplayInfo>,
     pub extra_windows: Vec<WindowInfo>,
     pub resolved_ref_app: Option<AppInfo>,
     pub resolved_ref_window_id: Option<u32>,
@@ -865,7 +876,7 @@ impl PlatformBackend for MockBackend {
     }
 
     fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
-        Ok(vec![DisplayInfo {
+        let mut out = vec![DisplayInfo {
             index: 0,
             id: 1,
             main: true,
@@ -878,7 +889,9 @@ impl PlatformBackend for MockBackend {
             pixel_width: 2880,
             pixel_height: 1800,
             scale: 2.0,
-        }])
+        }];
+        out.extend(self.state.lock().unwrap().extra_displays.clone());
+        Ok(out)
     }
 
     fn windows(&self, app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
@@ -998,6 +1011,55 @@ impl PlatformBackend for MockBackend {
             on_screen: true,
             display_index: Some(0),
         })
+    }
+
+    fn move_window(
+        &self,
+        window_id: u32,
+        position: Option<Point>,
+        size: Option<(f64, f64)>,
+        focus_mode: FocusMode,
+    ) -> Result<(WindowInfo, bool), RpcError> {
+        let displays = self.displays()?;
+        let mut win = self
+            .all_windows()
+            .into_iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("window w{window_id} not found"),
+                    "Call list_windows to inspect currently open window IDs.",
+                )
+            })?;
+        if let Some(pos) = position {
+            win.bounds.x = pos.x;
+            win.bounds.y = pos.y;
+        }
+        if let Some((w, h)) = size {
+            win.bounds.width = w;
+            win.bounds.height = h;
+        }
+        win.display_index = displays
+            .iter()
+            .find(|d| d.bounds.contains(win.bounds.center()))
+            .map(|d| d.index);
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.extra_windows.iter_mut().find(|w| w.id == window_id) {
+            existing.bounds = win.bounds;
+            existing.display_index = win.display_index;
+        }
+        st.move_window_calls.push(RecordedMoveWindow {
+            window_id,
+            position,
+            size,
+            focus_mode,
+        });
+        st.actions_log.push(format!(
+            "move_window:{window_id}:{:.0},{:.0}:{:.0}x{:.0}",
+            win.bounds.x, win.bounds.y, win.bounds.width, win.bounds.height
+        ));
+        Ok((win, focus_mode != FocusMode::Foreground))
     }
 
     fn find_elements(
@@ -1261,7 +1323,7 @@ impl PlatformBackend for MockBackend {
         from: Point,
         to: Point,
         _mods: Modifiers,
-        _focus_mode: FocusMode,
+        focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         if self.state.lock().unwrap().stop_on_drag {
             self.stop.store(true, Ordering::Release);
@@ -1279,7 +1341,9 @@ impl PlatformBackend for MockBackend {
                 "Call resume after the user finishes.",
             ));
         }
-        self.state.lock().unwrap().actions_log.push(format!(
+        let mut st = self.state.lock().unwrap();
+        st.drag_calls.push((from, to, focus_mode));
+        st.actions_log.push(format!(
             "drag:{:.0},{:.0}->{:.0},{:.0}",
             from.x, from.y, to.x, to.y
         ));
@@ -4590,8 +4654,8 @@ mod tests {
                 }),
             )
             .unwrap();
-        // Explicit uncaptured display: Some(1) must error instead of falling through to raw coords.
-        let uncaptured_act = match engine
+        // Explicit nonexistent display: Some(1) must error with NotFound instead of falling through.
+        let missing_disp_act = match engine
             .handle(
                 Some(1),
                 None,
@@ -4621,12 +4685,12 @@ mod tests {
             RpcResult::Act(r) => r,
             _ => unreachable!(),
         };
-        assert_eq!(uncaptured_act.completed, 0);
-        let uncaptured_err = uncaptured_act
+        assert_eq!(missing_disp_act.completed, 0);
+        let missing_disp_err = missing_disp_act
             .error
-            .expect("expected InvalidInput error for uncaptured display");
-        assert_eq!(uncaptured_err.code, ErrorCode::InvalidInput);
-        assert!(uncaptured_err.message.contains("display 1"));
+            .expect("expected NotFound error for missing display 1");
+        assert_eq!(missing_disp_err.code, ErrorCode::NotFound);
+        assert!(missing_disp_err.message.contains("display 1"));
 
         let pts = backend.state.lock().unwrap().click_points.clone();
         assert_eq!(
@@ -6214,5 +6278,304 @@ mod tests {
             denied_unfound_explicit.error.unwrap().code,
             ErrorCode::PolicyDenied
         );
+    }
+
+    #[test]
+    fn display_relative_drag_and_pointer_ops_work_without_cached_screenshot() {
+        let (engine, backend, _, _tmp) = make_engine();
+        // Add a diagonal secondary display d1 at [-1728, -1117 1728x1117].
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_displays
+            .push(DisplayInfo {
+                index: 1,
+                id: 2,
+                main: false,
+                bounds: Rect {
+                    x: -1728.0,
+                    y: -1117.0,
+                    width: 1728.0,
+                    height: 1117.0,
+                },
+                pixel_width: 3456,
+                pixel_height: 2234,
+                scale: 2.0,
+            });
+
+        // No screenshot has been taken for either display 0 or display 1.
+        // Drag from d0 (100, 200) -> d1 (500, 300), click on d1 (250, 150), hover on d0 (40, 60).
+        let RpcResult::Act(res) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::Drag {
+                            from: Target::Point {
+                                x: 100.0,
+                                y: 200.0,
+                                display: Some(0),
+                            },
+                            to: Target::Point {
+                                x: 500.0,
+                                y: 300.0,
+                                display: Some(1),
+                            },
+                            modifiers: vec![],
+                            confirm: false,
+                        },
+                        ActionStep::Click {
+                            target: Target::Point {
+                                x: 250.0,
+                                y: 150.0,
+                                display: Some(1),
+                            },
+                            button: MouseButton::Left,
+                            count: 1,
+                            modifiers: vec![],
+                            mode: ClickMode::Auto,
+                            confirm: false,
+                        },
+                        ActionStep::Hover {
+                            target: Target::Point {
+                                x: 40.0,
+                                y: 60.0,
+                                display: Some(0),
+                            },
+                            confirm: false,
+                        },
+                    ],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(res.completed, 3, "error: {:?}", res.error);
+        let st = backend.state.lock().unwrap();
+        assert_eq!(
+            st.drag_calls,
+            vec![(
+                Point { x: 100.0, y: 200.0 },
+                Point {
+                    x: -1228.0,
+                    y: -817.0
+                },
+                FocusMode::Auto,
+            )]
+        );
+        assert_eq!(
+            st.click_points,
+            vec![Point {
+                x: -1478.0,
+                y: -967.0
+            }]
+        );
+        assert_eq!(
+            st.hover_calls,
+            vec![(Point { x: 40.0, y: 60.0 }, FocusMode::Auto)]
+        );
+        drop(st);
+
+        // Out-of-bounds display-local coordinates on d1 fail cleanly with InvalidInput.
+        let RpcResult::Act(oob) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Drag {
+                        from: Target::Point {
+                            x: 10.0,
+                            y: 10.0,
+                            display: Some(0),
+                        },
+                        to: Target::Point {
+                            x: 2000.0,
+                            y: 100.0,
+                            display: Some(1),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(oob.completed, 0);
+        assert_eq!(oob.error.unwrap().code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn move_window_op_moves_between_displays_supports_dry_run_and_enforces_policy() {
+        let (engine, backend, _, _tmp) = make_engine();
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_displays
+            .push(DisplayInfo {
+                index: 1,
+                id: 2,
+                main: false,
+                bounds: Rect {
+                    x: -1728.0,
+                    y: -1117.0,
+                    width: 1728.0,
+                    height: 1117.0,
+                },
+                pixel_width: 3456,
+                pixel_height: 2234,
+                scale: 2.0,
+            });
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_windows
+            .push(WindowInfo {
+                id: 202,
+                app: AppInfo {
+                    name: "Terminal".into(),
+                    bundle_id: Some("com.apple.Terminal".into()),
+                    pid: Some(555),
+                    path: None,
+                    running: true,
+                },
+                title: "Shell".into(),
+                bounds: Rect {
+                    x: 100.0,
+                    y: 80.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: false,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            });
+
+        // 1. Dry-run previews destination bounds on display 1 without mutating.
+        let RpcResult::Act(dry) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::MoveWindow {
+                        window_id: 202,
+                        display: Some(1),
+                        x: None,
+                        y: None,
+                        width: None,
+                        height: None,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(dry.completed, 1, "error: {:?}", dry.error);
+        assert_eq!(
+            dry.steps[0].preview_bounds,
+            Some(Rect {
+                x: -1628.0,
+                y: -1037.0,
+                width: 800.0,
+                height: 600.0,
+            })
+        );
+        assert!(backend.state.lock().unwrap().move_window_calls.is_empty());
+
+        // 2. Live move_window moves w202 to display 1 in background (Auto mode).
+        let RpcResult::Act(moved) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::MoveWindow {
+                        window_id: 202,
+                        display: Some(1),
+                        x: None,
+                        y: None,
+                        width: None,
+                        height: None,
+                        confirm: false,
+                    }],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(moved.completed, 1, "error: {:?}", moved.error);
+        assert!(moved.steps[0].used_background);
+        assert!(moved.steps[0].detail.contains("display 1"));
+        assert_eq!(
+            backend.state.lock().unwrap().move_window_calls,
+            vec![RecordedMoveWindow {
+                window_id: 202,
+                position: Some(Point {
+                    x: -1628.0,
+                    y: -1037.0
+                }),
+                size: None,
+                focus_mode: FocusMode::Auto,
+            }]
+        );
+
+        // 3. Policy deny blocks move_window BEFORE invoking the backend.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Terminal".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let RpcResult::Act(denied) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::MoveWindow {
+                        window_id: 202,
+                        display: Some(0),
+                        x: None,
+                        y: None,
+                        width: None,
+                        height: None,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(denied.completed, 0);
+        assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+        assert_eq!(backend.state.lock().unwrap().move_window_calls.len(), 1);
     }
 }

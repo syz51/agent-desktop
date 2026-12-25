@@ -234,6 +234,7 @@ unsafe extern "C" {
     pub fn CFBooleanGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
     pub static kCFBooleanTrue: CFBooleanRef;
+    pub static kCFBooleanFalse: CFBooleanRef;
 
     pub fn CFNumberGetTypeID() -> CFTypeID;
     pub fn CFNumberCreate(
@@ -369,7 +370,6 @@ unsafe extern "C" {
     pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementGetTypeID() -> CFTypeID;
     pub fn AXValueGetTypeID() -> CFTypeID;
-    #[cfg(test)]
     pub fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
     pub fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     pub fn AXObserverCreate(
