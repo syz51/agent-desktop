@@ -164,13 +164,13 @@ impl BoardHostThreadRunner {
         self
     }
 
-    /// Return `true` iff the local `board` binary exposes the `board host` subcommand
-    /// (`board host info --json` succeeds and parses cleanly).
+    /// Return `true` iff the local `board` binary exposes a live, available
+    /// `board host` backend (`board host info --json` succeeds and reports `available: true`).
     #[must_use]
     pub fn probe_board_host_available(&self, stop: &AtomicBool) -> bool {
         let args = build_board_host_info_args(None);
         match self.run_board_host_raw(&args, stop) {
-            Ok(out) => parse_board_host_info(&out).is_ok(),
+            Ok(out) => parse_board_host_info(&out).is_ok_and(|info| info.available),
             Err(BoardHostExecError::Unavailable(_)) | Err(BoardHostExecError::Error(_)) => false,
         }
     }
@@ -189,7 +189,11 @@ impl BoardHostThreadRunner {
             Ok(out) => parse_board_host_sessions(&out),
             Err(BoardHostExecError::Unavailable(reason)) => {
                 self.fallback_or_err(device.as_deref(), reason, |t3| {
-                    t3.list_threads(project, None, stop)
+                    let mut list = t3.list_threads(project, None, stop)?;
+                    if active_only {
+                        list.retain(|s| !crate::watcher::is_attention_status(&s.status));
+                    }
+                    Ok(list)
                 })
             }
             Err(BoardHostExecError::Error(err)) => Err(err),
@@ -1609,7 +1613,7 @@ set -eu
 printf '%s\n' "$*" >> "{log}"
 case "$1 $2" in
   "thread list")
-    printf '%s\n' '[{{"threadId":"t3-fb-1","status":"running","title":"Fallback list"}}]'
+    printf '%s\n' '[{{"threadId":"t3-fb-1","status":"running","title":"Fallback list"}},{{"threadId":"t3-fb-done","status":"completed","title":"Completed item"}}]'
     ;;
   "thread start")
     PROMPT=$(cat)
@@ -1656,7 +1660,15 @@ esac
         let list = runner
             .list_threads(Some("agent-desktop"), None, &stop)
             .expect("fallback list");
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].thread_id, "t3-fb-1");
+
+        // `active_only = true` filters out terminal/attention threads even on LocalT3Runner fallback.
+        let active_list = runner
+            .list_threads_with_options(Some("agent-desktop"), None, true, &stop)
+            .expect("fallback active list");
+        assert_eq!(active_list.len(), 1);
+        assert_eq!(active_list[0].thread_id, "t3-fb-1");
 
         let started = runner
             .start_thread("agent-desktop", "build feature", None, Some("Feat"), &stop)
@@ -1720,5 +1732,15 @@ exit 1
             !t3_calls_log.exists(),
             "real board host domain error must NEVER fall back to LocalT3Runner"
         );
+
+        // `board host info` returning `available: false` (e.g. `kind = "none"`) must cause
+        // `probe_board_host_available` to return `false`.
+        let none_board = write_executable_script(
+            dir.path(),
+            "none-board",
+            "#!/bin/sh\nprintf '{\"kind\":\"none\",\"device\":\"local\",\"available\":false}\\n'\n",
+        );
+        let none_runner = BoardHostThreadRunner::new(&none_board);
+        assert!(!none_runner.probe_board_host_available(&stop));
     }
 }

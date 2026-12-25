@@ -317,6 +317,19 @@ pub fn is_permanent_t3_poll_error(err: &CopilotError) -> bool {
     is_permanent_poll_error(err)
 }
 
+/// Returns `true` when a remote poll error indicates that `board host --device`
+/// transport is unavailable on the local machine (e.g., older `board` binary).
+///
+/// Remote threads hitting this error remain unpolled on backoff without being
+/// falsely marked `"unreachable"`.
+fn is_remote_host_transport_unavailable_error(err: &CopilotError) -> bool {
+    let CopilotError::Cli(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("board host is unavailable") && lower.contains("board host --device")
+}
+
 /// Format a concise HUD toast title and notification body for a watcher event.
 #[must_use]
 pub fn format_watcher_notification(
@@ -511,7 +524,20 @@ impl ThreadWatcher {
             return false;
         }
         let host = thread.host.trim();
-        !host.is_empty() && !host.eq_ignore_ascii_case("local")
+        if host.is_empty() || host.eq_ignore_ascii_case("local") {
+            return false;
+        }
+        if let Some(local_alias) = self
+            .config
+            .local_host_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && host.eq_ignore_ascii_case(local_alias)
+        {
+            return false;
+        }
+        true
     }
 
     /// Read `DeskState` and return actively running or non-stale waiting tracked
@@ -629,6 +655,27 @@ impl ThreadWatcher {
                 Err(CopilotError::Cancelled(msg)) => return Err(CopilotError::Cancelled(msg)),
                 Err(err) => {
                     let err_now = self.clock.now();
+                    if host_opt.is_some() && is_remote_host_transport_unavailable_error(&err) {
+                        let delay = self
+                            .config
+                            .max_error_backoff
+                            .max(self.config.poll_interval)
+                            .max(Duration::from_millis(20));
+                        tracing::debug!(
+                            thread_id = %thread.thread_id,
+                            host = %thread.host,
+                            retry_in_secs = delay.as_secs_f64(),
+                            error = %err,
+                            "remote thread poll deferred because `board host --device` is unavailable"
+                        );
+                        if let Ok(mut guard) = self.poll_state.lock() {
+                            let entry = guard.entry(thread.thread_id.clone()).or_default();
+                            entry.last_seen_updated_at = Some(thread.updated_at);
+                            entry.next_poll_at = Some(err_now + duration_to_chrono(delay));
+                        }
+                        continue;
+                    }
+
                     if is_permanent_poll_error(&err) {
                         tracing::warn!(
                             thread_id = %thread.thread_id,
@@ -2152,5 +2199,102 @@ esac
             .find(|t| t.thread_id == "orca-missing-1")
             .expect("missing thread present");
         assert_eq!(missing.status, "unreachable");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watcher_excludes_local_alias_foreign_env_and_never_marks_remote_unreachable_when_board_host_unavailable()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let old_board = tmp.path().join("old-board");
+        std::fs::write(
+            &old_board,
+            "#!/bin/sh\necho \"error: unrecognized subcommand 'host'\" >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&old_board).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&old_board, perms).unwrap();
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.board_bin = old_board;
+        cfg.t3_bin = tmp.path().join("nonexistent-t3");
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let runner = Arc::new(crate::BoardHostThreadRunner::from_config(&cfg));
+        let stop = AtomicBool::new(false);
+
+        // 1. Thread tagged with `host = "pro"` (local_host_alias) but foreign `environment_id = "env-air"`
+        //    must NOT be treated as a remote `--device` thread.
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "t3-foreign-env-local-alias".into(),
+                host: "pro".into(),
+                environment_id: Some("env-air".into()),
+                project: "agent-desktop".into(),
+                topic: "Foreign env under local alias".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+        // 2. Named remote thread (`host = "air"`) when `board host` is unavailable must stay
+        //    `"running"` (never falsely marked `"unreachable"` even across repeated poll attempts).
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "remote-air-1".into(),
+                host: "air".into(),
+                environment_id: None,
+                project: "agent-desktop".into(),
+                topic: "Remote Air work".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            runner,
+            clock.clone(),
+            WatcherConfig {
+                poll_interval: Duration::from_secs(5),
+                max_error_backoff: Duration::from_secs(60),
+                max_consecutive_errors: 2,
+                local_host_alias: Some("pro".into()),
+                local_environment_id: Some("env-pro".into()),
+                poll_remote_hosts: true,
+                ..WatcherConfig::default()
+            },
+        );
+
+        let pollable_ids: Vec<String> = watcher
+            .pollable_threads()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.thread_id)
+            .collect();
+        assert_eq!(pollable_ids, vec!["remote-air-1".to_string()]);
+
+        // Repeatedly poll past `max_consecutive_errors` (2) -> remote thread stays `"running"`.
+        for _ in 0..4 {
+            assert!(watcher.poll_once(&stop).await.unwrap().is_empty());
+            clock.advance(chrono::Duration::seconds(61));
+        }
+        let ds = memory.load_desk_state().unwrap();
+        let remote = ds
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "remote-air-1")
+            .expect("remote thread preserved");
+        assert_eq!(remote.status, "running");
     }
 }

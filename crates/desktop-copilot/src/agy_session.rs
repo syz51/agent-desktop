@@ -887,17 +887,19 @@ fn source_mcp_has_legacy_cockpit_server(source_mcp_config: &Path) -> bool {
 pub(crate) fn resolve_effective_allowed_mcp_servers(
     cfg: &CopilotConfig,
     source_mcp_config: &Path,
+    stop: &AtomicBool,
 ) -> Vec<String> {
     if cfg.has_explicit_allowed_mcp_servers()
         || !source_mcp_has_legacy_cockpit_server(source_mcp_config)
     {
         return cfg.allowed_mcp_servers.clone();
     }
-    let probe_stop = AtomicBool::new(false);
-    let board_host_ready = BoardHostThreadRunner::from_config(cfg)
-        .without_fallback()
-        .with_timeout(Duration::from_secs(2))
-        .probe_board_host_available(&probe_stop);
+    let board_host_ready = run_blocking_aware(|| {
+        BoardHostThreadRunner::from_config(cfg)
+            .without_fallback()
+            .with_timeout(Duration::from_secs(2))
+            .probe_board_host_available(stop)
+    });
     cfg.effective_allowed_mcp_servers(!board_host_ready)
 }
 
@@ -912,7 +914,8 @@ pub fn sync_isolated_copilot_settings(
     let src = default_source_gemini_dir();
     let dst = resolve_isolated_gemini_dir(Some(&cfg.memory_dir));
     let source_mcp = src.join("config").join("mcp_config.json");
-    let effective_allowed = resolve_effective_allowed_mcp_servers(cfg, &source_mcp);
+    let probe_stop = AtomicBool::new(false);
+    let effective_allowed = resolve_effective_allowed_mcp_servers(cfg, &source_mcp, &probe_stop);
     materialize_isolated_gemini_dir_with_sandbox_allow(
         &src,
         &dst,
@@ -3120,7 +3123,7 @@ fn collect_t3_threads_from_value(
                     map.get("link")
                         .or_else(|| map.get("deep_link"))
                         .and_then(Value::as_str)
-                        .and_then(extract_t3_thread_uri)
+                        .and_then(extract_session_id_from_deep_link)
                 });
 
             let title = map
@@ -3486,7 +3489,7 @@ fn extract_explicit_t3_thread_id_from_value(val: &Value, parse_depth: usize) -> 
                 .get("link")
                 .or_else(|| map.get("deep_link"))
                 .and_then(Value::as_str)
-                .and_then(extract_t3_thread_uri)
+                .and_then(extract_session_id_from_deep_link)
                 .filter(|s| !is_subagent_thread_id(s))
             {
                 return Some(tid);
@@ -3918,6 +3921,37 @@ fn is_valid_github_segment(seg: &str) -> bool {
         && seg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn extract_session_id_from_deep_link(link: &str) -> Option<String> {
+    if let Some(id) = extract_t3_thread_uri(link) {
+        return Some(id);
+    }
+    let trimmed = link.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+    {
+        return None;
+    }
+    let path = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let seg = path.rsplit('/').next()?.trim();
+    if seg.len() >= 4
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        && !is_subagent_thread_id(seg)
+    {
+        Some(seg.to_string())
+    } else {
+        None
+    }
 }
 
 fn extract_t3_thread_uri(text: &str) -> Option<String> {
@@ -4691,7 +4725,7 @@ impl AgyStreamSession {
         })
     }
 
-    fn resolve_launch_gemini_and_mcp(&self) -> (Option<PathBuf>, PathBuf) {
+    fn resolve_launch_gemini_and_mcp(&self, stop: &AtomicBool) -> (Option<PathBuf>, PathBuf) {
         let source_mcp = self.effective_source_mcp_config_path();
         if !self.config.isolated_gemini_dir {
             return (None, source_mcp);
@@ -4700,7 +4734,8 @@ impl AgyStreamSession {
             .isolated_gemini_dir_override
             .clone()
             .unwrap_or_else(|| resolve_isolated_gemini_dir(Some(&self.config.memory_dir)));
-        let effective_allowed = resolve_effective_allowed_mcp_servers(&self.config, &source_mcp);
+        let effective_allowed =
+            resolve_effective_allowed_mcp_servers(&self.config, &source_mcp, stop);
         match materialize_isolated_gemini_dir_with_sandbox_allow(
             &self.source_gemini_dir,
             &target,
@@ -4847,7 +4882,7 @@ impl AgyStreamSession {
         let deadline = Instant::now() + PREWARM_TIMEOUT;
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
-        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp(stop);
 
         let mut spawned = spawn_and_handshake_acp(
             &agy_bin,
@@ -5080,7 +5115,7 @@ impl AgyStreamSession {
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
 
-        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp(stop);
 
         let mut spawned = spawn_and_handshake_acp(
             &agy_bin,
@@ -5521,7 +5556,8 @@ impl AgyStreamSession {
                     short_model_phase_name(&validated_model)
                 )));
                 let spawn_started = Instant::now();
-                let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+                let (gemini_dir_for_agy, effective_mcp_path) =
+                    self.resolve_launch_gemini_and_mcp(stop);
                 let spawned = match spawn_and_handshake_acp(
                     &agy_bin,
                     &validated_model,
@@ -5740,7 +5776,7 @@ impl AgyStreamSession {
                         )));
                         let spawn_started = Instant::now();
                         let (gemini_dir_for_agy, effective_mcp_path) =
-                            self.resolve_launch_gemini_and_mcp();
+                            self.resolve_launch_gemini_and_mcp(stop);
                         let spawned = match spawn_and_handshake_acp(
                             &agy_bin,
                             &validated_model,
@@ -12625,30 +12661,45 @@ done
             "#!/bin/sh\necho \"error: unrecognized subcommand 'host'\" >&2\nexit 2\n",
         );
 
+        let stop = AtomicBool::new(false);
+
         // 1. Default config + board host available -> pure Layer-4 ["desktop", "board"].
         let mut cfg_ready = CopilotConfig::with_memory_dir(tmp.path().join("mem1"));
         cfg_ready.board_bin = ready_board;
         assert_eq!(
-            resolve_effective_allowed_mcp_servers(&cfg_ready, &mcp_path),
+            resolve_effective_allowed_mcp_servers(&cfg_ready, &mcp_path, &stop),
             vec!["desktop", "board"]
         );
 
-        // 2. Default config + board host unavailable -> automatic legacy "t3-code" fallback.
-        let mut cfg_old = CopilotConfig::with_memory_dir(tmp.path().join("mem2"));
-        cfg_old.board_bin = old_board.clone();
+        // 2. Default config + board host kind="none" (available=false) -> retains legacy "t3-code".
+        let none_board = write_executable_script(
+            tmp.path(),
+            "board-none",
+            "#!/bin/sh\nprintf '{\"kind\":\"none\",\"device\":\"local\",\"available\":false}\\n'\n",
+        );
+        let mut cfg_none = CopilotConfig::with_memory_dir(tmp.path().join("mem-none"));
+        cfg_none.board_bin = none_board;
         assert_eq!(
-            resolve_effective_allowed_mcp_servers(&cfg_old, &mcp_path),
+            resolve_effective_allowed_mcp_servers(&cfg_none, &mcp_path, &stop),
             vec!["desktop", "board", "t3-code"]
         );
 
-        // 3. Explicit TOML `allowed_mcp_servers = ["desktop", "board"]` is NEVER overridden.
+        // 3. Default config + board host unavailable -> automatic legacy "t3-code" fallback.
+        let mut cfg_old = CopilotConfig::with_memory_dir(tmp.path().join("mem2"));
+        cfg_old.board_bin = old_board.clone();
+        assert_eq!(
+            resolve_effective_allowed_mcp_servers(&cfg_old, &mcp_path, &stop),
+            vec!["desktop", "board", "t3-code"]
+        );
+
+        // 4. Explicit TOML `allowed_mcp_servers = ["desktop", "board"]` is NEVER overridden.
         let mut cfg_explicit: CopilotConfig =
             toml::from_str("allowed_mcp_servers = [\"desktop\", \"board\"]\n")
                 .expect("parse explicit config");
         cfg_explicit.board_bin = old_board;
         assert!(cfg_explicit.has_explicit_allowed_mcp_servers());
         assert_eq!(
-            resolve_effective_allowed_mcp_servers(&cfg_explicit, &mcp_path),
+            resolve_effective_allowed_mcp_servers(&cfg_explicit, &mcp_path, &stop),
             vec!["desktop", "board"]
         );
     }
@@ -12700,5 +12751,25 @@ done
             pointers.observed_threads[0].status.as_deref(),
             Some("running")
         );
+
+        // Cockpit deep_link-only payload (e.g. `orca://session/<id>`) without `session_id`
+        // also extracts cleanly into `thread_id` and `observed_threads`.
+        let deep_link_only = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "board",
+                "ToolName": "host_session_read",
+                "Arguments": {"device": "mac-b"}
+            })],
+            outputs: vec![json!({
+                "deep_link": "orca://session/orca-deep-77?tab=chat",
+                "title": "Deep link session",
+                "status": "running"
+            })],
+        }];
+        let dl_pointers = extract_memory_pointers(&deep_link_only, "Check deep link", "Running");
+        assert_eq!(dl_pointers.thread_id.as_deref(), Some("orca-deep-77"));
+        assert_eq!(dl_pointers.observed_threads.len(), 1);
+        assert_eq!(dl_pointers.observed_threads[0].thread_id, "orca-deep-77");
     }
 }
