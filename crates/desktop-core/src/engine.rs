@@ -283,6 +283,35 @@ impl DesktopEngine {
         }
     }
 
+    /// Wake any secret-prompt queue waiters after an externally created [`SecretPromptCancel`]
+    /// token is cancelled (e.g. UDS client disconnect or daemon shutdown before registration).
+    pub fn notify_secret_prompt_waiters(&self) {
+        self.secret_prompts_cv.notify_all();
+    }
+
+    /// Execute `RequestSecretPrompt` using a caller-supplied pre-created cancellation token so
+    /// transport-level EOF or shutdown can cancel this specific request cleanly without racing
+    /// against `spawn_blocking` startup or touching another client's prompt with the same ID.
+    pub fn handle_request_secret_prompt_with_cancel(
+        &self,
+        client_id: Option<u64>,
+        params: RequestSecretPromptParams,
+        cancel: Arc<SecretPromptCancel>,
+    ) -> Result<RpcResult, RpcError> {
+        let rpc_start = Instant::now();
+        let res = self.handle_request_secret_prompt_inner(client_id, params, cancel);
+        if let Err(ref err) = res {
+            self.record_rpc_error(
+                "request_secret_prompt",
+                client_id,
+                None,
+                None,
+                err.code,
+                rpc_start.elapsed().as_millis() as u64,
+            );
+        }
+        res
+    }
     /// Cancel every active or queued secret prompt (used on daemon shutdown).
     pub fn cancel_all_secret_prompts(&self) {
         let tokens: Vec<Arc<SecretPromptCancel>> = {
@@ -908,8 +937,26 @@ impl DesktopEngine {
         client_id: Option<u64>,
         params: RequestSecretPromptParams,
     ) -> Result<RpcResult, RpcError> {
+        self.handle_request_secret_prompt_inner(
+            client_id,
+            params,
+            Arc::new(SecretPromptCancel::new()),
+        )
+    }
+
+    fn handle_request_secret_prompt_inner(
+        &self,
+        client_id: Option<u64>,
+        params: RequestSecretPromptParams,
+        cancel: Arc<SecretPromptCancel>,
+    ) -> Result<RpcResult, RpcError> {
         params.validate()?;
         let req_id = params.request_id.trim().to_string();
+        if cancel.is_cancelled() {
+            return Ok(RpcResult::SecretPrompt(SecretPromptResult::cancelled(
+                req_id,
+            )));
+        }
         let now = self.clock.now();
         let remaining = params.expires_at - now;
         if remaining <= chrono::Duration::zero() {
@@ -927,12 +974,16 @@ impl DesktopEngine {
             ));
         }
 
-        let cancel = Arc::new(SecretPromptCancel::new());
         {
             let mut coord = self
                 .secret_prompts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() {
+                return Ok(RpcResult::SecretPrompt(SecretPromptResult::cancelled(
+                    req_id,
+                )));
+            }
             if coord.active.contains_key(&req_id) {
                 return Err(RpcError::with_next(
                     ErrorCode::InvalidInput,

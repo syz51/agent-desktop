@@ -54,6 +54,10 @@ const FOOTER_HEIGHT: f64 = 32.0;
 const SAVE_BTN_WIDTH: f64 = 84.0;
 const DECLINE_BTN_WIDTH: f64 = 86.0;
 const BTN_GAP: f64 = 10.0;
+/// Tiny non-zero starting alpha when ordering the newly created panel on-screen (while empty
+/// and non-key) so WindowServer and `SCShareableContent(..., onScreenWindowsOnly: true)`
+/// immediately see and exclude its `CGWindowID` before the panel becomes visible or focusable.
+const PRE_EXCLUSION_ALPHA: f64 = 0.01;
 const POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Registry of currently allocated secret-prompt `CGWindowID`s included in
@@ -322,12 +326,22 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
-            decline_active_prompt_on_main();
+            if is_current_event_synthetic() {
+                return;
+            }
+            // Defer panel teardown onto the next main-queue turn so AppKit finishes dispatching
+            // this method before `self` (`SecretPromptPanel`) is dropped.
+            DispatchQueue::main().exec_async(|| {
+                decline_active_prompt_on_main();
+            });
         }
 
         #[allow(non_snake_case)]
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            if is_synthetic_event(event) {
+                return false.into();
+            }
             let flags = event.modifierFlags();
             let relevant = flags.intersection(
                 NSEventModifierFlags::Command
@@ -335,9 +349,11 @@ define_class!(
                     | NSEventModifierFlags::Option
                     | NSEventModifierFlags::Shift,
             );
-            // Esc always declines the card.
+            // Esc always declines the card (deferred so `self` stays alive through return).
             if event.keyCode() == 53 && relevant.is_empty() {
-                decline_active_prompt_on_main();
+                DispatchQueue::main().exec_async(|| {
+                    decline_active_prompt_on_main();
+                });
                 return true.into();
             }
             // In an LSUIElement accessory daemon there is no standard Edit menu, so route
@@ -354,7 +370,9 @@ define_class!(
                     let app = NSApplication::sharedApplication(mtm);
                     match (key.as_str(), shift) {
                         ("w", false) => {
-                            decline_active_prompt_on_main();
+                            DispatchQueue::main().exec_async(|| {
+                                decline_active_prompt_on_main();
+                            });
                             return true.into();
                         }
                         ("v", false) => {
@@ -474,7 +492,12 @@ define_class!(
             if is_current_event_synthetic() {
                 return;
             }
-            submit_active_prompt_on_main(self.ivars().seq);
+            // Defer teardown onto the next main-queue turn so `NSControl`'s unretained target
+            // (`self`) stays alive until Objective-C action dispatch returns.
+            let seq = self.ivars().seq;
+            DispatchQueue::main().exec_async(move || {
+                submit_active_prompt_on_main(seq);
+            });
         }
 
         #[allow(non_snake_case)]
@@ -483,7 +506,10 @@ define_class!(
             if is_current_event_synthetic() {
                 return;
             }
-            submit_active_prompt_on_main(self.ivars().seq);
+            let seq = self.ivars().seq;
+            DispatchQueue::main().exec_async(move || {
+                submit_active_prompt_on_main(seq);
+            });
         }
 
         #[allow(non_snake_case)]
@@ -492,7 +518,10 @@ define_class!(
             if is_current_event_synthetic() {
                 return;
             }
-            dismiss_active_prompt_on_main(Some(self.ivars().seq), DismissKind::Declined);
+            let seq = self.ivars().seq;
+            DispatchQueue::main().exec_async(move || {
+                dismiss_active_prompt_on_main(Some(seq), DismissKind::Declined);
+            });
         }
 
         #[allow(non_snake_case)]
@@ -555,10 +584,14 @@ impl ActiveSecretCardUi {
     }
 
     fn teardown(self) {
+        let should_restore_focus = self.panel.isKeyWindow()
+            || MainThreadMarker::new()
+                .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
         self.clear_all_inputs();
         self.panel.orderOut(None);
         unregister_secret_prompt_window_id(self.window_id);
-        if let Some(prev) = self.previous_app
+        if should_restore_focus
+            && let Some(prev) = self.previous_app
             && !prev.isTerminated()
         {
             #[allow(deprecated)]
@@ -621,8 +654,11 @@ fn create_hidden_card_on_main(
         NSWindowCollectionBehavior::MoveToActiveSpace
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
-    // Keep 100% invisible until SCContentFilter exclusions have refreshed on active SCStreams.
-    panel.setAlphaValue(0.0);
+    // Order the empty, non-key panel on-screen at tiny non-zero alpha (with
+    // NSWindowSharingType::None already set) so macOS WindowServer and
+    // `SCShareableContent(..., onScreenWindowsOnly: true)` immediately see and exclude its
+    // `CGWindowID` during Phase 2 before the panel becomes visible or focusable.
+    panel.setAlphaValue(PRE_EXCLUSION_ALPHA);
 
     // SAFETY: `NSAppearanceNameDarkAqua` is a valid constant AppKit appearance name.
     let dark_name = unsafe { NSAppearanceNameDarkAqua };
@@ -886,7 +922,10 @@ fn create_hidden_card_on_main(
     ));
     chrome.addSubview(&save_btn);
 
-    // Register CGWindowID in SCContentFilter exclusion list BEFORE the panel ever becomes visible.
+    // Order the empty panel on-screen (without activating/focusing) at PRE_EXCLUSION_ALPHA so
+    // `SCShareableContent(..., onScreenWindowsOnly: true)` immediately discovers and excludes its
+    // CGWindowID before the card is revealed to the user for typing.
+    panel.orderFrontRegardless();
     let wid = u32::try_from(panel.windowNumber()).unwrap_or(0);
     register_secret_prompt_window_id(wid);
 
@@ -924,19 +963,16 @@ fn reveal_card_on_main(mtm: MainThreadMarker, seq: u64) -> Option<u32> {
 
         // Re-check windowNumber after ordering front in case WindowServer assigned/updated it.
         let post_wid = u32::try_from(active.panel.windowNumber()).unwrap_or(0);
-        let updated_wid = if post_wid != 0 && post_wid != active.window_id {
+        if post_wid != 0 && post_wid != active.window_id {
             unregister_secret_prompt_window_id(active.window_id);
             register_secret_prompt_window_id(post_wid);
             active.window_id = post_wid;
-            Some(post_wid)
-        } else {
-            None
-        };
+        }
 
         if let Some((_, first_field)) = active.fields.first() {
             let _ = active.panel.makeFirstResponder(Some(first_field));
         }
-        updated_wid
+        Some(active.window_id)
     })
 }
 
@@ -1080,15 +1116,17 @@ pub fn prompt_secret_on_ui(
         return Ok(SecretPromptResult::cancelled(request_id));
     }
 
-    // Phase 3: Reveal panel and focus first NSSecureTextField.
-    let (reveal_tx, reveal_rx) = mpsc::sync_channel::<Option<u32>>(1);
+    // Phase 3: Reveal panel and focus first NSSecureTextField, then unconditionally re-verify
+    // live SCStream exclusions (fast no-op when Phase 2 already excluded the exact window ID).
+    let (reveal_tx, reveal_rx) = mpsc::sync_channel::<bool>(1);
     DispatchQueue::main().exec_async(move || {
-        let updated = MainThreadMarker::new().and_then(|mtm| reveal_card_on_main(mtm, seq));
-        let _ = reveal_tx.send(updated);
+        let revealed = MainThreadMarker::new()
+            .and_then(|mtm| reveal_card_on_main(mtm, seq))
+            .is_some();
+        let _ = reveal_tx.send(revealed);
     });
-    if let Ok(Some(_updated_wid)) = reveal_rx.recv_timeout(Duration::from_secs(1)) {
-        refresh();
-    }
+    let _ = reveal_rx.recv_timeout(Duration::from_secs(1));
+    refresh();
 
     // Phase 4: Wait for Save / Decline / Cancel / Timeout.
     let result = signal.wait_for_result(&request_id, timeout, &cancel);

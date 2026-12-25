@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
-use desktop_core::DesktopEngine;
+use desktop_core::{DesktopEngine, SecretPromptCancel};
 use desktop_proto::{
     ErrorCode, RpcError, RpcMethod, RpcPayload, RpcRequest, RpcResponse, RpcResult,
 };
@@ -193,79 +193,53 @@ async fn handle_connection(
             }
             Ok(RpcRequest {
                 id,
-                session_id,
-                caller,
                 method: RpcMethod::RequestSecretPrompt(params),
+                ..
             }) => {
-                let request_id = params.request_id.trim().to_string();
+                // Pre-allocate a request-scoped cancellation token BEFORE spawning the blocking
+                // worker so EOF/shutdown cannot race ahead of registration and cannot cancel
+                // another client's active prompt that happens to share the same request_id.
+                let cancel = Arc::new(SecretPromptCancel::new());
+                let worker_cancel = Arc::clone(&cancel);
                 let eng = Arc::clone(&engine);
                 let mut prompt_task = tokio::task::spawn_blocking(move || {
-                    eng.handle(
+                    eng.handle_request_secret_prompt_with_cancel(
                         Some(client_id),
-                        session_id.as_deref(),
-                        caller.as_deref(),
-                        RpcMethod::RequestSecretPrompt(params),
+                        params,
+                        worker_cancel,
                     )
                 });
 
-                let mut peer_buf = String::new();
-                let mut deferred_responses: Vec<RpcResponse> = Vec::new();
+                // Monitor peer EOF using cancel-safe `fill_buf()` without consuming bytes:
+                // - `Ok([]) | Err(_)` means true peer disconnect -> cancel this request immediately.
+                // - `Ok(non_empty)` means pipelined follow-up bytes are buffered in `reader`; stop
+                //   polling `fill_buf()` so the next main-loop iteration parses them intact with
+                //   full `MAX_LINE_BYTES` framing enforcement.
+                let mut watch_eof = reader.buffer().is_empty();
                 let mut client_disconnected = false;
 
                 let res = loop {
-                    peer_buf.clear();
                     tokio::select! {
                         biased;
                         res = &mut prompt_task => break res,
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() {
-                                engine.cancel_secret_prompt(&request_id);
+                                cancel.cancel();
+                                engine.notify_secret_prompt_waiters();
                                 client_disconnected = true;
                                 break prompt_task.await;
                             }
                         }
-                        read = reader.read_line(&mut peer_buf) => {
-                            match read {
-                                Ok(0) | Err(_) => {
-                                    engine.cancel_secret_prompt(&request_id);
+                        peek = reader.fill_buf(), if watch_eof => {
+                            match peek {
+                                Ok([]) | Err(_) => {
+                                    cancel.cancel();
+                                    engine.notify_secret_prompt_waiters();
                                     client_disconnected = true;
                                     break prompt_task.await;
                                 }
                                 Ok(_) => {
-                                    let next_trimmed = peer_buf.trim();
-                                    if next_trimmed.is_empty() {
-                                        continue;
-                                    }
-                                    if let Ok(RpcRequest {
-                                        id: cancel_id,
-                                        session_id: cancel_sid,
-                                        caller: cancel_caller,
-                                        method: RpcMethod::CancelSecretPrompt(cp),
-                                    }) = serde_json::from_str::<RpcRequest>(next_trimmed)
-                                    {
-                                        let eng2 = Arc::clone(&engine);
-                                        let c_res = tokio::task::spawn_blocking(move || {
-                                            eng2.handle(
-                                                Some(client_id),
-                                                cancel_sid.as_deref(),
-                                                cancel_caller.as_deref(),
-                                                RpcMethod::CancelSecretPrompt(cp),
-                                            )
-                                        })
-                                        .await;
-                                        let c_resp = match c_res {
-                                            Ok(Ok(val)) => RpcResponse::ok(cancel_id, val),
-                                            Ok(Err(err)) => RpcResponse::err(cancel_id, err),
-                                            Err(join_err) => RpcResponse::err(
-                                                cancel_id,
-                                                RpcError::new(
-                                                    ErrorCode::Internal,
-                                                    format!("worker panic: {join_err}"),
-                                                ),
-                                            ),
-                                        };
-                                        deferred_responses.push(c_resp);
-                                    }
+                                    watch_eof = false;
                                 }
                             }
                         }
@@ -287,15 +261,6 @@ async fn handle_connection(
                     ),
                 };
                 if write_response(&mut write_half, response).await.is_err() {
-                    break;
-                }
-                for resp in deferred_responses {
-                    if write_response(&mut write_half, resp).await.is_err() {
-                        client_disconnected = true;
-                        break;
-                    }
-                }
-                if client_disconnected {
                     break;
                 }
             }
@@ -832,6 +797,116 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(cleared, "UDS EOF must cancel active secret prompt promptly");
+
+        // 4. Duplicate request_id from another client that immediately disconnects must NOT
+        //    cancel Client A's active prompt, and pipelined follow-up RPCs are preserved intact.
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::WaitUntilCancelled);
+        let sock_a = sock.clone();
+        let task_a = tokio::spawn(async move {
+            let mut sa = UnixStream::connect(&sock_a).await.unwrap();
+            let req_a = RpcRequest {
+                id: 10,
+                session_id: None,
+                caller: Some("client-a".into()),
+                method: RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "uds-sec-owned".into(),
+                    label: "Owned".into(),
+                    reason: "Must survive duplicate disconnect".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:a".into(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(120),
+                }),
+            };
+            let pipelined_status = RpcRequest {
+                id: 11,
+                session_id: None,
+                caller: Some("client-a".into()),
+                method: RpcMethod::Status,
+            };
+            let mut payload = serde_json::to_vec(&req_a).unwrap();
+            payload.push(b'\n');
+            payload.extend(serde_json::to_vec(&pipelined_status).unwrap());
+            payload.push(b'\n');
+            sa.write_all(&payload).await.unwrap();
+            sa.flush().await.unwrap();
+
+            let mut reader = BufReader::new(sa);
+            let mut l1 = String::new();
+            let mut l2 = String::new();
+            reader.read_line(&mut l1).await.unwrap();
+            reader.read_line(&mut l2).await.unwrap();
+            (
+                serde_json::from_str::<RpcResponse>(&l1).unwrap(),
+                serde_json::from_str::<RpcResponse>(&l2).unwrap(),
+            )
+        });
+
+        for _ in 0..100 {
+            if backend.state.lock().unwrap().secret_prompt_requests.len() == 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Client B sends a duplicate request_id and immediately closes its socket.
+        let mut sb = UnixStream::connect(&sock).await.unwrap();
+        let dup_req = RpcRequest {
+            id: 12,
+            session_id: None,
+            caller: Some("client-b".into()),
+            method: RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                request_id: "uds-sec-owned".into(),
+                label: "Dup".into(),
+                reason: "Dup disconnect".into(),
+                fields: vec![],
+                url: None,
+                agent_id: "antigravity:b".into(),
+                expires_at: chrono::Utc::now() + chrono::Duration::seconds(120),
+            }),
+        };
+        let mut dup_line = serde_json::to_vec(&dup_req).unwrap();
+        dup_line.push(b'\n');
+        sb.write_all(&dup_line).await.unwrap();
+        sb.flush().await.unwrap();
+        drop(sb);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Client A's prompt must STILL be active (cancelling it explicitly returns cancelled: true).
+        let explicit_cancel = send_rpc(
+            &mut c2,
+            &RpcRequest {
+                id: 13,
+                session_id: None,
+                caller: Some("owner".into()),
+                method: RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                    request_id: "uds-sec-owned".into(),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            explicit_cancel.into_result().unwrap(),
+            RpcResult::SecretPromptCancelled {
+                request_id: "uds-sec-owned".into(),
+                cancelled: true,
+            }
+        );
+
+        let (resp_prompt, resp_status) = task_a.await.unwrap();
+        assert!(matches!(
+            resp_prompt.into_result().unwrap(),
+            RpcResult::SecretPrompt(r) if r.status == SecretPromptStatus::Cancelled
+        ));
+        assert!(matches!(
+            resp_status.into_result().unwrap(),
+            RpcResult::Status(_)
+        ));
 
         drop(c1);
         drop(c2);
