@@ -3,9 +3,10 @@
 //! Tier 2 always-on OS collaborator (`desktop-copilot`).
 //!
 //! This crate owns the warm official `agy acp --stdio` (JSON-RPC 2.0) session
-//! manager (`agy_session`), 4-tier persistent memory (`memory`), local
-//! `t3`/`board` runner (`t3_runner`), zero-token background T3 thread watcher
-//! (`watcher`), and shared domain types and configuration (`types`).
+//! manager (`agy_session`), 4-tier persistent memory (`memory`), Layer-3-agnostic
+//! `board host` thread runner (`thread_runner`), legacy local `t3`/`board` runner
+//! (`t3_runner`), zero-token background thread watcher (`watcher`), and shared
+//! domain types and configuration (`types`).
 
 pub mod agy_session;
 pub mod dictation_history;
@@ -15,6 +16,7 @@ pub mod notify;
 pub mod reminders;
 pub mod stt;
 pub mod t3_runner;
+pub mod thread_runner;
 pub mod tts;
 pub mod types;
 pub mod watcher;
@@ -75,6 +77,13 @@ pub use t3_runner::{
     build_t3_show_args, build_t3_start_args, parse_t3_thread_list, parse_t3_thread_send,
     parse_t3_thread_show, parse_t3_thread_start, truncate_head_tail,
 };
+pub use thread_runner::{
+    BoardHostThreadRunner, build_board_host_info_args, build_board_host_interrupt_args,
+    build_board_host_launch_args, build_board_host_projects_args, build_board_host_read_args,
+    build_board_host_send_args, build_board_host_sessions_args, parse_board_host_info,
+    parse_board_host_interrupt, parse_board_host_launch, parse_board_host_projects,
+    parse_board_host_read, parse_board_host_send, parse_board_host_sessions,
+};
 pub use tts::{
     AudioOutputSink, ClauseKind, ClauseLanguage, ClauseSplitConfig, ClauseSplitter,
     ClauseVoiceRoute, DualTrackConfig, DualTrackDemuxer, DualTrackFinish, DualTrackMode,
@@ -107,23 +116,25 @@ pub use types::{
     DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT,
     DESKTOP_COPILOT_MODELS_DIR_ENV, DESKTOP_DICTATION_HISTORY_PATH_ENV, DeskState,
     DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod, DoubleTapModifier,
-    EpisodicRecord, ExecutionRung, FleetHostMeta, FleetPeerSummary, HubConfig, HubRole,
-    LEGACY_CONFIG_FILENAME, LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort, LoadedPlaybook,
-    MAX_ACTIVE_THREADS, MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_HISTORY_MAX_ENTRIES,
+    EpisodicRecord, ExecutionRung, FleetHostMeta, FleetPeerSummary, HostCapabilities, HostInfo,
+    HostProject, HubConfig, HubRole, LEGACY_COCKPIT_MCP_SERVERS, LEGACY_CONFIG_FILENAME,
+    LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
+    MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_HISTORY_MAX_ENTRIES,
     MAX_DICTATION_HISTORY_RETENTION_DAYS, MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS,
     MAX_FLEET_DELTA_CHARS, MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS,
-    MAX_HUB_CONNECT_TIMEOUT_MS, MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_T3_PROJECTS,
-    MAX_RECENT_FILES, MAX_SANDBOX_ALLOW_RULES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS,
-    MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS,
-    MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
-    MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS, MIN_HUB_SYNC_INTERVAL_SECS,
-    MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar,
-    McpServerSpec, MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput,
-    ReminderRecord, ReminderStatus, RuntimeIdentity, SHARED_CONFIG_FILENAME, SandboxMode,
-    SttConfig, SttInputMode, T3Runner, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS,
-    TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode, WAITING_THREAD_STALE_TTL_SECS,
-    default_stt_models_dir, default_tts_venv_dir, display_model_name, format_dictated_text,
-    hotkeys_conflict, is_local_t3_environment_id, load_layered_copilot_config, merge_toml_tables,
+    MAX_HUB_CONNECT_TIMEOUT_MS, MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_PROJECTS,
+    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_SANDBOX_ALLOW_RULES, MAX_STT_THREADS,
+    MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS,
+    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS,
+    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS,
+    MIN_HUB_SYNC_INTERVAL_SECS, MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS,
+    MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
+    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity,
+    SHARED_CONFIG_FILENAME, SandboxMode, SttConfig, SttInputMode, T3ThreadSummary,
+    TERMINAL_THREAD_RETENTION_SECS, ThreadRunner, ThreadSummary, TrackedThread, TtsAckMode,
+    TtsConfig, TtsSpokenMode, WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir,
+    default_tts_venv_dir, display_model_name, format_dictated_text, hotkeys_conflict,
+    is_local_t3_environment_id, load_layered_copilot_config, merge_toml_tables,
     parse_double_tap_modifier_hotkey, resolve_copilot_config_paths, resolve_executable,
     resolve_local_config_write_path, resolve_shared_config_path, split_legacy_copilot_toml,
     validate_allowlist_dir, validate_sandbox_allow_rule, validate_target_host,
@@ -134,7 +145,7 @@ pub use watcher::{
     DEFAULT_WATCHER_WAITING_POLL_INTERVAL_SECS, DEFAULT_WATCHER_WAITING_STALE_TTL_SECS,
     ThreadWatcher, ThreadWatcherHandle, WatcherConfig, WatcherEvent, WatcherNotifier,
     count_active_tracked_threads, format_watcher_notification, is_active_pollable_thread,
-    is_attention_status, is_needs_input_status, is_owned_by_local_watcher,
+    is_attention_status, is_needs_input_status, is_owned_by_local_watcher, is_permanent_poll_error,
     is_permanent_t3_poll_error, is_remote_environment_thread, is_waiting_thread_status,
 };
 
@@ -162,7 +173,16 @@ mod tests {
         assert_eq!(DEFAULT_IDLE_RESET_SECS, 1_800);
         assert_eq!(DEFAULT_AUTO_RESET_CONTEXT_TOKENS, 64_000);
         assert!(cfg.isolated_gemini_dir);
-        assert_eq!(cfg.allowed_mcp_servers, vec!["desktop", "board", "t3-code"]);
+        assert_eq!(cfg.allowed_mcp_servers, vec!["desktop", "board"]);
+        assert!(!cfg.has_explicit_allowed_mcp_servers());
+        assert_eq!(
+            cfg.effective_allowed_mcp_servers(false),
+            vec!["desktop", "board"]
+        );
+        assert_eq!(
+            cfg.effective_allowed_mcp_servers(true),
+            vec!["desktop", "board", "t3-code"]
+        );
         assert_eq!(cfg.max_action_log, 10);
         assert_eq!(cfg.default_effort, LlmEffort::Low);
         assert_eq!(cfg.default_host, "local");
@@ -504,11 +524,11 @@ mod tests {
                 last_pr: Some("https://github.com/example/repo/pull/1".into()),
                 last_file: Some("Cargo.toml".into()),
                 preferred_model: Some("gemini-4-neon".into()),
-                known_t3_projects: std::collections::BTreeMap::from([(
+                known_projects: std::collections::BTreeMap::from([(
                     "agent-desktop".into(),
                     "proj-1".into(),
                 )]),
-                known_t3_projects_by_host: std::collections::BTreeMap::new(),
+                known_projects_by_host: std::collections::BTreeMap::new(),
                 recent_files: vec!["/Users/alice/notes/script.md".into()],
                 last_thread_id: Some("t3-demo-1".into()),
                 last_hub_seq: None,
@@ -597,13 +617,13 @@ mod tests {
 
     struct StubT3;
 
-    impl T3Runner for StubT3 {
+    impl ThreadRunner for StubT3 {
         fn list_threads(
             &self,
             _project: Option<&str>,
             _host: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<Vec<T3ThreadSummary>, CopilotError> {
+        ) -> Result<Vec<ThreadSummary>, CopilotError> {
             Ok(vec![])
         }
 
@@ -614,13 +634,14 @@ mod tests {
             _host: Option<&str>,
             topic: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<T3ThreadSummary, CopilotError> {
-            Ok(T3ThreadSummary {
+        ) -> Result<ThreadSummary, CopilotError> {
+            Ok(ThreadSummary {
                 thread_id: "thread-new".into(),
                 status: "running".into(),
                 title: topic.unwrap_or(project).to_string(),
                 last_message: None,
                 raw_output: String::new(),
+                ..ThreadSummary::default()
             })
         }
 
@@ -630,13 +651,14 @@ mod tests {
             message: &str,
             _host: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<T3ThreadSummary, CopilotError> {
-            Ok(T3ThreadSummary {
+        ) -> Result<ThreadSummary, CopilotError> {
+            Ok(ThreadSummary {
                 thread_id: thread_id.into(),
                 status: "running".into(),
                 title: "demo".into(),
                 last_message: Some(message.into()),
                 raw_output: String::new(),
+                ..ThreadSummary::default()
             })
         }
 
@@ -645,13 +667,14 @@ mod tests {
             thread_id: &str,
             _host: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<T3ThreadSummary, CopilotError> {
-            Ok(T3ThreadSummary {
+        ) -> Result<ThreadSummary, CopilotError> {
+            Ok(ThreadSummary {
                 thread_id: thread_id.into(),
                 status: "idle".into(),
                 title: "demo".into(),
                 last_message: None,
                 raw_output: String::new(),
+                ..ThreadSummary::default()
             })
         }
 
@@ -673,7 +696,7 @@ mod tests {
     #[test]
     fn t3_trait_object_and_clock_reexport_compile_and_run() {
         let stop = AtomicBool::new(false);
-        let t3: &dyn T3Runner = &StubT3;
+        let t3: &dyn ThreadRunner = &StubT3;
 
         let clock = MockClock::new(sample_time());
         assert_eq!(clock.now(), sample_time());

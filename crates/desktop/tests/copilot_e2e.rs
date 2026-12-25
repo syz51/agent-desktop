@@ -14,7 +14,7 @@ use desktop::client::DesktopClient;
 use desktop_copilot::{
     AgyStreamSession, BackgroundEventRecord, CliCommandOutput, CopilotConfig, CopilotError,
     DEFAULT_COPILOT_MODEL, EpisodicRecord, LlmEffort, MemoryStore, MockClock, PermissionDecision,
-    PermissionPromptHandler, StreamTurnOptions, T3Runner, T3ThreadSummary, ThreadWatcher,
+    PermissionPromptHandler, StreamTurnOptions, ThreadRunner, ThreadSummary, ThreadWatcher,
     TrackedThread, WatcherConfig,
 };
 use desktop_core::mock::MockBackend;
@@ -32,7 +32,7 @@ fn sample_time() -> chrono::DateTime<Utc> {
 }
 
 struct MockT3Runner {
-    show_queues: Mutex<HashMap<String, VecDeque<T3ThreadSummary>>>,
+    show_queues: Mutex<HashMap<String, VecDeque<ThreadSummary>>>,
     show_calls: AtomicUsize,
 }
 
@@ -50,12 +50,13 @@ impl MockT3Runner {
             .unwrap()
             .entry(thread_id.to_string())
             .or_default()
-            .push_back(T3ThreadSummary {
+            .push_back(ThreadSummary {
                 thread_id: thread_id.to_string(),
                 status: status.to_string(),
                 title: "Copilot v2 Integration".into(),
                 last_message: last_message.map(ToString::to_string),
                 raw_output: String::new(),
+                ..ThreadSummary::default()
             });
     }
 
@@ -64,13 +65,13 @@ impl MockT3Runner {
     }
 }
 
-impl T3Runner for MockT3Runner {
+impl ThreadRunner for MockT3Runner {
     fn list_threads(
         &self,
         _project: Option<&str>,
         _host: Option<&str>,
         _stop: &AtomicBool,
-    ) -> Result<Vec<T3ThreadSummary>, CopilotError> {
+    ) -> Result<Vec<ThreadSummary>, CopilotError> {
         Ok(vec![])
     }
 
@@ -81,13 +82,14 @@ impl T3Runner for MockT3Runner {
         _host: Option<&str>,
         topic: Option<&str>,
         _stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
-        Ok(T3ThreadSummary {
+    ) -> Result<ThreadSummary, CopilotError> {
+        Ok(ThreadSummary {
             thread_id: "t3-e2e-1".into(),
             status: "running".into(),
             title: topic.unwrap_or(project).to_string(),
             last_message: None,
             raw_output: String::new(),
+            ..ThreadSummary::default()
         })
     }
 
@@ -97,13 +99,14 @@ impl T3Runner for MockT3Runner {
         message: &str,
         _host: Option<&str>,
         _stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
-        Ok(T3ThreadSummary {
+    ) -> Result<ThreadSummary, CopilotError> {
+        Ok(ThreadSummary {
             thread_id: thread_id.into(),
             status: "running".into(),
             title: "Copilot v2 Integration".into(),
             last_message: Some(message.into()),
             raw_output: String::new(),
+            ..ThreadSummary::default()
         })
     }
 
@@ -112,7 +115,7 @@ impl T3Runner for MockT3Runner {
         thread_id: &str,
         _host: Option<&str>,
         _stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
+    ) -> Result<ThreadSummary, CopilotError> {
         self.show_calls.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.show_queues.lock().unwrap();
         let queue = guard
@@ -1040,11 +1043,9 @@ done
 
     let ds = memory.load_desk_state().unwrap();
     assert_eq!(
-        ds.known_t3_projects
-            .get("agent-desktop")
-            .map(String::as_str),
+        ds.known_projects.get("agent-desktop").map(String::as_str),
         Some("proj-desk"),
-        "t3_project_list output must populate known_t3_projects"
+        "t3_project_list output must populate known_projects"
     );
     assert_eq!(
         ds.active_threads.len(),
@@ -1111,7 +1112,7 @@ done
         .expect("turn 4 schedule perm");
     assert_eq!(t4.reply, "schedule_perm=deny");
 
-    // 5. After Reset, Turn 1 preamble on the fresh session includes cached `Known T3 Projects`.
+    // 5. After Reset, Turn 1 preamble on the fresh session includes cached `Known Projects`.
     session.reset().expect("reset session");
     session
         .send_turn("E2E_FRESH_AFTER_RESET", opts(), &stop)
@@ -1119,8 +1120,8 @@ done
         .expect("turn 5 fresh session");
     let stdin_all = fs::read_to_string(&stdin_log).unwrap();
     assert!(
-        stdin_all.contains("Known T3 Projects: agent-desktop=proj-desk"),
-        "fresh Turn 1 preamble must include cached known_t3_projects"
+        stdin_all.contains("Known Projects: agent-desktop=proj-desk"),
+        "fresh Turn 1 preamble must include cached known_projects"
     );
 }
 
@@ -1249,11 +1250,9 @@ done
 
     let ds = memory.load_desk_state().unwrap();
     assert_eq!(
-        ds.known_t3_projects
-            .get("spilled-project")
-            .map(String::as_str),
+        ds.known_projects.get("spilled-project").map(String::as_str),
         Some("proj-spilled"),
-        "spilled t3_project_list file must populate known_t3_projects"
+        "spilled t3_project_list file must populate known_projects"
     );
     assert!(
         ds.active_threads.is_empty(),
@@ -1297,7 +1296,7 @@ done
         "Working Context: last_thread=t3-historical-99 | recent_files={}",
         script_file.display()
     )));
-    assert!(stdin_all.contains("Known T3 Projects: spilled-project=proj-spilled"));
+    assert!(stdin_all.contains("Known Projects: spilled-project=proj-spilled"));
     assert!(
         stdin_all.contains("t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}")
     );

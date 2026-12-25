@@ -65,13 +65,15 @@ use crate::memory::{
     prune_stale_active_threads,
 };
 use crate::t3_runner::{run_blocking_aware, terminate_child_tree};
+use crate::thread_runner::BoardHostThreadRunner;
 use crate::tts::track::{DualTrackConfig, DualTrackDemuxer, DualTrackMode, split_dual_track_reply};
 pub use crate::types::DEFAULT_HTTP_MCP_SETTLE_MS;
 use crate::types::{
-    CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LlmEffort, McpServerSpec,
-    MemoryBundle, RuntimeIdentity, SandboxMode, TrackedThread, TtsAckMode, TtsSpokenMode,
-    display_model_name, is_local_t3_environment_id, normalize_remote_environment_id,
-    resolve_default_agy, validate_gemini_model, validate_sandbox_allow_rule,
+    CopilotConfig, CopilotError, EpisodicRecord, ExecutionRung, LEGACY_COCKPIT_MCP_SERVERS,
+    LlmEffort, McpServerSpec, MemoryBundle, RuntimeIdentity, SandboxMode, TrackedThread,
+    TtsAckMode, TtsSpokenMode, display_model_name, is_local_t3_environment_id,
+    normalize_remote_environment_id, resolve_default_agy, validate_gemini_model,
+    validate_sandbox_allow_rule,
 };
 
 /// Maximum recursion depth when parsing JSON-encoded string payloads inside
@@ -858,6 +860,49 @@ pub fn materialize_isolated_gemini_dir_with_sandbox_allow(
     }
 }
 
+fn source_mcp_has_legacy_cockpit_server(source_mcp_config: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(source_mcp_config) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object) else {
+        return false;
+    };
+    servers.keys().any(|name| {
+        let lower = name.trim().to_ascii_lowercase();
+        LEGACY_COCKPIT_MCP_SERVERS
+            .iter()
+            .any(|legacy| legacy.eq_ignore_ascii_case(&lower))
+    })
+}
+
+/// Resolve the effective MCP allowlist for Copilot's isolated `--gemini-dir`.
+///
+/// Honors explicit `allowed_mcp_servers` verbatim. When using defaults
+/// (`["desktop", "board"]`), retains [`LEGACY_COCKPIT_MCP_SERVERS`] (`"t3-code"`)
+/// automatically only if present in `source_mcp_config` AND `board host` is not yet
+/// available on the local machine.
+pub(crate) fn resolve_effective_allowed_mcp_servers(
+    cfg: &CopilotConfig,
+    source_mcp_config: &Path,
+    stop: &AtomicBool,
+) -> Vec<String> {
+    if cfg.has_explicit_allowed_mcp_servers()
+        || !source_mcp_has_legacy_cockpit_server(source_mcp_config)
+    {
+        return cfg.allowed_mcp_servers.clone();
+    }
+    let board_host_ready = run_blocking_aware(|| {
+        BoardHostThreadRunner::from_config(cfg)
+            .without_fallback()
+            .with_timeout(Duration::from_secs(2))
+            .probe_board_host_available(stop)
+    });
+    cfg.effective_allowed_mcp_servers(!board_host_ready)
+}
+
 /// Immediately refresh Copilot's isolated `--gemini-dir` (including `antigravity-cli/settings.json`
 /// `permissions.allow`) from the live user `~/.gemini` source and active [`CopilotConfig`].
 pub fn sync_isolated_copilot_settings(
@@ -868,11 +913,14 @@ pub fn sync_isolated_copilot_settings(
     }
     let src = default_source_gemini_dir();
     let dst = resolve_isolated_gemini_dir(Some(&cfg.memory_dir));
+    let source_mcp = src.join("config").join("mcp_config.json");
+    let probe_stop = AtomicBool::new(false);
+    let effective_allowed = resolve_effective_allowed_mcp_servers(cfg, &source_mcp, &probe_stop);
     materialize_isolated_gemini_dir_with_sandbox_allow(
         &src,
         &dst,
         None,
-        &cfg.allowed_mcp_servers,
+        &effective_allowed,
         &cfg.sandbox_allow,
     )
 }
@@ -1632,7 +1680,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
   - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?,target_host?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,target_host?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`, `fleet_status{include_tailscale?}`, `allowlist{action:\"list\"|\"add\"|\"remove\",rule?,dir?,reason?}`\n\
-  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`\n\
+  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`, and Layer-3-agnostic cockpit tools `host_projects_list{device?}`, `host_sessions_list{device?,project?,active?}`, `host_session_read{session_id,device?,messages?}`, `host_session_launch{project,prompt,title?,worktree?,device?}`, `host_session_send{session_id,message,steer?,device?}` (or `board host` CLI)\n\
   - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}`, `t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}`, `t3_thread_send{threadId,message,environmentId?}`, `t3_thread_search{query,limit:5,environmentId?}`, `t3_thread_list{projectId?,environmentId?}` (pass `environmentId` on `t3_thread_search`/`t3_thread_list`/`t3_thread_send`/`t3_thread_read` for linked remote machines); for GitHub PRs, prefer `t3-code` MCP `pull_request_list`/`pull_request_read` over `gh` CLI (sandbox blocks `~/.config/gh`)\n\
   - `desktop`: `list_windows{include_displays:false}`, `screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}`\n\
 - For slide/browser navigation, prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`) over pointer-coordinate clicks so you do not fight the user's physical mouse.\n\
@@ -1771,7 +1819,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 
     if !visible_threads.is_empty()
         || !ds.recent_actions.is_empty()
-        || !ds.known_t3_projects.is_empty()
+        || !ds.known_projects.is_empty()
         || !recent_files.is_empty()
         || last_thread_id.is_some()
     {
@@ -1788,9 +1836,9 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
                 truncate_chars(&ctx_parts.join(" | "), MAX_PREAMBLE_WORKING_CONTEXT_CHARS);
             let _ = write!(out, "\nWorking Context: {ctx_line}");
         }
-        if !ds.known_t3_projects.is_empty() {
+        if !ds.known_projects.is_empty() {
             let mut pairs = String::new();
-            for (idx, (name, id)) in ds.known_t3_projects.iter().enumerate() {
+            for (idx, (name, id)) in ds.known_projects.iter().enumerate() {
                 let entry = format!(
                     "{}={}",
                     sanitize_single_line(name),
@@ -1806,11 +1854,11 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
                 pairs.push_str(&entry);
             }
             if !pairs.is_empty() {
-                let _ = write!(out, "\nKnown T3 Projects: {pairs}");
+                let _ = write!(out, "\nKnown Projects: {pairs}");
             }
         }
         if !visible_threads.is_empty() {
-            out.push_str("\nTracked T3 Threads:");
+            out.push_str("\nTracked Threads:");
             for t in &visible_threads {
                 let mut tags = String::new();
                 if t.pinned {
@@ -2496,18 +2544,62 @@ fn is_background_ax_tool(lower_name: &str, inputs: &[Value]) -> bool {
     false
 }
 
+fn is_board_host_mcp_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("host_session") || lower.starts_with("host_project")
+}
+
+fn command_invokes_board_host(cmd: &str) -> bool {
+    for segment in cmd.split([';', '|', '&']) {
+        let mut words = segment.split_whitespace();
+        let mut saw_board = false;
+        for word in words.by_ref() {
+            if !saw_board {
+                if word.contains('=') && !word.starts_with('/') {
+                    continue;
+                }
+                let base = Path::new(word)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(word);
+                if base == "board" {
+                    saw_board = true;
+                    continue;
+                }
+                break;
+            }
+            if word == "host" {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
 fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
-    if lower_name.starts_with("mcp_t3-code_") || lower_name.starts_with("t3_") {
+    if lower_name.starts_with("mcp_t3-code_")
+        || lower_name.starts_with("t3_")
+        || lower_name.starts_with("mcp_board_host_")
+        || is_board_host_mcp_tool_name(lower_name)
+    {
         return true;
     }
     if lower_name == "call_mcp_tool" {
-        return inputs
-            .iter()
-            .any(|input| extract_mcp_server_name(Some(input)).as_deref() == Some("t3-code"));
+        return inputs.iter().any(|input| {
+            let server = extract_mcp_server_name(Some(input));
+            server.as_deref() == Some("t3-code")
+                || (server.as_deref() == Some("board")
+                    && extract_mcp_tool_name(Some(input))
+                        .as_deref()
+                        .is_some_and(is_board_host_mcp_tool_name))
+        });
     }
     if lower_name == "run_command" {
         return inputs.iter().any(|input| {
-            extract_command_line(Some(input)).is_some_and(|cmd| command_invokes_binary(&cmd, "t3"))
+            extract_command_line(Some(input)).is_some_and(|cmd| {
+                command_invokes_binary(&cmd, "t3") || command_invokes_board_host(&cmd)
+            })
         });
     }
     false
@@ -2925,6 +3017,7 @@ fn extract_explicit_t3_environment_id(
 
 fn extract_normalized_t3_host(map: &serde_json::Map<String, Value>) -> Option<String> {
     map.get("host")
+        .or_else(|| map.get("device"))
         .and_then(Value::as_str)
         .map(unwrap_json_quoted_str)
         .filter(|s| !s.is_empty())
@@ -3020,14 +3113,17 @@ fn collect_t3_threads_from_value(
             let direct_id = map
                 .get("threadId")
                 .or_else(|| map.get("thread_id"))
+                .or_else(|| map.get("session_id"))
+                .or_else(|| map.get("sessionId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .or_else(|| {
                     map.get("link")
+                        .or_else(|| map.get("deep_link"))
                         .and_then(Value::as_str)
-                        .and_then(extract_t3_thread_uri)
+                        .and_then(extract_session_id_from_deep_link)
                 });
 
             let title = map
@@ -3158,7 +3254,7 @@ fn extract_remote_env_label_from_map(map: &serde_json::Map<String, Value>) -> Op
             return Some(l.to_string());
         }
     }
-    for key in ["environmentName", "host", "environmentId"] {
+    for key in ["environmentName", "host", "device", "environmentId"] {
         if let Some(raw) = map
             .get(key)
             .and_then(Value::as_str)
@@ -3366,6 +3462,12 @@ fn is_spill_eligible_t3_tool(effective_name: &str) -> bool {
             | "mcp_t3-code_t3_thread_list"
             | "mcp_t3-code_t3_thread_search"
             | "mcp_t3-code_t3_thread_launch"
+            | "host_projects_list"
+            | "host_sessions_list"
+            | "host_session_launch"
+            | "mcp_board_host_projects_list"
+            | "mcp_board_host_sessions_list"
+            | "mcp_board_host_session_launch"
     )
 }
 
@@ -3375,6 +3477,8 @@ fn extract_explicit_t3_thread_id_from_value(val: &Value, parse_depth: usize) -> 
             if let Some(tid) = map
                 .get("threadId")
                 .or_else(|| map.get("thread_id"))
+                .or_else(|| map.get("session_id"))
+                .or_else(|| map.get("sessionId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !is_subagent_thread_id(s))
@@ -3383,8 +3487,9 @@ fn extract_explicit_t3_thread_id_from_value(val: &Value, parse_depth: usize) -> 
             }
             if let Some(tid) = map
                 .get("link")
+                .or_else(|| map.get("deep_link"))
                 .and_then(Value::as_str)
-                .and_then(extract_t3_thread_uri)
+                .and_then(extract_session_id_from_deep_link)
                 .filter(|s| !is_subagent_thread_id(s))
             {
                 return Some(tid);
@@ -3816,6 +3921,37 @@ fn is_valid_github_segment(seg: &str) -> bool {
         && seg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn extract_session_id_from_deep_link(link: &str) -> Option<String> {
+    if let Some(id) = extract_t3_thread_uri(link) {
+        return Some(id);
+    }
+    let trimmed = link.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+    {
+        return None;
+    }
+    let path = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let seg = path.rsplit('/').next()?.trim();
+    if seg.len() >= 4
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        && !is_subagent_thread_id(seg)
+    {
+        Some(seg.to_string())
+    } else {
+        None
+    }
 }
 
 fn extract_t3_thread_uri(text: &str) -> Option<String> {
@@ -4589,7 +4725,7 @@ impl AgyStreamSession {
         })
     }
 
-    fn resolve_launch_gemini_and_mcp(&self) -> (Option<PathBuf>, PathBuf) {
+    fn resolve_launch_gemini_and_mcp(&self, stop: &AtomicBool) -> (Option<PathBuf>, PathBuf) {
         let source_mcp = self.effective_source_mcp_config_path();
         if !self.config.isolated_gemini_dir {
             return (None, source_mcp);
@@ -4598,11 +4734,13 @@ impl AgyStreamSession {
             .isolated_gemini_dir_override
             .clone()
             .unwrap_or_else(|| resolve_isolated_gemini_dir(Some(&self.config.memory_dir)));
+        let effective_allowed =
+            resolve_effective_allowed_mcp_servers(&self.config, &source_mcp, stop);
         match materialize_isolated_gemini_dir_with_sandbox_allow(
             &self.source_gemini_dir,
             &target,
             Some(&source_mcp),
-            &self.config.allowed_mcp_servers,
+            &effective_allowed,
             &self.config.sandbox_allow,
         ) {
             Ok(Some(isolated_dir)) => {
@@ -4744,7 +4882,7 @@ impl AgyStreamSession {
         let deadline = Instant::now() + PREWARM_TIMEOUT;
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
-        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp(stop);
 
         let mut spawned = spawn_and_handshake_acp(
             &agy_bin,
@@ -4977,7 +5115,7 @@ impl AgyStreamSession {
         let validated_model = validate_gemini_model("model", &model)?;
         let agy_bin = resolve_default_agy(&self.config.agy_bin);
 
-        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+        let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp(stop);
 
         let mut spawned = spawn_and_handshake_acp(
             &agy_bin,
@@ -5418,7 +5556,8 @@ impl AgyStreamSession {
                     short_model_phase_name(&validated_model)
                 )));
                 let spawn_started = Instant::now();
-                let (gemini_dir_for_agy, effective_mcp_path) = self.resolve_launch_gemini_and_mcp();
+                let (gemini_dir_for_agy, effective_mcp_path) =
+                    self.resolve_launch_gemini_and_mcp(stop);
                 let spawned = match spawn_and_handshake_acp(
                     &agy_bin,
                     &validated_model,
@@ -5637,7 +5776,7 @@ impl AgyStreamSession {
                         )));
                         let spawn_started = Instant::now();
                         let (gemini_dir_for_agy, effective_mcp_path) =
-                            self.resolve_launch_gemini_and_mcp();
+                            self.resolve_launch_gemini_and_mcp(stop);
                         let spawned = match spawn_and_handshake_acp(
                             &agy_bin,
                             &validated_model,
@@ -6695,24 +6834,24 @@ impl AgyStreamSession {
     ) {
         let pointers = extract_memory_pointers(tool_records, prompt, outcome_text);
 
-        // Persist observed T3 project name -> projectId mappings into
-        // `desk_state.json::known_t3_projects` before resolving tracked threads.
+        // Persist observed project name -> projectId mappings into
+        // `desk_state.json::known_projects` before resolving tracked threads.
         if !pointers.observed_projects.is_empty()
             && let Err(err) = self
                 .memory
-                .upsert_known_t3_projects(&pointers.observed_projects)
+                .upsert_known_projects(&pointers.observed_projects)
         {
-            tracing::warn!(error = %err, "failed persisting observed T3 project mappings");
+            tracing::warn!(error = %err, "failed persisting observed project mappings");
         }
 
-        // Auto-register actively running observed T3 threads (or update status of
+        // Auto-register actively running observed threads (or update status of
         // already-tracked threads) in `desk_state.json::active_threads`.
         if !pointers.observed_threads.is_empty() {
             let now = self.clock.now();
             let desk_state = self.memory.load_desk_state().unwrap_or_default();
             let mut existing_threads = desk_state.active_threads;
             prune_stale_active_threads(&mut existing_threads, now);
-            let known_projects = desk_state.known_t3_projects;
+            let known_projects = desk_state.known_projects;
             for obs in &pointers.observed_threads {
                 if is_subagent_thread_id(&obs.thread_id) {
                     continue;
@@ -10116,7 +10255,7 @@ done
             profile: String::new(),
             playbooks: vec![],
             desk_state: DeskState {
-                known_t3_projects: BTreeMap::from([
+                known_projects: BTreeMap::from([
                     ("agent-board".into(), "proj-board".into()),
                     ("agent-desktop".into(), "proj-desk".into()),
                 ]),
@@ -10144,7 +10283,7 @@ done
         assert!(!preamble.contains("notify_on_settle:true"));
         assert!(preamble.contains("Reset Session"));
         assert!(
-            preamble.contains("Known T3 Projects: agent-board=proj-board, agent-desktop=proj-desk")
+            preamble.contains("Known Projects: agent-board=proj-board, agent-desktop=proj-desk")
         );
     }
 
@@ -11785,11 +11924,9 @@ done
 
         let ds = memory.load_desk_state().expect("load desk_state");
         assert_eq!(
-            ds.known_t3_projects
-                .get("agent-desktop")
-                .map(String::as_str),
+            ds.known_projects.get("agent-desktop").map(String::as_str),
             Some("proj-live-1"),
-            "known_t3_projects must populate from real ACP quoted ToolName + content spill notice"
+            "known_projects must populate from real ACP quoted ToolName + content spill notice"
         );
     }
 
@@ -12499,5 +12636,140 @@ done
             "did not expect mode=auto in review mode, got: {stdin}"
         );
         session.reset().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_effective_allowed_mcp_servers_drops_legacy_t3_when_board_host_ready_and_honors_explicit()
+     {
+        let tmp = TempDir::new().unwrap();
+        let mcp_path = tmp.path().join("mcp_config.json");
+        fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"desktop":{"command":"desktop"},"board":{"command":"board"},"t3-code":{"url":"http://127.0.0.1:9000/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let ready_board = write_executable_script(
+            tmp.path(),
+            "board-ready",
+            "#!/bin/sh\nprintf '{\"kind\":\"orca\",\"device\":\"local\",\"available\":true,\"capabilities\":{\"supports_interrupt\":true}}\\n'\n",
+        );
+        let old_board = write_executable_script(
+            tmp.path(),
+            "board-old",
+            "#!/bin/sh\necho \"error: unrecognized subcommand 'host'\" >&2\nexit 2\n",
+        );
+
+        let stop = AtomicBool::new(false);
+
+        // 1. Default config + board host available -> pure Layer-4 ["desktop", "board"].
+        let mut cfg_ready = CopilotConfig::with_memory_dir(tmp.path().join("mem1"));
+        cfg_ready.board_bin = ready_board;
+        assert_eq!(
+            resolve_effective_allowed_mcp_servers(&cfg_ready, &mcp_path, &stop),
+            vec!["desktop", "board"]
+        );
+
+        // 2. Default config + board host kind="none" (available=false) -> retains legacy "t3-code".
+        let none_board = write_executable_script(
+            tmp.path(),
+            "board-none",
+            "#!/bin/sh\nprintf '{\"kind\":\"none\",\"device\":\"local\",\"available\":false}\\n'\n",
+        );
+        let mut cfg_none = CopilotConfig::with_memory_dir(tmp.path().join("mem-none"));
+        cfg_none.board_bin = none_board;
+        assert_eq!(
+            resolve_effective_allowed_mcp_servers(&cfg_none, &mcp_path, &stop),
+            vec!["desktop", "board", "t3-code"]
+        );
+
+        // 3. Default config + board host unavailable -> automatic legacy "t3-code" fallback.
+        let mut cfg_old = CopilotConfig::with_memory_dir(tmp.path().join("mem2"));
+        cfg_old.board_bin = old_board.clone();
+        assert_eq!(
+            resolve_effective_allowed_mcp_servers(&cfg_old, &mcp_path, &stop),
+            vec!["desktop", "board", "t3-code"]
+        );
+
+        // 4. Explicit TOML `allowed_mcp_servers = ["desktop", "board"]` is NEVER overridden.
+        let mut cfg_explicit: CopilotConfig =
+            toml::from_str("allowed_mcp_servers = [\"desktop\", \"board\"]\n")
+                .expect("parse explicit config");
+        cfg_explicit.board_bin = old_board;
+        assert!(cfg_explicit.has_explicit_allowed_mcp_servers());
+        assert_eq!(
+            resolve_effective_allowed_mcp_servers(&cfg_explicit, &mcp_path, &stop),
+            vec!["desktop", "board"]
+        );
+    }
+
+    #[test]
+    fn extract_memory_pointers_supports_board_mcp_host_tools_and_session_id() {
+        let tools = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "board",
+                    "ToolName": "host_projects_list",
+                    "Arguments": {"device": "mac-b"}
+                })],
+                outputs: vec![json!({
+                    "projects": [
+                        {"id": "proj-orca-1", "name": "agent-desktop", "root_path": "/work/agent-desktop"}
+                    ]
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "board",
+                    "ToolName": "host_session_launch",
+                    "Arguments": {"project": "agent-desktop", "title": "Board host launch", "device": "mac-b"}
+                })],
+                outputs: vec![json!({
+                    "session_id": "orca-sess-9",
+                    "status": "running",
+                    "deep_link": "orca://session/orca-sess-9"
+                })],
+            },
+        ];
+
+        let pointers = extract_memory_pointers(&tools, "Launch on mac-b", "Launched orca-sess-9");
+        assert_eq!(
+            pointers
+                .observed_projects
+                .get("agent-desktop@mac-b")
+                .map(String::as_str),
+            Some("proj-orca-1")
+        );
+        assert_eq!(pointers.thread_id.as_deref(), Some("orca-sess-9"));
+        assert_eq!(pointers.observed_threads.len(), 1);
+        assert_eq!(pointers.observed_threads[0].thread_id, "orca-sess-9");
+        assert_eq!(pointers.observed_threads[0].host.as_deref(), Some("mac-b"));
+        assert_eq!(
+            pointers.observed_threads[0].status.as_deref(),
+            Some("running")
+        );
+
+        // Cockpit deep_link-only payload (e.g. `orca://session/<id>`) without `session_id`
+        // also extracts cleanly into `thread_id` and `observed_threads`.
+        let deep_link_only = vec![ToolInvocationRecord {
+            name: "call_mcp_tool".into(),
+            inputs: vec![json!({
+                "ServerName": "board",
+                "ToolName": "host_session_read",
+                "Arguments": {"device": "mac-b"}
+            })],
+            outputs: vec![json!({
+                "deep_link": "orca://session/orca-deep-77?tab=chat",
+                "title": "Deep link session",
+                "status": "running"
+            })],
+        }];
+        let dl_pointers = extract_memory_pointers(&deep_link_only, "Check deep link", "Running");
+        assert_eq!(dl_pointers.thread_id.as_deref(), Some("orca-deep-77"));
+        assert_eq!(dl_pointers.observed_threads.len(), 1);
+        assert_eq!(dl_pointers.observed_threads[0].thread_id, "orca-deep-77");
     }
 }

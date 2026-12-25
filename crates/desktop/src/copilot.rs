@@ -2890,6 +2890,15 @@ fn tool_status_phrase(tool_name: &str, is_cjk: bool) -> &'static str {
         } else {
             "Checking your screen."
         }
+    } else if lower.starts_with("host_session")
+        || lower.starts_with("host_project")
+        || lower.contains("mcp_board_host_")
+    {
+        if is_cjk {
+            "正在查看会话。"
+        } else {
+            "Checking your sessions."
+        }
     } else if lower.starts_with("t3_") || lower.contains("t3_") || lower.contains("t3-code") {
         if is_cjk {
             "正在查看 T3。"
@@ -6071,7 +6080,7 @@ async fn run_hud_coordinator(
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use desktop_copilot::{
-        CopilotError, LocalT3Runner, ReminderScheduler, SttController, SttPhase, SttTarget,
+        BoardHostThreadRunner, CopilotError, ReminderScheduler, SttController, SttPhase, SttTarget,
         ThreadWatcher, TtsController, WatcherConfig, count_active_tracked_threads,
     };
     use desktop_macos::hud::{
@@ -6210,7 +6219,7 @@ async fn run_hud_coordinator(
     } else {
         None
     };
-    let t3 = Arc::new(LocalT3Runner::from_config(&active_cfg));
+    let runner = Arc::new(BoardHostThreadRunner::from_config(&active_cfg));
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
     let notify_semaphore = Arc::new(tokio::sync::Semaphore::new(
@@ -6248,7 +6257,7 @@ async fn run_hud_coordinator(
     };
     let watcher = ThreadWatcher::new(
         memory.clone(),
-        t3,
+        runner,
         clock.clone(),
         WatcherConfig {
             show_guide_callout: false,
@@ -6257,6 +6266,7 @@ async fn run_hud_coordinator(
             local_environment_id: active_cfg
                 .local_t3_environment_id()
                 .map(ToString::to_string),
+            poll_remote_hosts: active_cfg.hub.role != HubRole::Spoke,
             ..WatcherConfig::default()
         },
     )
@@ -11089,6 +11099,18 @@ done
             "Checking your screen."
         );
         assert_eq!(tool_status_phrase("snapshot", true), "正在查看屏幕。");
+        assert_eq!(
+            tool_status_phrase("host_sessions_list", false),
+            "Checking your sessions."
+        );
+        assert_eq!(
+            tool_status_phrase("host_session_read", true),
+            "正在查看会话。"
+        );
+        assert_eq!(
+            tool_status_phrase("mcp_board_host_projects_list", false),
+            "Checking your sessions."
+        );
         assert_eq!(tool_status_phrase("t3_thread_read", false), "Checking T3.");
         assert_eq!(tool_status_phrase("t3_thread_list", true), "正在查看 T3。");
         assert_eq!(

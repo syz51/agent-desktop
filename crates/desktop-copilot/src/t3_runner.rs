@@ -17,7 +17,8 @@ use serde_json::Value;
 
 use crate::types::{
     CliCommandOutput, CopilotConfig, CopilotError, DEFAULT_CLI_MAX_OUTPUT_BYTES,
-    DEFAULT_CLI_TIMEOUT_SECS, T3Runner, T3ThreadSummary, resolve_default_board, resolve_default_t3,
+    DEFAULT_CLI_TIMEOUT_SECS, HostCapabilities, HostInfo, ThreadRunner, ThreadSummary,
+    resolve_default_board, resolve_default_t3,
 };
 
 /// Polling cadence when waiting for a child process while monitoring `stop`.
@@ -29,11 +30,12 @@ const READER_JOIN_GRACE: Duration = Duration::from_millis(250);
 /// Minimum per-stream capture cap so bounded readers never drop short error details.
 const MIN_STREAM_CAPTURE_CAP: usize = 64 * 1024;
 
-/// Safety cap for `t3 --json` responses (default 1 MiB).
-const DEFAULT_T3_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Safety cap for `t3 --json` / `board host --json` responses (default 1 MiB).
+pub(crate) const DEFAULT_T3_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Number of recent messages requested by `t3 thread show --messages <N>`.
-const DEFAULT_T3_SHOW_MESSAGES: usize = 5;
+/// Number of recent messages requested by `t3 thread show --messages <N>` /
+/// `board host read --messages <N>`.
+pub(crate) const DEFAULT_T3_SHOW_MESSAGES: usize = 5;
 
 /// Run a synchronous/blocking closure without starving worker threads when
 /// executing on a multi-threaded Tokio runtime, while remaining safe on
@@ -191,7 +193,7 @@ fn ceil_utf8_boundary(s: &str, min_index: usize) -> usize {
 }
 
 #[derive(Debug, Default)]
-struct BoundedStreamCapture {
+pub(crate) struct BoundedStreamCapture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total_bytes: usize,
@@ -237,7 +239,7 @@ impl BoundedStreamCapture {
         capture
     }
 
-    fn into_truncated(mut self, max_bytes: usize) -> (String, bool) {
+    pub(crate) fn into_truncated(mut self, max_bytes: usize) -> (String, bool) {
         if !self.overflowed {
             return truncate_head_tail(&self.head, max_bytes);
         }
@@ -250,7 +252,7 @@ impl BoundedStreamCapture {
         (formatted, true)
     }
 
-    fn into_full_lossy_if_fits(self) -> (String, bool) {
+    pub(crate) fn into_full_lossy_if_fits(self) -> (String, bool) {
         if !self.overflowed {
             (String::from_utf8_lossy(&self.head).into_owned(), false)
         } else {
@@ -274,21 +276,21 @@ fn push_tail(tail: &mut VecDeque<u8>, data: &[u8], cap: usize) {
 }
 
 #[derive(Debug)]
-enum ProcessError {
+pub(crate) enum ProcessError {
     Spawn(String),
     Cancelled,
     TimedOut(Duration),
     Wait(String),
 }
 
-struct RawProcessOutput {
-    exit_code: i32,
-    stdout: BoundedStreamCapture,
-    stderr: BoundedStreamCapture,
-    duration_ms: u64,
+pub(crate) struct RawProcessOutput {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: BoundedStreamCapture,
+    pub(crate) stderr: BoundedStreamCapture,
+    pub(crate) duration_ms: u64,
 }
 
-fn run_process(
+pub(crate) fn run_process(
     program: &Path,
     args: &[OsString],
     cwd: Option<&Path>,
@@ -454,7 +456,7 @@ fn split_combined_budget(
     }
 }
 
-fn finalize_cli_output(raw: RawProcessOutput, max_bytes: usize) -> CliCommandOutput {
+pub(crate) fn finalize_cli_output(raw: RawProcessOutput, max_bytes: usize) -> CliCommandOutput {
     let (stdout_budget, stderr_budget) =
         split_combined_budget(raw.stdout.total_bytes, raw.stderr.total_bytes, max_bytes);
     let (stdout, stdout_trunc) = raw.stdout.into_truncated(stdout_budget);
@@ -543,12 +545,8 @@ impl LocalT3Runner {
         thread_id: &str,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
-        ensure_local_host(host)?;
-        let thread_id = require_non_empty("thread_id", thread_id)?;
-        let args = build_t3_interrupt_args(thread_id);
-        let out = self.run_t3(&args, None, stop)?;
-        parse_t3_thread_show(&out, thread_id)
+    ) -> Result<ThreadSummary, CopilotError> {
+        <Self as ThreadRunner>::interrupt_thread(self, thread_id, host, stop)
     }
 
     fn run_t3(
@@ -617,7 +615,7 @@ fn ensure_local_host(host: Option<&str>) -> Result<(), CopilotError> {
     Ok(())
 }
 
-fn require_non_empty<'a>(field: &str, value: &'a str) -> Result<&'a str, CopilotError> {
+pub(crate) fn require_non_empty<'a>(field: &str, value: &'a str) -> Result<&'a str, CopilotError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(CopilotError::InvalidInput(format!(
@@ -697,13 +695,33 @@ pub fn build_t3_interrupt_args(thread_id: &str) -> Vec<OsString> {
     ]
 }
 
-impl T3Runner for LocalT3Runner {
+impl ThreadRunner for LocalT3Runner {
+    fn host_info(&self, host: Option<&str>, stop: &AtomicBool) -> Result<HostInfo, CopilotError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(CopilotError::Cancelled(
+                "host_info cancelled by stop flag".into(),
+            ));
+        }
+        ensure_local_host(host)?;
+        Ok(HostInfo {
+            kind: "t3".to_string(),
+            device: Some("local".to_string()),
+            available: self.t3_bin.is_file(),
+            capabilities: HostCapabilities {
+                supports_steer: false,
+                supports_interrupt: true,
+                supports_pr_link: false,
+                supports_worktree_create: true,
+            },
+        })
+    }
+
     fn list_threads(
         &self,
         project: Option<&str>,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<Vec<T3ThreadSummary>, CopilotError> {
+    ) -> Result<Vec<ThreadSummary>, CopilotError> {
         ensure_local_host(host)?;
         let args = build_t3_list_args(project);
         let out = self.run_t3(&args, None, stop)?;
@@ -717,7 +735,7 @@ impl T3Runner for LocalT3Runner {
         host: Option<&str>,
         topic: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
+    ) -> Result<ThreadSummary, CopilotError> {
         ensure_local_host(host)?;
         let project = require_non_empty("project", project)?;
         let prompt = require_non_empty("prompt", prompt)?;
@@ -732,7 +750,7 @@ impl T3Runner for LocalT3Runner {
         message: &str,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
+    ) -> Result<ThreadSummary, CopilotError> {
         ensure_local_host(host)?;
         let thread_id = require_non_empty("thread_id", thread_id)?;
         let message = require_non_empty("message", message)?;
@@ -746,10 +764,23 @@ impl T3Runner for LocalT3Runner {
         thread_id: &str,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError> {
+    ) -> Result<ThreadSummary, CopilotError> {
         ensure_local_host(host)?;
         let thread_id = require_non_empty("thread_id", thread_id)?;
         let args = build_t3_show_args(thread_id, DEFAULT_T3_SHOW_MESSAGES);
+        let out = self.run_t3(&args, None, stop)?;
+        parse_t3_thread_show(&out, thread_id)
+    }
+
+    fn interrupt_thread(
+        &self,
+        thread_id: &str,
+        host: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<ThreadSummary, CopilotError> {
+        ensure_local_host(host)?;
+        let thread_id = require_non_empty("thread_id", thread_id)?;
+        let args = build_t3_interrupt_args(thread_id);
         let out = self.run_t3(&args, None, stop)?;
         parse_t3_thread_show(&out, thread_id)
     }
@@ -759,39 +790,57 @@ impl T3Runner for LocalT3Runner {
         args: &[String],
         stop: &AtomicBool,
     ) -> Result<CliCommandOutput, CopilotError> {
-        if args.is_empty() {
-            return Err(CopilotError::InvalidInput(
-                "board command requires at least one argument".into(),
-            ));
-        }
-        if self.timeout.is_zero() {
-            return Err(CopilotError::Config(
-                "board runner timeout must be greater than 0".into(),
-            ));
-        }
-        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let raw = run_process(
+        run_board_cli(
             &self.board_bin,
-            &os_args,
+            args,
             self.default_cwd.as_deref(),
-            None,
             self.timeout,
             self.max_output_bytes,
             stop,
         )
-        .map_err(|err| match err {
-            ProcessError::Cancelled => {
-                CopilotError::Cancelled("board command cancelled by stop flag".into())
-            }
-            ProcessError::TimedOut(d) => CopilotError::Cli(format!(
-                "board command timed out after {} ms",
-                d.as_millis()
-            )),
-            ProcessError::Spawn(msg) | ProcessError::Wait(msg) => CopilotError::Cli(msg),
-        })?;
-
-        Ok(finalize_cli_output(raw, self.max_output_bytes))
     }
+}
+
+pub(crate) fn run_board_cli(
+    board_bin: &Path,
+    args: &[String],
+    default_cwd: Option<&Path>,
+    timeout: Duration,
+    max_output_bytes: usize,
+    stop: &AtomicBool,
+) -> Result<CliCommandOutput, CopilotError> {
+    if args.is_empty() {
+        return Err(CopilotError::InvalidInput(
+            "board command requires at least one argument".into(),
+        ));
+    }
+    if timeout.is_zero() {
+        return Err(CopilotError::Config(
+            "board runner timeout must be greater than 0".into(),
+        ));
+    }
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let raw = run_process(
+        board_bin,
+        &os_args,
+        default_cwd,
+        None,
+        timeout,
+        max_output_bytes,
+        stop,
+    )
+    .map_err(|err| match err {
+        ProcessError::Cancelled => {
+            CopilotError::Cancelled("board command cancelled by stop flag".into())
+        }
+        ProcessError::TimedOut(d) => CopilotError::Cli(format!(
+            "board command timed out after {} ms",
+            d.as_millis()
+        )),
+        ProcessError::Spawn(msg) | ProcessError::Wait(msg) => CopilotError::Cli(msg),
+    })?;
+
+    Ok(finalize_cli_output(raw, max_output_bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -799,7 +848,7 @@ impl T3Runner for LocalT3Runner {
 // ---------------------------------------------------------------------------
 
 /// Parse `t3 thread list` output (either `--json` array/envelope or tabular text).
-pub fn parse_t3_thread_list(raw: &str) -> Result<Vec<T3ThreadSummary>, CopilotError> {
+pub fn parse_t3_thread_list(raw: &str) -> Result<Vec<ThreadSummary>, CopilotError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -845,12 +894,14 @@ pub fn parse_t3_thread_list(raw: &str) -> Result<Vec<T3ThreadSummary>, CopilotEr
         let status = parts.next().unwrap_or("unknown");
         let after_id = line[thread_id.len()..].trim_start();
         let title = after_id.strip_prefix(status).unwrap_or("").trim();
-        out.push(T3ThreadSummary {
+        out.push(ThreadSummary {
             thread_id: thread_id.to_string(),
             status: status.to_string(),
             title: title.to_string(),
             last_message: None,
             raw_output: line.to_string(),
+            host_kind: Some("t3".to_string()),
+            ..ThreadSummary::default()
         });
     }
     Ok(out)
@@ -861,7 +912,7 @@ pub fn parse_t3_thread_start(
     raw: &str,
     fallback_project: &str,
     fallback_topic: Option<&str>,
-) -> Result<T3ThreadSummary, CopilotError> {
+) -> Result<ThreadSummary, CopilotError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CopilotError::T3(
@@ -898,12 +949,14 @@ pub fn parse_t3_thread_start(
             "could not extract thread id from t3 thread start output: {first_line}"
         )));
     }
-    Ok(T3ThreadSummary {
+    Ok(ThreadSummary {
         thread_id: thread_id.to_string(),
         status: "running".to_string(),
         title: default_title.to_string(),
         last_message: None,
         raw_output: trimmed.to_string(),
+        host_kind: Some("t3".to_string()),
+        ..ThreadSummary::default()
     })
 }
 
@@ -912,7 +965,7 @@ pub fn parse_t3_thread_send(
     raw: &str,
     thread_id: &str,
     sent_message: &str,
-) -> Result<T3ThreadSummary, CopilotError> {
+) -> Result<ThreadSummary, CopilotError> {
     let trimmed = raw.trim();
     if !trimmed.is_empty()
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
@@ -925,7 +978,7 @@ pub fn parse_t3_thread_send(
         return Ok(summary);
     }
 
-    Ok(T3ThreadSummary {
+    Ok(ThreadSummary {
         thread_id: thread_id.to_string(),
         status: "running".to_string(),
         title: String::new(),
@@ -935,6 +988,8 @@ pub fn parse_t3_thread_send(
             trimmed.to_string()
         }),
         raw_output: trimmed.to_string(),
+        host_kind: Some("t3".to_string()),
+        ..ThreadSummary::default()
     })
 }
 
@@ -942,7 +997,7 @@ pub fn parse_t3_thread_send(
 pub fn parse_t3_thread_show(
     raw: &str,
     fallback_thread_id: &str,
-) -> Result<T3ThreadSummary, CopilotError> {
+) -> Result<ThreadSummary, CopilotError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CopilotError::T3(
@@ -1005,12 +1060,14 @@ pub fn parse_t3_thread_show(
     } else {
         Some(body_lines.join("\n"))
     };
-    Ok(T3ThreadSummary {
+    Ok(ThreadSummary {
         thread_id,
         status,
         title,
         last_message,
         raw_output: trimmed.to_string(),
+        host_kind: Some("t3".to_string()),
+        ..ThreadSummary::default()
     })
 }
 
@@ -1020,7 +1077,7 @@ fn parse_thread_envelope(
     fallback_status: Option<&str>,
     fallback_title: Option<&str>,
     raw_output: &str,
-) -> Option<T3ThreadSummary> {
+) -> Option<ThreadSummary> {
     let thread_obj = val.get("thread").filter(|v| v.is_object()).unwrap_or(val);
     let mut summary = parse_thread_object(
         thread_obj,
@@ -1043,7 +1100,7 @@ fn parse_thread_object(
     fallback_status: Option<&str>,
     fallback_title: Option<&str>,
     raw_output: &str,
-) -> Option<T3ThreadSummary> {
+) -> Option<ThreadSummary> {
     let map = obj.as_object()?;
     let thread_id = first_non_empty_str(map, &["threadId", "thread_id", "id"])
         .or(fallback_id)
@@ -1064,16 +1121,18 @@ fn parse_thread_object(
     .or_else(|| extract_last_message(obj));
 
     let (bounded_raw, _) = truncate_head_tail(raw_output.as_bytes(), 4096);
-    Some(T3ThreadSummary {
+    Some(ThreadSummary {
         thread_id,
         status,
         title,
         last_message,
         raw_output: bounded_raw,
+        host_kind: Some("t3".to_string()),
+        ..ThreadSummary::default()
     })
 }
 
-fn first_non_empty_str<'a>(
+pub(crate) fn first_non_empty_str<'a>(
     map: &'a serde_json::Map<String, Value>,
     keys: &[&str],
 ) -> Option<&'a str> {
@@ -1083,7 +1142,7 @@ fn first_non_empty_str<'a>(
         .filter(|s| !s.is_empty())
 }
 
-fn extract_last_message(val: &Value) -> Option<String> {
+pub(crate) fn extract_last_message(val: &Value) -> Option<String> {
     let messages = val.get("messages").and_then(Value::as_array)?;
     for msg in messages.iter().rev() {
         if let Some(s) = msg.as_str() {
