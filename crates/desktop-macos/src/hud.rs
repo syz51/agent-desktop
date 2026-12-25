@@ -1612,13 +1612,25 @@ pub(crate) const fn can_trigger_voice_for_target(
 }
 
 /// Map a generic [`VoiceHotkeyMachine`] command to the appropriate [`HudSttTarget`].
+///
+/// Standalone [`HudSttTarget::Dictation`] never enables silence/pause auto-stop in hands-free
+/// mode: `StartVoiceInput` always maps to `StartDictation { auto_stop_on_pause: false }`, and
+/// hybrid quick-release `SetVoiceAutoStop(_)` upgrades are suppressed (`None`) so hands-free
+/// dictation stays open across pauses until explicitly stopped (single modifier tap, hotkey,
+/// pill click, or `Esc`).
 #[must_use]
-pub(crate) fn map_voice_cmd_for_target(cmd: HudCommand, target: HudSttTarget) -> HudCommand {
+pub(crate) fn map_voice_cmd_for_target(
+    cmd: HudCommand,
+    target: HudSttTarget,
+) -> Option<HudCommand> {
     match (target, cmd) {
-        (HudSttTarget::Dictation, HudCommand::StartVoiceInput { auto_stop_on_pause }) => {
-            HudCommand::StartDictation { auto_stop_on_pause }
+        (HudSttTarget::Dictation, HudCommand::StartVoiceInput { .. }) => {
+            Some(HudCommand::StartDictation {
+                auto_stop_on_pause: false,
+            })
         }
-        (_, other) => other,
+        (HudSttTarget::Dictation, HudCommand::SetVoiceAutoStop(_)) => None,
+        (_, other) => Some(other),
     }
 }
 
@@ -1727,7 +1739,7 @@ pub(crate) const fn resolve_dictation_toggle_action(
     }
     match phase {
         HudSttPhase::Idle => Some(HudCommand::StartDictation {
-            auto_stop_on_pause: true,
+            auto_stop_on_pause: false,
         }),
         HudSttPhase::Loading | HudSttPhase::Listening => Some(HudCommand::StopVoiceInput),
         HudSttPhase::Transcribing => None,
@@ -7295,36 +7307,41 @@ pub fn install_hud_on_main(
             }
             return ptr::null_mut();
         }
-        if is_bare_escape_key(key_code, mods, repeat, synthetic)
-            && is_hud_key_window_on_main()
-            && let Some(mtm) = MainThreadMarker::new()
-        {
-            match resolve_local_escape_action_with_stt(
-                has_active_permission_prompt_on_main(),
-                is_stt_active_on_main(),
-                is_tts_speaking_on_main(),
-            ) {
-                LocalEscapeAction::DenyPermission { barge_in_tts } => {
-                    if barge_in_tts {
+        if is_bare_escape_key(key_code, mods, repeat, synthetic) {
+            if is_hud_key_window_on_main()
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                match resolve_local_escape_action_with_stt(
+                    has_active_permission_prompt_on_main(),
+                    is_stt_active_on_main(),
+                    is_tts_speaking_on_main(),
+                ) {
+                    LocalEscapeAction::DenyPermission { barge_in_tts } => {
+                        if barge_in_tts {
+                            emit_barge_in_tts_on_main();
+                        }
+                        // Resolve active permission prompt as Deny rather than leaving the agent hung.
+                        resolve_permission_prompt_on_main(mtm, false);
+                    }
+                    LocalEscapeAction::CancelStt => {
+                        // First Esc cancels active voice capture cleanly without hiding the HUD.
+                        emit_cancel_voice_input_on_main();
+                    }
+                    LocalEscapeAction::StopTtsOnly => {
+                        // First Esc silences active TTS without closing the HUD so the user can keep reading.
                         emit_barge_in_tts_on_main();
                     }
-                    // Resolve active permission prompt as Deny rather than leaving the agent hung.
-                    resolve_permission_prompt_on_main(mtm, false);
+                    LocalEscapeAction::HideHud => {
+                        // Explicit Esc always dismisses the HUD even when pinned.
+                        hide_hud_on_main(mtm, true);
+                    }
                 }
-                LocalEscapeAction::CancelStt => {
-                    // First Esc cancels active voice capture cleanly without hiding the HUD.
-                    emit_cancel_voice_input_on_main();
-                }
-                LocalEscapeAction::StopTtsOnly => {
-                    // First Esc silences active TTS without closing the HUD so the user can keep reading.
-                    emit_barge_in_tts_on_main();
-                }
-                LocalEscapeAction::HideHud => {
-                    // Explicit Esc always dismisses the HUD even when pinned.
-                    hide_hud_on_main(mtm, true);
-                }
+                return ptr::null_mut();
             }
-            return ptr::null_mut();
+            if is_stt_active_on_main() {
+                emit_cancel_voice_input_on_main();
+                return ptr::null_mut();
+            }
         }
         if is_cmd_period_key(key_code, mods, repeat, synthetic)
             && is_hud_key_window_on_main()
@@ -9921,16 +9938,12 @@ fn handle_voice_double_tap_flags_on_main(
             st.voice_hotkey_machine.sync_modifier_ignored(mod_key, mods);
             return;
         }
-        if let Some(cmd) = st.voice_hotkey_machine.on_double_tap_flags_changed(
-            mod_key,
-            mods,
-            mode,
-            st.vm.stt_phase,
-            now,
-        ) {
-            let _ = st
-                .command_tx
-                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Copilot));
+        if let Some(cmd) = st
+            .voice_hotkey_machine
+            .on_double_tap_flags_changed(mod_key, mods, mode, st.vm.stt_phase, now)
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Copilot))
+        {
+            let _ = st.command_tx.send(cmd);
         }
     });
 }
@@ -9957,16 +9970,12 @@ fn handle_dictation_double_tap_flags_on_main(
                 .sync_modifier_ignored(mod_key, mods);
             return;
         }
-        if let Some(cmd) = st.dictation_hotkey_machine.on_double_tap_flags_changed(
-            mod_key,
-            mods,
-            mode,
-            st.vm.stt_phase,
-            now,
-        ) {
-            let _ = st
-                .command_tx
-                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Dictation));
+        if let Some(cmd) = st
+            .dictation_hotkey_machine
+            .on_double_tap_flags_changed(mod_key, mods, mode, st.vm.stt_phase, now)
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation))
+        {
+            let _ = st.command_tx.send(cmd);
         }
     });
 }
@@ -9990,10 +9999,9 @@ fn handle_voice_hotkey_down_on_main(mode: HudVoiceMode) {
         if let Some(cmd) = st
             .voice_hotkey_machine
             .on_key_down(mode, st.vm.stt_phase, now)
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Copilot))
         {
-            let _ = st
-                .command_tx
-                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Copilot));
+            let _ = st.command_tx.send(cmd);
         }
     });
 }
@@ -10034,10 +10042,9 @@ fn handle_dictation_hotkey_down_on_main(mode: HudVoiceMode) {
         if let Some(cmd) = st
             .dictation_hotkey_machine
             .on_key_down(mode, st.vm.stt_phase, now)
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation))
         {
-            let _ = st
-                .command_tx
-                .send(map_voice_cmd_for_target(cmd, HudSttTarget::Dictation));
+            let _ = st.command_tx.send(cmd);
         }
     });
 }
@@ -10052,7 +10059,11 @@ fn handle_dictation_hotkey_release_on_main(mode: HudVoiceMode) -> bool {
         if !st.dictation_hotkey_machine.is_key_down_active() {
             return false;
         }
-        if let Some(cmd) = st.dictation_hotkey_machine.on_release(mode, now) {
+        if let Some(cmd) = st
+            .dictation_hotkey_machine
+            .on_release(mode, now)
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation))
+        {
             let _ = st.command_tx.send(cmd);
         }
         true
@@ -13363,7 +13374,7 @@ mod tests {
         assert_eq!(
             resolve_dictation_toggle_action(HudSttPhase::Idle, HudSttTarget::Copilot),
             Some(HudCommand::StartDictation {
-                auto_stop_on_pause: true
+                auto_stop_on_pause: false
             })
         );
         assert_eq!(
@@ -13379,7 +13390,11 @@ mod tests {
             Some(HudCommand::CancelVoiceInput)
         );
 
-        // Double-Control (⌃⌃) maps StartVoiceInput -> StartDictation cleanly and ignores Ctrl+C chords.
+        // Double-Control (⌃⌃) hands-free dictation:
+        // 1. Quick double-tap Control starts with `auto_stop_on_pause: false` and quick release
+        //    MUST NOT emit `SetVoiceAutoStop(true)` (never auto-stops on silence/pause).
+        // 2. While listening, `Ctrl+C` chords do not stop dictation, whereas a single clean
+        //    Control tap emits `StopVoiceInput`.
         let t0 = Instant::now();
         let mut dict_machine = VoiceHotkeyMachine::default();
         let ctrl_only = HudModifiers {
@@ -13388,23 +13403,27 @@ mod tests {
         };
         let none = HudModifiers::default();
         assert_eq!(
-            dict_machine.on_double_tap_flags_changed(
-                HudModifierKey::Control,
-                ctrl_only,
-                HudVoiceMode::Hybrid,
-                HudSttPhase::Idle,
-                t0
-            ),
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    ctrl_only,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Idle,
+                    t0,
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
             None
         );
         assert_eq!(
-            dict_machine.on_double_tap_flags_changed(
-                HudModifierKey::Control,
-                none,
-                HudVoiceMode::Hybrid,
-                HudSttPhase::Idle,
-                t0 + Duration::from_millis(80)
-            ),
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    none,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Idle,
+                    t0 + Duration::from_millis(80),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
             None
         );
         let started = dict_machine
@@ -13415,22 +13434,200 @@ mod tests {
                 HudSttPhase::Idle,
                 t0 + Duration::from_millis(190),
             )
-            .map(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation));
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation));
         assert_eq!(
             started,
             Some(HudCommand::StartDictation {
                 auto_stop_on_pause: false
             })
         );
+        // Quick release (< 350 ms) enters hands-free dictation WITHOUT enabling pause auto-stop.
+        let hands_free_release = dict_machine
+            .on_double_tap_flags_changed(
+                HudModifierKey::Control,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(270),
+            )
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation));
+        assert_eq!(
+            hands_free_release, None,
+            "hands-free double-Control release must not emit SetVoiceAutoStop(true)"
+        );
+        // Ctrl+C chord while dictating must not trigger stop.
+        assert_eq!(
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    ctrl_only,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Listening,
+                    t0 + Duration::from_secs(2),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            None
+        );
+        assert_eq!(dict_machine.on_chording_interruption(), None);
+        assert_eq!(
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    none,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Listening,
+                    t0 + Duration::from_millis(2_090),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            None
+        );
+        // Single clean Control tap stops and transcribes hands-free dictation.
+        assert_eq!(
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    ctrl_only,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Listening,
+                    t0 + Duration::from_secs(5),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            None
+        );
+        let single_tap_stop = dict_machine
+            .on_double_tap_flags_changed(
+                HudModifierKey::Control,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(5_080),
+            )
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation));
+        assert_eq!(single_tap_stop, Some(HudCommand::StopVoiceInput));
+
+        // Esc cancel resets the dictation machine cleanly so the next double-Control starts fresh.
+        dict_machine.reset();
+        assert_eq!(
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    ctrl_only,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Idle,
+                    t0 + Duration::from_secs(8),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            None
+        );
+        assert_eq!(
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    none,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Idle,
+                    t0 + Duration::from_millis(8_070),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            None
+        );
+        assert_eq!(
+            dict_machine
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    ctrl_only,
+                    HudVoiceMode::Hybrid,
+                    HudSttPhase::Idle,
+                    t0 + Duration::from_millis(8_170),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            Some(HudCommand::StartDictation {
+                auto_stop_on_pause: false
+            })
+        );
         // Holding >= 350ms acts as push-to-talk and stops on release.
-        let stopped = dict_machine.on_double_tap_flags_changed(
+        let stopped = dict_machine
+            .on_double_tap_flags_changed(
+                HudModifierKey::Control,
+                none,
+                HudVoiceMode::Hybrid,
+                HudSttPhase::Listening,
+                t0 + Duration::from_millis(8_700),
+            )
+            .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation));
+        assert_eq!(stopped, Some(HudCommand::StopVoiceInput));
+
+        // Explicit Toggle mode for double-Control dictation also disables auto-stop on pause.
+        let mut dict_toggle = VoiceHotkeyMachine::default();
+        dict_toggle.on_double_tap_flags_changed(
+            HudModifierKey::Control,
+            ctrl_only,
+            HudVoiceMode::Toggle,
+            HudSttPhase::Idle,
+            t0,
+        );
+        dict_toggle.on_double_tap_flags_changed(
             HudModifierKey::Control,
             none,
-            HudVoiceMode::Hybrid,
-            HudSttPhase::Listening,
-            t0 + Duration::from_millis(700),
+            HudVoiceMode::Toggle,
+            HudSttPhase::Idle,
+            t0 + Duration::from_millis(60),
         );
-        assert_eq!(stopped, Some(HudCommand::StopVoiceInput));
+        assert_eq!(
+            dict_toggle
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    ctrl_only,
+                    HudVoiceMode::Toggle,
+                    HudSttPhase::Idle,
+                    t0 + Duration::from_millis(140),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            Some(HudCommand::StartDictation {
+                auto_stop_on_pause: false
+            })
+        );
+        assert_eq!(
+            dict_toggle
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    none,
+                    HudVoiceMode::Toggle,
+                    HudSttPhase::Listening,
+                    t0 + Duration::from_millis(200),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            None
+        );
+        dict_toggle.on_double_tap_flags_changed(
+            HudModifierKey::Control,
+            ctrl_only,
+            HudVoiceMode::Toggle,
+            HudSttPhase::Listening,
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(
+            dict_toggle
+                .on_double_tap_flags_changed(
+                    HudModifierKey::Control,
+                    none,
+                    HudVoiceMode::Toggle,
+                    HudSttPhase::Listening,
+                    t0 + Duration::from_millis(3_090),
+                )
+                .and_then(|c| map_voice_cmd_for_target(c, HudSttTarget::Dictation)),
+            Some(HudCommand::StopVoiceInput)
+        );
+
+        // Copilot voice target retains SetVoiceAutoStop(true) on quick Hybrid release.
+        assert_eq!(
+            map_voice_cmd_for_target(HudCommand::SetVoiceAutoStop(true), HudSttTarget::Copilot),
+            Some(HudCommand::SetVoiceAutoStop(true))
+        );
+        assert_eq!(
+            map_voice_cmd_for_target(HudCommand::SetVoiceAutoStop(true), HudSttTarget::Dictation),
+            None
+        );
 
         // CGEventTap multi-hotkey decision swallows KeyCombo dictation hotkey & repeats while
         // preserving SYNTHETIC_MARK pass-through.

@@ -2212,6 +2212,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn controller_handsfree_dictation_never_auto_stops_on_silence_and_stops_on_manual_or_cancel()
+     {
+        let cfg = SttConfig {
+            enabled: true,
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let (source, pcm_tx) = LiveChannelPcmSource::new();
+        let factory = Arc::new(SequencedMockFactory {
+            replies: vec![
+                "First dictated sentence.".into(),
+                "Second after long pause.".into(),
+                "Discarded on Esc.".into(),
+            ],
+            min_speech_windows: 2,
+        });
+        let (ctrl, mut rx) = SttController::with_backends(cfg, echo_guard, source, factory);
+        let mut status_rx = ctrl.subscribe_status();
+
+        // Hands-free double-Control dictation starts with `auto_stop_on_pause = false`.
+        ctrl.start_listening_for(false, SttTarget::Dictation);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while status_rx.borrow().phase != SttPhase::Listening && Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(50), status_rx.changed()).await;
+        }
+        assert_eq!(status_rx.borrow().phase, SttPhase::Listening);
+        assert_eq!(status_rx.borrow().target, SttTarget::Dictation);
+
+        // Segment 1 followed by silence: must stay listening and NEVER auto-stop.
+        let mut seg1 = vec![0.7_f32; 2_048];
+        seg1.extend(vec![0.0_f32; 3_072]);
+        pcm_tx.send(seg1).expect("send dictation seg1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(220), rx.recv())
+                .await
+                .is_err(),
+            "hands-free dictation must not auto-stop after silence/pause"
+        );
+        assert!(ctrl.is_listening());
+        assert_eq!(status_rx.borrow().phase, SttPhase::Listening);
+
+        // Segment 2 followed by another pause: still stays listening and accumulates.
+        let mut seg2 = vec![0.7_f32; 2_048];
+        seg2.extend(vec![0.0_f32; 3_072]);
+        pcm_tx.send(seg2).expect("send dictation seg2");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(220), rx.recv())
+                .await
+                .is_err(),
+            "hands-free dictation must remain open across multiple silence pauses"
+        );
+        assert!(ctrl.is_listening());
+
+        // Explicit manual stop (single Control tap) flushes and returns combined transcript.
+        ctrl.stop_listening();
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("manual stop transcript timeout")
+            .expect("manual stop transcript");
+        assert_eq!(ev.text, "First dictated sentence. Second after long pause.");
+        assert_eq!(ev.segments.len(), 2);
+        assert_eq!(ev.target, SttTarget::Dictation);
+        assert!(!ctrl.is_listening());
+        assert_eq!(status_rx.borrow().phase, SttPhase::Idle);
+
+        drop(pcm_tx);
+        ctrl.shutdown().await;
+
+        // Second hands-free session cancelled via Esc (`cancel_listening`) stops cleanly with no transcript.
+        let cfg2 = SttConfig {
+            enabled: true,
+            pause_grace_ms: 0,
+            auto_submit: true,
+            ..SttConfig::default()
+        };
+        let echo_guard2 = Arc::new(TtsEchoGuard::new());
+        let (source2, pcm_tx2) = LiveChannelPcmSource::new();
+        let factory2 = Arc::new(SequencedMockFactory {
+            replies: vec!["Discarded on Esc.".into()],
+            min_speech_windows: 2,
+        });
+        let (ctrl2, mut rx2) = SttController::with_backends(cfg2, echo_guard2, source2, factory2);
+        let mut status_rx2 = ctrl2.subscribe_status();
+
+        ctrl2.start_listening_for(false, SttTarget::Dictation);
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while status_rx2.borrow().phase != SttPhase::Listening && Instant::now() < deadline2 {
+            let _ = tokio::time::timeout(Duration::from_millis(50), status_rx2.changed()).await;
+        }
+        assert_eq!(status_rx2.borrow().phase, SttPhase::Listening);
+
+        let mut seg3 = vec![0.7_f32; 2_048];
+        seg3.extend(vec![0.0_f32; 3_072]);
+        pcm_tx2.send(seg3).expect("send dictation seg3");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(ctrl2.is_listening());
+
+        ctrl2.cancel_listening();
+        let cancel_deadline = Instant::now() + Duration::from_secs(2);
+        while status_rx2.borrow().phase != SttPhase::Idle && Instant::now() < cancel_deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(50), status_rx2.changed()).await;
+        }
+        assert_eq!(status_rx2.borrow().phase, SttPhase::Idle);
+        assert!(!ctrl2.is_listening());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx2.recv())
+                .await
+                .is_err(),
+            "Esc cancel must discard buffered dictation without emitting a transcript"
+        );
+
+        drop(pcm_tx2);
+        ctrl2.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn controller_preserves_distinct_targets_across_alternating_captures() {
         let mut samples = vec![0.7_f32; 2_048];
         samples.extend(vec![0.0_f32; 2_560]);
