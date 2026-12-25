@@ -239,14 +239,12 @@ pub fn plan_move_window(
             ));
         }
 
-        let (tw, th, resize_needed) = if width.is_some() || height.is_some() {
-            (width.unwrap_or(cur_w), height.unwrap_or(cur_h), true)
-        } else {
-            let clamped_w = cur_w.min(dst.bounds.width).max(1.0);
-            let clamped_h = cur_h.min(dst.bounds.height).max(1.0);
-            let resized = (clamped_w - cur_w).abs() > 0.5 || (clamped_h - cur_h).abs() > 0.5;
-            (clamped_w, clamped_h, resized)
-        };
+        let tw = width.unwrap_or_else(|| cur_w.min(dst.bounds.width).max(1.0));
+        let th = height.unwrap_or_else(|| cur_h.min(dst.bounds.height).max(1.0));
+        let resize_needed = width.is_some()
+            || height.is_some()
+            || (tw - cur_w).abs() > 0.5
+            || (th - cur_h).abs() > 0.5;
 
         let (tx, ty) = if let (Some(lx), Some(ly)) = (x, y) {
             let pt = display_local_to_global(dst.bounds, lx, ly)?;
@@ -2986,6 +2984,17 @@ mod tests {
         );
         assert_eq!(clamped.size, Some((1440.0, 900.0)));
         assert_eq!(clamped.target_display, Some(1));
+
+        // 2b. Single-dimension override alongside display still clamps the omitted oversized axis.
+        let partial_clamp =
+            plan_move_window(big, &displays, Some(1), None, None, Some(900.0), None).unwrap();
+        assert_eq!(partial_clamp.size, Some((900.0, 900.0)));
+        assert_eq!(partial_clamp.target_display, Some(1));
+        assert!(
+            displays[1]
+                .bounds
+                .contains(partial_clamp.target_bounds.center())
+        );
 
         // 3. Explicit display-local (x, y) + resize on d1.
         let local = plan_move_window(

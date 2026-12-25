@@ -607,7 +607,7 @@ pub fn tools() -> Vec<Tool> {
         "type": "object",
         "required": ["op"],
         "description": concat!(
-            "T=ref|query|x,y(last-shot|display px);",
+            "T=ref|query|x,y(shot px|display pt);",
             "click|hover|scroll|drag|set_text|set_clipboard|key|open_app|open_url|open_file|focus_window|move_window|menu|read_text|wait|sleep{ms<=5000}|overlay|session_end"
         ),
         "properties": {
@@ -1511,7 +1511,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(steps_desc.contains("sleep{ms<=5000}"));
-        assert!(steps_desc.contains("last-shot|display px"));
+        assert!(steps_desc.contains("shot px|display pt"));
 
         let act_bytes = serde_json::to_string(act).unwrap().len();
         assert!(

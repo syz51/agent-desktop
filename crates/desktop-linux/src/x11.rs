@@ -100,6 +100,7 @@ struct Atoms {
     net_client_list_stacking: Atom,
     net_client_list: Atom,
     net_active_window: Atom,
+    net_moveresize_window: Atom,
     net_wm_name: Atom,
     utf8_string: Atom,
     net_wm_pid: Atom,
@@ -132,6 +133,7 @@ impl Atoms {
             net_client_list_stacking: intern_one(b"_NET_CLIENT_LIST_STACKING")?,
             net_client_list: intern_one(b"_NET_CLIENT_LIST")?,
             net_active_window: intern_one(b"_NET_ACTIVE_WINDOW")?,
+            net_moveresize_window: intern_one(b"_NET_MOVERESIZE_WINDOW")?,
             net_wm_name: intern_one(b"_NET_WM_NAME")?,
             utf8_string: intern_one(b"UTF8_STRING")?,
             net_wm_pid: intern_one(b"_NET_WM_PID")?,
@@ -465,7 +467,7 @@ impl X11Session {
         size: Option<(f64, f64)>,
         focus_mode: FocusMode,
     ) -> Result<(WindowInfo, bool), RpcError> {
-        let mut win = self
+        let win = self
             .windows(None)?
             .into_iter()
             .find(|w| w.id == window_id)
@@ -477,22 +479,62 @@ impl X11Session {
                 )
             })?;
 
+        let clamped_pos = position.map(|pos| {
+            let xi = pos
+                .x
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
+            let yi = pos
+                .y
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
+            (xi, yi)
+        });
+        let clamped_size = size.map(|(w, h)| {
+            let wi = w.round().clamp(1.0, f64::from(u16::MAX)) as u32;
+            let hi = h.round().clamp(1.0, f64::from(u16::MAX)) as u32;
+            (wi, hi)
+        });
+
+        // Send EWMH _NET_MOVERESIZE_WINDOW for reparenting window managers, and also issue a
+        // checked ConfigureWindow request (which handles bare Xvfb and catches BadWindow/BadValue).
+        let mut flags: u32 = 1 | (2 << 12); // NorthWest gravity (1), source = pager/tool (2)
         let mut aux = ConfigureWindowAux::new();
-        if let Some(pos) = position {
-            aux = aux.x(pos.x.round() as i32).y(pos.y.round() as i32);
-            win.bounds.x = pos.x;
-            win.bounds.y = pos.y;
-        }
-        if let Some((w, h)) = size {
-            let wi = (w.round() as u32).max(1);
-            let hi = (h.round() as u32).max(1);
+        let (msg_x, msg_y) = if let Some((xi, yi)) = clamped_pos {
+            flags |= (1 << 8) | (1 << 9);
+            aux = aux.x(xi).y(yi);
+            (xi as u32, yi as u32)
+        } else {
+            (0, 0)
+        };
+        let (msg_w, msg_h) = if let Some((wi, hi)) = clamped_size {
+            flags |= (1 << 10) | (1 << 11);
             aux = aux.width(wi).height(hi);
-            win.bounds.width = f64::from(wi);
-            win.bounds.height = f64::from(hi);
-        }
+            (wi, hi)
+        } else {
+            (0, 0)
+        };
+
+        let root = self.root();
+        let event = ClientMessageEvent {
+            response_type: xproto::CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: window_id,
+            type_: self.atoms.net_moveresize_window,
+            data: ClientMessageData::from([flags, msg_x, msg_y, msg_w, msg_h]),
+        };
+        let _ = self.conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        );
         self.conn
             .configure_window(window_id, &aux)
-            .map_err(x11_err)?;
+            .map_err(x11_err)?
+            .check()
+            .map_err(x11_reply_err)?;
         self.conn.flush().map_err(x11_err)?;
 
         let used_background = focus_mode != FocusMode::Foreground;
@@ -500,18 +542,39 @@ impl X11Session {
             let _ = self.focus_window(window_id);
         }
 
-        if let Ok(wins) = self.windows(None)
-            && let Some(fresh) = wins.into_iter().find(|w| w.id == window_id)
-        {
-            return Ok((fresh, used_background));
+        // Brief bounded poll so async reparenting EWMH window managers have a chance to apply the
+        // move/resize before we report the updated bounds (exits immediately on bare Xvfb).
+        let mut latest = None;
+        for attempt in 0..5 {
+            let fresh = self
+                .windows(None)?
+                .into_iter()
+                .find(|w| w.id == window_id)
+                .ok_or_else(|| {
+                    RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("window w{window_id} closed during move_window"),
+                        "Call list_windows to inspect currently open windows.",
+                    )
+                })?;
+            let pos_ok = clamped_pos.is_none_or(|(xi, yi)| {
+                (fresh.bounds.x - f64::from(xi)).abs() <= 4.0
+                    && (fresh.bounds.y - f64::from(yi)).abs() <= 4.0
+            });
+            let size_ok = clamped_size.is_none_or(|(wi, hi)| {
+                (fresh.bounds.width - f64::from(wi)).abs() <= 4.0
+                    && (fresh.bounds.height - f64::from(hi)).abs() <= 4.0
+            });
+            let changed = fresh.bounds != win.bounds;
+            latest = Some(fresh);
+            if (pos_ok && size_ok) || (attempt > 0 && changed) {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
-        if let Ok(displays) = self.displays() {
-            win.display_index = displays
-                .iter()
-                .find(|d| d.bounds.contains(win.bounds.center()))
-                .map(|d| d.index);
-        }
-        Ok((win, used_background))
+        Ok((latest.unwrap_or(win), used_background))
     }
 
     pub fn screen_state(&self) -> ScreenState {

@@ -6411,6 +6411,48 @@ mod tests {
         };
         assert_eq!(oob.completed, 0);
         assert_eq!(oob.error.unwrap().code, ErrorCode::InvalidInput);
+
+        // If a previously captured display is later unplugged, targeting it returns NotFound
+        // instead of resolving against a stale shots_by_display cache entry.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: Some(1) },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        backend.state.lock().unwrap().extra_displays.clear();
+        let RpcResult::Act(unplugged) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Point {
+                            x: 100.0,
+                            y: 100.0,
+                            display: Some(1),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(unplugged.completed, 0);
+        assert_eq!(unplugged.error.unwrap().code, ErrorCode::NotFound);
     }
 
     #[test]

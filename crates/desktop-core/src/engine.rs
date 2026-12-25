@@ -2627,16 +2627,29 @@ impl DesktopEngine {
                 Ok((point, post_target))
             }
             Target::Point { x, y, display } => {
-                let cached_shot = {
-                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(idx) = display {
-                        st.shots_by_display.get(idx).cloned()
-                    } else {
-                        st.last_shot.clone()
-                    }
-                };
                 if let Some(idx) = display {
-                    if let Some(shot) = cached_shot {
+                    let displays = self.backend.displays()?;
+                    let disp = displays.iter().find(|d| d.index == *idx).ok_or_else(|| {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.shots_by_display.remove(idx);
+                        RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("display {idx} not found ({} active)", displays.len()),
+                            "Call list_windows with include_displays=true to inspect active display indices.",
+                        )
+                    })?;
+                    let matching_shot = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        match st.shots_by_display.get(idx) {
+                            Some(shot) if shot.display_bounds == disp.bounds => Some(shot.clone()),
+                            Some(_) => {
+                                st.shots_by_display.remove(idx);
+                                None
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(shot) = matching_shot {
                         let pt = screenshot_to_global(
                             shot.display_bounds,
                             shot.width,
@@ -2646,17 +2659,13 @@ impl DesktopEngine {
                         )?;
                         return Ok((pt, None));
                     }
-                    let displays = self.backend.displays()?;
-                    let disp = displays.iter().find(|d| d.index == *idx).ok_or_else(|| {
-                        RpcError::with_next(
-                            ErrorCode::NotFound,
-                            format!("display {idx} not found ({} active)", displays.len()),
-                            "Call list_windows with include_displays=true to inspect active display indices.",
-                        )
-                    })?;
                     let pt = display_local_to_global(disp.bounds, *x, *y)?;
                     return Ok((pt, None));
                 }
+                let cached_shot = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_shot.clone()
+                };
                 if let Some(shot) = cached_shot {
                     let pt =
                         screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;

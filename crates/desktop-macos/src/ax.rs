@@ -1075,10 +1075,18 @@ fn apply_ax_window_geometry(
     }
 
     let mut actual = read_bounds();
-    if let Some(pos) = position
-        && actual.is_some_and(|b| (b.x - pos.x).abs() > 2.0 || (b.y - pos.y).abs() > 2.0)
-    {
-        let _ = set_pos(pos);
+    let needs_retry = position.is_some()
+        && actual.is_some_and(|b| {
+            let pos_drift =
+                position.is_some_and(|pos| (b.x - pos.x).abs() > 2.0 || (b.y - pos.y).abs() > 2.0);
+            let size_drift = size
+                .is_some_and(|(tw, th)| (b.width - tw).abs() > 2.0 || (b.height - th).abs() > 2.0);
+            pos_drift || size_drift
+        });
+    if needs_retry {
+        if let Some(pos) = position {
+            let _ = set_pos(pos);
+        }
         if let Some((tw, th)) = size {
             let _ = set_size(tw, th);
         }
@@ -4340,5 +4348,76 @@ mod tests {
 
         assert_eq!(*ops.borrow(), vec!["pos:-1628,-1037"]);
         assert_eq!(actual.unwrap().x, -1628.0);
+    }
+
+    #[test]
+    fn apply_ax_window_geometry_retries_when_size_was_clamped_after_cross_display_move() {
+        let current = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let target_pos = Point {
+            x: 1500.0,
+            y: 100.0,
+        };
+        let target_size = (2000.0, 1200.0);
+        let ops = std::cell::RefCell::new(Vec::new());
+        let mut reads = 0usize;
+
+        let actual = apply_ax_window_geometry(
+            current,
+            Some(target_pos),
+            Some(target_size),
+            9,
+            |p| {
+                ops.borrow_mut().push(format!("pos:{:.0},{:.0}", p.x, p.y));
+                Ok(())
+            },
+            |w, h| {
+                ops.borrow_mut().push(format!("size:{w:.0}x{h:.0}"));
+                Ok(())
+            },
+            || {
+                reads += 1;
+                if reads == 1 {
+                    // Position landed accurately, but AXSize was clamped to source display dims.
+                    Some(Rect {
+                        x: target_pos.x,
+                        y: target_pos.y,
+                        width: 1440.0,
+                        height: 900.0,
+                    })
+                } else {
+                    Some(Rect {
+                        x: target_pos.x,
+                        y: target_pos.y,
+                        width: target_size.0,
+                        height: target_size.1,
+                    })
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                "pos:1500,100",
+                "size:2000x1200",
+                "pos:1500,100",
+                "size:2000x1200",
+            ]
+        );
+        assert_eq!(
+            actual,
+            Some(Rect {
+                x: 1500.0,
+                y: 100.0,
+                width: 2000.0,
+                height: 1200.0,
+            })
+        );
     }
 }
