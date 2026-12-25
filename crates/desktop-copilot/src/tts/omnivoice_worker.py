@@ -18,6 +18,38 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+# Cap MLX's Metal allocator cache so variable-length clauses do not retain gigabytes
+# of freed intermediate buffers across turns (especially important on 16 GiB Macs
+# during the 600s idle-unload window) while still reusing buffers within a clause's
+# diffusion steps.
+MLX_CACHE_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MiB
+
+
+def _set_mlx_cache_limit(mx: Any, limit_bytes: int) -> None:
+    """Bound MLX's Metal cache, preferring top-level API over deprecated mx.metal."""
+    fn = getattr(mx, "set_cache_limit", None)
+    if fn is None:
+        metal = getattr(mx, "metal", None)
+        fn = getattr(metal, "set_cache_limit", None) if metal is not None else None
+    if callable(fn):
+        try:
+            fn(limit_bytes)
+        except Exception as exc:
+            log(f"warning: MLX set_cache_limit({limit_bytes}) failed: {exc}")
+
+
+def _clear_mlx_cache(mx: Any) -> None:
+    """Best-effort release of cached free MLX Metal buffers back to the OS."""
+    fn = getattr(mx, "clear_cache", None)
+    if fn is None:
+        metal = getattr(mx, "metal", None)
+        fn = getattr(metal, "clear_cache", None) if metal is not None else None
+    if callable(fn):
+        try:
+            fn()
+        except Exception as exc:
+            log(f"warning: MLX clear_cache() failed: {exc}")
+
 
 def _isolate_protocol_stdout():
     """Duplicate fd 1 for JSON protocol output and point fd 1 + sys.stdout at stderr."""
@@ -121,7 +153,11 @@ def main() -> int:
         return 1
 
     try:
-        log(f"loading model {args.model}...")
+        _set_mlx_cache_limit(mx, MLX_CACHE_LIMIT_BYTES)
+        log(
+            f"loading model {args.model} "
+            f"(mlx_cache_limit_mb={MLX_CACHE_LIMIT_BYTES // (1024 * 1024)})..."
+        )
         model = load_model(args.model)
         # In-memory 4-bit MLX backbone quantization; keep audio_tokenizer,
         # audio_embeddings, audio_heads, embed_tokens, and norm in full precision.
@@ -132,6 +168,8 @@ def main() -> int:
             class_predicate=lambda _p, m: isinstance(m, nn.Linear),
         )
         mx.eval(model.parameters())
+        # Release pre-quantization bf16 backbone buffers before ref prompt encoding.
+        _clear_mlx_cache(mx)
 
         sample_rate = int(getattr(model, "sample_rate", 24000) or 24000)
         voice_dir = Path(args.voice_dir).expanduser() if args.voice_dir else None
@@ -139,6 +177,7 @@ def main() -> int:
         loaded_slots: list[str] = []
         if voice_dir is not None and voice_dir.is_dir():
             cached_refs, loaded_slots = load_voice_refs(voice_dir, model)
+            _clear_mlx_cache(mx)
 
         mode = (
             "dual_ref"
@@ -214,6 +253,9 @@ def main() -> int:
         synth_t0 = time.perf_counter()
         total_samples = 0
         used_route = "voice_design"
+        gen_iter: Any = None
+        chunk: Any = None
+        audio: Any = None
         try:
             ref_slot = cached_refs.get(language)
             if ref_slot is not None:
@@ -282,6 +324,14 @@ def main() -> int:
                     "message": f"synthesis failed: {exc}",
                 }
             )
+        finally:
+            # Drop references to the generator, final chunk, and zero-copy NumPy audio
+            # view before clearing MLX's Metal cache so per-clause intermediates and
+            # chunk.audio buffers return to the OS immediately.
+            gen_iter = None
+            chunk = None
+            audio = None
+            _clear_mlx_cache(mx)
 
     return 0
 
