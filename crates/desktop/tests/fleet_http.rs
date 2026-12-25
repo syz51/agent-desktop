@@ -206,7 +206,7 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
         .unwrap();
     assert_eq!(unauth_bin.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    let bin_resp = http
+    let bin_shared = http
         .post(&bin_url)
         .bearer_auth("super-secret-fleet-token")
         .header("x-desktop-client-id", "99999")
@@ -214,10 +214,58 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
         .send()
         .await
         .unwrap();
-    // Held by client1's lease -> 422 Unprocessable Entity with LeaseBusy RpcError!
-    assert_eq!(bin_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    // Non-foreground read-only /v1/screenshot succeeds even while client1 holds the control lease.
+    assert_eq!(bin_shared.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        bin_shared
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    assert!(!bin_shared.bytes().await.unwrap().is_empty());
 
-    // 7. Second remote client gets LeaseBusy until client1 releases via disconnect_remote.
+    // Foreground /v1/screenshot mutates window focus -> still 422 with LeaseBusy while leased.
+    let bin_fg = http
+        .post(&bin_url)
+        .bearer_auth("super-secret-fleet-token")
+        .header("x-desktop-client-id", "99999")
+        .json(&json!({ "params": { "focus_mode": "foreground" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bin_fg.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let fg_err: desktop_proto::RpcError = bin_fg.json().await.unwrap();
+    assert_eq!(fg_err.code, ErrorCode::LeaseBusy);
+
+    // CLI `desktop screenshot --host pro --window 101` succeeds while client1 holds the control lease.
+    let cli_out_path = tmp.path().join("shared-win.jpg");
+    let cli_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_desktop"))
+        .args([
+            "--socket",
+            local_sock.to_str().unwrap(),
+            "--fleet",
+            fleet_path.to_str().unwrap(),
+            "--host",
+            "pro",
+            "screenshot",
+            "--window",
+            "101",
+            "-o",
+            cli_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "desktop screenshot CLI failed while lease was held: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(std::fs::metadata(&cli_out_path).unwrap().len() > 0);
+
+    // 7. Second remote client still gets LeaseBusy on Snapshot (proving client1's lease remained intact
+    //    across both shared /v1/screenshot and CLI exit /v1/disconnect) until client1 releases.
     let client2 = DesktopClient::new_with_fleet(local_sock.clone(), fleet_path.clone(), "agent-2");
     let busy = client2
         .call(Some("pro"), RpcMethod::Snapshot(SnapshotParams::default()))
@@ -264,12 +312,48 @@ async fn tailscale_http_fleet_auth_routing_leases_and_list_hosts() {
         .await;
 
     // Now MCP client can talk to "pro" and list all hosts cleanly.
-    let mcp = DesktopMcp::new_with_fleet(local_sock, fleet_path);
+    let mcp = DesktopMcp::new_with_fleet(local_sock.clone(), fleet_path.clone());
     let list_blocks = mcp.dispatch("list_hosts", json!({})).await.unwrap();
     let list_txt = format!("{:?}", list_blocks[0]);
     assert!(list_txt.contains("pro"));
     assert!(list_txt.contains("offline"));
 
+    // Acquire explicit control leases via MCP on both local UDS and remote "pro", then confirm
+    // `desktop screenshot` CLI succeeds on both without LeaseBusy or disturbing MCP's leases.
+    mcp.dispatch("session_start", json!({})).await.unwrap();
+    mcp.dispatch("session_start", json!({ "host": "pro" }))
+        .await
+        .unwrap();
+
+    for (extra_args, out_name) in [
+        (vec!["screenshot", "--window", "101"], "mcp-local-win.jpg"),
+        (
+            vec!["--host", "pro", "screenshot", "--window", "101"],
+            "mcp-pro-win.jpg",
+        ),
+    ] {
+        let out_path = tmp.path().join(out_name);
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_desktop"))
+            .args([
+                "--socket",
+                local_sock.to_str().unwrap(),
+                "--fleet",
+                fleet_path.to_str().unwrap(),
+            ])
+            .args(&extra_args)
+            .args(["-o", out_path.to_str().unwrap()])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI {extra_args:?} failed while MCP held control lease: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(std::fs::metadata(&out_path).unwrap().len() > 0);
+    }
+
+    // MCP still holds its lease on "pro" and can continue using it normally.
     let remote_snap = mcp
         .dispatch("snapshot", json!({ "host": "pro" }))
         .await
