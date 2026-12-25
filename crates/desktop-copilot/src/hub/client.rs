@@ -2354,6 +2354,103 @@ mod tests {
         let _ = server_task.await;
     }
 
+    /// Test-local loopback TCP forwarder holding one fixed `127.0.0.1:0` port while
+    /// upstream Hub instances bind independent ephemeral `:0` ports, eliminating
+    /// `EADDRINUSE` races across Hub restarts under parallel test load.
+    struct SwitchableLoopbackProxy {
+        addr: std::net::SocketAddr,
+        state_tx: watch::Sender<(u64, Option<std::net::SocketAddr>)>,
+        shutdown_tx: watch::Sender<bool>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl SwitchableLoopbackProxy {
+        async fn start(initial_target: std::net::SocketAddr) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test loopback proxy");
+            let addr = listener.local_addr().expect("read proxy local_addr");
+            let (state_tx, state_rx) = watch::channel((0u64, Some(initial_target)));
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+            let task = tokio::spawn(async move {
+                let mut conns = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                        accepted = listener.accept() => {
+                            let Ok((mut inbound, _)) = accepted else {
+                                break;
+                            };
+                            let (my_generation, Some(upstream_addr)) = *state_rx.borrow() else {
+                                drop(inbound);
+                                continue;
+                            };
+                            let mut my_state_rx = state_rx.clone();
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            conns.spawn(async move {
+                                let Ok(mut outbound) =
+                                    tokio::net::TcpStream::connect(upstream_addr).await
+                                else {
+                                    return;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = conn_shutdown.wait_for(|v| *v) => {}
+                                    _ = my_state_rx.wait_for(|(g, _)| *g != my_generation) => {}
+                                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                                }
+                            });
+                        }
+                    }
+                }
+                conns.abort_all();
+                while conns.join_next().await.is_some() {}
+            });
+
+            Self {
+                addr,
+                state_tx,
+                shutdown_tx,
+                task: Some(task),
+            }
+        }
+
+        fn addr(&self) -> std::net::SocketAddr {
+            self.addr
+        }
+
+        fn pause_new_connections(&self) {
+            self.state_tx.send_modify(|(_, target)| *target = None);
+        }
+
+        fn switch_target(&self, new_target: std::net::SocketAddr) {
+            self.state_tx.send_modify(|(generation, target)| {
+                *generation = generation.wrapping_add(1);
+                *target = Some(new_target);
+            });
+        }
+
+        async fn shutdown(mut self) {
+            let _ = self.shutdown_tx.send(true);
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+        }
+    }
+
+    impl Drop for SwitchableLoopbackProxy {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
+
     #[tokio::test]
     async fn spoke_reconnect_reannounces_online_presence_within_keepalive_window() {
         let clock = Arc::new(MockClock::new(t0()));
@@ -2366,7 +2463,7 @@ mod tests {
             require_tailscale: false,
             ..HubConfig::default()
         };
-        let (listener1, addr, router1, hub_handle1) =
+        let (listener1, addr1, router1, hub_handle1) =
             bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
                 .await
                 .unwrap();
@@ -2374,13 +2471,14 @@ mod tests {
         let server_task1 = tokio::spawn(async move {
             let _ = serve_hub_http(listener1, router1, shutdown_rx1).await;
         });
+        let proxy = SwitchableLoopbackProxy::start(addr1).await;
 
         let dir_a = TempDir::new().unwrap();
         let mut cfg_a = CopilotConfig::with_memory_dir(dir_a.path());
         cfg_a.hub = HubConfig {
             role: HubRole::Spoke,
             host_alias: Some("mac-a".into()),
-            url: Some(format!("http://{addr}")),
+            url: Some(format!("http://{}", proxy.addr())),
             token: Some("reconnect-presence-token".into()),
             ..HubConfig::default()
         };
@@ -2395,14 +2493,56 @@ mod tests {
         let stop_a = Arc::new(AtomicBool::new(false));
         let (handle_a, _rx_a) = worker_a.spawn(stop_a);
 
-        // Wait until Spoke A is registered online on Hub.
+        // Wait until Spoke A has both announced online presence in HubStore AND
+        // registered an active `/v1/copilot/stream` connection (`ConnectedHostGuard`)
+        // on Hub #1 so shutting down Hub #1 is guaranteed to mark `mac-a` offline.
+        let health_client1 = HubSyncClient::new(
+            format!("http://{addr1}"),
+            "reconnect-presence-token".into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let online_in_store = hub_store
+                    .list_presence()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.host_alias == "mac-a" && p.online);
+                let stream_connected = online_in_store
+                    && health_client1
+                        .health()
+                        .await
+                        .is_ok_and(|h| h.connected_hosts.iter().any(|host| host == "mac-a"));
+                if stream_connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("spoke should announce online and register active stream on initial connect");
+        drop(health_client1);
+
+        // Stop routing new connections to Hub #1 before shutting it down so the
+        // proxy never dials a recycled ephemeral port after Hub #1 exits, while
+        // keeping the active stream open until Hub #1 closes it cleanly.
+        proxy.pause_new_connections();
+
+        // Drop Hub #1 -> stream closes and Hub marks mac-a offline (`online = false`).
+        let _ = shutdown_tx1.send(true);
+        hub_handle1.shutdown().await;
+        let _ = server_task1.await;
+
+        // Bounded poll for offline presence as belt-and-suspenders alongside the
+        // guaranteed `ConnectedHostGuard` registration above.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if hub_store
                     .list_presence()
                     .unwrap()
                     .iter()
-                    .any(|p| p.host_alias == "mac-a" && p.online)
+                    .any(|p| p.host_alias == "mac-a" && !p.online)
                 {
                     break;
                 }
@@ -2410,36 +2550,20 @@ mod tests {
             }
         })
         .await
-        .expect("spoke should announce online on initial connect");
+        .expect("stream drop must mark mac-a offline on Hub");
 
-        // Drop Hub #1 -> stream closes and Hub marks mac-a offline (`online = false`).
-        let _ = shutdown_tx1.send(true);
-        hub_handle1.shutdown().await;
-        let _ = server_task1.await;
-
-        assert!(
-            hub_store
-                .list_presence()
-                .unwrap()
-                .iter()
-                .any(|p| p.host_alias == "mac-a" && !p.online),
-            "stream drop must mark mac-a offline on Hub"
-        );
-
-        // Bring Hub #2 back on the exact same address with the same HubStore and ZERO clock
-        // advance (still well inside PRESENCE_KEEPALIVE_SECS).
-        let hub_cfg2 = HubConfig {
-            port: addr.port(),
-            ..hub_cfg
-        };
-        let (listener2, _addr2, router2, hub_handle2) =
-            bind_hub_http(&hub_cfg2, Arc::clone(&hub_store), clock.clone())
+        // Bring Hub #2 back on an independent ephemeral `:0` port behind the same
+        // proxy address with the same HubStore and ZERO clock advance (still well
+        // inside PRESENCE_KEEPALIVE_SECS).
+        let (listener2, addr2, router2, hub_handle2) =
+            bind_hub_http(&hub_cfg, Arc::clone(&hub_store), clock.clone())
                 .await
                 .unwrap();
         let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
         let server_task2 = tokio::spawn(async move {
             let _ = serve_hub_http(listener2, router2, shutdown_rx2).await;
         });
+        proxy.switch_target(addr2);
 
         // Spoke A reconnects and must immediately re-announce `online = true`.
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -2462,5 +2586,6 @@ mod tests {
         let _ = shutdown_tx2.send(true);
         hub_handle2.shutdown().await;
         let _ = server_task2.await;
+        proxy.shutdown().await;
     }
 }
