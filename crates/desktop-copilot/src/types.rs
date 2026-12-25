@@ -599,6 +599,13 @@ impl DictationConfig {
                 self.history_retention_days
             )));
         }
+        if let Some(path) = &self.history_path
+            && path.as_os_str().to_string_lossy().trim().is_empty()
+        {
+            return Err(CopilotError::Config(
+                "dictation.history_path must not be empty or whitespace".to_string(),
+            ));
+        }
         Ok(())
     }
 }

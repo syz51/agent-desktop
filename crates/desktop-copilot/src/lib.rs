@@ -983,6 +983,9 @@ capabilities = ["always-on", "macos-gui"]
         bad.dictation.history_retention_days = MAX_DICTATION_HISTORY_RETENTION_DAYS + 1;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
         bad.dictation.history_retention_days = DEFAULT_DICTATION_HISTORY_RETENTION_DAYS;
+        bad.dictation.history_path = Some(PathBuf::from("   "));
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+        bad.dictation.history_path = None;
         bad.dictation.hotkey = Some("double_hyper".into());
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 

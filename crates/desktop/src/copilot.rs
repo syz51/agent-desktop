@@ -1230,17 +1230,35 @@ pub async fn run_dictate_clear(
     history_path_override: Option<&Path>,
     json_out: bool,
 ) -> Result<()> {
+    #[cfg(unix)]
+    let default_sock = default_hud_control_socket_path();
+    #[cfg(unix)]
+    let sock = Some(default_sock.as_path());
+    #[cfg(not(unix))]
+    let sock: Option<&Path> = None;
+    run_dictate_clear_with_socket(cfg, history_path_override, sock, json_out).await
+}
+
+async fn run_dictate_clear_with_socket(
+    cfg: &CopilotConfig,
+    history_path_override: Option<&Path>,
+    control_sock_path: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
     let store = DictationHistoryStore::from_config(&cfg.dictation, history_path_override);
     let cleared = store.clear()?;
     #[cfg(unix)]
-    let hud_notified = send_hud_control(
-        &default_hud_control_socket_path(),
-        HudControlAction::DictationHistoryChanged,
-    )
-    .await
-    .is_ok_and(|r| r.ok);
+    let hud_notified = match control_sock_path {
+        Some(sock) => send_hud_control(sock, HudControlAction::DictationHistoryChanged)
+            .await
+            .is_ok_and(|r| r.ok),
+        None => false,
+    };
     #[cfg(not(unix))]
-    let hud_notified = false;
+    let hud_notified = {
+        let _ = control_sock_path;
+        false
+    };
 
     if json_out {
         println!(
@@ -6473,21 +6491,28 @@ async fn run_hud_coordinator(
 
                 match res {
                     Ok((outcome, save_res, store)) => {
-                        if let Err(err) = save_res {
-                            tracing::warn!(
-                                error = %err,
-                                "failed persisting standalone dictation history entry"
-                            );
-                        } else {
-                            sync_hud_dictation_history(&hud_ref, &store);
-                        }
+                        let saved_to_history = match &save_res {
+                            Ok(Some(_)) => {
+                                sync_hud_dictation_history(&hud_ref, &store);
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed persisting standalone dictation history entry"
+                                );
+                                false
+                            }
+                        };
                         match outcome.kind {
                             desktop_macos::DictationInsertOutcomeKind::Inserted => {}
                             desktop_macos::DictationInsertOutcomeKind::KeptOnClipboard => {
                                 tracing::info!(
                                     app = ?outcome.target.app_name,
                                     role = ?outcome.target.focused_role,
-                                    "no text input focused during dictation; kept text on clipboard & saved to history"
+                                    saved_to_history,
+                                    "no text input focused during dictation; kept text on clipboard"
                                 );
                                 let preview = format_dictation_preview(&insert_text, 72);
                                 hud_ref.show_toast(
@@ -6501,21 +6526,29 @@ async fn run_hud_coordinator(
                                 tracing::warn!(
                                     error = %err_msg,
                                     on_clipboard = outcome.on_clipboard,
+                                    saved_to_history,
                                     "failed inserting dictated text at focused cursor"
                                 );
-                                if outcome.on_clipboard {
-                                    hud_ref.show_toast(
+                                let (title, body) = match (outcome.on_clipboard, saved_to_history) {
+                                    (true, true) => (
                                         "Dictation insert failed (copied)",
-                                        &format!("Saved to clipboard & history — {err_msg}"),
-                                    );
-                                } else {
-                                    hud_ref.show_toast(
+                                        format!("Saved to clipboard & history — {err_msg}"),
+                                    ),
+                                    (true, false) => (
+                                        "Dictation insert failed (copied)",
+                                        format!("Copied to clipboard (press ⌘V) — {err_msg}"),
+                                    ),
+                                    (false, true) => (
                                         "Dictation insert failed (saved)",
-                                        &format!(
+                                        format!(
                                             "Saved to history (`desktop dictate copy`) — {err_msg}"
                                         ),
-                                    );
-                                }
+                                    ),
+                                    (false, false) => {
+                                        ("Dictation insert failed", err_msg.to_string())
+                                    }
+                                };
+                                hud_ref.show_toast(title, &body);
                             }
                         }
                     }
@@ -6528,20 +6561,27 @@ async fn run_hud_coordinator(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        let _ = store.record(NewDictationEntry {
-                            text: insert_text,
-                            app: None,
-                            bundle_id: None,
-                            window_title: None,
-                            delivery: DictationDeliveryStatus::Failed,
-                            insert_method: Some(cfg_method),
-                            detail: Some(format!("worker error: {err}")),
-                        });
-                        sync_hud_dictation_history(&hud_ref, &store);
-                        hud_ref.show_toast(
-                            "Dictation insert failed (saved)",
-                            &format!("Saved to history — {err}"),
+                        let saved_to_history = matches!(
+                            store.record(NewDictationEntry {
+                                text: insert_text,
+                                app: None,
+                                bundle_id: None,
+                                window_title: None,
+                                delivery: DictationDeliveryStatus::Failed,
+                                insert_method: Some(cfg_method),
+                                detail: Some(format!("worker error: {err}")),
+                            }),
+                            Ok(Some(_))
                         );
+                        if saved_to_history {
+                            sync_hud_dictation_history(&hud_ref, &store);
+                            hud_ref.show_toast(
+                                "Dictation insert failed (saved)",
+                                &format!("Saved to history — {err}"),
+                            );
+                        } else {
+                            hud_ref.show_toast("Dictation insert failed", &err.to_string());
+                        }
                     }
                 }
             }
@@ -11704,7 +11744,7 @@ trailing_space = true
         );
         assert_eq!(store.latest().unwrap().unwrap().id, e2.id);
 
-        run_dictate_clear(&cfg, Some(&hist_path), true)
+        run_dictate_clear_with_socket(&cfg, Some(&hist_path), None, true)
             .await
             .expect("clear history");
         assert_eq!(store.count().unwrap(), 0);

@@ -118,13 +118,20 @@ pub fn default_dictation_history_path() -> PathBuf {
 
 /// Resolve the effective history file path from an explicit CLI override,
 /// `DESKTOP_DICTATION_HISTORY_PATH`, `DictationConfig::history_path`, or the default state path.
+///
+/// Empty or whitespace-only overrides are ignored safely rather than writing into the current
+/// working directory.
 #[must_use]
 pub fn resolve_dictation_history_path(
     cfg: &DictationConfig,
     cli_override: Option<&Path>,
 ) -> PathBuf {
     if let Some(p) = cli_override {
-        return expand_tilde_path(p.to_path_buf());
+        let trimmed = p.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(PathBuf::from(trimmed));
+        }
     }
     if let Ok(custom) = std::env::var(DESKTOP_DICTATION_HISTORY_PATH_ENV) {
         let trimmed = custom.trim();
@@ -133,7 +140,11 @@ pub fn resolve_dictation_history_path(
         }
     }
     if let Some(configured) = &cfg.history_path {
-        return expand_tilde_path(configured.clone());
+        let trimmed = configured.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(PathBuf::from(trimmed));
+        }
     }
     default_dictation_history_path()
 }
@@ -236,6 +247,7 @@ impl DictationHistoryStore {
         if self.max_entries == 0 || entry.text.trim().is_empty() {
             return Ok(None);
         }
+        let _lock = acquire_history_lock(&self.path)?;
         let now = self.clock.now();
         let mut entries = self.read_raw_entries()?;
         let next_id = entries
@@ -314,9 +326,16 @@ impl DictationHistoryStore {
         Ok(entries.len())
     }
 
-    /// Remove all persisted dictation history entries, returning the number of entries cleared.
+    /// Remove all persisted dictation history entries, returning the number of active
+    /// (non-expired) entries cleared so the reported count matches [`Self::count`] and [`Self::list`].
     pub fn clear(&self) -> Result<usize, CopilotError> {
-        let existing = self.read_raw_entries()?;
+        if !self.path.exists() {
+            return Ok(0);
+        }
+        let _lock = acquire_history_lock(&self.path)?;
+        let now = self.clock.now();
+        let mut existing = self.read_raw_entries()?;
+        prune_entries(&mut existing, now, usize::MAX, self.retention_days);
         let count = existing.len();
         if self.path.exists() {
             write_entries_atomic(&self.path, &[])?;
@@ -395,25 +414,77 @@ fn prune_entries(
     }
 }
 
-fn write_entries_atomic(
-    path: &Path,
-    entries: &[DictationHistoryEntry],
-) -> Result<(), CopilotError> {
+fn ensure_parent_dir(path: &Path) -> Result<(), CopilotError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        let created = !parent.exists();
         std::fs::create_dir_all(parent).map_err(|err| {
             CopilotError::Memory(format!(
                 "failed creating dictation history directory {}: {err}",
                 parent.display()
             ))
         })?;
+        // Only restrict permissions on newly created state directories; never mutate permissions
+        // of pre-existing directories (such as `$HOME` or `~/Desktop`).
         #[cfg(unix)]
-        {
+        if created {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
+    Ok(())
+}
+
+fn lock_file_path(history_path: &Path) -> PathBuf {
+    let base = history_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(DEFAULT_DICTATION_HISTORY_FILENAME);
+    let lock_name = format!(".{base}.lock");
+    history_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(&lock_name))
+        .unwrap_or_else(|| PathBuf::from(lock_name))
+}
+
+/// Acquire an exclusive OS advisory file lock on a sibling `.lock` file so concurrent writers
+/// (HUD worker, HUD clear action, and CLI invocations) serialize read-modify-write updates.
+fn acquire_history_lock(history_path: &Path) -> Result<std::fs::File, CopilotError> {
+    ensure_parent_dir(history_path)?;
+    let lock_path = lock_file_path(history_path);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|err| {
+            CopilotError::Memory(format!(
+                "failed opening dictation history lock {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.lock().map_err(|err| {
+        CopilotError::Memory(format!(
+            "failed locking dictation history {}: {err}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(file)
+}
+
+fn write_entries_atomic(
+    path: &Path,
+    entries: &[DictationHistoryEntry],
+) -> Result<(), CopilotError> {
+    ensure_parent_dir(path)?;
 
     let tmp_name = format!(
         ".dictation-history.{}.{}.tmp",
@@ -422,6 +493,7 @@ fn write_entries_atomic(
     );
     let tmp_path = path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.join(&tmp_name))
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
 
@@ -674,5 +746,96 @@ mod tests {
         assert_eq!(format_dictation_preview("你好世界和平", 4), "你好世…");
         assert_eq!(format_dictation_preview("abcdef", 1), "…");
         assert_eq!(format_dictation_preview("abcdef", 0), "");
+    }
+
+    #[test]
+    fn clear_counts_only_active_non_expired_entries_and_preserves_existing_parent_mode() {
+        let tmp = TempDir::new().expect("tempdir");
+        #[cfg(unix)]
+        let initial_parent_mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777
+        };
+
+        let path = tmp.path().join("dictation-history.jsonl");
+        let clock = sample_clock(0);
+        let store = DictationHistoryStore::new(path, 10, 7, clock.clone());
+        store
+            .record(NewDictationEntry {
+                text: "will expire".into(),
+                app: None,
+                bundle_id: None,
+                window_title: None,
+                delivery: DictationDeliveryStatus::Inserted,
+                insert_method: None,
+                detail: None,
+            })
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let after_mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                after_mode, initial_parent_mode,
+                "existing parent directory permissions must not be mutated"
+            );
+        }
+
+        // Advance past retention window: count() is 0 and clear() must also report 0.
+        clock.advance(Duration::days(10));
+        assert_eq!(store.count().unwrap(), 0);
+        assert_eq!(store.clear().unwrap(), 0);
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_all_entries_and_unique_ids() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("concurrent.jsonl");
+        let clock = sample_clock(0);
+        let store = DictationHistoryStore::new(path, 100, 30, clock);
+
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let st = store.clone();
+                s.spawn(move || {
+                    for i in 0..10 {
+                        st.record(NewDictationEntry {
+                            text: format!("t{t}-{i}"),
+                            app: None,
+                            bundle_id: None,
+                            window_title: None,
+                            delivery: DictationDeliveryStatus::Inserted,
+                            insert_method: None,
+                            detail: None,
+                        })
+                        .expect("concurrent record");
+                    }
+                });
+            }
+        });
+
+        let entries = store.list(100, None).unwrap();
+        assert_eq!(entries.len(), 40, "no concurrent updates may be lost");
+        let mut ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 40, "all concurrent entries must get unique IDs");
+    }
+
+    #[test]
+    fn resolve_history_path_ignores_whitespace_only_override() {
+        let cfg = DictationConfig {
+            history_path: Some(PathBuf::from("   ")),
+            ..DictationConfig::default()
+        };
+        let resolved = resolve_dictation_history_path(&cfg, Some(Path::new("   ")));
+        assert_ne!(resolved, PathBuf::from("   "));
+        assert!(
+            resolved
+                .file_name()
+                .is_some_and(|n| !n.to_string_lossy().trim().is_empty())
+        );
     }
 }

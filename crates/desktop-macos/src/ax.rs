@@ -1055,9 +1055,11 @@ pub(crate) struct FocusedElementProbe {
     pub subrole: Option<String>,
     pub enabled: Option<bool>,
     pub editable: Option<bool>,
+    pub has_editable_ancestor: bool,
     pub value_settable: Option<bool>,
     pub has_insertion_point: bool,
     pub is_web_engine: bool,
+    pub web_ax_hydrated: bool,
 }
 
 fn is_non_text_value_role(role: &str) -> bool {
@@ -1109,7 +1111,7 @@ pub(crate) fn classify_focused_element(probe: &FocusedElementProbe) -> FocusedIn
         if probe.enabled == Some(false) || probe.editable == Some(false) {
             return FocusedInputState::NotEditable;
         }
-        if probe.editable == Some(true) {
+        if probe.editable == Some(true) || probe.has_editable_ancestor {
             return FocusedInputState::Editable;
         }
         if matches!(
@@ -1131,6 +1133,17 @@ pub(crate) fn classify_focused_element(probe: &FocusedElementProbe) -> FocusedIn
             )
         {
             return FocusedInputState::Editable;
+        }
+
+        if role == "AXWebArea" {
+            // An unhydrated Chromium/Electron view may report its host `AXWebArea` before
+            // `AXManualAccessibility` finishes populating child inputs; avoid false-positive
+            // blocks until hydrated, while Safari/WebKit and hydrated Chromium report `AXWebArea`
+            // reliably when page body (not an input) has focus.
+            if probe.is_web_engine && !probe.web_ax_hydrated {
+                return FocusedInputState::Unknown;
+            }
+            return FocusedInputState::NotEditable;
         }
 
         if matches!(
@@ -1176,7 +1189,6 @@ pub(crate) fn classify_focused_element(probe: &FocusedElementProbe) -> FocusedIn
                 | "AXRuler"
                 | "AXMatte"
                 | "AXGrowArea"
-                | "AXWebArea"
         ) {
             return FocusedInputState::NotEditable;
         }
@@ -1197,7 +1209,10 @@ pub(crate) fn classify_focused_element(probe: &FocusedElementProbe) -> FocusedIn
             if is_known_terminal_or_canvas_editor(probe.bundle_id.as_deref()) {
                 return FocusedInputState::Unknown;
             }
-            if probe.is_web_engine && matches!(role, "AXWindow" | "AXApplication") {
+            if probe.is_web_engine
+                && (matches!(role, "AXWindow" | "AXApplication")
+                    || (!probe.web_ax_hydrated && matches!(role, "AXGroup" | "AXScrollArea")))
+            {
                 return FocusedInputState::Unknown;
             }
             return FocusedInputState::NotEditable;
@@ -1264,20 +1279,27 @@ pub fn inspect_focused_text_target() -> FocusedTextTarget {
     });
 
     let is_web_engine = app_info.as_ref().is_some_and(is_web_engine_app);
+    let web_ax_hydrated = is_web_engine
+        && app_el.as_ref().is_some_and(|a| {
+            a.bool_attr("AXManualAccessibility").unwrap_or(false)
+                || a.bool_attr("AXEnhancedUserInterface").unwrap_or(false)
+        });
 
     let mut focused_el = sys.element_attr("AXFocusedUIElement").or_else(|| {
         app_el
             .as_ref()
             .and_then(|a| a.element_attr("AXFocusedUIElement"))
     });
-    if is_web_engine {
+    if is_web_engine && !web_ax_hydrated {
         let needs_web_ax = match focused_el.as_ref() {
             None => true,
             Some(el) => {
                 el.set_timeout(0.25);
                 matches!(
                     el.string_attr("AXRole").as_deref(),
-                    None | Some("AXWindow" | "AXApplication")
+                    None | Some(
+                        "AXWindow" | "AXApplication" | "AXGroup" | "AXScrollArea" | "AXWebArea"
+                    )
                 )
             }
         };
@@ -1298,6 +1320,7 @@ pub fn inspect_focused_text_target() -> FocusedTextTarget {
         let subrole = el.string_attr("AXSubrole");
         let enabled = el.bool_attr("AXEnabled");
         let editable = el.bool_attr("AXEditable");
+        let has_editable_ancestor = el.element_attr("AXEditableAncestor").is_some();
         let value_settable = el.is_attr_settable("AXValue");
         let has_insertion_point = el.copy_attr("AXInsertionPointLineNumber").is_ok();
         FocusedElementProbe {
@@ -1307,15 +1330,18 @@ pub fn inspect_focused_text_target() -> FocusedTextTarget {
             subrole,
             enabled,
             editable,
+            has_editable_ancestor,
             value_settable,
             has_insertion_point,
             is_web_engine,
+            web_ax_hydrated,
         }
     } else {
         FocusedElementProbe {
             bundle_id: app_info.as_ref().and_then(|a| a.bundle_id.clone()),
             has_focused_window,
             is_web_engine,
+            web_ax_hydrated,
             ..FocusedElementProbe::default()
         }
     };
@@ -4782,7 +4808,19 @@ mod tests {
             FocusedInputState::NotEditable
         );
 
-        // Rich contenteditable web elements (AXEditable or AXInsertionPointLineNumber) are Editable.
+        // Rich contenteditable web elements (`AXEditableAncestor`, `AXEditable`, or
+        // `AXInsertionPointLineNumber`) are Editable even when the focused leaf is `AXStaticText`
+        // or `AXGroup`/`AXWebArea`.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.apple.Safari".into()),
+                has_focused_window: true,
+                role: Some("AXStaticText".into()),
+                has_editable_ancestor: true,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Editable
+        );
         assert_eq!(
             classify_focused_element(&FocusedElementProbe {
                 bundle_id: Some("com.google.Chrome".into()),
@@ -4790,6 +4828,7 @@ mod tests {
                 role: Some("AXGroup".into()),
                 editable: Some(true),
                 is_web_engine: true,
+                web_ax_hydrated: true,
                 ..FocusedElementProbe::default()
             }),
             FocusedInputState::Editable
@@ -4801,12 +4840,16 @@ mod tests {
                 role: Some("AXGroup".into()),
                 has_insertion_point: true,
                 is_web_engine: true,
+                web_ax_hydrated: true,
                 ..FocusedElementProbe::default()
             }),
             FocusedInputState::Editable
         );
 
-        // Read-only web page body (AXWebArea without editable/insertion point/settable value) is NotEditable.
+        // Read-only web page body in Safari or hydrated Chromium (`AXWebArea` without editable
+        // ancestor / insertion point / settable value) is NotEditable, while an unhydrated
+        // web-engine container (`AXWebArea` / `AXGroup` / `AXScrollArea`) returns Unknown so we
+        // never falsely block pasting into an unhydrated Electron/Chromium editor.
         assert_eq!(
             classify_focused_element(&FocusedElementProbe {
                 bundle_id: Some("com.apple.Safari".into()),
@@ -4816,6 +4859,39 @@ mod tests {
                 ..FocusedElementProbe::default()
             }),
             FocusedInputState::NotEditable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.google.Chrome".into()),
+                has_focused_window: true,
+                role: Some("AXWebArea".into()),
+                is_web_engine: true,
+                web_ax_hydrated: true,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.google.Chrome".into()),
+                has_focused_window: true,
+                role: Some("AXWebArea".into()),
+                is_web_engine: true,
+                web_ax_hydrated: false,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Unknown
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.microsoft.VSCode".into()),
+                has_focused_window: true,
+                role: Some("AXGroup".into()),
+                is_web_engine: true,
+                web_ax_hydrated: false,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Unknown
         );
 
         // Buttons, sliders (even with settable AXValue), lists, and Finder desktop are NotEditable.

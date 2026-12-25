@@ -324,7 +324,12 @@ enum Command {
         #[arg(long, global = true, env = "DESKTOP_COPILOT_DIR")]
         memory_dir: Option<PathBuf>,
         /// Override standalone dictation history JSONL path (`~/.local/state/agent-desktop/dictation-history.jsonl`).
-        #[arg(long, global = true, env = "DESKTOP_DICTATION_HISTORY_PATH")]
+        #[arg(
+            long,
+            global = true,
+            env = "DESKTOP_DICTATION_HISTORY_PATH",
+            value_parser = parse_non_empty_path
+        )]
         history_path: Option<PathBuf>,
     },
 }
@@ -873,6 +878,14 @@ enum WaitAction {
         )]
         region: Option<(f64, f64, f64, f64)>,
     },
+}
+
+fn parse_non_empty_path(raw: &str) -> std::result::Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty or whitespace".to_string());
+    }
+    Ok(PathBuf::from(trimmed))
 }
 
 fn parse_screenshot_max_width(raw: &str) -> std::result::Result<u32, String> {
@@ -3851,6 +3864,12 @@ mod tests {
                 ..
             }
         ));
+
+        assert!(
+            Cli::try_parse_from(["desktop", "dictate", "history", "--history-path", "   "])
+                .is_err(),
+            "whitespace-only --history-path must be rejected at CLI parse boundary"
+        );
 
         // Pillar 1 wait subcommands (including JSON array `any-of`) and `--after diff` parse without panicking.
         let wait_any = Cli::try_parse_from([
