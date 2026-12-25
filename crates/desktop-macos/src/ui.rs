@@ -437,6 +437,7 @@ impl UiHandle {
             if let Some(mtm) = MainThreadMarker::new() {
                 hide_overlay();
                 crate::overlay::clear_overlay_annotations_on_main();
+                crate::secret_prompt::dismiss_secret_prompt_on_main();
                 let app = NSApplication::sharedApplication(mtm);
                 app.terminate(None);
             }

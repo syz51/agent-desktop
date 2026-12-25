@@ -11,6 +11,7 @@ repository.workspace = true
 desktop-core.workspace = true
 desktop-proto.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -23,6 +24,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSAttributedString",
     "NSBezierPath",
     "NSButton",
+    "NSButtonCell",
     "NSCell",
     "NSColor",
     "NSControl",
@@ -42,6 +44,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSRunningApplication",
     "NSScreen",
     "NSScrollView",
+    "NSSecureTextField",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
@@ -49,6 +52,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSText",
     "NSTextContainer",
     "NSTextField",
+    "NSTextFieldCell",
     "NSTextStorage",
     "NSTextView",
     "NSView",

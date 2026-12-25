@@ -17,6 +17,8 @@ mod overlay;
 #[cfg(target_os = "macos")]
 mod power;
 #[cfg(target_os = "macos")]
+mod secret_prompt;
+#[cfg(target_os = "macos")]
 mod stream;
 #[cfg(target_os = "macos")]
 mod ui;
@@ -32,17 +34,18 @@ mod macos_backend {
     use desktop_core::{
         ActionBatchGuard, AnnotateBox, EscKillSwitch, FastFindResult, LiveFrameSink,
         LiveStreamHandle, PauseReason, PlatformBackend, RawFrame, RawScreenshot,
-        ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
-        YieldPause,
+        ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo, Timestamp,
+        VisualSample, VisualSource, YieldPause,
     };
     use desktop_proto::{
-        AppInfo, ClickMode, DisplayInfo, FindParams, FocusMode, ImageFormat, KeyCombo, Modifiers,
-        MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, RpcError, ScreenState,
-        ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
+        AppInfo, ClickMode, DisplayInfo, ErrorCode, FindParams, FocusMode, ImageFormat, KeyCombo,
+        Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult,
+        RequestSecretPromptParams, RpcError, ScreenState, ScreenshotTarget, ScrollDirection,
+        SecretPromptResult, Snapshot, SnapshotParams, TextMethod, WindowInfo,
     };
     use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 
-    use crate::{ax, capture, hud, input, overlay, power, stream, ui, windows};
+    use crate::{ax, capture, hud, input, overlay, power, secret_prompt, stream, ui, windows};
 
     pub use crate::ui::{UiHandle, run_main_loop};
 
@@ -254,6 +257,25 @@ mod macos_backend {
                 };
                 ui::confirm_dialog_fallback(title, &full_message)
             }
+        }
+
+        fn prompt_secret(
+            &self,
+            params: &RequestSecretPromptParams,
+            timeout: Duration,
+            cancel: Arc<SecretPromptCancel>,
+        ) -> Result<SecretPromptResult, RpcError> {
+            if self.ui.is_none() {
+                return Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    "native secret prompt card requires the macOS GUI desktopd daemon",
+                    "Run desktopd without --headless or use the agent-board Tailscale Web UI fallback.",
+                ));
+            }
+            let stream = Arc::clone(&self.stream);
+            secret_prompt::prompt_secret_on_ui(params, timeout, cancel, move || {
+                capture::refresh_display_stream_exclusions(&stream);
+            })
         }
 
         fn stop_flag(&self) -> Arc<AtomicBool> {

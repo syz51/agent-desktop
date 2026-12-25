@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -11,8 +11,9 @@ pub type Timestamp = DateTime<Utc>;
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FindMatch, FindParams, FocusMode,
     ImageFormat, KeyCombo, Modifiers, MouseButton, OverlayColor, OverlayStyle, PermissionsStatus,
-    Point, ReadTextMode, ReadTextResult, Rect, RpcError, ScreenState, ScreenshotTarget,
-    ScrollDirection, Snapshot, SnapshotParams, TextMethod, WindowInfo,
+    Point, ReadTextMode, ReadTextResult, Rect, RequestSecretPromptParams, RpcError, ScreenState,
+    ScreenshotTarget, ScrollDirection, SecretPromptResult, Snapshot, SnapshotParams, TextMethod,
+    WindowInfo,
 };
 
 use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
@@ -153,6 +154,102 @@ pub struct FastFindResult {
     pub emitted_nodes: usize,
 }
 
+/// Cooperative cancellation token shared between [`crate::DesktopEngine`] and
+/// [`PlatformBackend::prompt_secret`] so `cancel_secret_prompt`, UDS client disconnect, or
+/// daemon shutdown immediately dismisses an open native secret card.
+pub struct SecretPromptCancel {
+    state: Mutex<SecretPromptCancelState>,
+    cv: Condvar,
+}
+
+struct SecretPromptCancelState {
+    cancelled: bool,
+    on_cancel: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Default for SecretPromptCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecretPromptCancel {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(SecretPromptCancelState {
+                cancelled: false,
+                on_cancel: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    /// Register a one-shot callback invoked when cancellation triggers. If already cancelled,
+    /// invokes `callback` immediately on the calling thread.
+    pub fn set_on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
+        let immediate = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.cancelled {
+                Some(callback)
+            } else {
+                st.on_cancel = Some(Box::new(callback));
+                None
+            }
+        };
+        if let Some(cb) = immediate {
+            cb();
+        }
+    }
+
+    /// Trigger cancellation once, wake any waiters, and invoke any registered dismiss callback.
+    /// Returns `true` if this call performed the transition to cancelled.
+    pub fn cancel(&self) -> bool {
+        let (was_active, cb) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.cancelled {
+                (false, None)
+            } else {
+                st.cancelled = true;
+                let cb = st.on_cancel.take();
+                self.cv.notify_all();
+                (true, cb)
+            }
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+        was_active
+    }
+
+    /// Block until cancelled or `timeout` elapses. Returns `true` iff cancelled.
+    #[must_use]
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.cancelled {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            st = match self.cv.wait_timeout(st, wait_for) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+}
+
 /// Platform abstraction implemented by `desktop-macos`, future `desktop-linux`, and `MockBackend`.
 pub trait PlatformBackend: Send + Sync {
     fn os_name(&self) -> &'static str;
@@ -245,6 +342,23 @@ pub trait PlatformBackend: Send + Sync {
             format!("{message}\n\nTarget: {target_label}")
         };
         self.confirm_dialog(title, &full_message)
+    }
+    /// Show a capture-proof native floating secret-entry card and block until the user saves,
+    /// declines, the `cancel` token fires, or `timeout` elapses.
+    ///
+    /// Implementations MUST exclude the card window from ScreenCaptureKit / screen capture,
+    /// NEVER log or persist secret bytes, and clear UI text fields immediately on exit.
+    fn prompt_secret(
+        &self,
+        _params: &RequestSecretPromptParams,
+        _timeout: Duration,
+        _cancel: Arc<SecretPromptCancel>,
+    ) -> Result<SecretPromptResult, RpcError> {
+        Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "native secret prompt card is not supported on this backend",
+            "Run desktopd on macOS with GUI enabled, or use the agent-board Tailscale Web UI fallback.",
+        ))
     }
     /// Shared in-process kill switch set immediately by physical double-Esc, Stop button, or `desktop stop`.
     fn stop_flag(&self) -> Arc<AtomicBool>;

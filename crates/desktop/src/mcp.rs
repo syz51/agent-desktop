@@ -377,6 +377,19 @@ pub fn render_result_with_options(
             };
             vec![ContentBlock::text(text)]
         }
+        RpcResult::SecretPrompt(res) => {
+            // Defense-in-depth: never render secret field values into MCP tool output.
+            vec![ContentBlock::text(format!(
+                "secret_prompt {}: {:?}",
+                res.request_id, res.status
+            ))]
+        }
+        RpcResult::SecretPromptCancelled {
+            request_id,
+            cancelled,
+        } => vec![ContentBlock::text(format!(
+            "secret_prompt {request_id}: cancelled={cancelled}"
+        ))],
         other => vec![ContentBlock::text(
             serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
         )],

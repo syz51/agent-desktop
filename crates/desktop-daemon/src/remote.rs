@@ -328,14 +328,25 @@ async fn handle_rpc(
     Json(req): Json<RpcRequest>,
 ) -> Result<Json<RpcResponse>, (StatusCode, Json<Value>)> {
     verify_auth(&state, peer, &headers).await?;
-    if matches!(req.method, RpcMethod::SetExcludedWindows(_)) {
-        return Ok(Json(RpcResponse::err(
-            req.id,
-            RpcError::with_next(
-                ErrorCode::InvalidInput,
+    if matches!(
+        req.method,
+        RpcMethod::SetExcludedWindows(_)
+            | RpcMethod::RequestSecretPrompt(_)
+            | RpcMethod::CancelSecretPrompt(_)
+    ) {
+        let (msg, next) = match req.method {
+            RpcMethod::SetExcludedWindows(_) => (
                 "set_excluded_windows is only supported over the local Unix domain socket",
                 "Register local companion HUD window IDs over the local desktopd Unix socket.",
             ),
+            _ => (
+                "request_secret_prompt and cancel_secret_prompt are only supported over the local 0600 Unix domain socket",
+                "Connect to the local desktopd Unix socket; secret prompts never traverse remote HTTP.",
+            ),
+        };
+        return Ok(Json(RpcResponse::err(
+            req.id,
+            RpcError::with_next(ErrorCode::InvalidInput, msg, next),
         )));
     }
     let client_id = parse_client_id(&headers);
@@ -857,6 +868,93 @@ mod tests {
                 .unwrap()
                 .external_excluded_windows
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_rpc_rejects_secret_prompt_rpcs_over_remote_http() {
+        use desktop_core::mock::MockBackend;
+        use desktop_core::{AuditLog, PolicyStore, SystemClock};
+        use desktop_proto::{CancelSecretPromptParams, RequestSecretPromptParams};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            backend.clone(),
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let token = "test-secret-rpc-token";
+        let state = Arc::new(RemoteState {
+            engine,
+            token_hash: Sha256::digest(token.as_bytes()).into(),
+            require_tailscale: false,
+            whois: TailscaleWhoisCache::new(),
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+
+        let req_resp = handle_rpc(
+            State(Arc::clone(&state)),
+            ConnectInfo("127.0.0.1:50001".parse().unwrap()),
+            headers.clone(),
+            Json(RpcRequest {
+                id: 8,
+                session_id: None,
+                caller: Some("remote-client".into()),
+                method: RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "remote-sec-1".into(),
+                    label: "Secret".into(),
+                    reason: "Must fail over HTTP".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:remote".into(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+                }),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            req_resp.into_result().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .secret_prompt_requests
+                .is_empty()
+        );
+
+        let cancel_resp = handle_rpc(
+            State(state),
+            ConnectInfo("127.0.0.1:50001".parse().unwrap()),
+            headers,
+            Json(RpcRequest {
+                id: 9,
+                session_id: None,
+                caller: Some("remote-client".into()),
+                method: RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                    request_id: "remote-sec-1".into(),
+                }),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            cancel_resp.into_result().unwrap_err().code,
+            ErrorCode::InvalidInput
         );
     }
 }

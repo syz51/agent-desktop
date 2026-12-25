@@ -6,10 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
 use desktop_core::DesktopEngine;
-use desktop_proto::{ErrorCode, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult};
+use desktop_proto::{
+    ErrorCode, RpcError, RpcMethod, RpcPayload, RpcRequest, RpcResponse, RpcResult,
+};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use zeroize::Zeroize as _;
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -99,7 +102,7 @@ async fn handle_connection(
                     0,
                     RpcError::new(ErrorCode::InvalidInput, "request exceeds 16 MiB limit"),
                 );
-                let _ = write_response(&mut write_half, &resp).await;
+                let _ = write_response(&mut write_half, resp).await;
                 break;
             }
             Ok(_) => {}
@@ -127,7 +130,7 @@ async fn handle_connection(
                     Ok(Ok(sub)) => sub,
                     Ok(Err(err)) => {
                         let resp = RpcResponse::err(id, err);
-                        if write_response(&mut write_half, &resp).await.is_err() {
+                        if write_response(&mut write_half, resp).await.is_err() {
                             break;
                         }
                         continue;
@@ -137,7 +140,7 @@ async fn handle_connection(
                             id,
                             RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}")),
                         );
-                        if write_response(&mut write_half, &resp).await.is_err() {
+                        if write_response(&mut write_half, resp).await.is_err() {
                             break;
                         }
                         continue;
@@ -154,7 +157,7 @@ async fn handle_connection(
                         metadata_only: sub.params().metadata_only,
                     },
                 );
-                if write_response(&mut write_half, &started).await.is_err() {
+                if write_response(&mut write_half, started).await.is_err() {
                     break;
                 }
 
@@ -188,6 +191,114 @@ async fn handle_connection(
                 drop(sub);
                 break;
             }
+            Ok(RpcRequest {
+                id,
+                session_id,
+                caller,
+                method: RpcMethod::RequestSecretPrompt(params),
+            }) => {
+                let request_id = params.request_id.trim().to_string();
+                let eng = Arc::clone(&engine);
+                let mut prompt_task = tokio::task::spawn_blocking(move || {
+                    eng.handle(
+                        Some(client_id),
+                        session_id.as_deref(),
+                        caller.as_deref(),
+                        RpcMethod::RequestSecretPrompt(params),
+                    )
+                });
+
+                let mut peer_buf = String::new();
+                let mut deferred_responses: Vec<RpcResponse> = Vec::new();
+                let mut client_disconnected = false;
+
+                let res = loop {
+                    peer_buf.clear();
+                    tokio::select! {
+                        biased;
+                        res = &mut prompt_task => break res,
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                engine.cancel_secret_prompt(&request_id);
+                                client_disconnected = true;
+                                break prompt_task.await;
+                            }
+                        }
+                        read = reader.read_line(&mut peer_buf) => {
+                            match read {
+                                Ok(0) | Err(_) => {
+                                    engine.cancel_secret_prompt(&request_id);
+                                    client_disconnected = true;
+                                    break prompt_task.await;
+                                }
+                                Ok(_) => {
+                                    let next_trimmed = peer_buf.trim();
+                                    if next_trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(RpcRequest {
+                                        id: cancel_id,
+                                        session_id: cancel_sid,
+                                        caller: cancel_caller,
+                                        method: RpcMethod::CancelSecretPrompt(cp),
+                                    }) = serde_json::from_str::<RpcRequest>(next_trimmed)
+                                    {
+                                        let eng2 = Arc::clone(&engine);
+                                        let c_res = tokio::task::spawn_blocking(move || {
+                                            eng2.handle(
+                                                Some(client_id),
+                                                cancel_sid.as_deref(),
+                                                cancel_caller.as_deref(),
+                                                RpcMethod::CancelSecretPrompt(cp),
+                                            )
+                                        })
+                                        .await;
+                                        let c_resp = match c_res {
+                                            Ok(Ok(val)) => RpcResponse::ok(cancel_id, val),
+                                            Ok(Err(err)) => RpcResponse::err(cancel_id, err),
+                                            Err(join_err) => RpcResponse::err(
+                                                cancel_id,
+                                                RpcError::new(
+                                                    ErrorCode::Internal,
+                                                    format!("worker panic: {join_err}"),
+                                                ),
+                                            ),
+                                        };
+                                        deferred_responses.push(c_resp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if client_disconnected {
+                    // Drop result immediately (SecretValues::drop zeroizes any in-memory bytes).
+                    drop(res);
+                    break;
+                }
+
+                let response = match res {
+                    Ok(Ok(val)) => RpcResponse::ok(id, val),
+                    Ok(Err(err)) => RpcResponse::err(id, err),
+                    Err(join_err) => RpcResponse::err(
+                        id,
+                        RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}")),
+                    ),
+                };
+                if write_response(&mut write_half, response).await.is_err() {
+                    break;
+                }
+                for resp in deferred_responses {
+                    if write_response(&mut write_half, resp).await.is_err() {
+                        client_disconnected = true;
+                        break;
+                    }
+                }
+                if client_disconnected {
+                    break;
+                }
+            }
             Ok(req) => {
                 let id = req.id;
                 let eng = Arc::clone(&engine);
@@ -208,7 +319,7 @@ async fn handle_connection(
                         RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}")),
                     ),
                 };
-                if write_response(&mut write_half, &response).await.is_err() {
+                if write_response(&mut write_half, response).await.is_err() {
                     break;
                 }
             }
@@ -221,7 +332,7 @@ async fn handle_connection(
                         "Send a valid RpcRequest JSON object followed by a newline.",
                     ),
                 );
-                if write_response(&mut write_half, &response).await.is_err() {
+                if write_response(&mut write_half, response).await.is_err() {
                     break;
                 }
             }
@@ -245,12 +356,25 @@ async fn write_ndjson_line<T: serde::Serialize>(
 
 async fn write_response(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
-    response: &RpcResponse,
+    response: RpcResponse,
 ) -> std::io::Result<()> {
-    let mut buf = serde_json::to_vec(response).unwrap_or_else(|_| b"{}".to_vec());
+    let contains_secret = matches!(
+        &response.payload,
+        RpcPayload::Ok { result } if matches!(**result, RpcResult::SecretPrompt(_))
+    );
+    let mut buf = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
+    // Drop `response` immediately so `SecretValues::drop` zeroizes heap secret strings right away.
+    drop(response);
     buf.push(b'\n');
-    writer.write_all(&buf).await?;
-    writer.flush().await
+    let res = async {
+        writer.write_all(&buf).await?;
+        writer.flush().await
+    }
+    .await;
+    if contains_secret {
+        buf.zeroize();
+    }
+    res
 }
 
 #[cfg(test)]
@@ -478,6 +602,239 @@ mod tests {
 
         drop(hud2);
         drop(agent);
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn uds_secret_prompt_save_cancel_and_disconnect_over_0600_socket() {
+        use desktop_core::mock::MockSecretPromptOutcome;
+        use desktop_proto::{
+            CancelSecretPromptParams, RequestSecretPromptParams, SecretFieldSpec,
+            SecretPromptStatus, SecretValues,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("desktopd.sock");
+        let audit_path = tmp.path().join("events.jsonl");
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            backend.clone(),
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let (tx, rx) = watch::channel(false);
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { serve_uds(server_sock, engine, rx).await });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Verify socket permissions are strictly 0600.
+        let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 1. Multi-field Save over UDS.
+        let mut expected = SecretValues::new();
+        expected.insert("token".into(), "uds-secret-xyz-999".into());
+        expected.insert("org".into(), "acme".into());
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::Save(expected));
+
+        let mut c1 = UnixStream::connect(&sock).await.unwrap();
+        let saved = send_rpc(
+            &mut c1,
+            &RpcRequest {
+                id: 1,
+                session_id: None,
+                caller: Some("agent-board".into()),
+                method: RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "uds-sec-1".into(),
+                    label: "Registry Credentials".into(),
+                    reason: "Push release container".into(),
+                    fields: vec![
+                        SecretFieldSpec {
+                            name: "token".into(),
+                            label: "Token".into(),
+                            optional: false,
+                        },
+                        SecretFieldSpec {
+                            name: "org".into(),
+                            label: "Org".into(),
+                            optional: true,
+                        },
+                    ],
+                    url: Some("https://example.com/tokens".into()),
+                    agent_id: "antigravity:t3-55".into(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(120),
+                }),
+            },
+        )
+        .await;
+        match saved.into_result().unwrap() {
+            RpcResult::SecretPrompt(r) => {
+                assert_eq!(r.request_id, "uds-sec-1");
+                assert_eq!(r.status, SecretPromptStatus::Saved);
+                let vals = r.values.as_ref().unwrap();
+                assert_eq!(vals.get("token"), Some("uds-secret-xyz-999"));
+                assert_eq!(vals.get("org"), Some("acme"));
+            }
+            other => panic!("expected SecretPrompt, got {other:?}"),
+        }
+
+        // Audit log must never contain secret bytes.
+        if audit_path.exists() {
+            let log = fs::read_to_string(&audit_path).unwrap();
+            assert!(!log.contains("uds-secret-xyz-999"));
+        }
+
+        // 2. Concurrent remote cancel_secret_prompt from a second UDS connection.
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::WaitUntilCancelled);
+        let sock_for_req = sock.clone();
+        let req_task = tokio::spawn(async move {
+            let mut stream = UnixStream::connect(&sock_for_req).await.unwrap();
+            send_rpc(
+                &mut stream,
+                &RpcRequest {
+                    id: 2,
+                    session_id: None,
+                    caller: Some("agent-board".into()),
+                    method: RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                        request_id: "uds-sec-cancel".into(),
+                        label: "Sudo".into(),
+                        reason: "Remote cancel test".into(),
+                        fields: vec![],
+                        url: None,
+                        agent_id: "antigravity:t3-56".into(),
+                        expires_at: chrono::Utc::now() + chrono::Duration::seconds(120),
+                    }),
+                },
+            )
+            .await
+        });
+
+        for _ in 0..100 {
+            if backend.state.lock().unwrap().secret_prompt_requests.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().secret_prompt_requests.len(),
+            2
+        );
+
+        let mut c2 = UnixStream::connect(&sock).await.unwrap();
+        let cancel_resp = send_rpc(
+            &mut c2,
+            &RpcRequest {
+                id: 3,
+                session_id: None,
+                caller: Some("agent-board-web".into()),
+                method: RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                    request_id: "uds-sec-cancel".into(),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            cancel_resp.into_result().unwrap(),
+            RpcResult::SecretPromptCancelled {
+                request_id: "uds-sec-cancel".into(),
+                cancelled: true,
+            }
+        );
+
+        match req_task.await.unwrap().into_result().unwrap() {
+            RpcResult::SecretPrompt(r) => {
+                assert_eq!(r.request_id, "uds-sec-cancel");
+                assert_eq!(r.status, SecretPromptStatus::Cancelled);
+                assert!(r.values.is_none());
+            }
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+
+        // 3. Disconnecting the waiting UDS client immediately cancels the active prompt.
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::WaitUntilCancelled);
+        let mut c3 = UnixStream::connect(&sock).await.unwrap();
+        let req3 = RpcRequest {
+            id: 4,
+            session_id: None,
+            caller: Some("agent-board".into()),
+            method: RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                request_id: "uds-sec-eof".into(),
+                label: "EOF Test".into(),
+                reason: "Client disconnects early".into(),
+                fields: vec![],
+                url: None,
+                agent_id: "antigravity:t3-57".into(),
+                expires_at: chrono::Utc::now() + chrono::Duration::seconds(120),
+            }),
+        };
+        let mut line = serde_json::to_vec(&req3).unwrap();
+        line.push(b'\n');
+        c3.write_all(&line).await.unwrap();
+        c3.flush().await.unwrap();
+
+        for _ in 0..100 {
+            if backend.state.lock().unwrap().secret_prompt_requests.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(c3);
+
+        // Once EOF cancels uds-sec-eof, cancelling it again reports cancelled: false.
+        let mut cleared = false;
+        for _ in 0..100 {
+            let check = send_rpc(
+                &mut c2,
+                &RpcRequest {
+                    id: 5,
+                    session_id: None,
+                    caller: Some("probe".into()),
+                    method: RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                        request_id: "uds-sec-eof".into(),
+                    }),
+                },
+            )
+            .await;
+            if matches!(
+                check.into_result().unwrap(),
+                RpcResult::SecretPromptCancelled {
+                    cancelled: false,
+                    ..
+                }
+            ) {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cleared, "UDS EOF must cancel active secret prompt promptly");
+
+        drop(c1);
+        drop(c2);
         let _ = tx.send(true);
         let _ = server_task.await;
     }
