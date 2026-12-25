@@ -3431,6 +3431,304 @@ done
     }
 
     #[cfg(unix)]
+    #[test]
+    fn embedded_worker_script_bounds_and_clears_mlx_cache_across_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("omnivoice_worker.py");
+        std::fs::write(&script_path, OMNIVOICE_WORKER_SCRIPT).expect("write worker script");
+
+        let voice_dir = dir.path().join("voice");
+        std::fs::create_dir_all(&voice_dir).expect("create voice dir");
+        std::fs::write(voice_dir.join("ref_en.wav"), b"RIFF").expect("write dummy ref clip");
+        std::fs::write(
+            voice_dir.join("voice-refs.json"),
+            r#"{"en":{"file":"ref_en.wav","text":"hello reference"}}"#,
+        )
+        .expect("write voice-refs.json");
+
+        let write_stubs = |root: &Path, legacy_metal_only: bool| {
+            let mlx_dir = root.join("mlx");
+            let omni_dir = root.join("mlx_audio/tts/models/omnivoice");
+            std::fs::create_dir_all(&mlx_dir).expect("create mlx stub dir");
+            std::fs::create_dir_all(&omni_dir).expect("create mlx_audio stub dir");
+            std::fs::write(mlx_dir.join("__init__.py"), "").expect("write mlx init");
+            std::fs::write(root.join("mlx_audio/__init__.py"), "").expect("write mlx_audio init");
+            std::fs::write(root.join("mlx_audio/tts/__init__.py"), "").expect("write tts init");
+            std::fs::write(root.join("mlx_audio/tts/models/__init__.py"), "")
+                .expect("write models init");
+            std::fs::write(omni_dir.join("__init__.py"), "").expect("write omnivoice init");
+
+            let cache_api = if legacy_metal_only {
+                r#"
+class _Metal:
+    @staticmethod
+    def set_cache_limit(n):
+        _rec(f"metal.set_cache_limit:{n}")
+
+    @staticmethod
+    def clear_cache():
+        _rec("metal.clear_cache")
+
+metal = _Metal()
+"#
+            } else {
+                r#"
+def set_cache_limit(n):
+    _rec(f"set_cache_limit:{n}")
+
+def clear_cache():
+    global _clear_calls
+    _clear_calls += 1
+    live_refs = sum(1 for r in _tracked_audio_refs if r() is not None)
+    _rec(f"clear_cache:live_audio={live_refs}")
+    if os.environ.get("MLX_FAIL_CLEAR_ON_CALL") == str(_clear_calls):
+        raise RuntimeError("mock clear_cache boom")
+"#
+            };
+
+            std::fs::write(
+                mlx_dir.join("core.py"),
+                format!(
+                    r#"import os
+import weakref
+
+_clear_calls = 0
+_tracked_audio_refs = []
+
+def _track_audio(obj):
+    _tracked_audio_refs.append(weakref.ref(obj))
+
+def _rec(evt):
+    with open(os.environ["MLX_EVENT_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(evt + "\n")
+
+def eval(x):
+    _rec(f"eval:{{x}}")
+{cache_api}
+"#
+                ),
+            )
+            .expect("write mlx/core.py");
+
+            std::fs::write(
+                mlx_dir.join("nn.py"),
+                r#"from mlx.core import _rec
+
+class Linear:
+    pass
+
+def quantize(backbone, group_size=64, bits=4, class_predicate=None):
+    _rec(f"quantize:{bits}:{group_size}")
+"#,
+            )
+            .expect("write mlx/nn.py");
+
+            std::fs::write(
+                root.join("numpy.py"),
+                r#"import struct
+
+float32 = "float32"
+
+class _Arr:
+    def __init__(self, vals, base=None):
+        self._vals = list(vals)
+        self.base = base
+        self.size = len(self._vals)
+
+    def reshape(self, *_args):
+        return _Arr(self._vals, base=self.base)
+
+    def __mul__(self, scale):
+        return _Arr([v * scale for v in self._vals])
+
+    def astype(self, _dtype):
+        return _Arr([int(round(v)) for v in self._vals])
+
+    def tobytes(self):
+        return b"".join(struct.pack("<h", max(-32768, min(32767, int(v)))) for v in self._vals)
+
+def asarray(vals, dtype=None):
+    return _Arr(vals, base=vals)
+
+def clip(arr, lo, hi):
+    return _Arr([max(lo, min(hi, v)) for v in arr._vals])
+
+def rint(arr):
+    return _Arr([round(v) for v in arr._vals])
+"#,
+            )
+            .expect("write numpy.py");
+
+            std::fs::write(
+                root.join("mlx_audio/tts/utils.py"),
+                r#"from types import SimpleNamespace
+from mlx.core import _rec, _track_audio
+
+class _AudioBuf(list):
+    pass
+
+class _FakeModel:
+    sample_rate = 24000
+    backbone = "backbone"
+    audio_tokenizer = "tok"
+
+    def parameters(self):
+        return "model_params"
+
+    def generate(self, **kwargs):
+        text = kwargs.get("text", "")
+        _rec(f"generate:{text}")
+        if text == "BOOM":
+            raise RuntimeError("mock synth boom")
+        buf = _AudioBuf([0.25, -0.25])
+        _track_audio(buf)
+        yield SimpleNamespace(audio=buf, sample_rate=24000, real_time_factor=0.15)
+
+def load_model(model_id):
+    _rec(f"load_model:{model_id}")
+    return _FakeModel()
+"#,
+            )
+            .expect("write mlx_audio/tts/utils.py");
+
+            std::fs::write(
+                omni_dir.join("utils.py"),
+                r#"from mlx.core import _rec
+
+def create_voice_clone_prompt(path, tokenizer=None):
+    _rec("create_voice_clone_prompt")
+    return "ref_tokens"
+"#,
+            )
+            .expect("write omnivoice/utils.py");
+        };
+
+        // 1. Modern MLX top-level `mx.set_cache_limit` / `mx.clear_cache` across startup,
+        //    voice ref loading, successful synthesis, and failed synthesis (`finally:` path).
+        let stub_dir = dir.path().join("stubs_modern");
+        let log_path = dir.path().join("events_modern.log");
+        write_stubs(&stub_dir, false);
+
+        let mut child = Command::new("python3")
+            .arg("-u")
+            .arg(&script_path)
+            .arg("--model")
+            .arg("mock-omnivoice")
+            .arg("--voice-dir")
+            .arg(&voice_dir)
+            .env("PYTHONPATH", &stub_dir)
+            .env("MLX_EVENT_LOG", &log_path)
+            // Force clear_cache() to raise on the 4th call (after failed synth) to verify
+            // finally isolates cache-clear failures instead of killing the persistent worker.
+            .env("MLX_FAIL_CLEAR_ON_CALL", "4")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3 worker with modern stubs");
+
+        {
+            let mut stdin = child.stdin.take().expect("stdin");
+            writeln!(
+                stdin,
+                r#"{{"type":"synthesize","id":1,"generation":1,"text":"hello","language":"en"}}"#
+            )
+            .expect("write synth ok");
+            writeln!(
+                stdin,
+                r#"{{"type":"synthesize","id":2,"generation":1,"text":"BOOM","language":"en"}}"#
+            )
+            .expect("write synth err");
+            writeln!(stdin, r#"{{"type":"ping"}}"#).expect("write ping");
+            writeln!(stdin, r#"{{"type":"shutdown"}}"#).expect("write shutdown");
+        }
+
+        let output = child.wait_with_output().expect("wait modern worker");
+        assert!(
+            output.status.success(),
+            "worker exited with {:?}, stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let frames: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid worker JSON frame"))
+            .collect();
+        let types: Vec<&str> = frames
+            .iter()
+            .filter_map(|v| v.get("type").and_then(|t| t.as_str()))
+            .collect();
+        assert_eq!(
+            types,
+            vec!["ready", "audio", "done", "error", "pong", "bye"]
+        );
+
+        let events: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read modern event log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                "set_cache_limit:268435456",
+                "load_model:mock-omnivoice",
+                "quantize:4:64",
+                "eval:model_params",
+                "clear_cache:live_audio=0",
+                "create_voice_clone_prompt",
+                "eval:ref_tokens",
+                "clear_cache:live_audio=0",
+                "generate:hello",
+                "clear_cache:live_audio=0",
+                "generate:BOOM",
+                "clear_cache:live_audio=0",
+            ]
+        );
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr_text.contains("warning: MLX clear_cache() failed: mock clear_cache boom"),
+            "expected clear_cache warning on stderr, got: {stderr_text}"
+        );
+
+        // 2. Legacy MLX fallback (`mx.metal.set_cache_limit` / `mx.metal.clear_cache`).
+        let legacy_dir = dir.path().join("stubs_legacy");
+        let legacy_log = dir.path().join("events_legacy.log");
+        write_stubs(&legacy_dir, true);
+
+        let legacy_out = Command::new("python3")
+            .arg("-u")
+            .arg(&script_path)
+            .arg("--model")
+            .arg("mock-omnivoice")
+            .arg("--verify-only")
+            .env("PYTHONPATH", &legacy_dir)
+            .env("MLX_EVENT_LOG", &legacy_log)
+            .output()
+            .expect("run legacy verify-only worker");
+        assert!(
+            legacy_out.status.success(),
+            "legacy verify-only failed: {}",
+            String::from_utf8_lossy(&legacy_out.stderr)
+        );
+        let legacy_events: Vec<String> = std::fs::read_to_string(&legacy_log)
+            .expect("read legacy event log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            legacy_events,
+            vec![
+                "metal.set_cache_limit:268435456",
+                "load_model:mock-omnivoice",
+                "quantize:4:64",
+                "eval:model_params",
+                "metal.clear_cache",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn async_audio_sink_errors_surface_through_tts_status() {
         struct ErroringAudioSink {
