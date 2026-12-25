@@ -461,6 +461,14 @@ impl PlatformBackend for BrowserFastLaneBackend {
         self.inner
             .confirm_step_nonblocking(title, message, target_label)
     }
+    fn prompt_secret(
+        &self,
+        params: &desktop_proto::RequestSecretPromptParams,
+        timeout: Duration,
+        cancel: Arc<crate::backend::SecretPromptCancel>,
+    ) -> Result<desktop_proto::SecretPromptResult, RpcError> {
+        self.inner.prompt_secret(params, timeout, cancel)
+    }
     fn stop_flag(&self) -> Arc<AtomicBool> {
         self.inner.stop_flag()
     }

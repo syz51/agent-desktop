@@ -644,6 +644,7 @@ version = "0.4.13"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "clap",
  "desktop-core",
  "desktop-linux",
@@ -659,6 +660,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -695,6 +697,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-screen-capture-kit",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -706,6 +709,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

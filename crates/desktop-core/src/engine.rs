@@ -1,22 +1,24 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use desktop_proto::{
-    ActParams, ActResult, ActionStep, AppInfo, DEFAULT_DRY_RUN_OVERLAY_TTL_MS,
-    DEFAULT_OVERLAY_TTL_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode, ExcludeWindowsParams,
-    FindParams, FocusMode, HostStatus, LeaseInfo, ListWindowsParams, MAX_OVERLAY_ITEMS,
-    MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS, MouseButton, OverlayColor, OverlayParams,
-    OverlayStyle, OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
-    RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams, ScreenshotResult,
-    ScreenshotTarget, ScrollDirection, SessionStartParams, Snapshot, SnapshotDiff, SnapshotParams,
-    StepOutcome, StreamParams, Target, WaitCondition, display_local_to_global, parse_key_combo,
-    parse_modifiers, parse_overlay_color, plan_move_window, sanitize_text, screenshot_to_global,
-    truncate_read_text, validate_open_file_path, validate_open_url,
+    ActParams, ActResult, ActionStep, AppInfo, CancelSecretPromptParams,
+    DEFAULT_DRY_RUN_OVERLAY_TTL_MS, DEFAULT_OVERLAY_TTL_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS,
+    ErrorCode, ExcludeWindowsParams, FindParams, FocusMode, HostStatus, LeaseInfo,
+    ListWindowsParams, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS,
+    MAX_SECRET_PROMPT_TTL_SECS, MouseButton, OverlayColor, OverlayParams, OverlayStyle,
+    OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
+    RequestSecretPromptParams, RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams,
+    ScreenshotResult, ScreenshotTarget, ScrollDirection, SecretPromptResult, SessionStartParams,
+    Snapshot, SnapshotDiff, SnapshotParams, StepOutcome, StreamParams, Target, WaitCondition,
+    display_local_to_global, parse_key_combo, parse_modifiers, parse_overlay_color,
+    plan_move_window, sanitize_text, screenshot_to_global, truncate_read_text,
+    validate_open_file_path, validate_open_url,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -24,6 +26,7 @@ use uuid::Uuid;
 use crate::audit::{AuditEvent, AuditLog};
 use crate::backend::{
     PlatformBackend, RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem,
+    SecretPromptCancel,
 };
 use crate::clock::{Clock, default_lease_ttl};
 use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
@@ -192,6 +195,17 @@ struct EngineState {
     pushed_external_excluded_windows: Vec<u32>,
 }
 
+struct ActiveSecretPromptEntry {
+    client_id: Option<u64>,
+    cancel: Arc<SecretPromptCancel>,
+}
+
+#[derive(Default)]
+struct SecretPromptCoordinator {
+    active: HashMap<String, ActiveSecretPromptEntry>,
+    queue: VecDeque<String>,
+}
+
 /// Core stateful engine shared by `desktopd` and unit/integration tests.
 pub struct DesktopEngine {
     backend: Arc<dyn PlatformBackend>,
@@ -206,6 +220,10 @@ pub struct DesktopEngine {
     /// Serializes external window exclusion updates (`SetExcludedWindows` and client disconnects)
     /// so backend updates always match the latest computed union without holding `state` during I/O.
     external_exclusion_lock: Mutex<()>,
+    /// Tracks active and queued native secret prompts independently of desktop control leases so
+    /// `cancel_secret_prompt`, UDS disconnect, and daemon shutdown cancel prompts without blocking.
+    secret_prompts: Mutex<SecretPromptCoordinator>,
+    secret_prompts_cv: Condvar,
 }
 
 impl DesktopEngine {
@@ -226,6 +244,8 @@ impl DesktopEngine {
             state: Mutex::new(EngineState::default()),
             overlay_op_lock: Mutex::new(()),
             external_exclusion_lock: Mutex::new(()),
+            secret_prompts: Mutex::new(SecretPromptCoordinator::default()),
+            secret_prompts_cv: Condvar::new(),
         }
     }
 
@@ -235,10 +255,80 @@ impl DesktopEngine {
         Arc::clone(&self.stream_hub)
     }
 
-    /// Close all active live stream subscriptions and stop their underlying capture feeds.
+    /// Close all active live stream subscriptions, cancel any open secret prompts, and stop
+    /// underlying capture feeds.
     pub fn shutdown_streams(&self) {
+        self.cancel_all_secret_prompts();
         self.stream_hub.shutdown();
         self.backend.release_warm_stream(true);
+    }
+
+    /// Cancel an active or queued secret prompt by `request_id`. Returns `true` if a live prompt
+    /// matched and was signalled to cancel.
+    pub fn cancel_secret_prompt(&self, request_id: &str) -> bool {
+        let key = request_id.trim();
+        let cancel = {
+            let coord = self
+                .secret_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coord.active.get(key).map(|e| Arc::clone(&e.cancel))
+        };
+        if let Some(token) = cancel {
+            let transitioned = token.cancel();
+            self.secret_prompts_cv.notify_all();
+            transitioned
+        } else {
+            false
+        }
+    }
+
+    /// Wake any secret-prompt queue waiters after an externally created [`SecretPromptCancel`]
+    /// token is cancelled (e.g. UDS client disconnect or daemon shutdown before registration).
+    pub fn notify_secret_prompt_waiters(&self) {
+        self.secret_prompts_cv.notify_all();
+    }
+
+    /// Execute `RequestSecretPrompt` using a caller-supplied pre-created cancellation token so
+    /// transport-level EOF or shutdown can cancel this specific request cleanly without racing
+    /// against `spawn_blocking` startup or touching another client's prompt with the same ID.
+    pub fn handle_request_secret_prompt_with_cancel(
+        &self,
+        client_id: Option<u64>,
+        params: RequestSecretPromptParams,
+        cancel: Arc<SecretPromptCancel>,
+    ) -> Result<RpcResult, RpcError> {
+        let rpc_start = Instant::now();
+        let res = self.handle_request_secret_prompt_inner(client_id, params, cancel);
+        if let Err(ref err) = res {
+            self.record_rpc_error(
+                "request_secret_prompt",
+                client_id,
+                None,
+                None,
+                err.code,
+                rpc_start.elapsed().as_millis() as u64,
+            );
+        }
+        res
+    }
+    /// Cancel every active or queued secret prompt (used on daemon shutdown).
+    pub fn cancel_all_secret_prompts(&self) {
+        let tokens: Vec<Arc<SecretPromptCancel>> = {
+            let coord = self
+                .secret_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coord
+                .active
+                .values()
+                .map(|e| Arc::clone(&e.cancel))
+                .collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+        self.secret_prompts_cv.notify_all();
     }
 
     /// Validate policy, screen lock, and Screen Recording permission, then open a live
@@ -334,6 +424,27 @@ impl DesktopEngine {
         };
         if let Some(union) = updated_union {
             self.backend.set_external_excluded_windows(&union);
+        }
+
+        // Cancel any active or queued secret prompts owned by the disconnected client so a crashed
+        // or timed-out caller never leaves a stale secret card floating on screen.
+        let owned_secret_tokens: Vec<Arc<SecretPromptCancel>> = {
+            let coord = self
+                .secret_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coord
+                .active
+                .values()
+                .filter(|entry| entry.client_id == Some(client_id))
+                .map(|entry| Arc::clone(&entry.cancel))
+                .collect()
+        };
+        if !owned_secret_tokens.is_empty() {
+            for token in owned_secret_tokens {
+                token.cancel();
+            }
+            self.secret_prompts_cv.notify_all();
         }
     }
 
@@ -814,7 +925,169 @@ impl DesktopEngine {
             RpcMethod::SetExcludedWindows(params) => {
                 self.handle_set_excluded_windows(client_id, params)
             }
+            RpcMethod::RequestSecretPrompt(params) => {
+                self.handle_request_secret_prompt(client_id, params)
+            }
+            RpcMethod::CancelSecretPrompt(params) => self.handle_cancel_secret_prompt(params),
         }
+    }
+
+    fn handle_request_secret_prompt(
+        &self,
+        client_id: Option<u64>,
+        params: RequestSecretPromptParams,
+    ) -> Result<RpcResult, RpcError> {
+        self.handle_request_secret_prompt_inner(
+            client_id,
+            params,
+            Arc::new(SecretPromptCancel::new()),
+        )
+    }
+
+    fn handle_request_secret_prompt_inner(
+        &self,
+        client_id: Option<u64>,
+        params: RequestSecretPromptParams,
+        cancel: Arc<SecretPromptCancel>,
+    ) -> Result<RpcResult, RpcError> {
+        params.validate()?;
+        let req_id = params.request_id.trim().to_string();
+        if cancel.is_cancelled() {
+            return Ok(RpcResult::SecretPrompt(SecretPromptResult::cancelled(
+                req_id,
+            )));
+        }
+        let now = self.clock.now();
+        let remaining = params.expires_at - now;
+        if remaining <= chrono::Duration::zero() {
+            return Ok(RpcResult::SecretPrompt(SecretPromptResult::timed_out(
+                req_id,
+            )));
+        }
+        if remaining.num_seconds() > MAX_SECRET_PROMPT_TTL_SECS {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "expires_at exceeds maximum allowed lifetime ({MAX_SECRET_PROMPT_TTL_SECS}s)"
+                ),
+                "Set expires_at within 24 hours of the current UTC time.",
+            ));
+        }
+
+        {
+            let mut coord = self
+                .secret_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() {
+                return Ok(RpcResult::SecretPrompt(SecretPromptResult::cancelled(
+                    req_id,
+                )));
+            }
+            if coord.active.contains_key(&req_id) {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("secret prompt request_id {req_id:?} is already active"),
+                    "Use a unique request_id or cancel the active prompt first with cancel_secret_prompt.",
+                ));
+            }
+            coord.active.insert(
+                req_id.clone(),
+                ActiveSecretPromptEntry {
+                    client_id,
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+            coord.queue.push_back(req_id.clone());
+        }
+
+        struct SecretPromptCleanupGuard<'a> {
+            engine: &'a DesktopEngine,
+            req_id: String,
+        }
+        impl Drop for SecretPromptCleanupGuard<'_> {
+            fn drop(&mut self) {
+                let mut coord = self
+                    .engine
+                    .secret_prompts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                coord.active.remove(&self.req_id);
+                coord.queue.retain(|id| id != &self.req_id);
+                self.engine.secret_prompts_cv.notify_all();
+            }
+        }
+        let _cleanup = SecretPromptCleanupGuard {
+            engine: self,
+            req_id: req_id.clone(),
+        };
+
+        // Wait until this request reaches the front of the presentation queue while responding
+        // immediately to cancellation or expiry.
+        {
+            let mut coord = self
+                .secret_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if cancel.is_cancelled() {
+                    return Ok(RpcResult::SecretPrompt(SecretPromptResult::cancelled(
+                        req_id,
+                    )));
+                }
+                let remaining_now = params.expires_at - self.clock.now();
+                if remaining_now <= chrono::Duration::zero() {
+                    return Ok(RpcResult::SecretPrompt(SecretPromptResult::timed_out(
+                        req_id,
+                    )));
+                }
+                if coord.queue.front().map(String::as_str) == Some(req_id.as_str()) {
+                    break;
+                }
+                let wait_for = remaining_now
+                    .to_std()
+                    .unwrap_or(StdDuration::from_millis(50))
+                    .min(StdDuration::from_millis(50));
+                coord = match self.secret_prompts_cv.wait_timeout(coord, wait_for) {
+                    Ok((g, _)) => g,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Ok(RpcResult::SecretPrompt(SecretPromptResult::cancelled(
+                req_id,
+            )));
+        }
+        let remaining_for_ui = params.expires_at - self.clock.now();
+        let Ok(timeout) = remaining_for_ui.to_std() else {
+            return Ok(RpcResult::SecretPrompt(SecretPromptResult::timed_out(
+                req_id,
+            )));
+        };
+        if timeout.is_zero() {
+            return Ok(RpcResult::SecretPrompt(SecretPromptResult::timed_out(
+                req_id,
+            )));
+        }
+
+        // Never audit-log secret values or persist them anywhere; return strictly to caller.
+        let result = self.backend.prompt_secret(&params, timeout, cancel)?;
+        Ok(RpcResult::SecretPrompt(result))
+    }
+
+    fn handle_cancel_secret_prompt(
+        &self,
+        params: CancelSecretPromptParams,
+    ) -> Result<RpcResult, RpcError> {
+        params.validate()?;
+        let req_id = params.request_id.trim().to_string();
+        let cancelled = self.cancel_secret_prompt(&req_id);
+        Ok(RpcResult::SecretPromptCancelled {
+            request_id: req_id,
+            cancelled,
+        })
     }
 
     fn handle_set_excluded_windows(
@@ -5824,6 +6097,8 @@ fn rpc_method_name(method: &RpcMethod) -> &'static str {
         RpcMethod::Overlay(_) => "overlay",
         RpcMethod::Stream(_) => "stream",
         RpcMethod::SetExcludedWindows(_) => "set_excluded_windows",
+        RpcMethod::RequestSecretPrompt(_) => "request_secret_prompt",
+        RpcMethod::CancelSecretPrompt(_) => "cancel_secret_prompt",
     }
 }
 
@@ -9108,5 +9383,330 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(denied_display_deny_apps.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn secret_prompt_save_decline_expiry_no_audit_and_no_lease() {
+        use desktop_proto::{SecretFieldSpec, SecretPromptStatus, SecretValues};
+        use tempfile::TempDir;
+
+        use crate::clock::MockClock;
+        use crate::mock::{MockBackend, MockSecretPromptOutcome};
+
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let audit_path = tmp.path().join("events.jsonl");
+        let engine = DesktopEngine::new(
+            Arc::clone(&backend) as Arc<dyn PlatformBackend>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // Client 1 holds an exclusive desktop control lease.
+        let lease_res = engine
+            .handle(
+                Some(1),
+                None,
+                Some("holder"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap();
+        assert!(matches!(lease_res, RpcResult::Session { .. }));
+
+        // Client 2 calls request_secret_prompt while Client 1 holds the lease: must succeed without LeaseBusy.
+        let mut expected = SecretValues::new();
+        expected.insert("token".into(), "top-secret-token-42".into());
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::Save(expected));
+
+        let saved = engine
+            .handle(
+                Some(2),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-1".into(),
+                    label: "Staging API Token".into(),
+                    reason: "Deploy release artifact".into(),
+                    fields: vec![SecretFieldSpec {
+                        name: "token".into(),
+                        label: "Token".into(),
+                        optional: false,
+                    }],
+                    url: Some("https://example.com/tokens".into()),
+                    agent_id: "antigravity:t3-1".into(),
+                    expires_at: clock.now() + chrono::Duration::seconds(300),
+                }),
+            )
+            .unwrap();
+        match saved {
+            RpcResult::SecretPrompt(res) => {
+                assert_eq!(res.request_id, "sec-1");
+                assert_eq!(res.status, SecretPromptStatus::Saved);
+                assert_eq!(
+                    res.values.as_ref().and_then(|v| v.get("token")),
+                    Some("top-secret-token-42")
+                );
+            }
+            other => panic!("expected SecretPrompt, got {other:?}"),
+        }
+
+        // Audit log must never contain secret bytes.
+        if audit_path.exists() {
+            let log_text = std::fs::read_to_string(&audit_path).unwrap();
+            assert!(!log_text.contains("top-secret-token-42"));
+            assert!(!log_text.contains("sec-1"));
+        }
+
+        // Already-expired prompt returns TimedOut immediately without invoking backend.
+        let calls_before = backend.state.lock().unwrap().secret_prompt_requests.len();
+        let expired = engine
+            .handle(
+                Some(2),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-expired".into(),
+                    label: "Expired".into(),
+                    reason: "Already past expires_at".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:t3-1".into(),
+                    expires_at: clock.now() - chrono::Duration::seconds(1),
+                }),
+            )
+            .unwrap();
+        match expired {
+            RpcResult::SecretPrompt(res) => {
+                assert_eq!(res.status, SecretPromptStatus::TimedOut);
+                assert!(res.values.is_none());
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().secret_prompt_requests.len(),
+            calls_before
+        );
+
+        // Excessive TTL (> 24h + 5m) is rejected with InvalidInput.
+        let too_far = engine
+            .handle(
+                Some(2),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-far".into(),
+                    label: "Too far".into(),
+                    reason: "Far future".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:t3-1".into(),
+                    expires_at: clock.now() + chrono::Duration::hours(48),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(too_far.code, ErrorCode::InvalidInput);
+
+        // Decline path returns Declined with values omitted.
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::Decline);
+        let declined = engine
+            .handle(
+                Some(2),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-declined".into(),
+                    label: "Password".into(),
+                    reason: "User declines".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:t3-1".into(),
+                    expires_at: clock.now() + chrono::Duration::seconds(60),
+                }),
+            )
+            .unwrap();
+        match declined {
+            RpcResult::SecretPrompt(res) => {
+                assert_eq!(res.status, SecretPromptStatus::Declined);
+                assert!(res.values.is_none());
+            }
+            other => panic!("expected Declined, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn secret_prompt_cancel_duplicate_queued_and_disconnect() {
+        use desktop_proto::SecretPromptStatus;
+        use tempfile::TempDir;
+
+        use crate::clock::SystemClock;
+        use crate::mock::{MockBackend, MockSecretPromptOutcome};
+
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            Arc::clone(&backend) as Arc<dyn PlatformBackend>,
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        // Cancelling an unknown ID returns cancelled: false.
+        let unknown = engine
+            .handle(
+                Some(9),
+                None,
+                Some("agent-board"),
+                RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                    request_id: "nonexistent".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            unknown,
+            RpcResult::SecretPromptCancelled {
+                request_id: "nonexistent".into(),
+                cancelled: false,
+            }
+        );
+
+        // Start a blocking secret prompt on thread 1.
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::WaitUntilCancelled);
+        let eng1 = Arc::clone(&engine);
+        let h1 = std::thread::spawn(move || {
+            eng1.handle(
+                Some(10),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-live".into(),
+                    label: "Sudo".into(),
+                    reason: "Update plist".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:t3-10".into(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+                }),
+            )
+        });
+
+        // Wait until backend received sec-live.
+        for _ in 0..100 {
+            if backend.state.lock().unwrap().secret_prompt_requests.len() == 1 {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().secret_prompt_requests.len(),
+            1
+        );
+
+        // Duplicate active request_id is rejected immediately.
+        let dup = engine
+            .handle(
+                Some(11),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-live".into(),
+                    label: "Dup".into(),
+                    reason: "Dup".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:t3-11".into(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(dup.code, ErrorCode::InvalidInput);
+
+        // Queue a second prompt sec-queued on client 12, then disconnect client 12 while queued.
+        let eng2 = Arc::clone(&engine);
+        let h2 = std::thread::spawn(move || {
+            eng2.handle(
+                Some(12),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                    request_id: "sec-queued".into(),
+                    label: "Queued".into(),
+                    reason: "Queued behind sec-live".into(),
+                    fields: vec![],
+                    url: None,
+                    agent_id: "antigravity:t3-12".into(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+                }),
+            )
+        });
+
+        for _ in 0..100 {
+            let queued = engine
+                .secret_prompts
+                .lock()
+                .unwrap()
+                .active
+                .contains_key("sec-queued");
+            if queued {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+
+        // Disconnecting client 12 cancels sec-queued immediately without unblocking sec-live.
+        engine.on_client_disconnect(12);
+        let res2 = h2.join().unwrap().unwrap();
+        match res2 {
+            RpcResult::SecretPrompt(r) => {
+                assert_eq!(r.request_id, "sec-queued");
+                assert_eq!(r.status, SecretPromptStatus::Cancelled);
+            }
+            other => panic!("expected Cancelled for queued prompt, got {other:?}"),
+        }
+
+        // Remote cancel_secret_prompt cancels sec-live immediately.
+        let cancel_res = engine
+            .handle(
+                Some(13),
+                None,
+                Some("agent-board"),
+                RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                    request_id: "sec-live".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            cancel_res,
+            RpcResult::SecretPromptCancelled {
+                request_id: "sec-live".into(),
+                cancelled: true,
+            }
+        );
+
+        let res1 = h1.join().unwrap().unwrap();
+        match res1 {
+            RpcResult::SecretPrompt(r) => {
+                assert_eq!(r.request_id, "sec-live");
+                assert_eq!(r.status, SecretPromptStatus::Cancelled);
+                assert!(r.values.is_none());
+            }
+            other => panic!("expected Cancelled for live prompt, got {other:?}"),
+        }
     }
 }

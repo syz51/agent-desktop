@@ -992,7 +992,9 @@ fn method_may_acquire_lease(method: &RpcMethod) -> bool {
         | RpcMethod::PolicyGet
         | RpcMethod::PolicySet(_)
         | RpcMethod::Stream(_)
-        | RpcMethod::SetExcludedWindows(_) => false,
+        | RpcMethod::SetExcludedWindows(_)
+        | RpcMethod::RequestSecretPrompt(_)
+        | RpcMethod::CancelSecretPrompt(_) => false,
     }
 }
 

@@ -4,14 +4,16 @@ use std::time::{Duration as StdDuration, Instant};
 
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FocusMode, ImageFormat, KeyCombo,
-    Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect, RpcError,
-    ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod, UiNode,
-    WindowInfo, best_matching_window, filter_windows_by_app,
+    Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect,
+    RequestSecretPromptParams, RpcError, ScreenState, ScreenshotTarget, ScrollDirection,
+    SecretPromptResult, SecretValues, Snapshot, SnapshotParams, TextMethod, UiNode, WindowInfo,
+    best_matching_window, filter_windows_by_app,
 };
 
 use crate::backend::{
     ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
-    ResolvedOverlayItem, ResolvedRef, StepExecInfo, Timestamp, VisualSample, VisualSource,
+    ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo, Timestamp, VisualSample,
+    VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
@@ -80,6 +82,14 @@ pub enum MockConfirmOutcome {
     Stop,
 }
 
+#[derive(Debug, Clone)]
+pub enum MockSecretPromptOutcome {
+    Save(SecretValues),
+    Decline,
+    WaitUntilCancelled,
+    Error(RpcError),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedMoveWindow {
     pub window_id: u32,
@@ -112,6 +122,8 @@ pub struct MockState {
     pub confirm_dialog_calls: usize,
     pub confirm_step_calls: Vec<RecordedConfirmStep>,
     pub scripted_confirm_outcomes: std::collections::VecDeque<MockConfirmOutcome>,
+    pub secret_prompt_requests: Vec<RequestSecretPromptParams>,
+    pub scripted_secret_outcomes: std::collections::VecDeque<MockSecretPromptOutcome>,
     pub actions_log: Vec<String>,
     pub open_app_calls: Vec<(String, FocusMode)>,
     pub open_url_calls: Vec<(String, bool)>,
@@ -1453,6 +1465,34 @@ impl PlatformBackend for MockBackend {
             text: format!("mock-{mode:?}-{}", ref_id.unwrap_or("focused")),
             source: "mock".into(),
         })
+    }
+
+    fn prompt_secret(
+        &self,
+        params: &RequestSecretPromptParams,
+        timeout: StdDuration,
+        cancel: Arc<SecretPromptCancel>,
+    ) -> Result<SecretPromptResult, RpcError> {
+        let outcome = {
+            let mut st = self.state.lock().unwrap();
+            st.secret_prompt_requests.push(params.clone());
+            st.scripted_secret_outcomes
+                .pop_front()
+                .unwrap_or(MockSecretPromptOutcome::Decline)
+        };
+        let req_id = params.request_id.trim().to_string();
+        match outcome {
+            MockSecretPromptOutcome::Save(values) => Ok(SecretPromptResult::saved(req_id, values)),
+            MockSecretPromptOutcome::Decline => Ok(SecretPromptResult::declined(req_id)),
+            MockSecretPromptOutcome::WaitUntilCancelled => {
+                if cancel.wait_timeout(timeout) {
+                    Ok(SecretPromptResult::cancelled(req_id))
+                } else {
+                    Ok(SecretPromptResult::timed_out(req_id))
+                }
+            }
+            MockSecretPromptOutcome::Error(err) => Err(err),
+        }
     }
 }
 

@@ -1,7 +1,10 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use crate::stream::StreamParams;
 use crate::types::{
@@ -33,6 +36,17 @@ pub const MAX_OPEN_FILE_PATH_CHARS: usize = 4_096;
 pub const MAX_EXCLUDED_WINDOWS: usize = 32;
 pub const MIN_SCREENSHOT_MAX_WIDTH: u32 = 64;
 pub const MAX_SCREENSHOT_MAX_WIDTH: u32 = 8_192;
+pub const MAX_SECRET_REQUEST_ID_CHARS: usize = 128;
+pub const MAX_SECRET_LABEL_CHARS: usize = 160;
+pub const MAX_SECRET_REASON_CHARS: usize = 1_024;
+pub const MAX_SECRET_AGENT_ID_CHARS: usize = 128;
+pub const MAX_SECRET_FIELDS: usize = 8;
+pub const MAX_SECRET_FIELD_NAME_CHARS: usize = 64;
+pub const MAX_SECRET_FIELD_LABEL_CHARS: usize = 128;
+/// Maximum allowed secret prompt lifetime (24 h + 5 min clock-skew allowance).
+pub const MAX_SECRET_PROMPT_TTL_SECS: i64 = 86_400 + 300;
+/// Key used in `SecretPromptResult.values` when `fields` is omitted or empty.
+pub const DEFAULT_SECRET_FIELD_NAME: &str = "value";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,6 +177,303 @@ pub enum RpcMethod {
     PolicySet(PolicyConfig),
     Stream(StreamParams),
     SetExcludedWindows(ExcludeWindowsParams),
+    RequestSecretPrompt(RequestSecretPromptParams),
+    CancelSecretPrompt(CancelSecretPromptParams),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretFieldSpec {
+    pub name: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestSecretPromptParams {
+    pub request_id: String,
+    pub label: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<SecretFieldSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub agent_id: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl RequestSecretPromptParams {
+    /// Validate static field bounds, identifier safety, uniqueness, and optional `http(s)` URL.
+    pub fn validate(&self) -> Result<(), RpcError> {
+        validate_secret_request_id(&self.request_id)?;
+
+        let label = self.label.trim();
+        if label.is_empty()
+            || label.chars().count() > MAX_SECRET_LABEL_CHARS
+            || label.chars().any(char::is_control)
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "label must be 1..={MAX_SECRET_LABEL_CHARS} printable characters without control chars"
+                ),
+                "Pass a concise single-line title describing the secret being requested.",
+            ));
+        }
+
+        let reason = self.reason.trim();
+        if reason.is_empty()
+            || reason.chars().count() > MAX_SECRET_REASON_CHARS
+            || reason
+                .chars()
+                .any(|c| c == '\0' || (c.is_control() && c != '\n'))
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "reason must be 1..={MAX_SECRET_REASON_CHARS} characters without NUL or control chars"
+                ),
+                "Explain briefly why the agent needs this secret.",
+            ));
+        }
+
+        let agent_id = self.agent_id.trim();
+        if agent_id.is_empty()
+            || agent_id.chars().count() > MAX_SECRET_AGENT_ID_CHARS
+            || agent_id.chars().any(char::is_control)
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "agent_id must be 1..={MAX_SECRET_AGENT_ID_CHARS} printable characters without control chars"
+                ),
+                "Pass the requesting agent identifier (e.g. \"antigravity:t3-1234\").",
+            ));
+        }
+
+        if self.fields.len() > MAX_SECRET_FIELDS {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!("fields accepts at most {MAX_SECRET_FIELDS} entries"),
+                "Request at most 8 secret fields per card.",
+            ));
+        }
+        let mut seen = HashSet::with_capacity(self.fields.len());
+        for (idx, field) in self.fields.iter().enumerate() {
+            let name = field.name.trim();
+            if name.is_empty()
+                || name.chars().count() > MAX_SECRET_FIELD_NAME_CHARS
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "fields[{idx}].name must be 1..={MAX_SECRET_FIELD_NAME_CHARS} ASCII [A-Za-z0-9_.-] characters"
+                    ),
+                    "Use short identifier keys like \"password\", \"api_key\", or \"token\".",
+                ));
+            }
+            if !seen.insert(name.to_string()) {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("fields[{idx}].name {name:?} is duplicated"),
+                    "Ensure every field name in fields[] is unique.",
+                ));
+            }
+            let flabel = field.label.trim();
+            if flabel.is_empty()
+                || flabel.chars().count() > MAX_SECRET_FIELD_LABEL_CHARS
+                || flabel.chars().any(char::is_control)
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "fields[{idx}].label must be 1..={MAX_SECRET_FIELD_LABEL_CHARS} printable characters"
+                    ),
+                    "Pass a human-readable single-line label for each field.",
+                ));
+            }
+        }
+
+        if let Some(url) = &self.url {
+            validate_open_url(url).map_err(|err| RpcError {
+                code: err.code,
+                message: format!("url: {}", err.message),
+                next: err.next,
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// Return the normalized non-empty list of fields to render on the card.
+    ///
+    /// When `fields` is omitted or empty, synthesizes one required field keyed under
+    /// [`DEFAULT_SECRET_FIELD_NAME`] (`"value"`).
+    #[must_use]
+    pub fn effective_fields(&self) -> Vec<SecretFieldSpec> {
+        if self.fields.is_empty() {
+            vec![SecretFieldSpec {
+                name: DEFAULT_SECRET_FIELD_NAME.to_string(),
+                label: self.label.trim().to_string(),
+                optional: false,
+            }]
+        } else {
+            self.fields
+                .iter()
+                .map(|f| SecretFieldSpec {
+                    name: f.name.trim().to_string(),
+                    label: f.label.trim().to_string(),
+                    optional: f.optional,
+                })
+                .collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelSecretPromptParams {
+    pub request_id: String,
+}
+
+impl CancelSecretPromptParams {
+    pub fn validate(&self) -> Result<(), RpcError> {
+        validate_secret_request_id(&self.request_id)
+    }
+}
+
+fn validate_secret_request_id(request_id: &str) -> Result<(), RpcError> {
+    let trimmed = request_id.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_SECRET_REQUEST_ID_CHARS
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "request_id must be 1..={MAX_SECRET_REQUEST_ID_CHARS} non-whitespace printable characters"
+            ),
+            "Pass a unique non-empty request_id (e.g. UUID or ULID).",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPromptStatus {
+    Saved,
+    Declined,
+    Cancelled,
+    TimedOut,
+}
+
+/// In-memory map of entered secret values with redacted `Debug` and automatic `Zeroize` on drop.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretValues(BTreeMap<String, String>);
+
+impl SecretValues {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn insert(&mut self, name: String, value: String) {
+        self.0.insert(name, value);
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+impl Zeroize for SecretValues {
+    fn zeroize(&mut self) {
+        let map = std::mem::take(&mut self.0);
+        for (mut k, mut v) in map {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
+impl Drop for SecretValues {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for SecretValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED {} field(s)]", self.0.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretPromptResult {
+    pub request_id: String,
+    pub status: SecretPromptStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<SecretValues>,
+}
+
+impl SecretPromptResult {
+    #[must_use]
+    pub fn saved(request_id: impl Into<String>, values: SecretValues) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: SecretPromptStatus::Saved,
+            values: Some(values),
+        }
+    }
+
+    #[must_use]
+    pub fn declined(request_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: SecretPromptStatus::Declined,
+            values: None,
+        }
+    }
+
+    #[must_use]
+    pub fn cancelled(request_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: SecretPromptStatus::Cancelled,
+            values: None,
+        }
+    }
+
+    #[must_use]
+    pub fn timed_out(request_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: SecretPromptStatus::TimedOut,
+            values: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1111,6 +1422,11 @@ pub enum RpcResult {
     ExcludedWindows {
         count: usize,
     },
+    SecretPrompt(SecretPromptResult),
+    SecretPromptCancelled {
+        request_id: String,
+        cancelled: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -2043,5 +2359,145 @@ mod tests {
                 "expected InvalidInput for {bad_json}"
             );
         }
+    }
+
+    #[test]
+    fn validates_and_roundtrips_secret_prompt_rpc_and_redacts_debug() {
+        let expires_at = DateTime::parse_from_rfc3339("2026-12-26T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let params = RequestSecretPromptParams {
+            request_id: "sec-req-01".into(),
+            label: "API Token".into(),
+            reason: "Authenticate CLI tool against staging API".into(),
+            fields: vec![
+                SecretFieldSpec {
+                    name: "token".into(),
+                    label: "Personal Access Token".into(),
+                    optional: false,
+                },
+                SecretFieldSpec {
+                    name: "org".into(),
+                    label: "Org Slug".into(),
+                    optional: true,
+                },
+            ],
+            url: Some("https://example.com/settings/tokens".into()),
+            agent_id: "antigravity:t3-1234".into(),
+            expires_at,
+        };
+        params.validate().unwrap();
+        assert_eq!(params.effective_fields().len(), 2);
+
+        let method = RpcMethod::RequestSecretPrompt(params.clone());
+        let encoded = serde_json::to_string(&method).unwrap();
+        assert!(encoded.contains("\"request_secret_prompt\""));
+        let decoded: RpcMethod = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, method);
+
+        // Omitting fields defaults to a single required "value" field.
+        let single_json = r#"{
+            "request_id": "sec-req-02",
+            "label": "Sudo password",
+            "reason": "Install LaunchAgent",
+            "agent_id": "antigravity:t3-9999",
+            "expires_at": "2026-12-26T08:00:00Z"
+        }"#;
+        let single: RequestSecretPromptParams = serde_json::from_str(single_json).unwrap();
+        single.validate().unwrap();
+        let eff = single.effective_fields();
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].name, DEFAULT_SECRET_FIELD_NAME);
+        assert_eq!(eff[0].label, "Sudo password");
+        assert!(!eff[0].optional);
+
+        // Reject unsafe URL schemes, duplicate field names, empty IDs, and too many fields.
+        let mut bad_url = single.clone();
+        bad_url.url = Some("javascript:alert(1)".into());
+        assert_eq!(
+            bad_url.validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut bad_file_url = single.clone();
+        bad_file_url.url = Some("file:///etc/passwd".into());
+        assert_eq!(
+            bad_file_url.validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut dup_fields = single.clone();
+        dup_fields.fields = vec![
+            SecretFieldSpec {
+                name: "k".into(),
+                label: "Key 1".into(),
+                optional: false,
+            },
+            SecretFieldSpec {
+                name: "k".into(),
+                label: "Key 2".into(),
+                optional: false,
+            },
+        ];
+        assert_eq!(
+            dup_fields.validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut too_many = single.clone();
+        too_many.fields = (0..=MAX_SECRET_FIELDS)
+            .map(|i| SecretFieldSpec {
+                name: format!("f{i}"),
+                label: format!("Field {i}"),
+                optional: false,
+            })
+            .collect();
+        assert_eq!(
+            too_many.validate().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // SecretValues Debug never leaks plaintext and zeroize empties the map.
+        let mut vals = SecretValues::new();
+        vals.insert("token".into(), "super-secret-value-999".into());
+        let res = RpcResult::SecretPrompt(SecretPromptResult::saved("sec-req-01", vals));
+        let debug_str = format!("{res:?}");
+        assert!(!debug_str.contains("super-secret-value-999"));
+        assert!(debug_str.contains("REDACTED"));
+
+        let wire = serde_json::to_string(&res).unwrap();
+        assert!(wire.contains("\"secret_prompt\""));
+        assert!(wire.contains("\"saved\""));
+        let res_rt: RpcResult = serde_json::from_str(&wire).unwrap();
+        assert_eq!(res_rt, res);
+
+        // Declined result omits values on the wire.
+        let declined = RpcResult::SecretPrompt(SecretPromptResult::declined("sec-req-01"));
+        let dec_wire = serde_json::to_string(&declined).unwrap();
+        assert!(!dec_wire.contains("values"));
+        assert_eq!(
+            serde_json::from_str::<RpcResult>(&dec_wire).unwrap(),
+            declined
+        );
+
+        // CancelSecretPrompt roundtrip + validation.
+        let cancel = RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+            request_id: "sec-req-01".into(),
+        });
+        let cancel_wire = serde_json::to_string(&cancel).unwrap();
+        assert!(cancel_wire.contains("\"cancel_secret_prompt\""));
+        assert_eq!(
+            serde_json::from_str::<RpcMethod>(&cancel_wire).unwrap(),
+            cancel
+        );
+        assert_eq!(
+            CancelSecretPromptParams {
+                request_id: "bad id".into(),
+            }
+            .validate()
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidInput
+        );
     }
 }
