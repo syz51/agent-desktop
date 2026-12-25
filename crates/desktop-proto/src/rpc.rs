@@ -684,6 +684,66 @@ fn validate_step(
                 ));
             }
         }
+        ActionStep::MoveWindow {
+            display,
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
+            if x.is_some() != y.is_some() {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "step {idx}: move_window requires both x and y when specifying coordinates"
+                    ),
+                    "Provide both x and y, or omit both and pass display/width/height.",
+                ));
+            }
+            if display.is_none() && x.is_none() && width.is_none() && height.is_none() {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "step {idx}: move_window requires display, x/y coordinates, or width/height"
+                    ),
+                    "Pass display (e.g. display: 1), x and y, and/or width and height.",
+                ));
+            }
+            if let (Some(vx), Some(vy)) = (*x, *y) {
+                if !vx.is_finite() || !vy.is_finite() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidInput,
+                        format!("step {idx}: move_window coordinates must be finite"),
+                    ));
+                }
+                if display.is_some() && (vx < 0.0 || vy < 0.0) {
+                    return Err(RpcError::with_next(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "step {idx}: move_window display-local coordinates must be non-negative"
+                        ),
+                        "Give non-negative display-local x, y within the target display, or omit display for global coordinates.",
+                    ));
+                }
+            }
+            if let Some(vw) = *width
+                && (!vw.is_finite() || vw <= 0.0)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: move_window width must be a positive finite number"),
+                ));
+            }
+            if let Some(vh) = *height
+                && (!vh.is_finite() || vh <= 0.0)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    format!("step {idx}: move_window height must be a positive finite number"),
+                ));
+            }
+        }
         ActionStep::FocusWindow { .. } | ActionStep::ReadText { .. } => {}
     }
     Ok(())
@@ -1946,6 +2006,41 @@ mod tests {
                 parsed.validate().unwrap_err().code,
                 ErrorCode::InvalidInput,
                 "expected InvalidInput for {bad_wait}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_and_roundtrips_move_window_step() {
+        for ok_json in [
+            r#"{"steps":[{"op":"move_window","window_id":42,"display":1}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"display":1,"x":100,"y":50}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"x":-1500,"y":-900}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"width":1000,"height":700,"confirm":true}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"display":0,"width":900}]}"#,
+        ] {
+            let parsed: ActParams = serde_json::from_str(ok_json).unwrap();
+            parsed
+                .validate(true)
+                .unwrap_or_else(|e| panic!("{ok_json}: {e}"));
+            let rt: ActParams =
+                serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(rt, parsed);
+        }
+
+        for bad_json in [
+            r#"{"steps":[{"op":"move_window","window_id":42}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"x":100}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"y":100}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"display":1,"x":-10,"y":20}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"width":0}]}"#,
+            r#"{"steps":[{"op":"move_window","window_id":42,"height":-50}]}"#,
+        ] {
+            let parsed: ActParams = serde_json::from_str(bad_json).unwrap();
+            assert_eq!(
+                parsed.validate(true).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for {bad_json}"
             );
         }
     }

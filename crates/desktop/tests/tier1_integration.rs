@@ -14,9 +14,9 @@ use desktop_core::{
 };
 use desktop_daemon::server::serve_uds;
 use desktop_proto::{
-    ActParams, ActionStep, ErrorCode, FocusMode, OverlayItem, OverlayParams, OverlayStyle,
-    OverlayTarget, PostAction, Rect, RpcMethod, RpcResult, SessionStartParams, StreamEvent,
-    StreamParams, Target,
+    ActParams, ActionStep, DisplayInfo, ErrorCode, FocusMode, OverlayItem, OverlayParams,
+    OverlayStyle, OverlayTarget, Point, PostAction, Rect, RpcMethod, RpcResult, SessionStartParams,
+    StreamEvent, StreamParams, Target,
 };
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -547,6 +547,115 @@ async fn tier1_stream_overlay_dry_run_yield_pause_and_confirm_together_over_uds(
     })
     .await
     .expect("dropping UDS stream must immediately clean up subscriber and capture stream");
+
+    let _ = tx.send(true);
+    let _ = uds_task.await;
+}
+
+#[tokio::test]
+async fn uds_act_display_relative_drag_and_move_window_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("desktopd.sock");
+    let backend = Arc::new(MockBackend::new());
+    backend
+        .state
+        .lock()
+        .unwrap()
+        .extra_displays
+        .push(DisplayInfo {
+            index: 1,
+            id: 2,
+            main: false,
+            bounds: Rect {
+                x: -1728.0,
+                y: -1117.0,
+                width: 1728.0,
+                height: 1117.0,
+            },
+            pixel_width: 3456,
+            pixel_height: 2234,
+            scale: 2.0,
+        });
+    let policy = PolicyStore::new(tmp.path().join("policy.toml"));
+    let audit = AuditLog::new(tmp.path());
+    let engine = Arc::new(DesktopEngine::new(
+        backend.clone(),
+        Arc::new(SystemClock),
+        policy,
+        audit,
+    ));
+    let (tx, rx) = watch::channel(false);
+    let uds_task = tokio::spawn(serve_uds(sock.clone(), engine, rx));
+    wait_for_socket(&sock).await;
+
+    let bin = env!("CARGO_BIN_EXE_desktop");
+    let steps_json = serde_json::json!([
+        {
+            "op": "drag",
+            "from": { "display": 0, "x": 100.0, "y": 200.0 },
+            "to": { "display": 1, "x": 500.0, "y": 300.0 }
+        },
+        {
+            "op": "move_window",
+            "window_id": 101,
+            "display": 1
+        }
+    ])
+    .to_string();
+
+    let out = Command::new(bin)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--json",
+            "act",
+            &steps_json,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "desktop act failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["completed"], 2, "response: {parsed}");
+    assert!(parsed["error"].is_null(), "response: {parsed}");
+    assert_eq!(parsed["steps"][0]["op"], "drag");
+    assert_eq!(parsed["steps"][1]["op"], "move_window");
+    assert!(
+        parsed["steps"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("display 1"),
+        "expected display 1 in detail: {parsed}"
+    );
+
+    {
+        let st = backend.state.lock().unwrap();
+        assert_eq!(
+            st.drag_calls,
+            vec![(
+                Point { x: 100.0, y: 200.0 },
+                Point {
+                    x: -1228.0,
+                    y: -817.0
+                },
+                FocusMode::Auto,
+            )]
+        );
+        assert_eq!(st.move_window_calls.len(), 1);
+        assert_eq!(st.move_window_calls[0].window_id, 101);
+        assert_eq!(
+            st.move_window_calls[0].position,
+            Some(Point {
+                x: -1628.0,
+                y: -1037.0
+            })
+        );
+    }
 
     let _ = tx.send(true);
     let _ = uds_task.await;

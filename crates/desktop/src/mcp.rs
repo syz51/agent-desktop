@@ -598,7 +598,7 @@ pub fn tools() -> Vec<Tool> {
             "text": { "type": "string" },
             "from": { "type": "string" },
             "quiet_ms": { "type": "integer" },
-            "target": { "type": "object", "description": "see screenshot" },
+            "target": { "type": "object" },
             "conditions": { "type": "array", "items": { "type": "object" } }
         },
         "additionalProperties": false
@@ -607,8 +607,8 @@ pub fn tools() -> Vec<Tool> {
         "type": "object",
         "required": ["op"],
         "description": concat!(
-            "T=ref|query|x,y(last-shot|display px);",
-            "click|hover|scroll|drag|set_text|set_clipboard|key|open_app|open_url|open_file|focus_window|menu|read_text|wait|sleep{ms<=5000}|overlay|session_end"
+            "T=ref|query|x,y(shot px|display pt);",
+            "click|hover|scroll|drag|set_text|set_clipboard|key|open_app|open_url|open_file|focus_window|move_window|menu|read_text|wait|sleep{ms<=5000}|overlay|session_end"
         ),
         "properties": {
             "op": {
@@ -624,6 +624,7 @@ pub fn tools() -> Vec<Tool> {
                     "open_url",
                     "open_file",
                     "focus_window",
+                    "move_window",
                     "menu",
                     "read_text",
                     "set_clipboard",
@@ -638,6 +639,8 @@ pub fn tools() -> Vec<Tool> {
             "role": { "type": "string" },
             "x": { "type": "number" },
             "y": { "type": "number" },
+            "width": { "type": "number" },
+            "height": { "type": "number" },
             "display": { "type": "integer" },
             "button": { "type": "string", "enum": ["left", "right", "middle"] },
             "count": { "type": "integer" },
@@ -722,7 +725,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "snapshot",
-            "Compact AX tree with @eN refs.",
+            "AX tree with @eN refs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -740,7 +743,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "find",
-            "Search AX tree for @eN refs.",
+            "Find @eN refs.",
             json!({
                 "type": "object",
                 "required": ["query"],
@@ -1306,6 +1309,7 @@ mod tests {
             "open_url",
             "open_file",
             "focus_window",
+            "move_window",
             "menu",
             "read_text",
             "set_clipboard",
@@ -1335,6 +1339,8 @@ mod tests {
             "role",
             "x",
             "y",
+            "width",
+            "height",
             "display",
             "button",
             "count",
@@ -1505,12 +1511,12 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(steps_desc.contains("sleep{ms<=5000}"));
-        assert!(steps_desc.contains("last-shot|display px"));
+        assert!(steps_desc.contains("shot px|display pt"));
 
         let act_bytes = serde_json::to_string(act).unwrap().len();
         assert!(
-            act_bytes <= 2_650,
-            "act tool compact JSON ({act_bytes} B) exceeded 2650 B ceiling (with inlined until schema; still below 3015 B baseline)"
+            act_bytes <= 2_700,
+            "act tool compact JSON ({act_bytes} B) exceeded 2700 B ceiling (with inlined until schema + move_window; still below 3015 B baseline)"
         );
 
         let total_tools_bytes: usize = all_tools

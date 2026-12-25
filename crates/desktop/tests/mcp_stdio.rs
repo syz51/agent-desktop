@@ -113,9 +113,10 @@ async fn compiled_desktop_mcp_binary_full_jsonrpc_flow() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(act_ops.len(), 17);
+    assert_eq!(act_ops.len(), 18);
     assert!(act_ops.contains(&"open_url"));
     assert!(act_ops.contains(&"open_file"));
+    assert!(act_ops.contains(&"move_window"));
     assert!(act_ops.contains(&"read_text"));
     assert!(act_ops.contains(&"set_clipboard"));
     assert!(act_ops.contains(&"overlay"));

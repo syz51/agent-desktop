@@ -314,6 +314,16 @@ mod macos_backend {
             windows::focus_window(window_id)
         }
 
+        fn move_window(
+            &self,
+            window_id: u32,
+            position: Option<Point>,
+            size: Option<(f64, f64)>,
+            focus_mode: FocusMode,
+        ) -> Result<(WindowInfo, bool), RpcError> {
+            ax::move_window(window_id, position, size, focus_mode)
+        }
+
         fn snapshot(
             &self,
             params: &SnapshotParams,

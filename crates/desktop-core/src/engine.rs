@@ -14,9 +14,9 @@ use desktop_proto::{
     OverlayStyle, OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
     RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams, ScreenshotResult,
     ScreenshotTarget, ScrollDirection, SessionStartParams, Snapshot, SnapshotDiff, SnapshotParams,
-    StepOutcome, StreamParams, Target, WaitCondition, parse_key_combo, parse_modifiers,
-    parse_overlay_color, sanitize_text, screenshot_to_global, truncate_read_text,
-    validate_open_file_path, validate_open_url,
+    StepOutcome, StreamParams, Target, WaitCondition, display_local_to_global, parse_key_combo,
+    parse_modifiers, parse_overlay_color, plan_move_window, sanitize_text, screenshot_to_global,
+    truncate_read_text, validate_open_file_path, validate_open_url,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -2627,22 +2627,46 @@ impl DesktopEngine {
                 Ok((point, post_target))
             }
             Target::Point { x, y, display } => {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(idx) = display {
-                    let shot = st.shots_by_display.get(idx).ok_or_else(|| {
+                    let displays = self.backend.displays()?;
+                    let disp = displays.iter().find(|d| d.index == *idx).ok_or_else(|| {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.shots_by_display.remove(idx);
                         RpcError::with_next(
-                            ErrorCode::InvalidInput,
-                            format!("no cached screenshot for display {idx}"),
-                            format!(
-                                "Take a display {idx} screenshot first, or omit display to use the latest screenshot."
-                            ),
+                            ErrorCode::NotFound,
+                            format!("display {idx} not found ({} active)", displays.len()),
+                            "Call list_windows with include_displays=true to inspect active display indices.",
                         )
                     })?;
-                    let pt =
-                        screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;
+                    let matching_shot = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        match st.shots_by_display.get(idx) {
+                            Some(shot) if shot.display_bounds == disp.bounds => Some(shot.clone()),
+                            Some(_) => {
+                                st.shots_by_display.remove(idx);
+                                None
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(shot) = matching_shot {
+                        let pt = screenshot_to_global(
+                            shot.display_bounds,
+                            shot.width,
+                            shot.height,
+                            *x,
+                            *y,
+                        )?;
+                        return Ok((pt, None));
+                    }
+                    let pt = display_local_to_global(disp.bounds, *x, *y)?;
                     return Ok((pt, None));
                 }
-                if let Some(shot) = st.last_shot.as_ref() {
+                let cached_shot = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_shot.clone()
+                };
+                if let Some(shot) = cached_shot {
                     let pt =
                         screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;
                     return Ok((pt, None));
@@ -3051,6 +3075,9 @@ impl DesktopEngine {
                         ..
                     } => guard.flush_restore(),
                     ActionStep::FocusWindow { .. } => guard.discard_restore(),
+                    ActionStep::MoveWindow { .. } if params.focus_mode == FocusMode::Foreground => {
+                        guard.discard_restore();
+                    }
                     ActionStep::OpenApp { .. } if params.focus_mode == FocusMode::Foreground => {
                         guard.discard_restore();
                     }
@@ -4133,6 +4160,68 @@ impl DesktopEngine {
                     requires_policy_confirm: policy_confirm,
                 })
             }
+            ActionStep::MoveWindow {
+                window_id,
+                display,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                let win = self
+                    .backend
+                    .windows(None)?
+                    .into_iter()
+                    .find(|w| w.id == *window_id)
+                    .ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("window w{window_id} not found"),
+                            "Call list_windows to inspect currently open window IDs.",
+                        )
+                    })?;
+                let policy_confirm = self.check_app_policy_read_only(&win.app, policy, false)?;
+                let displays = self.backend.displays()?;
+                let plan =
+                    plan_move_window(win.bounds, &displays, *display, *x, *y, *width, *height)?;
+                let dest_desc = match plan.target_display {
+                    Some(d) => format!(
+                        "display {d} [{:.0},{:.0} {:.0}x{:.0}]",
+                        plan.target_bounds.x,
+                        plan.target_bounds.y,
+                        plan.target_bounds.width,
+                        plan.target_bounds.height
+                    ),
+                    None => format!(
+                        "[{:.0},{:.0} {:.0}x{:.0}]",
+                        plan.target_bounds.x,
+                        plan.target_bounds.y,
+                        plan.target_bounds.width,
+                        plan.target_bounds.height
+                    ),
+                };
+                let target_label =
+                    format!("move_window w{window_id} ({}) -> {dest_desc}", win.app.name);
+                let bounds = (!plan.target_bounds.is_empty()).then_some(plan.target_bounds);
+                let overlay_geometries = bounds
+                    .map(|b| {
+                        vec![(
+                            ResolvedOverlayGeometry::Rect(b),
+                            OverlayStyle::Box,
+                            target_label.clone(),
+                        )]
+                    })
+                    .unwrap_or_default();
+                Ok(StepPlan {
+                    summary: format!("dry_run: {target_label}"),
+                    target_label,
+                    preview_bounds: bounds,
+                    preview_point: bounds.map(|b| b.center()),
+                    overlay_geometries,
+                    requires_policy_confirm: policy_confirm,
+                })
+            }
             ActionStep::Menu { app, path, .. } => {
                 let policy_confirm = match self.backend.find_app(app)? {
                     Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
@@ -4840,6 +4929,50 @@ impl DesktopEngine {
                     false,
                 )
                 .with_target(ActPostTarget::Window(win.id)))
+            }
+            ActionStep::MoveWindow {
+                window_id,
+                display,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                let win = self
+                    .backend
+                    .windows(None)?
+                    .into_iter()
+                    .find(|w| w.id == window_id)
+                    .ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("window w{window_id} not found"),
+                            "Call list_windows to inspect currently open window IDs.",
+                        )
+                    })?;
+                self.ensure_app_allowed_with_options(&win.app, policy, false, already_confirmed)?;
+                let displays = self.backend.displays()?;
+                let plan = plan_move_window(win.bounds, &displays, display, x, y, width, height)?;
+                let (moved, used_background) =
+                    self.backend
+                        .move_window(window_id, plan.position, plan.size, focus_mode)?;
+                let disp_suffix = moved
+                    .display_index
+                    .or(plan.target_display)
+                    .map(|d| format!(" (display {d})"))
+                    .unwrap_or_default();
+                let detail = format!(
+                    "moved window w{} ({}) to [{:.0},{:.0} {:.0}x{:.0}]{disp_suffix}",
+                    moved.id,
+                    moved.app.name,
+                    moved.bounds.x,
+                    moved.bounds.y,
+                    moved.bounds.width,
+                    moved.bounds.height,
+                );
+                Ok(StepRun::mutating(detail, used_background)
+                    .with_target(ActPostTarget::Window(moved.id)))
             }
             ActionStep::Menu { app, path, .. } => {
                 let resolved_app =
@@ -5659,6 +5792,7 @@ fn step_op_name(step: &ActionStep) -> &'static str {
         ActionStep::OpenUrl { .. } => "open_url",
         ActionStep::OpenFile { .. } => "open_file",
         ActionStep::FocusWindow { .. } => "focus_window",
+        ActionStep::MoveWindow { .. } => "move_window",
         ActionStep::Menu { .. } => "menu",
         ActionStep::ReadText { .. } => "read_text",
         ActionStep::SetClipboard { .. } => "set_clipboard",

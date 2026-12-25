@@ -115,6 +115,227 @@ pub fn screenshot_to_global(
     })
 }
 
+/// Map a display-local coordinate `(x, y)` in logical display points within
+/// `[0, display_bounds.width) x [0, display_bounds.height)` to global display points.
+pub fn display_local_to_global(display_bounds: Rect, x: f64, y: f64) -> Result<Point, RpcError> {
+    if display_bounds.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "display bounds must be finite and non-empty",
+        ));
+    }
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= display_bounds.width
+        || y >= display_bounds.height
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "({x}, {y}) is outside display bounds {}x{}",
+                display_bounds.width, display_bounds.height
+            ),
+            "Give display-local coordinates within [0, width) x [0, height) of the display, take a display screenshot first, or use an @eN ref from snapshot.",
+        ));
+    }
+    Ok(Point {
+        x: display_bounds.x + x,
+        y: display_bounds.y + y,
+    })
+}
+
+/// Computed target placement for [`ActionStep::MoveWindow`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoveWindowPlan {
+    pub position: Option<Point>,
+    pub size: Option<(f64, f64)>,
+    pub target_bounds: Rect,
+    pub target_display: Option<u32>,
+}
+
+/// Compute target global window position and optional resize dimensions for
+/// [`ActionStep::MoveWindow`] given current window bounds and active displays.
+pub fn plan_move_window(
+    win_bounds: Rect,
+    displays: &[DisplayInfo],
+    display: Option<u32>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<MoveWindowPlan, RpcError> {
+    if x.is_some() != y.is_some() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "move_window requires both x and y when specifying coordinates",
+            "Provide both x and y, or omit both and pass display/width/height.",
+        ));
+    }
+    if display.is_none() && x.is_none() && width.is_none() && height.is_none() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "move_window requires display, x/y coordinates, or width/height",
+            "Pass display (e.g. display: 1), x and y, and/or width and height.",
+        ));
+    }
+    if let Some(vx) = x
+        && !vx.is_finite()
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "move_window x must be finite",
+        ));
+    }
+    if let Some(vy) = y
+        && !vy.is_finite()
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "move_window y must be finite",
+        ));
+    }
+    if let Some(vw) = width
+        && (!vw.is_finite() || vw <= 0.0)
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "move_window width must be a positive finite number",
+        ));
+    }
+    if let Some(vh) = height
+        && (!vh.is_finite() || vh <= 0.0)
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "move_window height must be a positive finite number",
+        ));
+    }
+
+    let cur_w = if win_bounds.width.is_finite() && win_bounds.width > 0.0 {
+        win_bounds.width
+    } else {
+        800.0
+    };
+    let cur_h = if win_bounds.height.is_finite() && win_bounds.height > 0.0 {
+        win_bounds.height
+    } else {
+        600.0
+    };
+
+    if let Some(idx) = display {
+        let dst = displays.iter().find(|d| d.index == idx).ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("display {idx} not found ({} active)", displays.len()),
+                "Call list_windows with include_displays=true to inspect active display indices.",
+            )
+        })?;
+        if dst.bounds.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidInput,
+                format!("display {idx} has empty bounds"),
+            ));
+        }
+
+        let tw = width.unwrap_or_else(|| cur_w.min(dst.bounds.width).max(1.0));
+        let th = height.unwrap_or_else(|| cur_h.min(dst.bounds.height).max(1.0));
+        let resize_needed = width.is_some()
+            || height.is_some()
+            || (tw - cur_w).abs() > 0.5
+            || (th - cur_h).abs() > 0.5;
+
+        let (tx, ty) = if let (Some(lx), Some(ly)) = (x, y) {
+            let pt = display_local_to_global(dst.bounds, lx, ly)?;
+            (pt.x, pt.y)
+        } else {
+            let src = if win_bounds.is_finite() {
+                displays
+                    .iter()
+                    .find(|d| d.bounds.contains(win_bounds.center()))
+            } else {
+                None
+            };
+            let (raw_x, raw_y) = match src {
+                Some(s)
+                    if !s.bounds.is_empty()
+                        && win_bounds.x.is_finite()
+                        && win_bounds.y.is_finite() =>
+                {
+                    (
+                        dst.bounds.x + (win_bounds.x - s.bounds.x),
+                        dst.bounds.y + (win_bounds.y - s.bounds.y),
+                    )
+                }
+                _ => (
+                    dst.bounds.x + (dst.bounds.width - tw) * 0.5,
+                    dst.bounds.y + (dst.bounds.height - th) * 0.5,
+                ),
+            };
+            let max_x = dst.bounds.x + (dst.bounds.width - tw).max(0.0);
+            let max_y = dst.bounds.y + (dst.bounds.height - th).max(0.0);
+            (
+                raw_x.clamp(dst.bounds.x, max_x),
+                raw_y.clamp(dst.bounds.y, max_y),
+            )
+        };
+
+        let target_bounds = Rect {
+            x: tx,
+            y: ty,
+            width: tw,
+            height: th,
+        };
+        return Ok(MoveWindowPlan {
+            position: Some(Point { x: tx, y: ty }),
+            size: resize_needed.then_some((tw, th)),
+            target_bounds,
+            target_display: Some(dst.index),
+        });
+    }
+
+    let tw = width.unwrap_or(cur_w);
+    let th = height.unwrap_or(cur_h);
+    let size = (width.is_some() || height.is_some()).then_some((tw, th));
+    let position = match (x, y) {
+        (Some(gx), Some(gy)) => Some(Point { x: gx, y: gy }),
+        _ => None,
+    };
+    let bx = position.map_or(
+        if win_bounds.x.is_finite() {
+            win_bounds.x
+        } else {
+            0.0
+        },
+        |p| p.x,
+    );
+    let by = position.map_or(
+        if win_bounds.y.is_finite() {
+            win_bounds.y
+        } else {
+            0.0
+        },
+        |p| p.y,
+    );
+    let target_bounds = Rect {
+        x: bx,
+        y: by,
+        width: tw,
+        height: th,
+    };
+    let target_display = displays
+        .iter()
+        .find(|d| d.bounds.contains(target_bounds.center()))
+        .map(|d| d.index);
+    Ok(MoveWindowPlan {
+        position,
+        size,
+        target_bounds,
+        target_display,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -1402,6 +1623,21 @@ pub enum ActionStep {
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
     },
+    MoveWindow {
+        window_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
     Menu {
         app: String,
         path: Vec<String>,
@@ -1464,6 +1700,7 @@ impl ActionStep {
             | Self::OpenUrl { confirm, .. }
             | Self::OpenFile { confirm, .. }
             | Self::FocusWindow { confirm, .. }
+            | Self::MoveWindow { confirm, .. }
             | Self::Menu { confirm, .. }
             | Self::ReadText { confirm, .. }
             | Self::SetClipboard { confirm, .. }
@@ -1488,6 +1725,7 @@ impl ActionStep {
             | Self::OpenUrl { confirm, .. }
             | Self::OpenFile { confirm, .. }
             | Self::FocusWindow { confirm, .. }
+            | Self::MoveWindow { confirm, .. }
             | Self::Menu { confirm, .. }
             | Self::ReadText { confirm, .. }
             | Self::SetClipboard { confirm, .. }
@@ -2617,5 +2855,218 @@ mod tests {
                 "expected rejection for origin {bad_origin:?}"
             );
         }
+    }
+
+    #[test]
+    fn display_local_to_global_maps_multi_display_and_rejects_oob() {
+        let d0 = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1728.0,
+            height: 1117.0,
+        };
+        let d1 = Rect {
+            x: -1728.0,
+            y: -1117.0,
+            width: 1728.0,
+            height: 1117.0,
+        };
+        assert_eq!(
+            display_local_to_global(d0, 500.0, 300.0).unwrap(),
+            Point { x: 500.0, y: 300.0 }
+        );
+        assert_eq!(
+            display_local_to_global(d1, 0.0, 0.0).unwrap(),
+            Point {
+                x: -1728.0,
+                y: -1117.0
+            }
+        );
+        assert_eq!(
+            display_local_to_global(d1, 500.0, 300.0).unwrap(),
+            Point {
+                x: -1228.0,
+                y: -817.0
+            }
+        );
+        assert_eq!(
+            display_local_to_global(d1, -1.0, 10.0).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            display_local_to_global(d1, 1728.0, 10.0).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            display_local_to_global(d1, 10.0, 1117.0).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            display_local_to_global(d1, f64::NAN, 10.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            display_local_to_global(Rect { width: 0.0, ..d0 }, 10.0, 10.0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn plan_move_window_handles_diagonal_displays_clamping_and_overrides() {
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                id: 1,
+                main: true,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1728.0,
+                    height: 1117.0,
+                },
+                pixel_width: 3456,
+                pixel_height: 2234,
+                scale: 2.0,
+            },
+            DisplayInfo {
+                index: 1,
+                id: 2,
+                main: false,
+                bounds: Rect {
+                    x: -1728.0,
+                    y: -1117.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                pixel_width: 2880,
+                pixel_height: 1800,
+                scale: 2.0,
+            },
+        ];
+
+        // 1. Move normal window from d0 to diagonal d1: preserves relative offset, no resize.
+        let win = Rect {
+            x: 100.0,
+            y: 80.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let plan = plan_move_window(win, &displays, Some(1), None, None, None, None).unwrap();
+        assert_eq!(
+            plan.position,
+            Some(Point {
+                x: -1628.0,
+                y: -1037.0
+            })
+        );
+        assert_eq!(plan.size, None);
+        assert_eq!(plan.target_display, Some(1));
+        assert!(displays[1].bounds.contains(plan.target_bounds.center()));
+
+        // 2. Oversized window on d0 (1600x1050) moved to smaller d1 (1440x900): clamps size & origin.
+        let big = Rect {
+            x: 50.0,
+            y: 40.0,
+            width: 1600.0,
+            height: 1050.0,
+        };
+        let clamped = plan_move_window(big, &displays, Some(1), None, None, None, None).unwrap();
+        assert_eq!(
+            clamped.position,
+            Some(Point {
+                x: -1728.0,
+                y: -1117.0
+            })
+        );
+        assert_eq!(clamped.size, Some((1440.0, 900.0)));
+        assert_eq!(clamped.target_display, Some(1));
+
+        // 2b. Single-dimension override alongside display still clamps the omitted oversized axis.
+        let partial_clamp =
+            plan_move_window(big, &displays, Some(1), None, None, Some(900.0), None).unwrap();
+        assert_eq!(partial_clamp.size, Some((900.0, 900.0)));
+        assert_eq!(partial_clamp.target_display, Some(1));
+        assert!(
+            displays[1]
+                .bounds
+                .contains(partial_clamp.target_bounds.center())
+        );
+
+        // 3. Explicit display-local (x, y) + resize on d1.
+        let local = plan_move_window(
+            win,
+            &displays,
+            Some(1),
+            Some(120.0),
+            Some(60.0),
+            Some(900.0),
+            Some(700.0),
+        )
+        .unwrap();
+        assert_eq!(
+            local.position,
+            Some(Point {
+                x: -1608.0,
+                y: -1057.0
+            })
+        );
+        assert_eq!(local.size, Some((900.0, 700.0)));
+        assert_eq!(local.target_display, Some(1));
+
+        // 4. Global (x, y) without display.
+        let global = plan_move_window(
+            win,
+            &displays,
+            None,
+            Some(-1500.0),
+            Some(-900.0),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            global.position,
+            Some(Point {
+                x: -1500.0,
+                y: -900.0
+            })
+        );
+        assert_eq!(global.size, None);
+        assert_eq!(global.target_display, Some(1));
+
+        // 5. Resize-only without position or display.
+        let resized =
+            plan_move_window(win, &displays, None, None, None, Some(1000.0), None).unwrap();
+        assert_eq!(resized.position, None);
+        assert_eq!(resized.size, Some((1000.0, 600.0)));
+        assert_eq!(resized.target_display, Some(0));
+
+        // 6. Unknown display index -> NotFound.
+        assert_eq!(
+            plan_move_window(win, &displays, Some(3), None, None, None, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // 7. OOB display-local coords -> InvalidInput.
+        assert_eq!(
+            plan_move_window(
+                win,
+                &displays,
+                Some(1),
+                Some(1500.0),
+                Some(10.0),
+                None,
+                None
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidInput
+        );
     }
 }
