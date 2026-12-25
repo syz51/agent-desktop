@@ -4928,10 +4928,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(sleep_err.code, ErrorCode::InvalidInput);
 
-        // 4b. Client 2 hitting LeaseBusy via capture_screenshot_binary must NOT be attributed to
-        //     client 1's session_id.
+        // 4b. Client 2 hitting LeaseBusy via foreground capture_screenshot_binary must NOT be
+        //     attributed to client 1's session_id.
         let busy_bin = engine
-            .capture_screenshot_binary(Some(2), None, Some("peer-2"), &ScreenshotParams::default())
+            .capture_screenshot_binary(
+                Some(2),
+                None,
+                Some("peer-2"),
+                &ScreenshotParams {
+                    focus_mode: FocusMode::Foreground,
+                    ..ScreenshotParams::default()
+                },
+            )
             .unwrap_err();
         assert_eq!(busy_bin.code, ErrorCode::LeaseBusy);
 

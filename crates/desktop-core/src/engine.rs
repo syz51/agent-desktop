@@ -54,6 +54,18 @@ enum SessionAccess {
     Control,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScreenshotAccess {
+    /// Caller owns the active session (already owned or auto-acquired while idle).
+    /// Updates session-scoped screenshot state (`last_shot`, `shots_by_display`,
+    /// `sticky_screenshot_target`, and `last_snapshot` when annotated).
+    SessionOwned(String),
+    /// Another session holds the exclusive lease; this non-foreground capture runs in strictly
+    /// read-only background mode without acquiring or mutating the active lease or its cached
+    /// screenshot/snapshot state.
+    ReadOnlyShared,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveLease {
     info: LeaseInfo,
@@ -629,30 +641,10 @@ impl DesktopEngine {
                 })
             }
             RpcMethod::Screenshot(params) => {
-                params.validate()?;
-                let policy = self.policy.load()?;
-                self.ensure_display_ready(true)?;
-                let active_sid = self.ensure_active_session(
-                    client_id,
-                    session_id,
-                    caller,
-                    &policy,
-                    SessionAccess::Observe,
-                )?;
-                let shot = self.capture_screenshot(&params, &policy)?;
-                let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
-                if elapsed_ms >= SLOW_RPC_AUDIT_MS {
-                    let detail = format!("{}x{}", shot.width, shot.height);
-                    self.audit.record(AuditEvent {
-                        caller,
-                        session_id: Some(&active_sid),
-                        detail: Some(&detail),
-                        rpc: Some("screenshot"),
-                        duration_ms: Some(elapsed_ms),
-                        ..AuditEvent::new(self.clock.now(), "screenshot")
-                    });
-                }
-                Ok(RpcResult::Screenshot(Box::new(shot)))
+                let (mut meta, raw_bytes) =
+                    self.execute_screenshot_raw(client_id, session_id, caller, &params, rpc_start)?;
+                meta.data_base64 = raw_bytes.map(|b| BASE64.encode(&b));
+                Ok(RpcResult::Screenshot(Box::new(meta)))
             }
             RpcMethod::Act(params) => {
                 params.validate(self.backend.is_macos())?;
@@ -1447,6 +1439,59 @@ impl DesktopEngine {
         policy: &PolicyConfig,
         access: SessionAccess,
     ) -> Result<String, RpcError> {
+        let sid =
+            self.acquire_session(client_id, session_id, caller, policy, access, false, None)?;
+        Ok(sid.expect("non-shared session acquisition always returns a session id"))
+    }
+
+    /// Resolve lease access for a `Screenshot` request.
+    ///
+    /// - When idle or owned by the caller, behaves identically to `ensure_active_session(..., Observe)`.
+    /// - When another session holds the lease:
+    ///   - `FocusMode::Foreground` fails with `LeaseBusy` because focusing/raising a window
+    ///     mutates desktop state.
+    ///   - `PolicyMode::Confirm` fails with `PolicyDenied` so an unconfirmed caller cannot bypass
+    ///     confirmation policy.
+    ///   - Otherwise (`PolicyMode::Open` + non-foreground capture), returns
+    ///     `ScreenshotAccess::ReadOnlyShared` so read-only screenshots succeed without disturbing
+    ///     the active session.
+    fn prepare_screenshot_session(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        caller: Option<&str>,
+        policy: &PolicyConfig,
+        focus_mode: FocusMode,
+    ) -> Result<ScreenshotAccess, RpcError> {
+        let allow_shared_observe = focus_mode != FocusMode::Foreground;
+        let busy_next = (focus_mode == FocusMode::Foreground).then_some(
+            "Use focus_mode \"auto\" or \"background\" for a read-only screenshot, or wait for the active session to release.",
+        );
+        match self.acquire_session(
+            client_id,
+            session_id,
+            caller,
+            policy,
+            SessionAccess::Observe,
+            allow_shared_observe,
+            busy_next,
+        )? {
+            Some(sid) => Ok(ScreenshotAccess::SessionOwned(sid)),
+            None => Ok(ScreenshotAccess::ReadOnlyShared),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_session(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        caller: Option<&str>,
+        policy: &PolicyConfig,
+        access: SessionAccess,
+        allow_shared_observe: bool,
+        busy_next: Option<&str>,
+    ) -> Result<Option<String>, RpcError> {
         let now = self.clock.now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.expire_lease_if_needed(&mut st);
@@ -1475,7 +1520,8 @@ impl DesktopEngine {
 
         let superseded = match &mut st.phase {
             SessionPhase::Active {
-                lease: existing, ..
+                lease: existing,
+                superseded_stopped_session_id,
             } => {
                 if existing.is_owned_by(client_id, session_id) {
                     existing.info.expires_at = now + default_lease_ttl();
@@ -1509,13 +1555,28 @@ impl DesktopEngine {
                             "upgraded_control",
                         );
                     }
-                    return Ok(sid);
+                    return Ok(Some(sid));
+                }
+                if session_id.is_some() && superseded_stopped_session_id.as_deref() == session_id {
+                    return Err(stopped_by_user_error());
+                }
+                if allow_shared_observe {
+                    if policy.mode != PolicyMode::Open {
+                        return Err(RpcError::with_next(
+                            ErrorCode::PolicyDenied,
+                            "confirm policy is active; no session is started",
+                            "Call session_start first so the user can confirm.",
+                        ));
+                    }
+                    return Ok(None);
                 }
                 let owner = existing.info.owner.clone();
                 return Err(RpcError::with_next(
                     ErrorCode::LeaseBusy,
                     format!("another session ({owner}) currently controls this machine"),
-                    "Call session_start with wait_for_lease_ms or wait for it to release.",
+                    busy_next.unwrap_or(
+                        "Call session_start with wait_for_lease_ms or wait for it to release.",
+                    ),
                 ));
             }
             // Prevent racing parallel calls from silently auto-reacquiring a new lease immediately
@@ -1578,7 +1639,7 @@ impl DesktopEngine {
                 session_id: Some(&sid),
                 ..AuditEvent::new(now, "session_auto_start")
             });
-            return Ok(sid);
+            return Ok(Some(sid));
         }
 
         Err(RpcError::with_next(
@@ -2026,6 +2087,124 @@ impl DesktopEngine {
         Ok(snap)
     }
 
+    /// Enforce opt-in `deny_apps` / `confirm_apps` on explicit `Window` or `App` screenshot
+    /// targets for shared read-only observers without applying another session's `scoped_apps`.
+    /// Returns `Ok(true)` when the user explicitly confirmed `confirm_apps`.
+    fn ensure_shared_screenshot_target_policy(
+        &self,
+        target: &ScreenshotTarget,
+        policy: &PolicyConfig,
+    ) -> Result<bool, RpcError> {
+        if policy.deny_apps.is_empty() && policy.confirm_apps.is_empty() {
+            return Ok(false);
+        }
+        let target_app = match target {
+            ScreenshotTarget::App { app } => self.backend.find_app(app)?,
+            ScreenshotTarget::Window { window_id } => self
+                .backend
+                .windows(None)?
+                .into_iter()
+                .find(|w| w.id == *window_id)
+                .map(|w| w.app),
+            ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => None,
+        };
+        if let Some(app) = target_app
+            && check_app_policy(policy, &app)?
+            && policy.mode != PolicyMode::Confirm
+        {
+            let ok = self.backend.confirm_dialog(
+                "agent-desktop confirmation",
+                &format!("Allow screenshot of {}?", app.name),
+            )?;
+            if !ok {
+                return Err(RpcError::new(
+                    ErrorCode::PolicyDenied,
+                    format!("user denied screenshot of {}", app.name),
+                ));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Capture an ephemeral snapshot for a shared read-only observer (e.g. `screenshot --annotate`
+    /// while another session holds the lease). Never overwrites `last_snapshot` / `last_snapshot_id`
+    /// or `SnapshotRefLru`, and enforces global `deny_apps` / `confirm_apps` policy without applying
+    /// the active lease holder's `scoped_apps`.
+    fn capture_snapshot_ephemeral_shared(
+        &self,
+        params: &SnapshotParams,
+        policy: &PolicyConfig,
+        already_confirmed: bool,
+    ) -> Result<Snapshot, RpcError> {
+        let mut snap = self
+            .backend
+            .snapshot_ephemeral(params, policy.redact_passwords)?;
+        sanitize_snapshot_bounds(&mut snap);
+        let needs_confirm = check_app_policy(policy, &snap.app)?;
+        if needs_confirm && policy.mode != PolicyMode::Confirm && !already_confirmed {
+            let ok = self.backend.confirm_dialog(
+                "agent-desktop confirmation",
+                &format!("Allow screenshot annotation of {}?", snap.app.name),
+            )?;
+            if !ok {
+                return Err(RpcError::new(
+                    ErrorCode::PolicyDenied,
+                    format!("user denied screenshot annotation of {}", snap.app.name),
+                ));
+            }
+        }
+        Ok(snap)
+    }
+
+    fn execute_screenshot_raw(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        caller: Option<&str>,
+        params: &ScreenshotParams,
+        rpc_start: Instant,
+    ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
+        params.validate()?;
+        let policy = self.policy.load()?;
+        self.ensure_display_ready(true)?;
+        let access = self.prepare_screenshot_session(
+            client_id,
+            session_id,
+            caller,
+            &policy,
+            params.focus_mode,
+        )?;
+        let (is_lease_owner, active_sid) = match access {
+            ScreenshotAccess::SessionOwned(sid) => (true, Some(sid)),
+            ScreenshotAccess::ReadOnlyShared => (false, None),
+        };
+        let target_confirmed = if !is_lease_owner {
+            self.ensure_shared_screenshot_target_policy(&params.target, &policy)?
+        } else {
+            false
+        };
+        let out = self.capture_screenshot_raw_with_options(
+            params,
+            &policy,
+            is_lease_owner,
+            target_confirmed,
+        )?;
+        let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
+        if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+            let detail = format!("{}x{}", out.0.width, out.0.height);
+            self.audit.record(AuditEvent {
+                caller,
+                session_id: active_sid.as_deref(),
+                detail: Some(&detail),
+                rpc: Some("screenshot"),
+                duration_ms: Some(elapsed_ms),
+                ..AuditEvent::new(self.clock.now(), "screenshot")
+            });
+        }
+        Ok(out)
+    }
+
     /// Capture a screenshot and return `(metadata_without_base64, optional_raw_bytes)` for
     /// zero-Base64 binary HTTP transfer (`/v1/screenshot`).
     pub fn capture_screenshot_binary(
@@ -2036,32 +2215,7 @@ impl DesktopEngine {
         params: &ScreenshotParams,
     ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
         let rpc_start = Instant::now();
-        let res: Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> = (|| {
-            params.validate()?;
-            let policy = self.policy.load()?;
-            self.ensure_display_ready(true)?;
-            let active_sid = self.ensure_active_session(
-                client_id,
-                session_id,
-                caller,
-                &policy,
-                SessionAccess::Observe,
-            )?;
-            let out = self.capture_screenshot_raw(params, &policy)?;
-            let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
-            if elapsed_ms >= SLOW_RPC_AUDIT_MS {
-                let detail = format!("{}x{}", out.0.width, out.0.height);
-                self.audit.record(AuditEvent {
-                    caller,
-                    session_id: Some(&active_sid),
-                    detail: Some(&detail),
-                    rpc: Some("screenshot"),
-                    duration_ms: Some(elapsed_ms),
-                    ..AuditEvent::new(self.clock.now(), "screenshot")
-                });
-            }
-            Ok(out)
-        })();
+        let res = self.execute_screenshot_raw(client_id, session_id, caller, params, rpc_start);
         if let Err(ref err) = res {
             self.record_rpc_error(
                 "screenshot",
@@ -2089,65 +2243,89 @@ impl DesktopEngine {
         params: &ScreenshotParams,
         policy: &PolicyConfig,
     ) -> Result<ScreenshotResult, RpcError> {
-        let (mut meta, raw_bytes) = self.capture_screenshot_raw(params, policy)?;
+        let (mut meta, raw_bytes) =
+            self.capture_screenshot_raw_with_options(params, policy, true, false)?;
         meta.data_base64 = raw_bytes.map(|b| BASE64.encode(&b));
         Ok(meta)
     }
 
-    fn capture_screenshot_raw(
+    fn capture_screenshot_raw_with_options(
         &self,
         params: &ScreenshotParams,
         policy: &PolicyConfig,
+        is_lease_owner: bool,
+        target_confirmed: bool,
     ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
-        let (annotate_boxes, snapshot_id, overlapped_frame) =
-            if params.annotate && params.focus_mode != FocusMode::Foreground {
-                let snap_params = snapshot_params_for_target(&params.target, params.focus_mode);
-                // Overlap AX tree traversal and raw frame grab (e.g. cold ScreenCaptureKit / X11)
-                // safely on non-foreground annotated screenshots. Keep `capture_snapshot` on the
-                // calling thread so Tokio `spawn_blocking` callers (such as Linux AT-SPI2 D-Bus
-                // connection caching) retain their ambient runtime handle, and run the raw frame
-                // grab on the scoped worker thread. Foreground mode stays sequential so focus
-                // activation completes before both AX and frame capture.
-                let (snap_res, raw_res) = std::thread::scope(|s| {
-                    let frame_handle = s.spawn(|| {
-                        self.backend.capture_raw_frame(
-                            &params.target,
-                            params.format,
-                            params.focus_mode,
-                            params.max_width,
-                        )
-                    });
-                    let snap_res = self.capture_snapshot(&snap_params, policy);
-                    let frame_res = match frame_handle.join() {
-                        Ok(res) => res,
-                        Err(_) => Err(RpcError::new(
-                            ErrorCode::Internal,
-                            "screenshot capture worker thread panicked",
-                        )),
-                    };
-                    (snap_res, frame_res)
+        let effective_focus_mode = if is_lease_owner {
+            params.focus_mode
+        } else {
+            FocusMode::Background
+        };
+        let shared_needs_pre_capture_policy = !is_lease_owner
+            && !target_confirmed
+            && (!policy.deny_apps.is_empty() || !policy.confirm_apps.is_empty());
+        let (annotate_boxes, snapshot_id, overlapped_frame) = if params.annotate
+            && effective_focus_mode != FocusMode::Foreground
+            && !shared_needs_pre_capture_policy
+        {
+            let snap_params = snapshot_params_for_target(&params.target, effective_focus_mode);
+            // Overlap AX tree traversal and raw frame grab (e.g. cold ScreenCaptureKit / X11)
+            // safely on non-foreground annotated screenshots. Keep `capture_snapshot` on the
+            // calling thread so Tokio `spawn_blocking` callers (such as Linux AT-SPI2 D-Bus
+            // connection caching) retain their ambient runtime handle, and run the raw frame
+            // grab on the scoped worker thread. Foreground mode and unconfirmed shared policy
+            // checks stay sequential so focus activation or confirmation completes before capture.
+            let (snap_res, raw_res) = std::thread::scope(|s| {
+                let frame_handle = s.spawn(|| {
+                    self.backend.capture_raw_frame(
+                        &params.target,
+                        params.format,
+                        effective_focus_mode,
+                        params.max_width,
+                    )
                 });
-                let (boxes, sid) = match snap_res {
-                    Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
-                    Err(_) => (Vec::new(), None),
+                let snap_res = if is_lease_owner {
+                    self.capture_snapshot(&snap_params, policy)
+                } else {
+                    self.capture_snapshot_ephemeral_shared(&snap_params, policy, target_confirmed)
                 };
-                (boxes, sid, raw_res?)
-            } else if params.annotate {
-                let snap_params = snapshot_params_for_target(&params.target, params.focus_mode);
-                let (boxes, sid) = match self.capture_snapshot(&snap_params, policy) {
-                    Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
-                    Err(_) => (Vec::new(), None),
+                let frame_res = match frame_handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(RpcError::new(
+                        ErrorCode::Internal,
+                        "screenshot capture worker thread panicked",
+                    )),
                 };
-                (boxes, sid, None)
-            } else {
-                (Vec::new(), None, None)
+                (snap_res, frame_res)
+            });
+            let (boxes, sid) = match snap_res {
+                Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
+                Err(err) if err.code == ErrorCode::PolicyDenied => return Err(err),
+                Err(_) => (Vec::new(), None),
             };
+            (boxes, sid, raw_res?)
+        } else if params.annotate {
+            let snap_params = snapshot_params_for_target(&params.target, effective_focus_mode);
+            let snap_res = if is_lease_owner {
+                self.capture_snapshot(&snap_params, policy)
+            } else {
+                self.capture_snapshot_ephemeral_shared(&snap_params, policy, target_confirmed)
+            };
+            let (boxes, sid) = match snap_res {
+                Ok(snap) => (collect_annotate_boxes(&snap, 80), Some(snap.snapshot_id)),
+                Err(err) if err.code == ErrorCode::PolicyDenied => return Err(err),
+                Err(_) => (Vec::new(), None),
+            };
+            (boxes, sid, None)
+        } else {
+            (Vec::new(), None, None)
+        };
 
         let frame_key = FrameKey::from_target(&params.target);
         let (raw, hash) = if let Some(raw_frame) = overlapped_frame {
             let raw = raw_frame.finalize(params.format, &annotate_boxes, params.max_width)?;
             let hash = short_sha256(&raw.bytes);
-            if annotate_boxes.is_empty() {
+            if is_lease_owner && annotate_boxes.is_empty() {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.frame_ring.record(
                     self.clock.now(),
@@ -2165,7 +2343,7 @@ impl DesktopEngine {
             // with no intervening action/wait/sleep (bypass when caller polls `if_changed_since`).
             let cached = if params.if_changed_since.is_none()
                 && annotate_boxes.is_empty()
-                && params.focus_mode != FocusMode::Foreground
+                && effective_focus_mode != FocusMode::Foreground
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.frame_ring.get_fresh(
@@ -2186,11 +2364,11 @@ impl DesktopEngine {
                     &params.target,
                     params.format,
                     &annotate_boxes,
-                    params.focus_mode,
+                    effective_focus_mode,
                     params.max_width,
                 )?;
                 let hash = short_sha256(&raw.bytes);
-                if annotate_boxes.is_empty() {
+                if is_lease_owner && annotate_boxes.is_empty() {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.frame_ring.record(
                         self.clock.now(),
@@ -2217,34 +2395,34 @@ impl DesktopEngine {
             .as_deref()
             .is_some_and(|prev| prev == hash);
 
-        let display_shot_idx = match &params.target {
-            ScreenshotTarget::Display { index: Some(idx) } => Some(*idx),
-            ScreenshotTarget::Display { index: None } => {
-                let main_idx = self
-                    .backend
-                    .displays()
-                    .ok()
-                    .and_then(|ds| {
-                        ds.iter()
-                            .find(|d| d.main)
-                            .or_else(|| ds.first())
-                            .map(|d| d.index)
-                    })
-                    .unwrap_or(0);
-                Some(main_idx)
-            }
-            ScreenshotTarget::Window { .. }
-            | ScreenshotTarget::App { .. }
-            | ScreenshotTarget::Region { .. } => None,
-        };
+        if is_lease_owner {
+            let display_shot_idx = match &params.target {
+                ScreenshotTarget::Display { index: Some(idx) } => Some(*idx),
+                ScreenshotTarget::Display { index: None } => {
+                    let main_idx = self
+                        .backend
+                        .displays()
+                        .ok()
+                        .and_then(|ds| {
+                            ds.iter()
+                                .find(|d| d.main)
+                                .or_else(|| ds.first())
+                                .map(|d| d.index)
+                        })
+                        .unwrap_or(0);
+                    Some(main_idx)
+                }
+                ScreenshotTarget::Window { .. }
+                | ScreenshotTarget::App { .. }
+                | ScreenshotTarget::Region { .. } => None,
+            };
 
-        let sticky_update = match &params.target {
-            ScreenshotTarget::Window { window_id } => Some(ActPostTarget::Window(*window_id)),
-            ScreenshotTarget::App { app } => Some(ActPostTarget::App(app.clone())),
-            ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => None,
-        };
+            let sticky_update = match &params.target {
+                ScreenshotTarget::Window { window_id } => Some(ActPostTarget::Window(*window_id)),
+                ScreenshotTarget::App { app } => Some(ActPostTarget::App(app.clone())),
+                ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => None,
+            };
 
-        {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let cached_shot = CachedShot {
                 width: raw.width,
@@ -8400,5 +8578,401 @@ mod tests {
         };
         assert_eq!(click_after_mixed.completed, 1);
         assert!(click_after_mixed.error.is_none());
+    }
+
+    #[test]
+    fn readonly_screenshot_succeeds_while_another_session_holds_lease_without_clobbering_state() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        // Client 1 starts an explicit scoped control session, takes a snapshot, and takes a
+        // window screenshot (populating last_snapshot, last_shot, sticky_screenshot_target).
+        let sid1 = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("mcp@remote"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    apps: Some(vec!["Notes".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+        let snap1 = match engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("mcp@remote"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Snapshot(s) => *s,
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+        let owner_shot = match engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("mcp@remote"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Screenshot(s) => *s,
+            other => panic!("expected Screenshot, got {other:?}"),
+        };
+
+        // Snapshot engine state owned by Client 1 before Client 2 observes.
+        let (orig_expires, orig_hash, orig_sticky, orig_last_snap_id) = {
+            let st = engine.state.lock().unwrap();
+            let lease = st.phase.active_lease().expect("client 1 lease active");
+            (
+                lease.info.expires_at,
+                st.last_shot_hash.clone(),
+                lease.sticky_screenshot_target.clone(),
+                st.last_snapshot_id.clone(),
+            )
+        };
+        assert_eq!(orig_hash.as_deref(), Some(owner_shot.hash.as_str()));
+        assert_eq!(orig_sticky, Some(ActPostTarget::Window(101)));
+        assert_eq!(
+            orig_last_snap_id.as_deref(),
+            Some(snap1.snapshot_id.as_str())
+        );
+
+        clock.advance(Duration::seconds(5));
+
+        // 1. Client 2 takes a non-foreground RPC screenshot (default FocusMode::Auto) of Display
+        //    and a binary screenshot of Window(101) while Client 1 holds the exclusive lease.
+        let shared_rpc = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("cli@remote"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: None },
+                    focus_mode: FocusMode::Auto,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Screenshot(s) => *s,
+            other => panic!("expected Screenshot, got {other:?}"),
+        };
+        assert!(shared_rpc.data_base64.is_some());
+
+        let (shared_bin_meta, shared_bin_bytes) = engine
+            .capture_screenshot_binary(
+                Some(2),
+                None,
+                Some("cli@remote"),
+                &ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    focus_mode: FocusMode::Auto,
+                    annotate: true,
+                    ..ScreenshotParams::default()
+                },
+            )
+            .unwrap();
+        assert!(shared_bin_bytes.is_some());
+        assert!(!shared_bin_meta.annotated_refs.is_empty());
+
+        // Client 1's lease, expires_at, sticky_screenshot_target, last_shot_hash, shots_by_display,
+        // and last_snapshot_id must remain completely untouched by Client 2's read-only captures.
+        {
+            let st = engine.state.lock().unwrap();
+            let lease = st
+                .phase
+                .active_lease()
+                .expect("client 1 lease still active");
+            assert_eq!(lease.info.session_id, sid1);
+            assert_eq!(lease.client_id, Some(1));
+            assert_eq!(lease.access, SessionAccess::Control);
+            assert_eq!(lease.info.expires_at, orig_expires);
+            assert_eq!(lease.sticky_screenshot_target, orig_sticky);
+            assert_eq!(st.last_shot_hash, orig_hash);
+            assert_eq!(st.last_snapshot_id, orig_last_snap_id);
+            assert!(
+                st.shots_by_display.is_empty(),
+                "shared observer display screenshot must not overwrite owner's shots_by_display"
+            );
+        }
+
+        // Client 2 disconnecting must not release Client 1's lease.
+        engine.on_client_disconnect(2);
+        assert_eq!(
+            engine
+                .state
+                .lock()
+                .unwrap()
+                .phase
+                .active_lease()
+                .map(|l| l.info.session_id.as_str()),
+            Some(sid1.as_str())
+        );
+
+        // 2. Client 2 requesting FocusMode::Foreground STILL fails with LeaseBusy (focus mutates).
+        let fg_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("cli@remote"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    focus_mode: FocusMode::Foreground,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(fg_err.code, ErrorCode::LeaseBusy);
+
+        // 3. Global deny_apps still blocks a shared observer screenshot targeting a denied app.
+        engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("mcp@remote"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Notes".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let denied_err = engine
+            .capture_screenshot_binary(
+                Some(2),
+                None,
+                Some("cli@remote"),
+                &ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    ..ScreenshotParams::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(denied_err.code, ErrorCode::PolicyDenied);
+
+        // 4. PolicyMode::Confirm blocks an unconfirmed shared observer screenshot.
+        engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("mcp@remote"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    mode: PolicyMode::Confirm,
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let confirm_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("cli@remote"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(confirm_err.code, ErrorCode::PolicyDenied);
+
+        // 5. Explicit user stop puts engine into Cooldown and blocks screenshots until cooldown ends.
+        engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("mcp@remote"),
+                RpcMethod::PolicySet(PolicyConfig::default()),
+            )
+            .unwrap();
+        assert!(engine.trigger_stop(Some("user")));
+        let stop_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("cli@remote"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(stop_err.code, ErrorCode::StoppedByUser);
+
+        // 6. After Client 2 supersedes Client 1's stopped session via explicit session_start,
+        //    Client 1 passing its superseded stopped session_id MUST still get StoppedByUser
+        //    (not ReadOnlyShared).
+        let sid2 = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("mcp-2"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+        let stale_stopped = engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("mcp@remote"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(stale_stopped.code, ErrorCode::StoppedByUser);
+
+        // 7. Shared observer screenshots must NOT populate st.frame_ring so they cannot serve
+        //    stale pre-action frames to the active lease owner.
+        let captures_before_shared = backend.state.lock().unwrap().capture_calls.len();
+        engine
+            .handle(
+                Some(3),
+                None,
+                Some("cli-observer"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: None },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before_shared + 1
+        );
+        // Immediate owner screenshot on the same target (0 ms elapsed) must capture fresh rather
+        // than hitting an observer-recorded frame_ring entry.
+        engine
+            .handle(
+                Some(2),
+                Some(&sid2),
+                Some("mcp-2"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: None },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before_shared + 2,
+            "shared observer must not record into owner's frame_ring"
+        );
+
+        // 8. Shared observer opt-in confirm_apps & ScreenshotTarget::App policy enforcement:
+        //    - App target in confirm_apps prompts once (deduplicated with annotate=true) when allowed.
+        //    - Denying confirm_dialog returns PolicyDenied.
+        //    - Display target with annotate=true propagates PolicyDenied when focused app is in
+        //      deny_apps or confirm_apps (denied) instead of swallowing it and returning pixels.
+        engine
+            .handle(
+                Some(2),
+                Some(&sid2),
+                Some("mcp-2"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    confirm_apps: vec!["Notes".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        backend.state.lock().unwrap().confirm_dialog_calls = 0;
+        backend.state.lock().unwrap().confirm_result = true;
+        let confirmed_app_shot = engine
+            .handle(
+                Some(3),
+                None,
+                Some("cli-observer"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::App {
+                        app: "Notes".into(),
+                    },
+                    annotate: true,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+        assert!(matches!(confirmed_app_shot, RpcResult::Screenshot(_)));
+        assert_eq!(
+            backend.state.lock().unwrap().confirm_dialog_calls,
+            1,
+            "confirm_apps on annotated shared App screenshot must prompt exactly once"
+        );
+
+        // Denying confirm_dialog rejects App target with PolicyDenied.
+        backend.state.lock().unwrap().confirm_result = false;
+        let denied_app_confirm = engine
+            .handle(
+                Some(3),
+                None,
+                Some("cli-observer"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::App {
+                        app: "Notes".into(),
+                    },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied_app_confirm.code, ErrorCode::PolicyDenied);
+
+        // Display target with annotate=true propagates PolicyDenied when confirm_dialog is denied
+        // (and runs policy check before capturing pixels).
+        let captures_before_deny = backend.state.lock().unwrap().capture_calls.len();
+        let denied_display_annotate = engine
+            .handle(
+                Some(3),
+                None,
+                Some("cli-observer"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: None },
+                    annotate: true,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied_display_annotate.code, ErrorCode::PolicyDenied);
+        assert_eq!(
+            backend.state.lock().unwrap().capture_calls.len(),
+            captures_before_deny,
+            "PolicyDenied on annotated shared Display screenshot must abort before capturing pixels"
+        );
+
+        // Display target with annotate=true propagates PolicyDenied when focused app is in deny_apps.
+        engine
+            .handle(
+                Some(2),
+                Some(&sid2),
+                Some("mcp-2"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Notes".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let denied_display_deny_apps = engine
+            .handle(
+                Some(3),
+                None,
+                Some("cli-observer"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: None },
+                    annotate: true,
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied_display_deny_apps.code, ErrorCode::PolicyDenied);
     }
 }
