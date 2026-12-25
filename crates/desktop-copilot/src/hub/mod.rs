@@ -139,9 +139,18 @@ pub struct FleetContextState {
     pub recent_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_actions: Vec<ActionLogEntry>,
-    /// Host-scoped T3 project name -> project ID maps.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub known_t3_projects_by_host: BTreeMap<String, BTreeMap<String, String>>,
+    /// Host-scoped interactive cockpit project name -> project ID maps.
+    ///
+    /// Serialized under the stable `known_t3_projects_by_host` wire key for
+    /// `/v1/copilot` (`sai:9488`) backward compatibility while also accepting
+    /// `known_projects_by_host`.
+    #[serde(
+        default,
+        rename = "known_t3_projects_by_host",
+        alias = "known_projects_by_host",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub known_projects_by_host: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default)]

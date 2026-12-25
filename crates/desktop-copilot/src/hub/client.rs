@@ -763,12 +763,12 @@ impl HubSyncWorker {
                 .map(|raw| sha256_hex(&raw))
         };
 
-        let mut known_by_host = desk.known_t3_projects_by_host.clone();
-        if !desk.known_t3_projects.is_empty() {
+        let mut known_by_host = desk.known_projects_by_host.clone();
+        if !desk.known_projects.is_empty() {
             known_by_host
                 .entry(alias.to_string())
                 .or_default()
-                .extend(desk.known_t3_projects.clone());
+                .extend(desk.known_projects.clone());
         }
         let tagged_files: Vec<String> = desk
             .recent_files
@@ -788,7 +788,7 @@ impl HubSyncWorker {
                 preferred_model: desk.preferred_model.clone(),
                 recent_files: tagged_files,
                 recent_actions: desk.recent_actions.clone(),
-                known_t3_projects_by_host: known_by_host,
+                known_projects_by_host: known_by_host,
                 updated_at: desk.updated_at,
                 hub_seq: 0,
             })

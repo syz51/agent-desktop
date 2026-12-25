@@ -1,20 +1,23 @@
-//! Zero-LLM-token background watcher for actively tracked async T3 threads.
+//! Zero-LLM-token background watcher for actively tracked async coding threads
+//! (via [`ThreadRunner`]: `board host` across any Layer-3 cockpit, or legacy `t3`).
 //!
 //! Design guarantees:
-//! - **Zero LLM tokens:** polls only via [`T3Runner::show_thread`] — never invokes
+//! - **Zero LLM tokens:** polls only via [`ThreadRunner::show_thread`] — never invokes
 //!   `agy` or any LLM session.
 //! - **Zero idle CPU:** when `DeskState.active_threads` contains no actively
-//!   pollable local threads, the background loop parks on a [`tokio::sync::Notify`]
+//!   pollable threads, the background loop parks on a [`tokio::sync::Notify`]
 //!   with no timer ticks and no polling until notified of a new tracked thread
 //!   (or shutdown).
 //! - **Transient `waiting` stays pollable:** threads paused in `"waiting"`
 //!   (e.g. waiting on background `cargo test`, Playwright, or PR checks) update
 //!   `DeskState` silently and continue polling at a reduced cadence until they
 //!   reach a terminal state or explicit user-input state (or exceed the stale TTL).
-//! - **Remote & permanent-error safety:** threads bound to a non-local T3
-//!   `environment_id` skip local-only CLI polling while remaining in `DeskState`;
-//!   permanent poll failures mark the thread `"unreachable"` immediately, and
-//!   transient failures apply bounded per-thread exponential backoff.
+//! - **Remote & permanent-error safety:** owner-scoped mode skips foreign host
+//!   threads to avoid duplicate fleet polling, while standalone runners supporting
+//!   remote hosts (`BoardHostThreadRunner --device <alias>`) can opt into remote
+//!   polling via `WatcherConfig::poll_remote_hosts`; permanent poll failures mark
+//!   the thread `"unreachable"` immediately, and transient failures apply bounded
+//!   per-thread exponential backoff.
 //! - **Concise attention notifications:** when a tracked thread transitions into
 //!   a terminal or explicit user-attention state (`done`, `completed`, `idle`,
 //!   `failed`, `error`, `blocked`, `needs_input`, `awaiting_approval`,
@@ -39,7 +42,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::memory::MemoryStore;
 use crate::t3_runner::run_blocking_aware;
 use crate::types::{
-    BackgroundEventRecord, CopilotError, DesktopTransport, T3Runner, T3ThreadSummary,
+    BackgroundEventRecord, CopilotError, DesktopTransport, ThreadRunner, ThreadSummary,
     TrackedThread, WAITING_THREAD_STALE_TTL_SECS, is_local_t3_environment_id,
 };
 
@@ -87,6 +90,11 @@ pub struct WatcherConfig {
     pub local_host_alias: Option<String>,
     /// Optional local T3 Code `environment_id` UUID for this machine.
     pub local_environment_id: Option<String>,
+    /// When `true` and the attached [`ThreadRunner::supports_remote_hosts`] returns `true`
+    /// (e.g. [`crate::BoardHostThreadRunner`] using `board host read --device <alias>`),
+    /// also poll tracked threads targeting named remote hosts. Keep `false` on Fleet Hub
+    /// spokes so each spoke polls only its own host without duplicating polls.
+    pub poll_remote_hosts: bool,
 }
 
 impl Default for WatcherConfig {
@@ -102,6 +110,7 @@ impl Default for WatcherConfig {
             overlay_ttl_ms: DEFAULT_WATCHER_OVERLAY_TTL_MS,
             local_host_alias: None,
             local_environment_id: None,
+            poll_remote_hosts: false,
         }
     }
 }
@@ -272,13 +281,15 @@ pub fn count_active_tracked_threads(threads: &[TrackedThread]) -> usize {
         .count()
 }
 
-/// Returns `true` if a `T3Runner::show_thread` failure represents a deterministic
-/// permanent error (such as a deleted/missing thread or environment mismatch)
-/// where retrying on local `t3` will never succeed.
+/// Returns `true` if a [`ThreadRunner::show_thread`] failure represents a deterministic
+/// permanent error (such as a deleted/missing session or environment mismatch)
+/// where retrying will never succeed.
 #[must_use]
-pub fn is_permanent_t3_poll_error(err: &CopilotError) -> bool {
+pub fn is_permanent_poll_error(err: &CopilotError) -> bool {
     let msg = match err {
-        CopilotError::T3(msg) | CopilotError::InvalidInput(msg) => msg.as_str(),
+        CopilotError::T3(msg) | CopilotError::Cli(msg) | CopilotError::InvalidInput(msg) => {
+            msg.as_str()
+        }
         _ => return false,
     };
     let lower = msg.to_ascii_lowercase();
@@ -286,8 +297,12 @@ pub fn is_permanent_t3_poll_error(err: &CopilotError) -> bool {
         "is no longer available",
         "thread_not_found",
         "thread not found",
+        "session_not_found",
+        "session not found",
         "no such thread",
+        "no such session",
         "unknown thread",
+        "unknown session",
         "thread ids belong to one environment",
         "belongs to a different environment",
         "only targets the local t3 server",
@@ -296,11 +311,17 @@ pub fn is_permanent_t3_poll_error(err: &CopilotError) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Backwards-compatible alias for [`is_permanent_poll_error`].
+#[must_use]
+pub fn is_permanent_t3_poll_error(err: &CopilotError) -> bool {
+    is_permanent_poll_error(err)
+}
+
 /// Format a concise HUD toast title and notification body for a watcher event.
 #[must_use]
 pub fn format_watcher_notification(
     thread: &TrackedThread,
-    summary: &T3ThreadSummary,
+    summary: &ThreadSummary,
 ) -> (String, String) {
     let status_clean = sanitize_text(summary.status.trim(), 24);
     let topic_raw = if !thread.topic.trim().is_empty() {
@@ -311,10 +332,21 @@ pub fn format_watcher_notification(
         thread.project.trim()
     };
     let topic_clean = sanitize_text(topic_raw, 48);
+    let host_label = match summary.host_kind.as_deref().map(str::trim) {
+        Some(k) if !k.is_empty() && !k.eq_ignore_ascii_case("t3") => {
+            let clean = sanitize_text(k, 16);
+            let mut chars = clean.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => "Session".to_string(),
+            }
+        }
+        _ => "T3".to_string(),
+    };
     let title = if topic_clean.is_empty() {
-        format!("T3 thread {status_clean}")
+        format!("{host_label} thread {status_clean}")
     } else {
-        format!("T3 {status_clean}: {topic_clean}")
+        format!("{host_label} {status_clean}: {topic_clean}")
     };
 
     let mut body = format!(
@@ -397,10 +429,10 @@ impl WatcherNotifier {
     }
 }
 
-/// Zero-token background watcher for tracked async T3 threads.
+/// Zero-token background watcher for tracked async coding threads.
 pub struct ThreadWatcher {
     memory: Arc<MemoryStore>,
-    t3: Arc<dyn T3Runner>,
+    runner: Arc<dyn ThreadRunner>,
     clock: Arc<dyn Clock>,
     config: WatcherConfig,
     notifier: WatcherNotifier,
@@ -418,17 +450,17 @@ impl fmt::Debug for ThreadWatcher {
 }
 
 impl ThreadWatcher {
-    /// Construct a new zero-token T3 thread watcher.
+    /// Construct a new zero-token thread watcher.
     #[must_use]
     pub fn new(
         memory: Arc<MemoryStore>,
-        t3: Arc<dyn T3Runner>,
+        runner: Arc<dyn ThreadRunner>,
         clock: Arc<dyn Clock>,
         config: WatcherConfig,
     ) -> Self {
         Self {
             memory,
-            t3,
+            runner,
             clock,
             config,
             notifier: WatcherNotifier::new(),
@@ -474,8 +506,16 @@ impl ThreadWatcher {
         now.signed_duration_since(waiting_since) >= ttl
     }
 
+    fn can_poll_remote_host(&self, thread: &TrackedThread) -> bool {
+        if !self.config.poll_remote_hosts || !self.runner.supports_remote_hosts() {
+            return false;
+        }
+        let host = thread.host.trim();
+        !host.is_empty() && !host.eq_ignore_ascii_case("local")
+    }
+
     /// Read `DeskState` and return actively running or non-stale waiting tracked
-    /// threads owned by this machine that still need polling.
+    /// threads pollable by this watcher.
     pub fn pollable_threads(&self) -> Result<Vec<TrackedThread>, CopilotError> {
         let state = self.memory.load_desk_state()?;
         let now = self.clock.now();
@@ -486,7 +526,7 @@ impl ThreadWatcher {
                 !t.archived
                     && !crate::memory::is_subagent_thread_id(&t.thread_id)
                     && !is_attention_status(&t.status)
-                    && is_owned_by_local_watcher(t, &self.config)
+                    && (is_owned_by_local_watcher(t, &self.config) || self.can_poll_remote_host(t))
                     && !self.is_stale_waiting_thread(t, now)
             })
             .collect())
@@ -524,9 +564,9 @@ impl ThreadWatcher {
             .max(base_interval)
     }
 
-    /// Execute a single zero-token poll pass across actively pollable local threads.
+    /// Execute a single zero-token poll pass across actively pollable threads.
     ///
-    /// Performs zero `T3Runner` calls when no actively pollable local threads are
+    /// Performs zero [`ThreadRunner`] calls when no actively pollable threads are
     /// tracked (or when all waiting/backed-off threads are not yet due). Updates
     /// `DeskState` and emits [`WatcherEvent`]s for any thread that transitioned
     /// into a terminal or explicit needs-input state.
@@ -574,7 +614,7 @@ impl ThreadWatcher {
                 }
             }
 
-            let host_opt = if self.config.local_host_alias.is_some()
+            let host_opt = if is_owned_by_local_watcher(&thread, &self.config)
                 || thread.host.trim().is_empty()
                 || thread.host.trim().eq_ignore_ascii_case("local")
             {
@@ -583,17 +623,17 @@ impl ThreadWatcher {
                 Some(thread.host.as_str())
             };
             let summary = match run_blocking_aware(|| {
-                self.t3.show_thread(&thread.thread_id, host_opt, stop)
+                self.runner.show_thread(&thread.thread_id, host_opt, stop)
             }) {
                 Ok(summary) => summary,
                 Err(CopilotError::Cancelled(msg)) => return Err(CopilotError::Cancelled(msg)),
                 Err(err) => {
                     let err_now = self.clock.now();
-                    if is_permanent_t3_poll_error(&err) {
+                    if is_permanent_poll_error(&err) {
                         tracing::warn!(
                             thread_id = %thread.thread_id,
                             error = %err,
-                            "watcher received permanent T3 error; marking thread unreachable and stopping polls"
+                            "watcher received permanent poll error; marking thread unreachable and stopping polls"
                         );
                         let _ = self
                             .memory
@@ -956,7 +996,7 @@ mod tests {
     }
 
     enum MockShowResponse {
-        Ok(T3ThreadSummary),
+        Ok(Box<ThreadSummary>),
         Err(String),
     }
 
@@ -978,13 +1018,14 @@ mod tests {
             guard
                 .entry(thread_id.to_string())
                 .or_default()
-                .push(MockShowResponse::Ok(T3ThreadSummary {
+                .push(MockShowResponse::Ok(Box::new(ThreadSummary {
                     thread_id: thread_id.to_string(),
                     status: status.to_string(),
                     title: format!("Thread {thread_id}"),
                     last_message: last_message.map(ToString::to_string),
                     raw_output: String::new(),
-                }));
+                    ..ThreadSummary::default()
+                })));
         }
 
         fn push_t3_error(&self, thread_id: &str, message: &str) {
@@ -1000,13 +1041,13 @@ mod tests {
         }
     }
 
-    impl T3Runner for MockT3WatcherRunner {
+    impl ThreadRunner for MockT3WatcherRunner {
         fn list_threads(
             &self,
             _project: Option<&str>,
             _host: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<Vec<T3ThreadSummary>, CopilotError> {
+        ) -> Result<Vec<ThreadSummary>, CopilotError> {
             Ok(Vec::new())
         }
 
@@ -1017,7 +1058,7 @@ mod tests {
             _host: Option<&str>,
             _topic: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<T3ThreadSummary, CopilotError> {
+        ) -> Result<ThreadSummary, CopilotError> {
             unreachable!("watcher never starts threads")
         }
 
@@ -1027,7 +1068,7 @@ mod tests {
             _message: &str,
             _host: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<T3ThreadSummary, CopilotError> {
+        ) -> Result<ThreadSummary, CopilotError> {
             unreachable!("watcher never sends messages")
         }
 
@@ -1036,7 +1077,7 @@ mod tests {
             thread_id: &str,
             _host: Option<&str>,
             _stop: &AtomicBool,
-        ) -> Result<T3ThreadSummary, CopilotError> {
+        ) -> Result<ThreadSummary, CopilotError> {
             self.show_calls.fetch_add(1, Ordering::SeqCst);
             let mut guard = self.statuses.lock().expect("mock t3 mutex");
             let queue = guard.get_mut(thread_id).expect("thread configured");
@@ -1049,7 +1090,7 @@ mod tests {
                 }
             };
             match next {
-                MockShowResponse::Ok(summary) => Ok(summary),
+                MockShowResponse::Ok(summary) => Ok(*summary),
                 MockShowResponse::Err(msg) => Err(CopilotError::T3(msg)),
             }
         }
@@ -1917,6 +1958,16 @@ mod tests {
                 "expected permanent error: {msg}"
             );
         }
+        for msg in [
+            "board host exited with code 1: session_not_found: missing session",
+            "board host read error: no such session",
+            "board host exited with code 1: unknown session s-99",
+        ] {
+            assert!(
+                is_permanent_poll_error(&CopilotError::Cli(msg.into())),
+                "expected permanent board host error: {msg}"
+            );
+        }
         for transient in [
             "t3 command timed out after 30000 ms",
             "t3 exited with code 1: connection refused",
@@ -1926,8 +1977,180 @@ mod tests {
                 "expected transient error: {transient}"
             );
         }
+        assert!(!is_permanent_poll_error(&CopilotError::Cli(
+            "board host command timed out after 30000 ms".into()
+        )));
         assert!(!is_permanent_t3_poll_error(&CopilotError::Cancelled(
             "stopped".into()
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watcher_operates_through_board_host_runner_for_local_and_remote_device_without_t3() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_board = tmp.path().join("fake-board");
+        std::fs::write(
+            &fake_board,
+            r#"#!/bin/sh
+set -eu
+# board host read [--device <alias>] <session-id> [--messages <n>] --json
+shift 2
+DEVICE="local"
+SESSION_ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --device) DEVICE="$2"; shift 2 ;;
+    --messages) shift 2 ;;
+    --json) shift ;;
+    *) SESSION_ID="$1"; shift ;;
+  esac
+done
+case "$SESSION_ID" in
+  orca-local-1)
+    printf '{"session_id":"orca-local-1","status":"completed","title":"Local Orca task","host_kind":"orca","messages":[{"role":"assistant","text":"Local done on %s"}]}\n' "$DEVICE"
+    ;;
+  orca-remote-1)
+    printf '{"session_id":"orca-remote-1","status":"completed","title":"Remote Orca task","host_kind":"orca","messages":[{"role":"assistant","text":"Remote done on %s"}]}\n' "$DEVICE"
+    ;;
+  orca-missing-1)
+    printf '{"error":{"code":"session_not_found","message":"session missing"}}\n'
+    exit 1
+    ;;
+  *)
+    echo "unexpected session: $SESSION_ID" >&2
+    exit 2
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_board).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_board, perms).unwrap();
+
+        let mut cfg = CopilotConfig::with_memory_dir(tmp.path().join("mem"));
+        cfg.board_bin = fake_board;
+        cfg.t3_bin = tmp.path().join("nonexistent-t3");
+        cfg.fleet_meta.insert(
+            "air".to_string(),
+            crate::types::FleetHostMeta {
+                board_device: Some("peer-air".to_string()),
+                ..Default::default()
+            },
+        );
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let memory = Arc::new(MemoryStore::new(cfg.clone(), clock.clone()));
+        let runner = Arc::new(crate::BoardHostThreadRunner::from_config(&cfg));
+        let stop = AtomicBool::new(false);
+
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "orca-local-1".into(),
+                host: "local".into(),
+                environment_id: None,
+                project: "agent-desktop".into(),
+                topic: "Local Orca task".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: true,
+                wake_prompt: None,
+            })
+            .unwrap();
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "orca-remote-1".into(),
+                host: "air".into(),
+                environment_id: None,
+                project: "agent-desktop".into(),
+                topic: "Remote Orca task".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: true,
+                wake_prompt: None,
+            })
+            .unwrap();
+        memory
+            .upsert_tracked_thread(TrackedThread {
+                thread_id: "orca-missing-1".into(),
+                host: "local".into(),
+                environment_id: None,
+                project: "agent-desktop".into(),
+                topic: "Missing session".into(),
+                status: "running".into(),
+                updated_at: sample_time(),
+                pinned: false,
+                archived: false,
+                notify_on_settle: false,
+                wake_prompt: None,
+            })
+            .unwrap();
+
+        // Owner-scoped spoke mode (`poll_remote_hosts: false`) skips `air` thread.
+        let spoke_watcher = ThreadWatcher::new(
+            memory.clone(),
+            runner.clone(),
+            clock.clone(),
+            WatcherConfig {
+                poll_remote_hosts: false,
+                ..WatcherConfig::default()
+            },
+        );
+        let spoke_ids: Vec<String> = spoke_watcher
+            .pollable_threads()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.thread_id)
+            .collect();
+        assert!(!spoke_ids.contains(&"orca-remote-1".to_string()));
+        assert!(spoke_ids.contains(&"orca-local-1".to_string()));
+
+        // Standalone mode (`poll_remote_hosts: true`) polls BOTH local and remote `--device` threads.
+        let watcher = ThreadWatcher::new(
+            memory.clone(),
+            runner,
+            clock,
+            WatcherConfig {
+                poll_remote_hosts: true,
+                ..WatcherConfig::default()
+            },
+        );
+        let events = watcher.poll_once(&stop).await.unwrap();
+        assert_eq!(events.len(), 2);
+
+        let local_ev = events
+            .iter()
+            .find(|e| e.thread_id == "orca-local-1")
+            .expect("local event");
+        assert_eq!(local_ev.status, "completed");
+        assert!(local_ev.title.starts_with("Orca completed:"));
+        assert_eq!(
+            local_ev.last_message.as_deref(),
+            Some("Local done on local")
+        );
+
+        let remote_ev = events
+            .iter()
+            .find(|e| e.thread_id == "orca-remote-1")
+            .expect("remote event");
+        assert_eq!(remote_ev.status, "completed");
+        assert_eq!(
+            remote_ev.last_message.as_deref(),
+            Some("Remote done on peer-air")
+        );
+
+        let ds = memory.load_desk_state().unwrap();
+        let missing = ds
+            .active_threads
+            .iter()
+            .find(|t| t.thread_id == "orca-missing-1")
+            .expect("missing thread present");
+        assert_eq!(missing.status, "unreachable");
     }
 }

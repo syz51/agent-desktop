@@ -559,9 +559,9 @@ impl HubStore {
                 let drop_n = merged_ctx.recent_actions.len() - DEFAULT_MAX_ACTION_LOG;
                 merged_ctx.recent_actions.drain(0..drop_n);
             }
-            for (host_key, projs) in incoming_ctx.known_t3_projects_by_host {
+            for (host_key, projs) in incoming_ctx.known_projects_by_host {
                 let entry = merged_ctx
-                    .known_t3_projects_by_host
+                    .known_projects_by_host
                     .entry(host_key)
                     .or_default();
                 for (name, id) in projs {
@@ -576,7 +576,7 @@ impl HubStore {
                 || merged_ctx.preferred_model != before_ctx.preferred_model
                 || merged_ctx.recent_files != before_ctx.recent_files
                 || merged_ctx.recent_actions != before_ctx.recent_actions
-                || merged_ctx.known_t3_projects_by_host != before_ctx.known_t3_projects_by_host;
+                || merged_ctx.known_projects_by_host != before_ctx.known_projects_by_host;
             if ctx_changed {
                 mutated = true;
                 let s = bump_hub_seq(&tx)?;
@@ -1914,7 +1914,7 @@ mod tests {
             hub_seq: None,
         };
         let mut ctx_a = FleetContextState::default();
-        ctx_a.known_t3_projects_by_host.insert(
+        ctx_a.known_projects_by_host.insert(
             "mac-a".into(),
             BTreeMap::from([("agent-desktop".into(), "proj-a1".into())]),
         );
@@ -1936,7 +1936,7 @@ mod tests {
         assert_eq!(ack1.acked_episodes, ack2.acked_episodes);
 
         let mut ctx_b = FleetContextState::default();
-        ctx_b.known_t3_projects_by_host.insert(
+        ctx_b.known_projects_by_host.insert(
             "mac-b".into(),
             BTreeMap::from([("agent-desktop".into(), "proj-b9".into())]),
         );
@@ -1951,13 +1951,51 @@ mod tests {
         let snap = store.snapshot().unwrap();
         assert_eq!(snap.episodes.len(), 1);
         assert_eq!(
-            snap.fleet_context.known_t3_projects_by_host["mac-a"]["agent-desktop"],
+            snap.fleet_context.known_projects_by_host["mac-a"]["agent-desktop"],
             "proj-a1"
         );
         assert_eq!(
-            snap.fleet_context.known_t3_projects_by_host["mac-b"]["agent-desktop"],
+            snap.fleet_context.known_projects_by_host["mac-b"]["agent-desktop"],
             "proj-b9"
         );
+
+        // Verify sai:9488 `/v1/copilot` wire compatibility: serializes under stable
+        // `known_t3_projects_by_host` key while accepting both legacy and generalized aliases.
+        let wire_json =
+            serde_json::to_string(&snap.fleet_context).expect("serialize fleet_context");
+        assert!(
+            wire_json.contains("\"known_t3_projects_by_host\""),
+            "wire JSON must preserve sai:9488 key: {wire_json}"
+        );
+        let from_legacy: FleetContextState =
+            serde_json::from_str(&wire_json).expect("deserialize legacy key");
+        assert_eq!(
+            from_legacy.known_projects_by_host,
+            snap.fleet_context.known_projects_by_host
+        );
+        let from_general: FleetContextState = serde_json::from_str(
+            r#"{"known_projects_by_host":{"mac-c":{"agent-desktop":"proj-c-1"}}}"#,
+        )
+        .expect("deserialize generalized alias");
+        assert_eq!(
+            from_general.known_projects_by_host["mac-c"]["agent-desktop"],
+            "proj-c-1"
+        );
+
+        // DeskState preserves `known_t3_projects` / `known_t3_projects_by_host` on disk while
+        // also deserializing generalized `known_projects` / `known_projects_by_host`.
+        let desk_from_general: crate::DeskState = serde_json::from_str(
+            r#"{"known_projects":{"agent-desktop":"p-1"},"known_projects_by_host":{"mac-a":{"agent-desktop":"p-1"}}}"#,
+        )
+        .expect("deserialize DeskState generalized aliases");
+        assert_eq!(desk_from_general.known_projects["agent-desktop"], "p-1");
+        assert_eq!(
+            desk_from_general.known_projects_by_host["mac-a"]["agent-desktop"],
+            "p-1"
+        );
+        let desk_wire = serde_json::to_string(&desk_from_general).expect("serialize DeskState");
+        assert!(desk_wire.contains("\"known_t3_projects\""));
+        assert!(desk_wire.contains("\"known_t3_projects_by_host\""));
     }
 
     #[test]

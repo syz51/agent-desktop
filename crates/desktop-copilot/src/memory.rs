@@ -554,9 +554,9 @@ impl MemoryStore {
                     }
                 }
                 state.recent_actions.sort_by_key(|a| a.timestamp);
-                for (host_key, projs) in &ctx.known_t3_projects_by_host {
+                for (host_key, projs) in &ctx.known_projects_by_host {
                     let entry = state
-                        .known_t3_projects_by_host
+                        .known_projects_by_host
                         .entry(host_key.clone())
                         .or_default();
                     for (name, id) in projs {
@@ -564,7 +564,7 @@ impl MemoryStore {
                     }
                     if host_key.eq_ignore_ascii_case(local_alias) {
                         for (name, id) in projs {
-                            state.known_t3_projects.insert(name.clone(), id.clone());
+                            state.known_projects.insert(name.clone(), id.clone());
                         }
                     }
                 }
@@ -573,7 +573,7 @@ impl MemoryStore {
             let now = self.clock.now();
             prune_stale_active_threads(&mut state.active_threads, now);
             cap_action_log(&mut state.recent_actions, self.config.max_action_log);
-            cap_known_t3_projects(&mut state.known_t3_projects, None, MAX_KNOWN_T3_PROJECTS);
+            cap_known_t3_projects(&mut state.known_projects, None, MAX_KNOWN_T3_PROJECTS);
             cap_recent_files(&mut state.recent_files, &self.config.memory_dir);
 
             let threads_changed = state.active_threads != before_threads;
@@ -586,18 +586,14 @@ impl MemoryStore {
     ///
     /// Prunes stale/subagent `active_threads` (capped at [`MAX_ACTIVE_THREADS`]),
     /// enforces `config.max_action_log` on `recent_actions`,
-    /// [`MAX_KNOWN_T3_PROJECTS`] on `known_t3_projects`, and [`MAX_RECENT_FILES`]
+    /// [`MAX_KNOWN_T3_PROJECTS`] on `known_projects`, and [`MAX_RECENT_FILES`]
     /// on `recent_files`.
     pub fn save_desk_state(&self, state: &DeskState) -> Result<(), CopilotError> {
         self.with_desk_state_write_lock(|| {
             let mut normalized = state.clone();
             prune_stale_active_threads(&mut normalized.active_threads, self.clock.now());
             cap_action_log(&mut normalized.recent_actions, self.config.max_action_log);
-            cap_known_t3_projects(
-                &mut normalized.known_t3_projects,
-                None,
-                MAX_KNOWN_T3_PROJECTS,
-            );
+            cap_known_t3_projects(&mut normalized.known_projects, None, MAX_KNOWN_T3_PROJECTS);
             cap_recent_files(&mut normalized.recent_files, &self.config.memory_dir);
             if normalized
                 .last_thread_id
@@ -1147,24 +1143,25 @@ impl MemoryStore {
         })
     }
 
-    /// Merge observed T3 project name -> project ID entries into `desk_state.json`,
-    /// capped at [`MAX_KNOWN_T3_PROJECTS`].
+    /// Merge observed interactive cockpit project name -> project ID entries into
+    /// `desk_state.json`, capped at [`crate::types::MAX_KNOWN_PROJECTS`].
     ///
     /// Blank entries are ignored; if no entries change, disk is not rewritten.
-    pub fn upsert_known_t3_projects<I, K, V>(&self, projects: I) -> Result<DeskState, CopilotError>
+    pub fn upsert_known_projects<I, K, V>(&self, projects: I) -> Result<DeskState, CopilotError>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<str>,
         V: AsRef<str>,
     {
         let local_host = self.config.normalize_host(&self.config.default_host);
-        self.upsert_known_t3_projects_for_host(&local_host, projects)
+        self.upsert_known_projects_for_host(&local_host, projects)
     }
 
-    /// Merge observed T3 project name -> project ID entries scoped to `host` into
-    /// `desk_state.json::known_t3_projects_by_host` (and mirror into legacy
-    /// `known_t3_projects` when `host` is the local machine).
-    pub fn upsert_known_t3_projects_for_host<I, K, V>(
+    /// Merge observed interactive cockpit project name -> project ID entries scoped to `host`
+    /// into `desk_state.json::known_projects_by_host` (serialized under the stable
+    /// `known_t3_projects_by_host` wire key, and mirrored into `known_projects` when `host`
+    /// is the local machine).
+    pub fn upsert_known_projects_for_host<I, K, V>(
         &self,
         host: &str,
         projects: I,
@@ -1193,11 +1190,11 @@ impl MemoryStore {
         self.with_desk_state_write_lock(|| {
             let mut state = self.load_desk_state_unlocked()?;
 
-            let before_legacy = state.known_t3_projects.clone();
-            let before_by_host = state.known_t3_projects_by_host.clone();
+            let before_legacy = state.known_projects.clone();
+            let before_by_host = state.known_projects_by_host.clone();
             let mut preferred_keys: HashSet<String> = HashSet::with_capacity(incoming.len());
             let host_map = state
-                .known_t3_projects_by_host
+                .known_projects_by_host
                 .entry(host_key.clone())
                 .or_default();
             for (name, id) in &incoming {
@@ -1208,17 +1205,17 @@ impl MemoryStore {
 
             if host_key == local_key {
                 for (name, id) in incoming {
-                    state.known_t3_projects.insert(name, id);
+                    state.known_projects.insert(name, id);
                 }
                 cap_known_t3_projects(
-                    &mut state.known_t3_projects,
+                    &mut state.known_projects,
                     Some(&preferred_keys),
                     MAX_KNOWN_T3_PROJECTS,
                 );
             }
 
-            if state.known_t3_projects == before_legacy
-                && state.known_t3_projects_by_host == before_by_host
+            if state.known_projects == before_legacy
+                && state.known_projects_by_host == before_by_host
             {
                 return Ok(state);
             }
@@ -1227,6 +1224,30 @@ impl MemoryStore {
             self.save_desk_state_unlocked(&state)?;
             Ok(state)
         })
+    }
+
+    /// Backwards-compatible alias for [`Self::upsert_known_projects`].
+    pub fn upsert_known_t3_projects<I, K, V>(&self, projects: I) -> Result<DeskState, CopilotError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.upsert_known_projects(projects)
+    }
+
+    /// Backwards-compatible alias for [`Self::upsert_known_projects_for_host`].
+    pub fn upsert_known_t3_projects_for_host<I, K, V>(
+        &self,
+        host: &str,
+        projects: I,
+    ) -> Result<DeskState, CopilotError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.upsert_known_projects_for_host(host, projects)
     }
 
     /// Clear transient pointers (`last_host`, `last_window`, `last_pr`, `last_file`)
@@ -4953,23 +4974,21 @@ mod tests {
 
         // Blank entries are ignored and do not create desk_state.json.
         let s0 = store
-            .upsert_known_t3_projects([("   ", "proj-1"), ("agent-desktop", "")])
+            .upsert_known_projects([("   ", "proj-1"), ("agent-desktop", "")])
             .expect("ignore blank entries");
-        assert!(s0.known_t3_projects.is_empty());
+        assert!(s0.known_projects.is_empty());
         assert!(!store.config().desk_state_path.exists());
 
         // Insert valid projects and verify persistence.
         let s1 = store
-            .upsert_known_t3_projects([
+            .upsert_known_projects([
                 ("agent-desktop", "proj-desk"),
                 ("agent-board", "proj-board"),
             ])
             .expect("upsert projects");
-        assert_eq!(s1.known_t3_projects.len(), 2);
+        assert_eq!(s1.known_projects.len(), 2);
         assert_eq!(
-            s1.known_t3_projects
-                .get("agent-desktop")
-                .map(String::as_str),
+            s1.known_projects.get("agent-desktop").map(String::as_str),
             Some("proj-desk")
         );
         let first_updated = s1.updated_at;
@@ -4986,17 +5005,17 @@ mod tests {
             .map(|i| (format!("proj-{i:02}"), format!("id-{i:02}")))
             .collect();
         let s3 = store
-            .upsert_known_t3_projects(batch)
+            .upsert_known_projects(batch)
             .expect("upsert capped batch");
-        assert_eq!(s3.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
+        assert_eq!(s3.known_projects.len(), MAX_KNOWN_T3_PROJECTS);
 
         // Adding a fresh project when already at cap preserves the fresh entry.
         let s4 = store
-            .upsert_known_t3_projects([("zzz-fresh", "id-fresh")])
+            .upsert_known_projects([("zzz-fresh", "id-fresh")])
             .expect("upsert fresh at cap");
-        assert_eq!(s4.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
+        assert_eq!(s4.known_projects.len(), MAX_KNOWN_T3_PROJECTS);
         assert_eq!(
-            s4.known_t3_projects.get("zzz-fresh").map(String::as_str),
+            s4.known_projects.get("zzz-fresh").map(String::as_str),
             Some("id-fresh")
         );
 
@@ -5010,7 +5029,7 @@ mod tests {
         assert_eq!(after_reset.last_host, None);
         assert_eq!(
             after_reset
-                .known_t3_projects
+                .known_projects
                 .get("zzz-fresh")
                 .map(String::as_str),
             Some("id-fresh")
@@ -5020,14 +5039,14 @@ mod tests {
         let mut oversized = DeskState::default();
         for i in 0..(MAX_KNOWN_T3_PROJECTS + 5) {
             oversized
-                .known_t3_projects
+                .known_projects
                 .insert(format!("over-{i:02}"), format!("oid-{i:02}"));
         }
         store
             .save_desk_state(&oversized)
             .expect("save oversized desk state");
         let reloaded = store.load_desk_state().expect("reload desk state");
-        assert_eq!(reloaded.known_t3_projects.len(), MAX_KNOWN_T3_PROJECTS);
+        assert_eq!(reloaded.known_projects.len(), MAX_KNOWN_T3_PROJECTS);
     }
 
     #[test]

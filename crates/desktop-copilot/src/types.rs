@@ -21,8 +21,11 @@ use thiserror::Error;
 pub const DEFAULT_IDLE_RESET_SECS: u64 = 1_800;
 /// Default maximum number of recent action log entries retained in desk state.
 pub const DEFAULT_MAX_ACTION_LOG: usize = 10;
-/// Maximum number of cached T3 project name -> project ID entries retained in desk state.
-pub const MAX_KNOWN_T3_PROJECTS: usize = 32;
+/// Maximum number of cached interactive cockpit project name -> project ID entries
+/// retained in desk state.
+pub const MAX_KNOWN_PROJECTS: usize = 32;
+/// Backwards-compatible alias for [`MAX_KNOWN_PROJECTS`].
+pub const MAX_KNOWN_T3_PROJECTS: usize = MAX_KNOWN_PROJECTS;
 /// Maximum number of tracked T3 threads retained in `DeskState::active_threads`.
 pub const MAX_ACTIVE_THREADS: usize = 8;
 /// Retention window (seconds) for terminal threads in `DeskState::active_threads` (10 minutes).
@@ -79,9 +82,20 @@ pub const DEFAULT_SMART_COPILOT_MODEL: &str = "gemini-4-neon";
 pub const DEFAULT_AUTO_RESET_CONTEXT_TOKENS: usize = 64_000;
 /// Minimum allowed value for [`CopilotConfig::auto_reset_context_tokens`].
 pub const MIN_AUTO_RESET_CONTEXT_TOKENS: usize = 8_000;
-/// Default allowlisted MCP server names copied into the isolated Copilot `--gemini-dir`
-/// `mcp_config.json` (`copilot` MCP is injected separately via ACP `session/new` `mcpServers`).
-pub const DEFAULT_ALLOWED_MCP_SERVERS: &[&str] = &["desktop", "board", "t3-code"];
+/// Default Layer-3-agnostic allowlisted MCP server names copied into the isolated
+/// Copilot `--gemini-dir` `mcp_config.json` (`copilot` MCP is injected separately
+/// via ACP `session/new` `mcpServers`).
+///
+/// Cockpit-specific MCP servers (such as legacy `"t3-code"`) are no longer required
+/// once `board` MCP exposes generic `host_*` tools; users can still configure
+/// `allowed_mcp_servers` explicitly in `copilot.local.toml`, and `AgyStreamSession`
+/// automatically retains [`LEGACY_COCKPIT_MCP_SERVERS`] as a fallback only when
+/// `allowed_mcp_servers` is not explicitly configured and `board host` is unavailable.
+pub const DEFAULT_ALLOWED_MCP_SERVERS: &[&str] = &["desktop", "board"];
+/// Optional legacy Layer-3 cockpit MCP server names included automatically as a
+/// fallback when `allowed_mcp_servers` is not explicitly configured and `board host`
+/// is unavailable on the local machine.
+pub const LEGACY_COCKPIT_MCP_SERVERS: &[&str] = &["t3-code"];
 /// Maximum number of entries permitted in [`CopilotConfig::allowed_mcp_servers`].
 pub const MAX_ALLOWED_MCP_SERVERS: usize = 32;
 /// Default bounded readiness settle window (ms) after `session/new` before Turn 1's
@@ -372,6 +386,20 @@ impl std::str::FromStr for SandboxMode {
     }
 }
 
+/// Provenance marker tracking whether a defaulted config field (such as
+/// `allowed_mcp_servers`) was explicitly set in config files without breaking
+/// structural `PartialEq` round-trips on [`CopilotConfig`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ExplicitConfigFlag(pub(crate) bool);
+
+impl PartialEq for ExplicitConfigFlag {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ExplicitConfigFlag {}
+
 /// Configuration for the Tier 2 desktop copilot runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "CopilotConfigDef")]
@@ -439,10 +467,15 @@ pub struct CopilotConfig {
     #[serde(default = "default_true")]
     pub isolated_gemini_dir: bool,
     /// Allowlist of MCP server names retained in the isolated `--gemini-dir` `mcp_config.json`
-    /// (default `["desktop", "board", "t3-code"]`; `copilot` MCP is injected via ACP `session/new`).
+    /// (default `["desktop", "board"]`; `copilot` MCP is injected via ACP `session/new`).
     /// Host-local setting.
     #[serde(default = "default_allowed_mcp_servers")]
     pub allowed_mcp_servers: Vec<String>,
+    /// Tracks whether `allowed_mcp_servers` was explicitly provided in config TOML so
+    /// explicit overrides (such as `["desktop", "board"]`) are never augmented by
+    /// legacy cockpit MCP fallback.
+    #[serde(skip)]
+    pub(crate) allowed_mcp_servers_explicit: ExplicitConfigFlag,
     /// Local OmniVoice 4-bit MLX Text-to-Speech talk-back configuration (`[tts]` in `copilot.toml`).
     #[serde(default)]
     pub tts: TtsConfig,
@@ -1515,6 +1548,7 @@ impl Default for CopilotConfig {
             extra_add_dirs: Vec::new(),
             isolated_gemini_dir: true,
             allowed_mcp_servers: default_allowed_mcp_servers(),
+            allowed_mcp_servers_explicit: ExplicitConfigFlag(false),
             tts: TtsConfig::default(),
             stt: SttConfig::default(),
             dictation: DictationConfig::default(),
@@ -1707,6 +1741,38 @@ impl CopilotConfig {
                 .filter(|id| *id == needle)
                 .map(|_| alias.as_str())
         })
+    }
+
+    /// Return `true` when the user explicitly configured `allowed_mcp_servers`
+    /// (either via TOML or by mutating [`Self::allowed_mcp_servers`] away from
+    /// [`DEFAULT_ALLOWED_MCP_SERVERS`]).
+    #[must_use]
+    pub fn has_explicit_allowed_mcp_servers(&self) -> bool {
+        self.allowed_mcp_servers_explicit.0
+            || self.allowed_mcp_servers != default_allowed_mcp_servers()
+    }
+
+    /// Compute the effective MCP server allowlist for Copilot's isolated `--gemini-dir`.
+    ///
+    /// When `include_legacy_cockpit` is `true` and `allowed_mcp_servers` was not
+    /// explicitly overridden, appends [`LEGACY_COCKPIT_MCP_SERVERS`] (deduplicated
+    /// case-insensitively) so legacy T3 Code setups continue working seamlessly until
+    /// `board host` is available.
+    #[must_use]
+    pub fn effective_allowed_mcp_servers(&self, include_legacy_cockpit: bool) -> Vec<String> {
+        let mut servers = self.allowed_mcp_servers.clone();
+        if !include_legacy_cockpit || self.has_explicit_allowed_mcp_servers() {
+            return servers;
+        }
+        for legacy in LEGACY_COCKPIT_MCP_SERVERS {
+            if !servers
+                .iter()
+                .any(|existing| existing.trim().eq_ignore_ascii_case(legacy))
+            {
+                servers.push((*legacy).to_string());
+            }
+        }
+        servers
     }
 
     /// Return the configured local T3 `environment_id` for this machine, if present in `fleet_meta`.
@@ -2548,6 +2614,7 @@ impl From<CopilotConfigDef> for CopilotConfig {
         }
         if let Some(allowed_mcp_servers) = raw.allowed_mcp_servers {
             cfg.allowed_mcp_servers = allowed_mcp_servers;
+            cfg.allowed_mcp_servers_explicit = ExplicitConfigFlag(true);
         }
         if let Some(tts) = raw.tts {
             cfg.tts = tts;
@@ -2873,13 +2940,32 @@ pub struct DeskState {
     /// User-selected Gemini model slug persisted from the HUD across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_model: Option<String>,
-    /// Cached mapping of T3 project name -> project ID (capped at [`MAX_KNOWN_T3_PROJECTS`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub known_t3_projects: BTreeMap<String, String>,
-    /// Host-scoped T3 project maps (`host_alias -> (project_name -> project_id)`) so
-    /// per-instance T3 project IDs never collide across fleet hosts.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub known_t3_projects_by_host: BTreeMap<String, BTreeMap<String, String>>,
+    /// Cached mapping of local interactive cockpit project name -> project ID
+    /// (capped at [`MAX_KNOWN_PROJECTS`]).
+    ///
+    /// Serialized under the stable `known_t3_projects` JSON key for backward
+    /// compatibility with existing `desk_state.json` files while also accepting
+    /// `known_projects`.
+    #[serde(
+        default,
+        rename = "known_t3_projects",
+        alias = "known_projects",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub known_projects: BTreeMap<String, String>,
+    /// Host-scoped interactive cockpit project maps (`host_alias -> (project_name -> project_id)`)
+    /// so per-host project IDs never collide across fleet hosts.
+    ///
+    /// Serialized under the stable `known_t3_projects_by_host` JSON key for backward
+    /// compatibility with existing `desk_state.json` and `/v1/copilot` (`sai:9488`)
+    /// payloads while also accepting `known_projects_by_host`.
+    #[serde(
+        default,
+        rename = "known_t3_projects_by_host",
+        alias = "known_projects_by_host",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub known_projects_by_host: BTreeMap<String, BTreeMap<String, String>>,
     /// Rolling list of recently read/edited working files (most-recent-first,
     /// capped at [`MAX_RECENT_FILES`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3125,9 +3211,47 @@ pub struct CliCommandOutput {
     pub duration_ms: u64,
 }
 
-/// Normalized summary of an async T3 coding thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct T3ThreadSummary {
+/// Capabilities reported by an interactive cockpit host (`board host info`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilities {
+    #[serde(default)]
+    pub supports_steer: bool,
+    #[serde(default)]
+    pub supports_interrupt: bool,
+    #[serde(default)]
+    pub supports_pr_link: bool,
+    #[serde(default)]
+    pub supports_worktree_create: bool,
+}
+
+/// Metadata reported by `board host info [--device <alias>] --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    /// Active interactive host kind (`"t3"`, `"orca"`, `"herdr"`, `"none"`, etc.).
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub capabilities: HostCapabilities,
+}
+
+/// Normalized project entry returned by `board host projects [--device <alias>] --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostProject {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+/// Normalized summary of an interactive coding session/thread across any Layer-3 cockpit
+/// (`t3`, `orca`, `herdr`, etc.).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
     pub thread_id: String,
     pub status: String,
     pub title: String,
@@ -3135,7 +3259,28 @@ pub struct T3ThreadSummary {
     pub last_message: Option<String>,
     #[serde(default)]
     pub raw_output: String,
+    /// Optional cockpit host kind (`"t3"`, `"orca"`, `"herdr"`, etc.) reported by `board host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_kind: Option<String>,
+    /// Optional project name or ID associated with this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Optional working directory for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional board agent ID associated with this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Optional cockpit deep link (`t3://...`, `orca://...`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_link: Option<String>,
+    /// Optional timestamp string (`updated_at`) reported by `board host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
+
+/// Backwards-compatible alias for [`ThreadSummary`].
+pub type T3ThreadSummary = ThreadSummary;
 
 // ---------------------------------------------------------------------------
 // Error contract
@@ -3204,15 +3349,36 @@ pub trait DesktopTransport: Send + Sync {
     fn call<'a>(&'a self, host: Option<&'a str>, method: RpcMethod) -> DesktopCallFuture<'a>;
 }
 
-/// Runner bridging async coding threads (`t3`) and work-board CLI commands (`board`).
-pub trait T3Runner: Send + Sync {
+/// Layer-3-agnostic runner bridging interactive coding sessions (`board host`
+/// across T3, Orca, Herdr, etc., or legacy `t3` fallback) and work-board CLI commands.
+pub trait ThreadRunner: Send + Sync {
+    /// Query active interactive host metadata and capabilities (`board host info`).
+    fn host_info(&self, _host: Option<&str>, _stop: &AtomicBool) -> Result<HostInfo, CopilotError> {
+        Err(CopilotError::Cli(
+            "host_info is not supported by this thread runner".into(),
+        ))
+    }
+
+    /// List registered projects on the target host (`board host projects`).
+    fn list_projects(
+        &self,
+        _host: Option<&str>,
+        _stop: &AtomicBool,
+    ) -> Result<Vec<HostProject>, CopilotError> {
+        Err(CopilotError::Cli(
+            "list_projects is not supported by this thread runner".into(),
+        ))
+    }
+
+    /// List interactive sessions/threads (`board host sessions` / `t3 thread list`).
     fn list_threads(
         &self,
         project: Option<&str>,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<Vec<T3ThreadSummary>, CopilotError>;
+    ) -> Result<Vec<ThreadSummary>, CopilotError>;
 
+    /// Start a new interactive session/thread (`board host launch` / `t3 thread start`).
     fn start_thread(
         &self,
         project: &str,
@@ -3220,26 +3386,47 @@ pub trait T3Runner: Send + Sync {
         host: Option<&str>,
         topic: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError>;
+    ) -> Result<ThreadSummary, CopilotError>;
 
+    /// Send a follow-up message to an existing session/thread (`board host send` / `t3 thread send`).
     fn send_thread(
         &self,
         thread_id: &str,
         message: &str,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError>;
+    ) -> Result<ThreadSummary, CopilotError>;
 
+    /// Read bounded status & recent messages of a session/thread (`board host read` / `t3 thread show`).
     fn show_thread(
         &self,
         thread_id: &str,
         host: Option<&str>,
         stop: &AtomicBool,
-    ) -> Result<T3ThreadSummary, CopilotError>;
+    ) -> Result<ThreadSummary, CopilotError>;
 
+    /// Interrupt an active turn cleanly (`board host interrupt` / `t3 thread interrupt`).
+    fn interrupt_thread(
+        &self,
+        _thread_id: &str,
+        _host: Option<&str>,
+        _stop: &AtomicBool,
+    ) -> Result<ThreadSummary, CopilotError> {
+        Err(CopilotError::Cli(
+            "interrupt_thread is not supported by this thread runner".into(),
+        ))
+    }
+
+    /// Run an arbitrary `board` CLI subcommand.
     fn run_board(
         &self,
         args: &[String],
         stop: &AtomicBool,
     ) -> Result<CliCommandOutput, CopilotError>;
+
+    /// Returns `true` when this runner can target remote hosts/devices (e.g. via
+    /// `board host ... --device <alias>`).
+    fn supports_remote_hosts(&self) -> bool {
+        false
+    }
 }
