@@ -369,6 +369,16 @@ impl AxElement {
         }
     }
 
+    pub fn is_attr_settable(&self, name: &str) -> Option<bool> {
+        let attr = cf_string(name);
+        let mut settable: u8 = 0;
+        // SAFETY: `self.as_raw()` and `attr` are valid CF refs and `settable` points to valid stack storage.
+        let err = unsafe {
+            ffi::AXUIElementIsAttributeSettable(self.as_raw(), attr.as_ptr(), &mut settable)
+        };
+        (err == K_AX_ERROR_SUCCESS).then_some(settable != 0)
+    }
+
     pub fn set_bool_true(&self, name: &str) -> Result<(), AXError> {
         self.set_bool_attr(name, true)
     }
@@ -1011,6 +1021,313 @@ pub fn focused_app() -> Result<Option<AppInfo>, RpcError> {
         return Ok(Some(app));
     }
     Ok(windows::frontmost_app())
+}
+
+/// Result of classifying whether the currently focused macOS UI element accepts text input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusedInputState {
+    /// An editable text input, rich-text editor, or terminal text area is focused.
+    Editable,
+    /// A known non-editable element (or desktop / no focused window) is focused.
+    NotEditable,
+    /// Editability could not be determined reliably (e.g., Accessibility unavailable, custom
+    /// canvas terminal/editor without AX text attributes, or an unhydrated web/Electron view).
+    #[default]
+    Unknown,
+}
+
+/// Focused macOS application, window, and text-input editability metadata captured around
+/// standalone dictation delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FocusedTextTarget {
+    pub app_name: Option<String>,
+    pub bundle_id: Option<String>,
+    pub window_title: Option<String>,
+    pub input_state: FocusedInputState,
+    pub focused_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FocusedElementProbe {
+    pub bundle_id: Option<String>,
+    pub has_focused_window: bool,
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub enabled: Option<bool>,
+    pub editable: Option<bool>,
+    pub value_settable: Option<bool>,
+    pub has_insertion_point: bool,
+    pub is_web_engine: bool,
+}
+
+fn is_non_text_value_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXSlider"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXSwitch"
+            | "AXPopUpButton"
+            | "AXMenuButton"
+            | "AXScrollBar"
+            | "AXIncrementor"
+            | "AXColorWell"
+            | "AXSplitter"
+            | "AXTabGroup"
+            | "AXDisclosureTriangle"
+            | "AXValueIndicator"
+            | "AXMenuItem"
+            | "AXLevelIndicator"
+    )
+}
+
+fn is_known_terminal_or_canvas_editor(bundle_id: Option<&str>) -> bool {
+    let Some(id) = bundle_id else {
+        return false;
+    };
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("com.mitchellh.ghostty")
+        || lower.starts_with("org.alacritty")
+        || lower.starts_with("net.kovidgoyal.kitty")
+        || lower.starts_with("com.github.wez.wezterm")
+        || lower.starts_with("dev.warp.warp")
+        || lower.starts_with("dev.zed.zed")
+        || lower.starts_with("org.gnu.emacs")
+        || lower.starts_with("org.vim.macvim")
+        || lower.starts_with("com.neovide.neovide")
+        || lower.starts_with("com.sublimetext.")
+        || lower.starts_with("com.jetbrains.")
+        || lower.starts_with("com.googlecode.iterm2")
+        || lower == "com.apple.terminal"
+        || lower == "co.zeit.hyper"
+        || lower.starts_with("com.raphaelamorim.rio")
+}
+
+/// Pure, deterministic classifier deciding whether a probed focused element accepts text input.
+pub(crate) fn classify_focused_element(probe: &FocusedElementProbe) -> FocusedInputState {
+    if let Some(role) = probe.role.as_deref() {
+        if probe.enabled == Some(false) || probe.editable == Some(false) {
+            return FocusedInputState::NotEditable;
+        }
+        if probe.editable == Some(true) {
+            return FocusedInputState::Editable;
+        }
+        if matches!(
+            role,
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXSecureTextField"
+        ) || matches!(
+            probe.subrole.as_deref(),
+            Some("AXSearchField" | "AXSecureTextField" | "AXTextArea")
+        ) {
+            return FocusedInputState::Editable;
+        }
+        if probe.value_settable == Some(true) && !is_non_text_value_role(role) {
+            return FocusedInputState::Editable;
+        }
+        if probe.has_insertion_point
+            && matches!(
+                role,
+                "AXGroup" | "AXWebArea" | "AXDocument" | "AXGeneric" | "AXUnknown"
+            )
+        {
+            return FocusedInputState::Editable;
+        }
+
+        if matches!(
+            role,
+            "AXButton"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXSwitch"
+                | "AXPopUpButton"
+                | "AXMenuButton"
+                | "AXMenu"
+                | "AXMenuItem"
+                | "AXMenuBar"
+                | "AXMenuBarItem"
+                | "AXToolbar"
+                | "AXTabGroup"
+                | "AXLink"
+                | "AXImage"
+                | "AXSlider"
+                | "AXScrollBar"
+                | "AXOutline"
+                | "AXTable"
+                | "AXList"
+                | "AXRow"
+                | "AXCell"
+                | "AXColumn"
+                | "AXBrowser"
+                | "AXSplitter"
+                | "AXDisclosureTriangle"
+                | "AXProgressIndicator"
+                | "AXBusyIndicator"
+                | "AXStaticText"
+                | "AXHeading"
+                | "AXDockItem"
+                | "AXDesktop"
+                | "AXIconGroup"
+                | "AXRadioGroup"
+                | "AXIncrementor"
+                | "AXColorWell"
+                | "AXValueIndicator"
+                | "AXLevelIndicator"
+                | "AXRelevanceIndicator"
+                | "AXRuler"
+                | "AXMatte"
+                | "AXGrowArea"
+                | "AXWebArea"
+        ) {
+            return FocusedInputState::NotEditable;
+        }
+
+        if matches!(
+            role,
+            "AXWindow"
+                | "AXApplication"
+                | "AXSheet"
+                | "AXDialog"
+                | "AXPopover"
+                | "AXScrollArea"
+                | "AXGroup"
+                | "AXSplitGroup"
+                | "AXLayoutArea"
+                | "AXUnknown"
+        ) {
+            if is_known_terminal_or_canvas_editor(probe.bundle_id.as_deref()) {
+                return FocusedInputState::Unknown;
+            }
+            if probe.is_web_engine && matches!(role, "AXWindow" | "AXApplication") {
+                return FocusedInputState::Unknown;
+            }
+            return FocusedInputState::NotEditable;
+        }
+
+        return FocusedInputState::Unknown;
+    }
+
+    if probe.bundle_id.as_deref() == Some("com.apple.finder") || !probe.has_focused_window {
+        return FocusedInputState::NotEditable;
+    }
+    if is_known_terminal_or_canvas_editor(probe.bundle_id.as_deref()) || probe.is_web_engine {
+        return FocusedInputState::Unknown;
+    }
+    FocusedInputState::NotEditable
+}
+
+/// Inspect the currently focused macOS application, window title, and focused UI element to
+/// determine whether an editable text input currently holds keyboard focus.
+///
+/// Always best-effort and fast (`<= 250 ms` AX timeout): never errors if Accessibility is
+/// unavailable (returns frontmost app metadata with [`FocusedInputState::Unknown`]).
+#[must_use]
+pub fn inspect_focused_text_target() -> FocusedTextTarget {
+    let mut app_info = windows::frontmost_app();
+    if !crate::power::permissions().accessibility {
+        return FocusedTextTarget {
+            app_name: app_info.as_ref().map(|a| a.name.clone()),
+            bundle_id: app_info.as_ref().and_then(|a| a.bundle_id.clone()),
+            window_title: None,
+            input_state: FocusedInputState::Unknown,
+            focused_role: None,
+        };
+    }
+
+    let sys = AxElement::system_wide();
+    sys.set_timeout(0.25);
+
+    let app_el = sys.element_attr("AXFocusedApplication").or_else(|| {
+        app_info
+            .as_ref()
+            .and_then(|a| a.pid)
+            .map(|pid| AxElement::application(pid as i32))
+    });
+    if let Some(ref el) = app_el {
+        el.set_timeout(0.25);
+        if let Some(pid) = el.pid()
+            && let Some(running) = windows::running_app_for_pid(pid)
+        {
+            app_info = Some(running);
+        }
+    }
+
+    let focused_win = app_el.as_ref().and_then(|el| {
+        el.element_attr("AXFocusedWindow")
+            .or_else(|| el.element_attr("AXMainWindow"))
+    });
+    let has_focused_window = focused_win.is_some();
+    let window_title = focused_win.as_ref().and_then(|w| {
+        w.set_timeout(0.25);
+        w.string_attr("AXTitle")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    });
+
+    let is_web_engine = app_info.as_ref().is_some_and(is_web_engine_app);
+
+    let mut focused_el = sys.element_attr("AXFocusedUIElement").or_else(|| {
+        app_el
+            .as_ref()
+            .and_then(|a| a.element_attr("AXFocusedUIElement"))
+    });
+    if is_web_engine {
+        let needs_web_ax = match focused_el.as_ref() {
+            None => true,
+            Some(el) => {
+                el.set_timeout(0.25);
+                matches!(
+                    el.string_attr("AXRole").as_deref(),
+                    None | Some("AXWindow" | "AXApplication")
+                )
+            }
+        };
+        if needs_web_ax
+            && let Some(ref app) = app_el
+            && app.set_bool_true("AXManualAccessibility").is_ok()
+            && let Some(refreshed) = sys
+                .element_attr("AXFocusedUIElement")
+                .or_else(|| app.element_attr("AXFocusedUIElement"))
+        {
+            focused_el = Some(refreshed);
+        }
+    }
+
+    let probe = if let Some(el) = focused_el {
+        el.set_timeout(0.25);
+        let role = el.string_attr("AXRole");
+        let subrole = el.string_attr("AXSubrole");
+        let enabled = el.bool_attr("AXEnabled");
+        let editable = el.bool_attr("AXEditable");
+        let value_settable = el.is_attr_settable("AXValue");
+        let has_insertion_point = el.copy_attr("AXInsertionPointLineNumber").is_ok();
+        FocusedElementProbe {
+            bundle_id: app_info.as_ref().and_then(|a| a.bundle_id.clone()),
+            has_focused_window,
+            role,
+            subrole,
+            enabled,
+            editable,
+            value_settable,
+            has_insertion_point,
+            is_web_engine,
+        }
+    } else {
+        FocusedElementProbe {
+            bundle_id: app_info.as_ref().and_then(|a| a.bundle_id.clone()),
+            has_focused_window,
+            is_web_engine,
+            ..FocusedElementProbe::default()
+        }
+    };
+
+    let input_state = classify_focused_element(&probe);
+    FocusedTextTarget {
+        app_name: app_info.as_ref().map(|a| a.name.clone()),
+        bundle_id: app_info.as_ref().and_then(|a| a.bundle_id.clone()),
+        window_title,
+        input_state,
+        focused_role: probe.role,
+    }
 }
 
 pub fn raise_window_by_title(pid: i32, title: &str) -> bool {
@@ -4418,6 +4735,146 @@ mod tests {
                 width: 2000.0,
                 height: 1200.0,
             })
+        );
+    }
+
+    #[test]
+    fn classify_focused_element_distinguishes_editable_non_editable_and_unknown() {
+        // Native text inputs and terminals are Editable.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.apple.Notes".into()),
+                has_focused_window: true,
+                role: Some("AXTextArea".into()),
+                enabled: Some(true),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Editable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.apple.Safari".into()),
+                has_focused_window: true,
+                role: Some("AXTextField".into()),
+                subrole: Some("AXSearchField".into()),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Editable
+        );
+
+        // Read-only or disabled text fields are NotEditable.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                has_focused_window: true,
+                role: Some("AXTextField".into()),
+                enabled: Some(false),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                has_focused_window: true,
+                role: Some("AXTextArea".into()),
+                editable: Some(false),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+
+        // Rich contenteditable web elements (AXEditable or AXInsertionPointLineNumber) are Editable.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.google.Chrome".into()),
+                has_focused_window: true,
+                role: Some("AXGroup".into()),
+                editable: Some(true),
+                is_web_engine: true,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Editable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.google.Chrome".into()),
+                has_focused_window: true,
+                role: Some("AXGroup".into()),
+                has_insertion_point: true,
+                is_web_engine: true,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Editable
+        );
+
+        // Read-only web page body (AXWebArea without editable/insertion point/settable value) is NotEditable.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.apple.Safari".into()),
+                has_focused_window: true,
+                role: Some("AXWebArea".into()),
+                is_web_engine: false,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+
+        // Buttons, sliders (even with settable AXValue), lists, and Finder desktop are NotEditable.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                has_focused_window: true,
+                role: Some("AXSlider".into()),
+                value_settable: Some(true),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.apple.finder".into()),
+                has_focused_window: false,
+                role: None,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.apple.Preview".into()),
+                has_focused_window: true,
+                role: Some("AXScrollArea".into()),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::NotEditable
+        );
+
+        // Custom GPU terminals/editors and unhydrated web views return Unknown so paste is not blocked.
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.mitchellh.ghostty".into()),
+                has_focused_window: true,
+                role: Some("AXWindow".into()),
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Unknown
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("com.google.Chrome".into()),
+                has_focused_window: true,
+                role: Some("AXWindow".into()),
+                is_web_engine: true,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Unknown
+        );
+        assert_eq!(
+            classify_focused_element(&FocusedElementProbe {
+                bundle_id: Some("dev.zed.Zed".into()),
+                has_focused_window: true,
+                role: None,
+                ..FocusedElementProbe::default()
+            }),
+            FocusedInputState::Unknown
         );
     }
 }

@@ -293,12 +293,16 @@ enum Command {
         action: CopilotSubcommand,
     },
     /// Standalone system-wide speech-to-text dictation (records locally via SenseVoice + Silero VAD
-    /// and inserts recognized text directly at the focused cursor without touching Copilot HUD).
+    /// and inserts recognized text directly at the focused cursor without touching Copilot HUD),
+    /// plus local dictation history & clipboard recovery (`history`, `copy`, `clear`).
     Dictate {
-        /// Print standalone dictation config and local STT model readiness without recording.
+        /// Optional dictation history / recovery subcommand (`history`, `copy`, `clear`).
+        #[command(subcommand)]
+        action: Option<DictateSubcommand>,
+        /// Print standalone dictation config, history summary, and local STT model readiness without recording.
         #[arg(long)]
         status: bool,
-        /// Transcribe speech and print it to stdout without pasting/typing at the focused cursor.
+        /// Transcribe speech and print it to stdout without pasting/typing or saving to history.
         #[arg(long)]
         dry_run: bool,
         /// Recording duration in seconds for one-shot CLI capture (`1..=60`, default `5`).
@@ -317,9 +321,44 @@ enum Command {
         #[arg(long)]
         models_dir: Option<PathBuf>,
         /// Override copilot config directory (`~/.config/agent-desktop/copilot`).
-        #[arg(long, env = "DESKTOP_COPILOT_DIR")]
+        #[arg(long, global = true, env = "DESKTOP_COPILOT_DIR")]
         memory_dir: Option<PathBuf>,
+        /// Override standalone dictation history JSONL path (`~/.local/state/agent-desktop/dictation-history.jsonl`).
+        #[arg(long, global = true, env = "DESKTOP_DICTATION_HISTORY_PATH")]
+        history_path: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum DictateSubcommand {
+    /// List recent persisted standalone dictations (newest first).
+    #[command(alias = "list", alias = "ls")]
+    History {
+        /// Maximum number of recent entries to display (`1..=500`, default `20`).
+        #[arg(
+            long,
+            default_value_t = 20,
+            value_parser = clap::value_parser!(u16).range(1..=500)
+        )]
+        limit: u16,
+        /// Optional case-insensitive substring filter across text, app, bundle ID, or window title.
+        #[arg(long, short = 'q', alias = "query")]
+        search: Option<String>,
+        /// Print full untruncated text instead of compact single-line previews.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Copy the most recent dictation (or a specific entry `#ID`) to the system clipboard.
+    #[command(alias = "last")]
+    Copy {
+        /// Optional entry ID from `desktop dictate history` (omit to copy the most recent entry).
+        id: Option<u64>,
+        /// Print the raw text to stdout instead of writing to the system clipboard.
+        #[arg(long, alias = "print")]
+        stdout: bool,
+    },
+    /// Clear all persisted standalone dictation history entries.
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -2365,6 +2404,7 @@ async fn run_cli_command(
             },
         },
         Command::Dictate {
+            action,
             status,
             dry_run,
             duration_secs,
@@ -2373,23 +2413,57 @@ async fn run_cli_command(
             trailing_space,
             models_dir,
             memory_dir,
+            history_path,
         } => {
             let cfg =
                 desktop::copilot::build_copilot_config(desktop::copilot::CopilotConfigOverrides {
                     memory_dir,
                     ..desktop::copilot::CopilotConfigOverrides::default()
                 })?;
-            desktop::copilot::run_dictate(
-                &cfg,
-                status,
-                dry_run,
-                duration_secs,
-                method.map(Into::into),
-                no_restore_clipboard,
-                trailing_space.then_some(true),
-                models_dir.as_deref(),
-                json_out,
-            )?;
+            match action {
+                Some(DictateSubcommand::History {
+                    limit,
+                    search,
+                    full,
+                }) => {
+                    desktop::copilot::run_dictate_history(
+                        &cfg,
+                        history_path.as_deref(),
+                        usize::from(limit),
+                        search.as_deref(),
+                        full,
+                        json_out,
+                    )?;
+                }
+                Some(DictateSubcommand::Copy { id, stdout }) => {
+                    desktop::copilot::run_dictate_copy(
+                        &cfg,
+                        history_path.as_deref(),
+                        id,
+                        stdout,
+                        json_out,
+                    )?;
+                }
+                Some(DictateSubcommand::Clear) => {
+                    desktop::copilot::run_dictate_clear(&cfg, history_path.as_deref(), json_out)
+                        .await?;
+                }
+                None => {
+                    desktop::copilot::run_dictate(
+                        &cfg,
+                        status,
+                        dry_run,
+                        duration_secs,
+                        method.map(Into::into),
+                        no_restore_clipboard,
+                        trailing_space.then_some(true),
+                        models_dir.as_deref(),
+                        history_path.as_deref(),
+                        json_out,
+                    )
+                    .await?;
+                }
+            }
         }
     }
 
@@ -3718,11 +3792,62 @@ mod tests {
         assert!(matches!(
             dictate_once.command,
             Command::Dictate {
+                action: None,
                 status: false,
                 dry_run: true,
                 duration_secs: Some(8),
                 method: Some(CliDictationMethod::Type),
                 trailing_space: true,
+                ..
+            }
+        ));
+
+        let dictate_history = Cli::try_parse_from([
+            "desktop", "dictate", "history", "--limit", "15", "--search", "notes", "--full",
+        ])
+        .unwrap();
+        assert!(matches!(
+            dictate_history.command,
+            Command::Dictate {
+                action: Some(DictateSubcommand::History {
+                    limit: 15,
+                    search: Some(ref q),
+                    full: true,
+                }),
+                ..
+            } if q == "notes"
+        ));
+
+        let dictate_copy_last = Cli::try_parse_from(["desktop", "dictate", "copy"]).unwrap();
+        assert!(matches!(
+            dictate_copy_last.command,
+            Command::Dictate {
+                action: Some(DictateSubcommand::Copy {
+                    id: None,
+                    stdout: false,
+                }),
+                ..
+            }
+        ));
+
+        let dictate_copy_id =
+            Cli::try_parse_from(["desktop", "dictate", "copy", "42", "--stdout"]).unwrap();
+        assert!(matches!(
+            dictate_copy_id.command,
+            Command::Dictate {
+                action: Some(DictateSubcommand::Copy {
+                    id: Some(42),
+                    stdout: true,
+                }),
+                ..
+            }
+        ));
+
+        let dictate_clear = Cli::try_parse_from(["desktop", "dictate", "clear"]).unwrap();
+        assert!(matches!(
+            dictate_clear.command,
+            Command::Dictate {
+                action: Some(DictateSubcommand::Clear),
                 ..
             }
         ));

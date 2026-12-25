@@ -8,6 +8,7 @@
 //! (`watcher`), and shared domain types and configuration (`types`).
 
 pub mod agy_session;
+pub mod dictation_history;
 pub mod hub;
 pub mod memory;
 pub mod notify;
@@ -33,6 +34,10 @@ pub use agy_session::{
 #[cfg(any(test, feature = "testing"))]
 pub use desktop_core::clock::MockClock;
 pub use desktop_core::{Clock, SystemClock};
+pub use dictation_history::{
+    DictationDeliveryStatus, DictationHistoryEntry, DictationHistoryStore, NewDictationEntry,
+    default_dictation_history_path, format_dictation_preview, resolve_dictation_history_path,
+};
 pub use hub::{
     DOC_KEY_PLAYBOOK_PREFIX, DOC_KEY_PROFILE, DOC_KEY_SHARED_CONFIG, DocMergeOutcome,
     FleetContextState, HostPresence, HubDeliveryEvent, HubDelta, HubDoc, HubDocPushRequest,
@@ -87,23 +92,26 @@ pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
     CopilotConfigPaths, CopilotError, CopilotWatcherConfig, DEFAULT_ALLOWED_MCP_SERVERS,
     DEFAULT_AUTO_RESET_CONTEXT_TOKENS, DEFAULT_CLI_MAX_OUTPUT_BYTES, DEFAULT_CLI_TIMEOUT_SECS,
-    DEFAULT_COPILOT_MODEL, DEFAULT_DICTATION_HOTKEY, DEFAULT_DICTATION_PASTE_SETTLE_MS,
-    DEFAULT_HOST, DEFAULT_HOTKEY, DEFAULT_HUB_CONNECT_TIMEOUT_MS, DEFAULT_HUB_PORT,
-    DEFAULT_HUB_SYNC_INTERVAL_SECS, DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG,
-    DEFAULT_REMINDER_TARGET_HOST, DEFAULT_SMART_COPILOT_MODEL, DEFAULT_STT_HOTKEY,
-    DEFAULT_STT_IDLE_UNLOAD_SECS, DEFAULT_STT_MAX_SPEECH_MS, DEFAULT_STT_MIN_SILENCE_MS,
-    DEFAULT_STT_MIN_SPEECH_MS, DEFAULT_STT_PAUSE_GRACE_MS, DEFAULT_STT_PREROLL_MS,
-    DEFAULT_STT_SENSEVOICE_DIR_NAME, DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS,
-    DEFAULT_STT_VAD_THRESHOLD_PERCENT, DEFAULT_TTS_ACK_FALLBACK_DELAY_MS,
-    DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS, DEFAULT_TTS_MAX_ACK_CHARS,
-    DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS, DEFAULT_TTS_MODEL,
-    DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION, DEFAULT_TTS_SAMPLE_RATE,
-    DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT, DESKTOP_COPILOT_MODELS_DIR_ENV,
-    DeskState, DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod,
-    DoubleTapModifier, EpisodicRecord, ExecutionRung, FleetHostMeta, FleetPeerSummary, HubConfig,
-    HubRole, LEGACY_CONFIG_FILENAME, LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort,
-    LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_PASTE_SETTLE_MS,
-    MAX_EXTRA_ADD_DIRS, MAX_FLEET_DELTA_CHARS, MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS,
+    DEFAULT_COPILOT_MODEL, DEFAULT_DICTATION_HISTORY_FILENAME,
+    DEFAULT_DICTATION_HISTORY_MAX_ENTRIES, DEFAULT_DICTATION_HISTORY_RETENTION_DAYS,
+    DEFAULT_DICTATION_HOTKEY, DEFAULT_DICTATION_PASTE_SETTLE_MS, DEFAULT_HOST, DEFAULT_HOTKEY,
+    DEFAULT_HUB_CONNECT_TIMEOUT_MS, DEFAULT_HUB_PORT, DEFAULT_HUB_SYNC_INTERVAL_SECS,
+    DEFAULT_IDLE_RESET_SECS, DEFAULT_MAX_ACTION_LOG, DEFAULT_REMINDER_TARGET_HOST,
+    DEFAULT_SMART_COPILOT_MODEL, DEFAULT_STT_HOTKEY, DEFAULT_STT_IDLE_UNLOAD_SECS,
+    DEFAULT_STT_MAX_SPEECH_MS, DEFAULT_STT_MIN_SILENCE_MS, DEFAULT_STT_MIN_SPEECH_MS,
+    DEFAULT_STT_PAUSE_GRACE_MS, DEFAULT_STT_PREROLL_MS, DEFAULT_STT_SENSEVOICE_DIR_NAME,
+    DEFAULT_STT_SILERO_VAD_FILE_NAME, DEFAULT_STT_THREADS, DEFAULT_STT_VAD_THRESHOLD_PERCENT,
+    DEFAULT_TTS_ACK_FALLBACK_DELAY_MS, DEFAULT_TTS_ACK_MAX_AGE_MS, DEFAULT_TTS_IDLE_UNLOAD_SECS,
+    DEFAULT_TTS_MAX_ACK_CHARS, DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS,
+    DEFAULT_TTS_MODEL, DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION,
+    DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT,
+    DESKTOP_COPILOT_MODELS_DIR_ENV, DESKTOP_DICTATION_HISTORY_PATH_ENV, DeskState,
+    DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod, DoubleTapModifier,
+    EpisodicRecord, ExecutionRung, FleetHostMeta, FleetPeerSummary, HubConfig, HubRole,
+    LEGACY_CONFIG_FILENAME, LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort, LoadedPlaybook,
+    MAX_ACTIVE_THREADS, MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_HISTORY_MAX_ENTRIES,
+    MAX_DICTATION_HISTORY_RETENTION_DAYS, MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS,
+    MAX_FLEET_DELTA_CHARS, MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS,
     MAX_HUB_CONNECT_TIMEOUT_MS, MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_T3_PROJECTS,
     MAX_RECENT_FILES, MAX_SANDBOX_ALLOW_RULES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS,
     MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS,
@@ -927,12 +935,21 @@ capabilities = ["always-on", "macos-gui"]
             DEFAULT_DICTATION_PASTE_SETTLE_MS
         );
         assert!(!cfg.dictation.trailing_space);
+        assert_eq!(
+            cfg.dictation.history_max_entries,
+            DEFAULT_DICTATION_HISTORY_MAX_ENTRIES
+        );
+        assert_eq!(
+            cfg.dictation.history_retention_days,
+            DEFAULT_DICTATION_HISTORY_RETENTION_DAYS
+        );
+        assert_eq!(cfg.dictation.history_path, None);
         cfg.validate()
             .expect("default config with dictation must be valid");
 
         // Partial TOML / JSON deserialization fills defaults and accepts empty/none hotkey.
         let partial: CopilotConfig = serde_json::from_str(
-            r#"{"dictation":{"hotkey":"ctrl+shift+d","mode":"push_to_talk","insert_method":"type","restore_clipboard":false,"paste_settle_ms":250,"trailing_space":true}}"#,
+            r#"{"dictation":{"hotkey":"ctrl+shift+d","mode":"push_to_talk","insert_method":"type","restore_clipboard":false,"paste_settle_ms":250,"trailing_space":true,"history_max_entries":50,"history_retention_days":14}}"#,
         )
         .expect("partial dictation config");
         assert!(partial.dictation.enabled);
@@ -942,6 +959,8 @@ capabilities = ["always-on", "macos-gui"]
         assert!(!partial.dictation.restore_clipboard);
         assert_eq!(partial.dictation.paste_settle_ms, 250);
         assert!(partial.dictation.trailing_space);
+        assert_eq!(partial.dictation.history_max_entries, 50);
+        assert_eq!(partial.dictation.history_retention_days, 14);
         partial.validate().expect("custom dictation config valid");
 
         let disabled_hk: CopilotConfig = serde_json::from_str(r#"{"dictation":{"hotkey":"none"}}"#)
@@ -951,13 +970,19 @@ capabilities = ["always-on", "macos-gui"]
             .validate()
             .expect("disabled dictation hotkey valid");
 
-        // Bounds checks on paste_settle_ms and invalid hotkey syntax.
+        // Bounds checks on paste_settle_ms, history caps, and invalid hotkey syntax.
         let mut bad = CopilotConfig::default();
         bad.dictation.paste_settle_ms = MIN_DICTATION_PASTE_SETTLE_MS - 1;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
         bad.dictation.paste_settle_ms = MAX_DICTATION_PASTE_SETTLE_MS + 1;
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
         bad.dictation.paste_settle_ms = DEFAULT_DICTATION_PASTE_SETTLE_MS;
+        bad.dictation.history_max_entries = MAX_DICTATION_HISTORY_MAX_ENTRIES + 1;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+        bad.dictation.history_max_entries = DEFAULT_DICTATION_HISTORY_MAX_ENTRIES;
+        bad.dictation.history_retention_days = MAX_DICTATION_HISTORY_RETENTION_DAYS + 1;
+        assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
+        bad.dictation.history_retention_days = DEFAULT_DICTATION_HISTORY_RETENTION_DAYS;
         bad.dictation.hotkey = Some("double_hyper".into());
         assert!(matches!(bad.validate(), Err(CopilotError::Config(_))));
 
