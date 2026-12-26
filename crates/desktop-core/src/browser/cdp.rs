@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use desktop_proto::{
@@ -11,7 +12,7 @@ use crate::browser::security::{
     CdpEndpoint, CdpTargetInfo, SECRET_REDACTED_VALUE, is_secret_autocomplete, is_secret_ax_node,
     parse_cdp_endpoint,
 };
-use crate::browser::ws::{LoopbackWsClient, resolve_http_version_ws_url};
+use crate::browser::ws::{LoopbackWsClient, resolve_http_version_ws_url_with_stop};
 use crate::tree::{AxNodeData, RecordOutcome, SnapshotWalkBuilder, WalkBudget};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
@@ -142,19 +143,35 @@ pub struct DomSnapshotInfo {
 impl CdpConnection {
     /// Connect to a validated loopback [`CdpEndpoint`] (resolving `GET /json/version` first
     /// when configured as an HTTP discovery port).
-    pub fn connect(endpoint: &CdpEndpoint) -> Result<Self, RpcError> {
-        Self::connect_with_timeouts(endpoint, HANDSHAKE_TIMEOUT, IO_TIMEOUT)
+    pub fn connect(
+        endpoint: &CdpEndpoint,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<Self, RpcError> {
+        Self::connect_with_timeouts(endpoint, HANDSHAKE_TIMEOUT, IO_TIMEOUT, stop_flag)
     }
 
     pub fn connect_with_timeouts(
         endpoint: &CdpEndpoint,
         handshake_timeout: Duration,
         io_timeout: Duration,
+        stop_flag: Option<&AtomicBool>,
     ) -> Result<Self, RpcError> {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(RpcError::with_next(
+                ErrorCode::StoppedByUser,
+                "CDP connect aborted by user stop signal",
+                "Start a fresh session after the user is ready.",
+            ));
+        }
         let resolved = match endpoint {
             CdpEndpoint::Ws { .. } => endpoint.clone(),
             CdpEndpoint::HttpDiscovery { host, port } => {
-                let ws_url = resolve_http_version_ws_url(host, *port, DISCOVERY_TIMEOUT)?;
+                let ws_url = resolve_http_version_ws_url_with_stop(
+                    host,
+                    *port,
+                    DISCOVERY_TIMEOUT,
+                    stop_flag,
+                )?;
                 parse_cdp_endpoint(&ws_url).ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::InvalidInput,
@@ -169,8 +186,14 @@ impl CdpConnection {
                 "CDP discovery did not yield a ws:// endpoint",
             ));
         };
-        let mut ws =
-            LoopbackWsClient::connect(&host, port, &path, CONNECT_TIMEOUT, handshake_timeout)?;
+        let mut ws = LoopbackWsClient::connect(
+            &host,
+            port,
+            &path,
+            CONNECT_TIMEOUT,
+            handshake_timeout,
+            stop_flag,
+        )?;
         ws.set_io_timeout(io_timeout);
         Ok(Self {
             ws,
@@ -1420,6 +1443,7 @@ mod tests {
             &ep,
             Duration::from_millis(100),
             Duration::from_millis(500),
+            None,
         )
         .err()
         .expect("short handshake_timeout must time out before 350 ms server delay");
@@ -1432,6 +1456,7 @@ mod tests {
             &ep,
             Duration::from_millis(1_500),
             Duration::from_millis(120),
+            None,
         )
         .expect("generous handshake_timeout must wait for delayed 101 approval");
         assert!(!conn.is_transport_broken());
@@ -1449,6 +1474,52 @@ mod tests {
         );
         assert!(conn.is_transport_broken());
 
+        let _ = done_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cdp_connect_aborts_stalled_handshake_when_stop_flag_becomes_true() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            // Hold HTTP 101 upgrade open until client aborts.
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        });
+
+        let ep = CdpEndpoint::Ws {
+            host: "127.0.0.1".into(),
+            port,
+            path: "/devtools/browser/stop-test".into(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop_bg.store(true, Ordering::Release);
+        });
+
+        let t0 = Instant::now();
+        let err = CdpConnection::connect(&ep, Some(stop.as_ref()))
+            .err()
+            .expect("stalled CDP handshake must abort on stop_flag");
+        let elapsed = t0.elapsed();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "CDP handshake abort took {elapsed:?}, expected < 500ms"
+        );
+
+        trigger.join().unwrap();
         let _ = done_tx.send(());
         server.join().unwrap();
     }
