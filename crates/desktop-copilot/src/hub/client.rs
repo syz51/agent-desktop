@@ -1460,7 +1460,24 @@ mod tests {
             .expect("valid timestamp")
     }
 
-    #[tokio::test]
+    async fn wait_until<F, Fut>(timeout: Duration, mut pred: F, on_timeout: impl FnOnce() -> String)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if pred().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{}", on_timeout()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_spokes_sync_docs_episodes_and_single_owner_reminders_over_http_and_stream() {
         let clock = Arc::new(MockClock::new(t0()));
         let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
@@ -1492,6 +1509,7 @@ mod tests {
             host_alias: Some("mac-a".into()),
             url: Some(hub_url.clone()),
             token: Some("test-fleet-bearer-token-256bit".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
@@ -1511,6 +1529,7 @@ mod tests {
             host_alias: Some("mac-b".into()),
             url: Some(hub_url.clone()),
             token: Some("test-fleet-bearer-token-256bit".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
@@ -1527,7 +1546,7 @@ mod tests {
         let bad_client = HubSyncClient::new(
             hub_url.clone(),
             "wrong-token".into(),
-            Duration::from_millis(500),
+            Duration::from_secs(5),
         )
         .unwrap();
         assert!(bad_client.health().await.is_err());
@@ -1589,12 +1608,39 @@ mod tests {
         // Spoke B spawns live stream worker; Hub fires due reminder -> Spoke B receives ReminderFired!
         let stop_b = Arc::new(AtomicBool::new(false));
         let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let health_client = HubSyncClient::new(
+            hub_url.clone(),
+            "test-fleet-bearer-token-256bit".into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        wait_until(
+            Duration::from_secs(10),
+            || async {
+                let online_in_store = hub_store
+                    .list_presence()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.host_alias == "mac-b" && p.online);
+                online_in_store
+                    && health_client
+                        .health()
+                        .await
+                        .is_ok_and(|h| h.connected_hosts.iter().any(|host| host == "mac-b"))
+            },
+            || {
+                format!(
+                    "spoke B should register active stream and online presence before reminder fires (status={:?})",
+                    handle_b.status()
+                )
+            },
+        )
+        .await;
 
         clock.advance(ChronoDuration::seconds(35));
         hub_handle.notify_reminders_changed();
 
-        let fired = tokio::time::timeout(Duration::from_secs(3), async {
+        let fired = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx_b.recv().await {
                     Some(HubDeliveryEvent::ReminderFired { reminder, .. }) => break reminder,
@@ -1905,7 +1951,7 @@ mod tests {
         let _ = server_task.await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_notify_routes_live_active_explicit_and_offline_queued_deliveries() {
         let clock = Arc::new(MockClock::new(t0()));
         let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
@@ -1930,7 +1976,7 @@ mod tests {
         let client_a = HubSyncClient::new(
             hub_url.clone(),
             "notify-route-test-token".into(),
-            Duration::from_millis(500),
+            Duration::from_secs(5),
         )
         .unwrap();
 
@@ -1942,6 +1988,7 @@ mod tests {
             host_alias: Some("mac-a".into()),
             url: Some(hub_url.clone()),
             token: Some("notify-route-test-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
@@ -1963,6 +2010,7 @@ mod tests {
             host_alias: Some("mac-b".into()),
             url: Some(hub_url.clone()),
             token: Some("notify-route-test-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
@@ -1977,7 +2025,32 @@ mod tests {
         let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
         handle_b.report_presence(false, true, t0() + ChronoDuration::seconds(10));
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_until(
+            Duration::from_secs(10),
+            || async {
+                let presence = hub_store.list_presence().unwrap();
+                let a_ready = presence
+                    .iter()
+                    .any(|p| p.host_alias == "mac-a" && p.online && p.screen_locked);
+                let b_ready = presence.iter().any(|p| {
+                    p.host_alias == "mac-b" && p.online && !p.screen_locked && p.hud_open
+                });
+                a_ready
+                    && b_ready
+                    && client_a.health().await.is_ok_and(|h| {
+                        h.connected_hosts.iter().any(|host| host == "mac-a")
+                            && h.connected_hosts.iter().any(|host| host == "mac-b")
+                    })
+            },
+            || {
+                format!(
+                    "spokes A and B should register streams and presence before routing notifications (a={:?}, b={:?})",
+                    handle_a.status(),
+                    handle_b.status()
+                )
+            },
+        )
+        .await;
 
         // 1. Validation: invalid target_host rejected (400).
         let bad_resp = client_a
@@ -2016,7 +2089,7 @@ mod tests {
         assert!(!active_resp.queued);
         assert_eq!(active_resp.resolved_target.as_deref(), Some("mac-b"));
 
-        let delivered_b = tokio::time::timeout(Duration::from_secs(2), async {
+        let delivered_b = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx_b.recv().await {
                     Some(HubDeliveryEvent::Notification {
@@ -2077,6 +2150,7 @@ mod tests {
             host_alias: Some("mac-c".into()),
             url: Some(hub_url),
             token: Some("notify-route-test-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_c = Arc::new(MemoryStore::new(cfg_c.clone(), clock.clone()));
@@ -2090,7 +2164,7 @@ mod tests {
         let stop_c = Arc::new(AtomicBool::new(false));
         let (handle_c, mut rx_c) = worker_c.spawn(stop_c);
 
-        let drained_c = tokio::time::timeout(Duration::from_secs(2), async {
+        let drained_c = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx_c.recv().await {
                     Some(HubDeliveryEvent::Notification {
@@ -2125,7 +2199,7 @@ mod tests {
         assert_eq!(connected_fallback_interval_secs(3_600), 3_600);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spoke_skips_redundant_presence_and_empty_pushes_when_idle_and_re_pushes_on_change_or_keepalive()
      {
         use std::sync::atomic::AtomicUsize;
@@ -2181,6 +2255,7 @@ mod tests {
             host_alias: Some("mac-a".into()),
             url: Some(hub_url.clone()),
             token: Some("idle-wal-test-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
@@ -2258,19 +2333,20 @@ mod tests {
         let peer_client = HubSyncClient::new(
             hub_url.clone(),
             "idle-wal-test-token".into(),
-            Duration::from_millis(500),
+            Duration::from_secs(5),
         )
         .unwrap();
         let mut peer_stream = peer_client.open_stream("mac-peer", 0).await.unwrap();
         // Consume initial Hello/Delta events.
-        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while let Ok(Some(ev)) = peer_stream.next_event().await {
                 if matches!(ev, HubStreamEvent::Hello { .. }) {
                     break;
                 }
             }
         })
-        .await;
+        .await
+        .expect("peer stream should emit initial Hello");
 
         clock.advance(ChronoDuration::seconds(PRESENCE_KEEPALIVE_SECS));
         let keepalive_now = clock.now();
@@ -2301,13 +2377,49 @@ mod tests {
         //    PresenceUpdated when state materially changes.
         let stop_a = Arc::new(AtomicBool::new(false));
         let (handle_a, _rx_a) = worker_a.spawn(stop_a);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_until(
+            Duration::from_secs(10),
+            || async {
+                peer_client
+                    .health()
+                    .await
+                    .is_ok_and(|h| h.connected_hosts.iter().any(|host| host == "mac-a"))
+            },
+            || {
+                format!(
+                    "spoke A should finish initial sync and register active stream (status={:?})",
+                    handle_a.status()
+                )
+            },
+        )
+        .await;
 
         let pushes_before_live = push_hits.load(Ordering::Relaxed);
         let deltas_before_live = delta_hits.load(Ordering::Relaxed);
 
-        handle_a.report_presence(true, false, clock.now());
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        clock.advance(ChronoDuration::seconds(1));
+        let t_live = clock.now();
+        handle_a.report_presence(true, false, t_live);
+        wait_until(
+            Duration::from_secs(10),
+            || async {
+                handle_a.status().last_sync_at == Some(t_live)
+                    && hub_store
+                        .list_presence()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.host_alias == "mac-a" && p.screen_locked)
+            },
+            || {
+                format!(
+                    "connected stream should finish presence push pass (status={:?}, push_hits={}, delta_hits={})",
+                    handle_a.status(),
+                    push_hits.load(Ordering::Relaxed),
+                    delta_hits.load(Ordering::Relaxed)
+                )
+            },
+        )
+        .await;
         assert_eq!(
             push_hits.load(Ordering::Relaxed),
             pushes_before_live + 1,
@@ -2319,7 +2431,7 @@ mod tests {
             "connected stream should skip redundant GET /v1/copilot/delta on local presence push"
         );
 
-        let saw_material_presence = tokio::time::timeout(Duration::from_secs(2), async {
+        let saw_material_presence = tokio::time::timeout(Duration::from_secs(10), async {
             while let Ok(Some(ev)) = peer_stream.next_event().await {
                 if let HubStreamEvent::PresenceUpdated { presence } = ev
                     && presence.host_alias == "mac-a"
@@ -2338,12 +2450,29 @@ mod tests {
         );
 
         // Identical locked presence report triggers no push.
-        handle_a.report_presence(true, false, clock.now());
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        clock.advance(ChronoDuration::seconds(1));
+        let t_noop = clock.now();
+        handle_a.report_presence(true, false, t_noop);
+        wait_until(
+            Duration::from_secs(10),
+            || async { handle_a.status().last_sync_at == Some(t_noop) },
+            || {
+                format!(
+                    "worker should complete no-op presence pass (status={:?})",
+                    handle_a.status()
+                )
+            },
+        )
+        .await;
         assert_eq!(
             push_hits.load(Ordering::Relaxed),
             pushes_before_live + 1,
             "identical presence report must not send redundant push"
+        );
+        assert_eq!(
+            delta_hits.load(Ordering::Relaxed),
+            deltas_before_live,
+            "identical presence report must not send redundant delta"
         );
 
         drop(peer_stream);
