@@ -2028,6 +2028,8 @@ pub(crate) const fn resolve_bar_tts_click_action(
 
 /// Visual label for the command-bar TTS pill.
 ///
+/// While the OmniVoice worker is loading: prioritizes `"Loading…"` so queued clauses
+/// waiting on cold startup never flip the pill to `"■ Stop"` during dead silence.
 /// While actively speaking/synthesizing: shows `"■ Stop"` when idle (`stop_button` is hidden),
 /// and `"■ Voice"` while a turn is also running (`stop_button` is shown right beside it) so
 /// users never see two identical crimson `"■ Stop"` pills side by side.
@@ -2038,10 +2040,10 @@ pub(crate) const fn tts_pill_label(
     tts_speaking: bool,
     working: bool,
 ) -> &'static str {
-    if tts_enabled && tts_speaking {
-        if working { "■ Voice" } else { "■ Stop" }
-    } else if tts_enabled && tts_loading {
+    if tts_enabled && tts_loading {
         "Loading…"
+    } else if tts_enabled && tts_speaking {
+        if working { "■ Voice" } else { "■ Stop" }
     } else if tts_enabled {
         "Speak"
     } else {
@@ -8222,7 +8224,17 @@ fn update_tts_visuals(st: &HudState) {
         st.vm.tts_speaking,
         st.vm.working,
     );
-    if st.vm.tts_enabled && st.vm.tts_speaking {
+    if st.vm.tts_enabled && st.vm.tts_loading {
+        let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
+        st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
+        st.bar_tts_button
+            .set_styled_title(title, 11.0, &active_blue);
+        st.bar_tts_button.setToolTip(Some(&NSString::from_str(
+            "Loading local OmniVoice TTS · Click to mute",
+        )));
+        st.menu_tts_item.setState(NSControlStateValueOn);
+        st.menu_stop_tts_item.setEnabled(false);
+    } else if st.vm.tts_enabled && st.vm.tts_speaking {
         if st.vm.working {
             // Distinct emerald accent beside crimson turn-`■ Stop` button while both are visible.
             let emerald = srgb_color(HUD_COPIED_TEXT_RGBA);
@@ -8240,16 +8252,6 @@ fn update_tts_visuals(st: &HudState) {
         )));
         st.menu_tts_item.setState(NSControlStateValueOn);
         st.menu_stop_tts_item.setEnabled(true);
-    } else if st.vm.tts_enabled && st.vm.tts_loading {
-        let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
-        st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
-        st.bar_tts_button
-            .set_styled_title(title, 11.0, &active_blue);
-        st.bar_tts_button.setToolTip(Some(&NSString::from_str(
-            "Loading local OmniVoice TTS · Click to mute",
-        )));
-        st.menu_tts_item.setState(NSControlStateValueOn);
-        st.menu_stop_tts_item.setEnabled(false);
     } else if st.vm.tts_enabled {
         let active_blue = srgb_color(HUD_PINNED_TEXT_RGBA);
         st.bar_tts_button.set_pill_style(PillStyle::pinned_blue());
@@ -9349,7 +9351,11 @@ fn click_bar_tts_on_main(_mtm: MainThreadMarker) {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        let cmd = resolve_bar_tts_click_action(st.vm.tts_enabled, st.vm.tts_speaking, option_held);
+        let cmd = resolve_bar_tts_click_action(
+            st.vm.tts_enabled,
+            st.vm.tts_speaking && !st.vm.tts_loading,
+            option_held,
+        );
         match cmd {
             HudCommand::BargeInTts => {
                 st.vm.tts_speaking = false;
@@ -12401,12 +12407,16 @@ mod tests {
         );
         assert_eq!(resolve_cmd_period_action(false, false), None);
 
-        // Active TTS pill shows "■ Stop" when idle and "■ Voice" beside turn Stop when working.
+        // Active TTS pill shows "■ Stop" when idle and "■ Voice" beside turn Stop when working,
+        // and prioritizes "Loading…" whenever the OmniVoice worker is loading.
         assert_eq!(tts_pill_label(true, false, true, false), "■ Stop");
         assert_eq!(tts_pill_label(true, false, true, true), "■ Voice");
         assert_eq!(tts_pill_label(true, true, false, false), "Loading…");
+        assert_eq!(tts_pill_label(true, true, true, false), "Loading…");
+        assert_eq!(tts_pill_label(true, true, true, true), "Loading…");
         assert_eq!(tts_pill_label(true, false, false, false), "Speak");
         assert_eq!(tts_pill_label(false, false, false, false), "Muted");
+        assert_eq!(tts_pill_label(false, true, true, false), "Muted");
     }
 
     #[test]

@@ -18,13 +18,14 @@ use desktop_copilot::{
     MAX_EXTRA_ADD_DIRS, MAX_SANDBOX_ALLOW_RULES, McpEnvVar, McpServerSpec, MemoryStore,
     NotificationRequest, ReminderInput, RuntimeIdentity, SandboxMode, StreamTurnEvent,
     StreamTurnOptions, SystemClock, TtsSetupOptions, display_model_name, format_dictated_text,
-    format_dictation_preview, format_tool_activity_line, inspect_stt_models, inspect_tts_venv,
-    inspect_voice_refs, is_local_stt_compiled, load_layered_copilot_config, merge_toml_tables,
-    resolve_copilot_config_paths, resolve_local_config_write_path, resolve_shared_config_path,
-    sanitize_notification, send_os_notification, setup_and_verify_stt_models,
-    setup_and_verify_tts_with_options, split_legacy_copilot_toml, supervise_hub_http,
-    sync_isolated_copilot_settings, synthesize_and_test_tts, transcribe_live_mic,
-    transcribe_wav_file, validate_allowlist_dir, validate_sandbox_allow_rule, validate_target_host,
+    format_dictation_preview, format_tool_activity_line, inspect_stt_models,
+    inspect_tts_model_cache, inspect_tts_venv, inspect_voice_refs, is_local_stt_compiled,
+    load_layered_copilot_config, merge_toml_tables, resolve_copilot_config_paths,
+    resolve_local_config_write_path, resolve_shared_config_path, sanitize_notification,
+    send_os_notification, setup_and_verify_stt_models, setup_and_verify_tts_with_options,
+    split_legacy_copilot_toml, supervise_hub_http, sync_isolated_copilot_settings,
+    synthesize_and_test_tts, transcribe_live_mic, transcribe_wav_file, validate_allowlist_dir,
+    validate_sandbox_allow_rule, validate_target_host,
 };
 #[cfg(target_os = "macos")]
 use desktop_copilot::{DictationConfig, HubDeliveryEvent, TtsAckMode};
@@ -486,6 +487,21 @@ pub fn run_voice_setup(
                 ""
             }
         );
+        println!(
+            "  model cache: {} ({})",
+            report.model_cache.cache_dir.display(),
+            if report.model_cache.model_cached {
+                if report.model_cache.migrated_from_legacy {
+                    "cached, migrated from legacy ~/.cache/huggingface/hub"
+                } else {
+                    "cached"
+                }
+            } else if report.model_cache.legacy_cached {
+                "legacy cache present (will migrate on setup/start)"
+            } else {
+                "missing"
+            }
+        );
         println!("  voice dir:   {}", report.voice_refs.voice_dir.display());
         println!("  voice mode:  {}", report.voice_refs.mode);
         if let Some(ref ready) = report.worker_ready {
@@ -714,10 +730,13 @@ pub fn run_voice_test(
 pub fn build_voice_status_payload(cfg: &CopilotConfig) -> serde_json::Value {
     let refs = inspect_voice_refs(&cfg.tts.voice_dir);
     let tts_venv = inspect_tts_venv(&cfg.tts.effective_venv_dir());
+    let tts_model_cache =
+        inspect_tts_model_cache(&cfg.tts.model, &cfg.tts.effective_hf_cache_dir());
     let stt_models = inspect_stt_models(&cfg.stt.models_dir);
     serde_json::json!({
         "tts": cfg.tts,
         "tts_venv": tts_venv,
+        "tts_model_cache": tts_model_cache,
         "voice_refs": refs,
         "stt": cfg.stt,
         "dictation": cfg.dictation,
@@ -735,6 +754,8 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     }
     let refs = inspect_voice_refs(&cfg.tts.voice_dir);
     let tts_venv = inspect_tts_venv(&cfg.tts.effective_venv_dir());
+    let tts_model_cache =
+        inspect_tts_model_cache(&cfg.tts.model, &cfg.tts.effective_hf_cache_dir());
     let stt_models = inspect_stt_models(&cfg.stt.models_dir);
     println!("Copilot Voice Status — TTS (OmniVoice 4-bit MLX)");
     println!("  enabled:            {}", cfg.tts.enabled);
@@ -749,6 +770,19 @@ pub fn run_voice_status(cfg: &CopilotConfig, json_out: bool) -> Result<()> {
     println!(
         "  venv_ready:         {} ({})",
         tts_venv.venv_ready, tts_venv.launch_mode
+    );
+    println!(
+        "  model_cache_dir:    {}",
+        tts_model_cache.cache_dir.display()
+    );
+    println!(
+        "  model_cached:       {}{}",
+        tts_model_cache.model_cached,
+        if !tts_model_cache.model_cached && tts_model_cache.legacy_cached {
+            " (legacy cache present)"
+        } else {
+            ""
+        }
     );
     println!("  voice_dir:          {}", refs.voice_dir.display());
     println!("  voice_mode:         {}", refs.mode);
@@ -6064,6 +6098,20 @@ fn decide_stt_transcript_action(
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn should_warn_tts_waiting_on_loading_worker(
+    voice_mode: bool,
+    metrics: &desktop_copilot::TtsTurnMetricsSnapshot,
+    tts_loading: bool,
+    tts_worker_loaded: bool,
+    tts_playback_paused: bool,
+) -> bool {
+    voice_mode
+        && !tts_playback_paused
+        && metrics.tts_clauses_enqueued > metrics.tts_clauses_synthesized
+        && (tts_loading || !tts_worker_loaded)
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_hud_coordinator(
@@ -6366,7 +6414,7 @@ async fn run_hud_coordinator(
                         hud_ref.set_tts_runtime_state(
                             tts_ref.is_enabled(),
                             status.loading,
-                            speaking || status.synthesizing,
+                            speaking || (!status.loading && status.synthesizing),
                         );
                     }
                     res = status_rx.changed() => {
@@ -6379,7 +6427,7 @@ async fn run_hud_coordinator(
                         hud_ref.set_tts_runtime_state(
                             enabled,
                             status.loading,
-                            speaking || status.synthesizing,
+                            speaking || (!status.loading && status.synthesizing),
                         );
                         if status.error_seq > last_error_seq {
                             last_error_seq = status.error_seq;
@@ -7246,7 +7294,8 @@ async fn run_hud_coordinator(
                             );
                         }
                         let gate_ref = Arc::clone(&prompt_gate);
-                        let tts_turn = Arc::new(tts.begin_turn());
+                        let turn_submit_started = std::time::Instant::now();
+                        let tts_turn = Arc::new(tts.begin_turn_at(turn_submit_started));
                         let tts_ref = Arc::clone(&tts);
                         let stt_ref = Arc::clone(&stt);
                         let turn_voice_mode = tts.is_enabled();
@@ -7255,7 +7304,6 @@ async fn run_hud_coordinator(
                         let turn_ack_mode = active_cfg.tts.ack_mode;
                         let turn_ack_fallback_delay_ms = active_cfg.tts.ack_fallback_delay_ms;
                         let turn_is_cjk = desktop_copilot::tts::contains_cjk(&prompt);
-                        let turn_submit_started = std::time::Instant::now();
 
                         active_turn_task = Some(tokio::spawn(async move {
                             let context_started = std::time::Instant::now();
@@ -7635,6 +7683,10 @@ async fn run_hud_coordinator(
                                             u64::MAX => None,
                                             ms => Some(ms),
                                         };
+                                    let tts_metrics = tts_turn.metrics_snapshot();
+                                    let tts_loading_now = tts_ref.is_loading();
+                                    let tts_worker_loaded_now = tts_ref.is_worker_loaded();
+                                    let tts_playback_paused_now = tts_ref.is_playback_paused();
                                     tracing::info!(
                                         target: "desktop::voice_timing",
                                         voice_mode = turn_voice_mode,
@@ -7647,6 +7699,10 @@ async fn run_hud_coordinator(
                                         acp_ttft_ms = ?outcome.ttft_ms,
                                         acp_total_ms = outcome.total_ms,
                                         first_spoken_ms = ?first_spoken,
+                                        first_audio_ms = ?tts_metrics.first_audio_ms,
+                                        tts_loading_at_submit = tts_metrics.tts_loading_at_submit,
+                                        tts_clauses_enqueued = tts_metrics.tts_clauses_enqueued,
+                                        tts_clauses_synthesized = tts_metrics.tts_clauses_synthesized,
                                         turn_total_ms,
                                         model = %outcome.model,
                                         tools = outcome.tools_used.len(),
@@ -7654,6 +7710,26 @@ async fn run_hud_coordinator(
                                         cache_read_tokens = outcome.usage.cache_read_tokens,
                                         "copilot turn timing summary"
                                     );
+                                    if should_warn_tts_waiting_on_loading_worker(
+                                        turn_voice_mode,
+                                        &tts_metrics,
+                                        tts_loading_now,
+                                        tts_worker_loaded_now,
+                                        tts_playback_paused_now,
+                                    ) {
+                                        tracing::warn!(
+                                            target: "desktop::voice_timing",
+                                            tts_loading = tts_loading_now,
+                                            tts_worker_loaded = tts_worker_loaded_now,
+                                            tts_loading_at_submit = tts_metrics.tts_loading_at_submit,
+                                            tts_clauses_enqueued = tts_metrics.tts_clauses_enqueued,
+                                            tts_clauses_synthesized = tts_metrics.tts_clauses_synthesized,
+                                            first_spoken_ms = ?first_spoken,
+                                            first_audio_ms = ?tts_metrics.first_audio_ms,
+                                            turn_total_ms,
+                                            "copilot turn completed with spoken clauses waiting on loading OmniVoice worker"
+                                        );
+                                    }
                                     ctx_ref.store(outcome.usage.context_tokens, Ordering::Relaxed);
                                     cached_ref
                                         .store(outcome.usage.cache_read_tokens, Ordering::Relaxed);
@@ -11543,16 +11619,18 @@ trailing_space = true
     fn voice_status_and_check_only_setup_report_tts_venv_readiness() {
         let dir = tempfile::tempdir().expect("tempdir");
         let venv_dir = dir.path().join("tts-venv");
+        let hf_cache_dir = dir.path().join("hf-cache");
         let voice_dir = dir.path().join("voice");
         let models_dir = dir.path().join("models");
 
         let mut cfg = CopilotConfig::with_memory_dir(dir.path().join("copilot"));
         cfg.tts.venv_dir = Some(venv_dir.clone());
+        cfg.tts.hf_cache_dir = Some(hf_cache_dir.clone());
         cfg.tts.voice_dir = voice_dir.clone();
         cfg.tts.uv_bin = PathBuf::from("/nonexistent/uv");
         cfg.stt.models_dir = models_dir.clone();
 
-        // Absent venv state in voice status payload.
+        // Absent venv + absent HF model cache state in voice status payload.
         let absent_payload = build_voice_status_payload(&cfg);
         assert_eq!(
             absent_payload["tts_venv"]["venv_dir"].as_str(),
@@ -11563,18 +11641,31 @@ trailing_space = true
             absent_payload["tts_venv"]["launch_mode"],
             "uv_ephemeral_fallback"
         );
+        assert_eq!(
+            absent_payload["tts_model_cache"]["cache_dir"].as_str(),
+            Some(hf_cache_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(absent_payload["tts_model_cache"]["model_cached"], false);
 
         // `run_voice_setup --check-only` must succeed without creating any directories.
         run_voice_setup(&cfg, false, true, false, false, false, None, true)
             .expect("check-only voice setup should succeed");
         assert!(!voice_dir.exists());
         assert!(!venv_dir.exists());
+        assert!(!hf_cache_dir.exists());
         assert!(!models_dir.exists());
 
-        // Ready venv state in voice status payload once Python binary exists.
+        // Ready venv + cached OmniVoice HF snapshot in voice status payload.
         let venv_python = desktop_copilot::tts_venv_python_path(&venv_dir);
         std::fs::create_dir_all(venv_python.parent().expect("parent")).expect("mkdir bin");
         std::fs::write(&venv_python, "#!/bin/sh\n").expect("write stub python");
+
+        let repo_dir = hf_cache_dir.join(desktop_copilot::hf_repo_cache_dir_name(&cfg.tts.model));
+        let snap_dir = repo_dir.join("snapshots").join("rev123");
+        std::fs::create_dir_all(repo_dir.join("refs")).expect("mkdir refs");
+        std::fs::create_dir_all(&snap_dir).expect("mkdir snap");
+        std::fs::write(repo_dir.join("refs").join("main"), "rev123\n").expect("write ref");
+        std::fs::write(snap_dir.join("config.json"), "{}").expect("write config");
 
         let ready_payload = build_voice_status_payload(&cfg);
         assert_eq!(ready_payload["tts_venv"]["venv_ready"], true);
@@ -11583,6 +11674,55 @@ trailing_space = true
             ready_payload["tts_venv"]["python_path"].as_str(),
             Some(venv_python.to_string_lossy().as_ref())
         );
+        assert_eq!(ready_payload["tts_model_cache"]["model_cached"], true);
+        assert_eq!(
+            ready_payload["tts_model_cache"]["snapshot_path"].as_str(),
+            Some(snap_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn voice_timing_warns_when_turn_completes_with_clauses_waiting_on_loading_worker() {
+        let waiting = desktop_copilot::TtsTurnMetricsSnapshot {
+            first_audio_ms: None,
+            tts_loading_at_submit: true,
+            tts_clauses_enqueued: 3,
+            tts_clauses_synthesized: 0,
+        };
+        assert!(should_warn_tts_waiting_on_loading_worker(
+            true, &waiting, true, false, false
+        ));
+        assert!(should_warn_tts_waiting_on_loading_worker(
+            true, &waiting, false, false, false
+        ));
+        // No warning if voice mode is off, playback is paused (dictation), or worker is loaded.
+        assert!(!should_warn_tts_waiting_on_loading_worker(
+            false, &waiting, true, false, false
+        ));
+        assert!(!should_warn_tts_waiting_on_loading_worker(
+            true, &waiting, true, false, true
+        ));
+        assert!(!should_warn_tts_waiting_on_loading_worker(
+            true, &waiting, false, true, false
+        ));
+        // No warning if all enqueued clauses already synthesized or none were enqueued.
+        let completed = desktop_copilot::TtsTurnMetricsSnapshot {
+            first_audio_ms: Some(420),
+            tts_loading_at_submit: false,
+            tts_clauses_enqueued: 2,
+            tts_clauses_synthesized: 2,
+        };
+        assert!(!should_warn_tts_waiting_on_loading_worker(
+            true, &completed, true, false, false
+        ));
+        let none_queued = desktop_copilot::TtsTurnMetricsSnapshot::default();
+        assert!(!should_warn_tts_waiting_on_loading_worker(
+            true,
+            &none_queued,
+            true,
+            false,
+            false
+        ));
     }
 
     #[cfg(target_os = "macos")]

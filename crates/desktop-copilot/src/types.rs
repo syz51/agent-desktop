@@ -193,6 +193,11 @@ pub const DEFAULT_STT_MAX_SPEECH_MS: u32 = 15_000;
 pub const DEFAULT_STT_PREROLL_MS: u32 = 400;
 /// Environment variable overriding the local STT ONNX models directory.
 pub const DESKTOP_COPILOT_MODELS_DIR_ENV: &str = "DESKTOP_COPILOT_MODELS_DIR";
+/// Environment variable overriding the persistent OmniVoice HuggingFace Hub cache directory
+/// (`HF_HUB_CACHE` passed to the worker process).
+pub const DESKTOP_COPILOT_TTS_HF_CACHE_DIR_ENV: &str = "DESKTOP_COPILOT_TTS_HF_CACHE_DIR";
+/// Standard HuggingFace Hub cache environment variable also respected as a fallback override.
+pub const HF_HUB_CACHE_ENV: &str = "HF_HUB_CACHE";
 /// SenseVoice multilingual INT8 model directory name inside `models_dir`.
 pub const DEFAULT_STT_SENSEVOICE_DIR_NAME: &str =
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
@@ -1251,6 +1256,15 @@ pub struct TtsConfig {
         deserialize_with = "deserialize_optional_expanded_path"
     )]
     pub venv_dir: Option<PathBuf>,
+    /// Optional path to the persistent HuggingFace Hub cache directory passed as
+    /// `HF_HUB_CACHE` to the OmniVoice worker (default `~/.local/share/agent-desktop/models/hf-cache`,
+    /// overridable via `DESKTOP_COPILOT_TTS_HF_CACHE_DIR` or `HF_HUB_CACHE`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_expanded_path"
+    )]
+    pub hf_cache_dir: Option<PathBuf>,
     /// Python version passed to `uv venv` / `uv run --python <version>` (default `"3.12"`).
     #[serde(default = "default_tts_python_version")]
     pub python_version: String,
@@ -1334,6 +1348,66 @@ pub fn default_tts_venv_dir() -> PathBuf {
         .join("tts-venv")
 }
 
+/// Resolve the default persistent HuggingFace Hub cache directory for OmniVoice weights:
+/// `DESKTOP_COPILOT_TTS_HF_CACHE_DIR` if set, else `HF_HUB_CACHE` if set, else
+/// `~/.local/share/agent-desktop/models/hf-cache`.
+#[must_use]
+pub fn default_tts_hf_cache_dir() -> PathBuf {
+    let custom_env = std::env::var(DESKTOP_COPILOT_TTS_HF_CACHE_DIR_ENV).ok();
+    let hf_env = std::env::var(HF_HUB_CACHE_ENV).ok();
+    resolve_tts_hf_cache_dir(
+        None,
+        custom_env.as_deref(),
+        hf_env.as_deref(),
+        &default_home_dir(),
+    )
+}
+
+/// Resolve the legacy generic HuggingFace Hub cache directory (`~/.cache/huggingface/hub`,
+/// or `$XDG_CACHE_HOME/huggingface/hub` when `XDG_CACHE_HOME` is set).
+#[must_use]
+pub fn default_legacy_hf_hub_cache_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(PathBuf::from(trimmed))
+                .join("huggingface")
+                .join("hub");
+        }
+    }
+    default_home_dir()
+        .join(".cache")
+        .join("huggingface")
+        .join("hub")
+}
+
+/// Deterministic helper resolving OmniVoice's effective `HF_HUB_CACHE` directory:
+/// explicit `TtsConfig::hf_cache_dir` -> `DESKTOP_COPILOT_TTS_HF_CACHE_DIR` -> `HF_HUB_CACHE`
+/// -> `<home_dir>/.local/share/agent-desktop/models/hf-cache`.
+#[must_use]
+pub fn resolve_tts_hf_cache_dir(
+    configured: Option<&Path>,
+    custom_env: Option<&str>,
+    hf_env: Option<&str>,
+    home_dir: &Path,
+) -> PathBuf {
+    if let Some(path) = configured {
+        return expand_tilde_path(path.to_path_buf());
+    }
+    for env_val in [custom_env, hf_env].into_iter().flatten() {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde_path(PathBuf::from(trimmed));
+        }
+    }
+    home_dir
+        .join(".local")
+        .join("share")
+        .join("agent-desktop")
+        .join("models")
+        .join("hf-cache")
+}
+
 fn default_tts_python_version() -> String {
     DEFAULT_TTS_PYTHON_VERSION.to_string()
 }
@@ -1374,6 +1448,7 @@ impl Default for TtsConfig {
             voice_design_instruct: default_tts_voice_design_instruct(),
             uv_bin: default_uv_bin(),
             venv_dir: None,
+            hf_cache_dir: None,
             python_version: default_tts_python_version(),
             min_clause_chars: DEFAULT_TTS_MIN_CLAUSE_CHARS,
             sample_rate: DEFAULT_TTS_SAMPLE_RATE,
@@ -1393,6 +1468,21 @@ impl TtsConfig {
     #[must_use]
     pub fn effective_venv_dir(&self) -> PathBuf {
         self.venv_dir.clone().unwrap_or_else(default_tts_venv_dir)
+    }
+
+    /// Resolve the persistent HuggingFace Hub cache directory passed as `HF_HUB_CACHE`
+    /// to the OmniVoice worker (`hf_cache_dir` -> `DESKTOP_COPILOT_TTS_HF_CACHE_DIR` ->
+    /// `HF_HUB_CACHE` -> `~/.local/share/agent-desktop/models/hf-cache`).
+    #[must_use]
+    pub fn effective_hf_cache_dir(&self) -> PathBuf {
+        let custom_env = std::env::var(DESKTOP_COPILOT_TTS_HF_CACHE_DIR_ENV).ok();
+        let hf_env = std::env::var(HF_HUB_CACHE_ENV).ok();
+        resolve_tts_hf_cache_dir(
+            self.hf_cache_dir.as_deref(),
+            custom_env.as_deref(),
+            hf_env.as_deref(),
+            &default_home_dir(),
+        )
     }
 
     /// Idle unload timeout as a [`Duration`].
@@ -1441,6 +1531,9 @@ impl TtsConfig {
         validate_non_empty_path("tts.uv_bin", &self.uv_bin)?;
         if let Some(ref venv_dir) = self.venv_dir {
             validate_non_empty_path("tts.venv_dir", venv_dir)?;
+        }
+        if let Some(ref hf_cache_dir) = self.hf_cache_dir {
+            validate_non_empty_path("tts.hf_cache_dir", hf_cache_dir)?;
         }
         if self.voice_design_instruct.trim().is_empty() {
             return Err(CopilotError::Config(
