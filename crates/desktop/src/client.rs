@@ -24,6 +24,7 @@ const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
 const REMOTE_TIMEOUT_NEXT_HINT: &str = "The remote desktopd may still be finishing this operation. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
+const LOCAL_POST_SEND_MUTATING_NEXT_HINT: &str = "desktopd may have already executed this request. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
 
 /// Live NDJSON event stream opened over local UDS or authenticated remote HTTP `/v1/stream`.
 pub struct EventStream {
@@ -387,7 +388,9 @@ impl DesktopClient {
             caller: Some(self.caller.clone()),
             method: RpcMethod::Stream(params),
         };
-        let resp = send_on(&mut conn, &req).await?;
+        let resp = send_on(&mut conn, &req)
+            .await
+            .map_err(SendOnError::into_rpc_error)?;
         match resp.into_result()? {
             RpcResult::StreamStarted { .. } => Ok(EventStream {
                 inner: EventStreamInner::Uds {
@@ -614,10 +617,15 @@ impl DesktopClient {
         let mut guard = self.conn.lock().await;
         // Take the UDS connection out of `self.conn` while an RPC is in flight so cancelling
         // or timing out `call_local` drops the socket cleanly instead of leaving an unread
-        // response frame on a reused stream.
-        let mut conn = match guard.take() {
-            Some(conn) => conn,
-            None => self.connect_uds().await?,
+        // response frame on a reused stream. Probe pooled sockets before writing so dead or
+        // desynced peers are replaced before any request bytes are sent.
+        let (mut conn, reused) = match guard.take() {
+            Some(conn) if is_idle_uds_conn_alive(&conn) => (conn, true),
+            Some(stale) => {
+                drop(stale);
+                (self.connect_uds().await?, false)
+            }
+            None => (self.connect_uds().await?, false),
         };
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -634,22 +642,41 @@ impl DesktopClient {
             method,
         };
 
+        let idempotent = method_is_idempotent_for_uds_retry(&req.method);
         let first_try = send_on(&mut conn, &req).await;
-        let resp = match first_try {
-            Ok(resp) if resp.id == req.id => resp,
-            Ok(_) | Err(_) => {
-                conn = self.connect_uds().await?;
-                let retry = send_on(&mut conn, &req).await?;
-                if retry.id != req.id {
-                    return Err(RpcError::new(
-                        ErrorCode::Internal,
-                        format!(
-                            "mismatched UDS RPC response id (expected {}, got {})",
-                            req.id, retry.id
-                        ),
-                    ));
+        let (conn, resp) = match first_try {
+            Ok(resp) if resp.id == req.id => (conn, resp),
+            Ok(resp) => {
+                drop(conn);
+                let mismatch = RpcError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "mismatched UDS RPC response id (expected {}, got {})",
+                        req.id, resp.id
+                    ),
+                );
+                if reused && idempotent {
+                    self.retry_on_fresh_uds(&req, idempotent).await?
+                } else {
+                    return Err(with_mutating_post_send_hint(mismatch, idempotent));
                 }
-                retry
+            }
+            Err(SendOnError::Encode(err)) => return Err(err),
+            Err(SendOnError::Write(err)) => {
+                drop(conn);
+                if reused {
+                    self.retry_on_fresh_uds(&req, idempotent).await?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(SendOnError::PostSend(err)) => {
+                drop(conn);
+                if reused && idempotent {
+                    self.retry_on_fresh_uds(&req, idempotent).await?
+                } else {
+                    return Err(with_mutating_post_send_hint(err, idempotent));
+                }
             }
         };
         *guard = Some(conn);
@@ -657,6 +684,32 @@ impl DesktopClient {
         let result = resp.into_result()?;
         self.update_session_cache("local", &result).await;
         Ok(result)
+    }
+
+    async fn retry_on_fresh_uds(
+        &self,
+        req: &RpcRequest,
+        idempotent: bool,
+    ) -> Result<(Conn, RpcResponse), RpcError> {
+        let mut conn = self.connect_uds().await?;
+        let retry = match send_on(&mut conn, req).await {
+            Ok(resp) => resp,
+            Err(SendOnError::PostSend(err)) => {
+                return Err(with_mutating_post_send_hint(err, idempotent));
+            }
+            Err(err) => return Err(err.into_rpc_error()),
+        };
+        if retry.id != req.id {
+            let mismatch = RpcError::new(
+                ErrorCode::Internal,
+                format!(
+                    "mismatched UDS RPC response id (expected {}, got {})",
+                    req.id, retry.id
+                ),
+            );
+            return Err(with_mutating_post_send_hint(mismatch, idempotent));
+        }
+        Ok((conn, retry))
     }
 
     async fn call_remote(
@@ -1170,33 +1223,119 @@ fn classify_remote_body_error(
     )
 }
 
-async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, RpcError> {
-    let mut payload = serde_json::to_vec(req)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("encode request: {e}")))?;
+/// Probe an idle pooled UDS connection before writing a new request.
+///
+/// A healthy idle request/response connection must have no buffered unread bytes and must return
+/// `WouldBlock` on a non-blocking 1-byte read. EOF (`Ok(0)`), unexpected stray data (`Ok(n)`),
+/// or any socket error marks the connection stale/desynced so `call_local` drops and reconnects
+/// before sending any bytes.
+fn is_idle_uds_conn_alive(conn: &Conn) -> bool {
+    if !conn.reader.buffer().is_empty() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    loop {
+        match conn.reader.get_ref().try_read(&mut byte) {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(_) | Err(_) => return false,
+        }
+    }
+}
+
+/// Strictly read-only/idempotent RPCs that are safe to retry once on a fresh UDS socket when a
+/// reused pooled connection fails after request bytes were written.
+fn method_is_idempotent_for_uds_retry(method: &RpcMethod) -> bool {
+    match method {
+        RpcMethod::Status
+        | RpcMethod::RequestPermissions
+        | RpcMethod::ListWindows(_)
+        | RpcMethod::Snapshot(_)
+        | RpcMethod::Find(_)
+        | RpcMethod::Screenshot(_)
+        | RpcMethod::ReadText(_)
+        | RpcMethod::PolicyGet => true,
+        RpcMethod::Act(params) => params.dry_run,
+        RpcMethod::SessionStart(_)
+        | RpcMethod::SessionEnd
+        | RpcMethod::Menu(_)
+        | RpcMethod::Wait(_)
+        | RpcMethod::Overlay(_)
+        | RpcMethod::Stop
+        | RpcMethod::Resume
+        | RpcMethod::PolicySet(_)
+        | RpcMethod::Stream(_)
+        | RpcMethod::SetExcludedWindows(_)
+        | RpcMethod::RequestSecretPrompt(_)
+        | RpcMethod::CancelSecretPrompt(_) => false,
+    }
+}
+
+fn with_mutating_post_send_hint(mut err: RpcError, idempotent: bool) -> RpcError {
+    if !idempotent && err.next.is_none() {
+        err.next = Some(LOCAL_POST_SEND_MUTATING_NEXT_HINT.into());
+    }
+    err
+}
+
+#[derive(Debug)]
+enum SendOnError {
+    /// Failed to serialize the request before writing to the socket.
+    Encode(RpcError),
+    /// Failed while writing/flushing request bytes to the socket (pre-send).
+    Write(RpcError),
+    /// Failed while reading/decoding the response after request bytes were sent (post-send).
+    PostSend(RpcError),
+}
+
+impl SendOnError {
+    fn into_rpc_error(self) -> RpcError {
+        match self {
+            Self::Encode(err) | Self::Write(err) | Self::PostSend(err) => err,
+        }
+    }
+}
+
+async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, SendOnError> {
+    let mut payload = serde_json::to_vec(req).map_err(|e| {
+        SendOnError::Encode(RpcError::new(
+            ErrorCode::Internal,
+            format!("encode request: {e}"),
+        ))
+    })?;
     payload.push(b'\n');
-    conn.writer
-        .write_all(&payload)
-        .await
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("socket write: {e}")))?;
-    conn.writer
-        .flush()
-        .await
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("socket flush: {e}")))?;
+    conn.writer.write_all(&payload).await.map_err(|e| {
+        SendOnError::Write(RpcError::new(
+            ErrorCode::BackendError,
+            format!("socket write: {e}"),
+        ))
+    })?;
+    conn.writer.flush().await.map_err(|e| {
+        SendOnError::Write(RpcError::new(
+            ErrorCode::BackendError,
+            format!("socket flush: {e}"),
+        ))
+    })?;
 
     let mut line = String::new();
-    let n = conn
-        .reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("socket read: {e}")))?;
+    let n = conn.reader.read_line(&mut line).await.map_err(|e| {
+        SendOnError::PostSend(RpcError::new(
+            ErrorCode::BackendError,
+            format!("socket read: {e}"),
+        ))
+    })?;
     if n == 0 {
-        return Err(RpcError::new(
+        return Err(SendOnError::PostSend(RpcError::new(
             ErrorCode::BackendError,
             "desktopd closed the connection",
-        ));
+        )));
     }
-    serde_json::from_str(&line)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("decode response: {e}")))
+    serde_json::from_str(&line).map_err(|e| {
+        SendOnError::PostSend(RpcError::new(
+            ErrorCode::Internal,
+            format!("decode response: {e}"),
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1877,5 +2016,877 @@ mod tests {
             );
             assert!(!client.remote_leases.lock().await.contains("peer"));
         }
+    }
+
+    fn mock_host_status() -> desktop_proto::HostStatus {
+        desktop_proto::HostStatus {
+            host: "test-host".into(),
+            os: "macos".into(),
+            version: "0.1.0".into(),
+            screen_state: desktop_proto::ScreenState::Unlocked,
+            permissions: desktop_proto::PermissionsStatus {
+                accessibility: true,
+                screen_recording: true,
+            },
+            policy_mode: desktop_proto::PolicyMode::Open,
+            active_lease: None,
+            displays: 1,
+        }
+    }
+
+    fn mock_act_result(dry_run: bool) -> desktop_proto::ActResult {
+        desktop_proto::ActResult {
+            completed: 1,
+            total: 1,
+            stopped_early: false,
+            paused_early: false,
+            paused_step: None,
+            dry_run,
+            error: None,
+            duration_ms: 1,
+            steps: vec![],
+            snapshot: None,
+            diff: None,
+            screenshot: None,
+            released: false,
+        }
+    }
+
+    fn mock_ok_result_for_method(method: &RpcMethod) -> RpcResult {
+        match method {
+            RpcMethod::Status | RpcMethod::RequestPermissions => {
+                RpcResult::Status(mock_host_status())
+            }
+            RpcMethod::ListWindows(_) => RpcResult::Windows {
+                displays: vec![],
+                windows: vec![],
+            },
+            RpcMethod::Snapshot(_) => RpcResult::Snapshot(Box::new(desktop_proto::Snapshot {
+                snapshot_id: "s1".into(),
+                app: desktop_proto::AppInfo {
+                    name: "Notes".into(),
+                    bundle_id: None,
+                    pid: None,
+                    path: None,
+                    running: true,
+                },
+                window_id: Some(1),
+                window_title: Some("Notes".into()),
+                window_bounds: Some(desktop_proto::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                }),
+                truncated: false,
+                total_nodes: 1,
+                emitted_nodes: 1,
+                elapsed_ms: 1,
+                root: desktop_proto::UiNode {
+                    ref_id: "@e1".into(),
+                    role: "window".into(),
+                    subrole: None,
+                    title: Some("Notes".into()),
+                    label: None,
+                    value: None,
+                    bounds: None,
+                    enabled: true,
+                    focused: true,
+                    selected: false,
+                    actions: vec![],
+                    children: vec![],
+                },
+            })),
+            RpcMethod::Find(_) => RpcResult::Find {
+                snapshot_id: "s1".into(),
+                matches: vec![],
+            },
+            RpcMethod::Screenshot(_) => {
+                RpcResult::Screenshot(Box::new(desktop_proto::ScreenshotResult {
+                    snapshot_id: None,
+                    width: 100,
+                    height: 100,
+                    display_bounds: desktop_proto::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 100.0,
+                        height: 100.0,
+                    },
+                    mime_type: "image/jpeg".into(),
+                    hash: "h1".into(),
+                    unchanged: true,
+                    data_base64: None,
+                    annotated_refs: vec![],
+                }))
+            }
+            RpcMethod::ReadText(_) => RpcResult::ReadText(desktop_proto::ReadTextResult {
+                text: "hello".into(),
+                source: "value".into(),
+            }),
+            RpcMethod::PolicyGet => RpcResult::Policy(desktop_proto::PolicyConfig::default()),
+            RpcMethod::Act(params) => RpcResult::Act(Box::new(mock_act_result(params.dry_run))),
+            _ => RpcResult::Status(mock_host_status()),
+        }
+    }
+
+    async fn read_uds_request(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ) -> Option<RpcRequest> {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        if n == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(&line).unwrap())
+    }
+
+    async fn write_uds_response(writer: &mut tokio::net::unix::OwnedWriteHalf, resp: &RpcResponse) {
+        let mut bytes = serde_json::to_vec(resp).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    #[test]
+    fn uds_retry_classification_covers_all_methods() {
+        use desktop_proto::{
+            ActParams, CancelSecretPromptParams, ExcludeWindowsParams, FindParams,
+            ListWindowsParams, MenuParams, OverlayParams, PolicyConfig, ReadTextParams,
+            RequestSecretPromptParams, SessionStartParams, SnapshotParams, StreamParams,
+            WaitCondition, WaitParams,
+        };
+
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::Status));
+        assert!(method_is_idempotent_for_uds_retry(
+            &RpcMethod::RequestPermissions
+        ));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::ListWindows(
+            ListWindowsParams::default()
+        )));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::Snapshot(
+            SnapshotParams::default()
+        )));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::Find(
+            FindParams {
+                query: "Save".into(),
+                role: None,
+                app: None,
+                window_id: None,
+                limit: 10,
+            }
+        )));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::Screenshot(
+            ScreenshotParams::default()
+        )));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::ReadText(
+            ReadTextParams::default()
+        )));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::PolicyGet));
+        assert!(method_is_idempotent_for_uds_retry(&RpcMethod::Act(
+            ActParams {
+                dry_run: true,
+                ..ActParams::default()
+            }
+        )));
+
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Act(
+            ActParams {
+                dry_run: false,
+                ..ActParams::default()
+            }
+        )));
+        assert!(!method_is_idempotent_for_uds_retry(
+            &RpcMethod::SessionStart(SessionStartParams::default())
+        ));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::SessionEnd));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Menu(
+            MenuParams {
+                app: "Notes".into(),
+                path: vec!["File".into(), "New Note".into()],
+            }
+        )));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Wait(
+            WaitParams {
+                condition: WaitCondition::FocusedApp {
+                    app: "Notes".into(),
+                },
+                timeout_ms: 1_000,
+                after: desktop_proto::PostAction::None,
+            }
+        )));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Overlay(
+            OverlayParams::default()
+        )));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Stop));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Resume));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::PolicySet(
+            PolicyConfig::default()
+        )));
+        assert!(!method_is_idempotent_for_uds_retry(&RpcMethod::Stream(
+            StreamParams::default()
+        )));
+        assert!(!method_is_idempotent_for_uds_retry(
+            &RpcMethod::SetExcludedWindows(ExcludeWindowsParams::default())
+        ));
+        assert!(!method_is_idempotent_for_uds_retry(
+            &RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                request_id: "req-1".into(),
+                label: "API key".into(),
+                reason: "Needed for test".into(),
+                fields: vec![],
+                url: None,
+                agent_id: "test-agent".into(),
+                expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            })
+        ));
+        assert!(!method_is_idempotent_for_uds_retry(
+            &RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                request_id: "req-1".into(),
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_on_distinguishes_pre_send_write_from_post_send_errors() {
+        let req = RpcRequest {
+            id: 1,
+            session_id: None,
+            caller: Some("test-agent".into()),
+            method: RpcMethod::Status,
+        };
+
+        // 1. Peer already closed before write -> SendOnError::Write.
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        drop(server_stream);
+        let (r, w) = client_stream.into_split();
+        let mut conn = Conn {
+            reader: BufReader::new(r),
+            writer: w,
+        };
+        let err = send_on(&mut conn, &req).await.unwrap_err();
+        assert!(
+            matches!(err, SendOnError::Write(_)),
+            "expected pre-send Write error, got: {err:?}"
+        );
+
+        // 2. Peer reads request then closes without replying -> SendOnError::PostSend.
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let (sr, _sw) = server_stream.into_split();
+            let mut reader = BufReader::new(sr);
+            let received = read_uds_request(&mut reader).await.unwrap();
+            assert_eq!(received.id, 1);
+            // Drop both halves without writing a response.
+        });
+        let (r, w) = client_stream.into_split();
+        let mut conn = Conn {
+            reader: BufReader::new(r),
+            writer: w,
+        };
+        let err = send_on(&mut conn, &req).await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(err, SendOnError::PostSend(_)),
+            "expected post-send EOF error, got: {err:?}"
+        );
+
+        // 3. Peer reads request then replies with malformed JSON -> SendOnError::PostSend.
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let (sr, mut sw) = server_stream.into_split();
+            let mut reader = BufReader::new(sr);
+            let _ = read_uds_request(&mut reader).await.unwrap();
+            sw.write_all(b"not-valid-json\n").await.unwrap();
+            sw.flush().await.unwrap();
+        });
+        let (r, w) = client_stream.into_split();
+        let mut conn = Conn {
+            reader: BufReader::new(r),
+            writer: w,
+        };
+        let err = send_on(&mut conn, &req).await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(err, SendOnError::PostSend(_)),
+            "expected post-send decode error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_local_probes_idle_closed_pooled_socket_before_mutating_act() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::ActParams;
+        use tokio::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let act_count = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let act_srv = Arc::clone(&act_count);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (warm_done_tx, warm_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: serve Status, wait for client to finish warming the pool, then close.
+            let (s1, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let (r1, mut w1) = s1.into_split();
+            let mut reader1 = BufReader::new(r1);
+            let req1 = read_uds_request(&mut reader1).await.unwrap();
+            assert!(matches!(req1.method, RpcMethod::Status));
+            write_uds_response(
+                &mut w1,
+                &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+            )
+            .await;
+            let _ = warm_done_rx.await;
+            drop(reader1);
+            drop(w1);
+            let _ = closed_tx.send(());
+
+            // Connection 2: receive the mutating Act exactly once and succeed.
+            let (s2, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let (r2, mut w2) = s2.into_split();
+            let mut reader2 = BufReader::new(r2);
+            let req2 = read_uds_request(&mut reader2).await.unwrap();
+            assert!(matches!(req2.method, RpcMethod::Act(ref p) if !p.dry_run));
+            act_srv.fetch_add(1, Ordering::SeqCst);
+            write_uds_response(
+                &mut w2,
+                &RpcResponse::ok(req2.id, RpcResult::Act(Box::new(mock_act_result(false)))),
+            )
+            .await;
+        });
+
+        let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+        let status = client.call_local(RpcMethod::Status).await.unwrap();
+        assert!(matches!(status, RpcResult::Status(_)));
+        let _ = warm_done_tx.send(());
+        let _ = closed_rx.await;
+
+        let act = client
+            .call_local(RpcMethod::Act(ActParams::default()))
+            .await
+            .unwrap();
+        assert!(matches!(act, RpcResult::Act(_)));
+
+        server.await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(act_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn call_local_probes_idle_desynced_pooled_socket_with_stray_bytes_before_mutating_act() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::ActParams;
+        use tokio::net::UnixListener;
+
+        for buffered_with_response in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let sock = tmp.path().join("d.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let act_count = Arc::new(AtomicUsize::new(0));
+            let accepted_srv = Arc::clone(&accepted);
+            let act_srv = Arc::clone(&act_count);
+            let (warm_done_tx, warm_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (stray_written_tx, stray_written_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r1, mut w1) = s1.into_split();
+                let mut reader1 = BufReader::new(r1);
+                let req1 = read_uds_request(&mut reader1).await.unwrap();
+                let mut bytes = serde_json::to_vec(&RpcResponse::ok(
+                    req1.id,
+                    RpcResult::Status(mock_host_status()),
+                ))
+                .unwrap();
+                bytes.push(b'\n');
+                if buffered_with_response {
+                    // Append stray bytes in the same write so they sit inside BufReader::buffer().
+                    bytes.extend_from_slice(b"{\"id\":999}\n");
+                    w1.write_all(&bytes).await.unwrap();
+                    w1.flush().await.unwrap();
+                    let _ = stray_written_tx.send(());
+                    let _ = warm_done_rx.await;
+                } else {
+                    w1.write_all(&bytes).await.unwrap();
+                    w1.flush().await.unwrap();
+                    let _ = warm_done_rx.await;
+                    // Write stray unread data while the pooled socket is idle (BufReader buffer empty).
+                    w1.write_all(b"!").await.unwrap();
+                    w1.flush().await.unwrap();
+                    let _ = stray_written_tx.send(());
+                }
+
+                // Connection 1 must NOT receive the mutating Act; client must drop it and open conn 2.
+                let (s2, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r2, mut w2) = s2.into_split();
+                let mut reader2 = BufReader::new(r2);
+                let req2 = read_uds_request(&mut reader2).await.unwrap();
+                assert!(matches!(req2.method, RpcMethod::Act(ref p) if !p.dry_run));
+                act_srv.fetch_add(1, Ordering::SeqCst);
+                write_uds_response(
+                    &mut w2,
+                    &RpcResponse::ok(req2.id, RpcResult::Act(Box::new(mock_act_result(false)))),
+                )
+                .await;
+
+                // Confirm conn 1 saw EOF with zero additional requests written.
+                assert!(read_uds_request(&mut reader1).await.is_none());
+            });
+
+            let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+            client.call_local(RpcMethod::Status).await.unwrap();
+            let _ = warm_done_tx.send(());
+            let _ = stray_written_rx.await;
+
+            let act = client
+                .call_local(RpcMethod::Act(ActParams::default()))
+                .await
+                .unwrap();
+            assert!(matches!(act, RpcResult::Act(_)));
+
+            server.await.unwrap();
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                2,
+                "buffered_with_response={buffered_with_response}"
+            );
+            assert_eq!(
+                act_count.load(Ordering::SeqCst),
+                1,
+                "buffered_with_response={buffered_with_response}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PostSendFault {
+        CloseAfterRequest,
+        MalformedJson,
+        MismatchedId,
+    }
+
+    #[tokio::test]
+    async fn call_local_never_retries_post_send_errors_for_mutating_rpcs() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::{
+            ActParams, MenuParams, PolicyConfig, RequestSecretPromptParams, SessionStartParams,
+        };
+        use tokio::net::UnixListener;
+
+        let mutating_methods = [
+            RpcMethod::Act(ActParams::default()),
+            RpcMethod::Menu(MenuParams {
+                app: "Notes".into(),
+                path: vec!["File".into(), "New Note".into()],
+            }),
+            RpcMethod::SessionStart(SessionStartParams::default()),
+            RpcMethod::PolicySet(PolicyConfig::default()),
+            RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                request_id: "req-1".into(),
+                label: "Token".into(),
+                reason: "Unit test".into(),
+                fields: vec![],
+                url: None,
+                agent_id: "test-agent".into(),
+                expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            }),
+        ];
+
+        for method in mutating_methods {
+            for fault in [
+                PostSendFault::CloseAfterRequest,
+                PostSendFault::MalformedJson,
+                PostSendFault::MismatchedId,
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let sock = tmp.path().join("d.sock");
+                let listener = UnixListener::bind(&sock).unwrap();
+
+                let accepted = Arc::new(AtomicUsize::new(0));
+                let mutating_received = Arc::new(AtomicUsize::new(0));
+                let accepted_srv = Arc::clone(&accepted);
+                let mutating_srv = Arc::clone(&mutating_received);
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+                let server = tokio::spawn(async move {
+                    let (s1, _) = listener.accept().await.unwrap();
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
+                    let (r1, mut w1) = s1.into_split();
+                    let mut reader1 = BufReader::new(r1);
+
+                    // Warm pool with Status.
+                    let req1 = read_uds_request(&mut reader1).await.unwrap();
+                    assert!(matches!(req1.method, RpcMethod::Status));
+                    write_uds_response(
+                        &mut w1,
+                        &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+                    )
+                    .await;
+
+                    // Receive mutating request and trigger post-send failure.
+                    let req2 = read_uds_request(&mut reader1).await.unwrap();
+                    mutating_srv.fetch_add(1, Ordering::SeqCst);
+                    match fault {
+                        PostSendFault::CloseAfterRequest => {
+                            drop(reader1);
+                            drop(w1);
+                        }
+                        PostSendFault::MalformedJson => {
+                            w1.write_all(b"{corrupt-json\n").await.unwrap();
+                            w1.flush().await.unwrap();
+                        }
+                        PostSendFault::MismatchedId => {
+                            write_uds_response(
+                                &mut w1,
+                                &RpcResponse::ok(
+                                    req2.id + 999,
+                                    RpcResult::Status(mock_host_status()),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+
+                    // Keep listener alive until client returns so any buggy retry would be observed.
+                    tokio::select! {
+                        res = listener.accept() => {
+                            if res.is_ok() {
+                                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        _ = &mut done_rx => {}
+                    }
+                });
+
+                let client =
+                    DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+                client.call_local(RpcMethod::Status).await.unwrap();
+
+                let err = client.call_local(method.clone()).await.unwrap_err();
+                let _ = done_tx.send(());
+                server.await.unwrap();
+
+                assert_eq!(
+                    accepted.load(Ordering::SeqCst),
+                    1,
+                    "mutating RPC {method:?} must never open a second UDS connection on {fault:?}"
+                );
+                assert_eq!(
+                    mutating_received.load(Ordering::SeqCst),
+                    1,
+                    "mutating RPC {method:?} must be sent exactly once on {fault:?}"
+                );
+                assert_eq!(
+                    err.next.as_deref(),
+                    Some(LOCAL_POST_SEND_MUTATING_NEXT_HINT),
+                    "expected post-send guidance hint for {method:?} on {fault:?}"
+                );
+                assert!(
+                    client.conn.lock().await.is_none(),
+                    "failed UDS socket must be dropped from pool"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_local_never_retries_on_freshly_opened_uds_socket() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::ActParams;
+        use tokio::net::UnixListener;
+
+        for method in [RpcMethod::Status, RpcMethod::Act(ActParams::default())] {
+            for fault in [
+                PostSendFault::CloseAfterRequest,
+                PostSendFault::MalformedJson,
+                PostSendFault::MismatchedId,
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let sock = tmp.path().join("d.sock");
+                let listener = UnixListener::bind(&sock).unwrap();
+
+                let accepted = Arc::new(AtomicUsize::new(0));
+                let received = Arc::new(AtomicUsize::new(0));
+                let accepted_srv = Arc::clone(&accepted);
+                let received_srv = Arc::clone(&received);
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+                let server = tokio::spawn(async move {
+                    let (s1, _) = listener.accept().await.unwrap();
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
+                    let (r1, mut w1) = s1.into_split();
+                    let mut reader1 = BufReader::new(r1);
+                    let req = read_uds_request(&mut reader1).await.unwrap();
+                    received_srv.fetch_add(1, Ordering::SeqCst);
+                    match fault {
+                        PostSendFault::CloseAfterRequest => {
+                            drop(reader1);
+                            drop(w1);
+                        }
+                        PostSendFault::MalformedJson => {
+                            w1.write_all(b"not-json\n").await.unwrap();
+                            w1.flush().await.unwrap();
+                        }
+                        PostSendFault::MismatchedId => {
+                            write_uds_response(
+                                &mut w1,
+                                &RpcResponse::ok(
+                                    req.id + 42,
+                                    RpcResult::Status(mock_host_status()),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+
+                    tokio::select! {
+                        res = listener.accept() => {
+                            if res.is_ok() {
+                                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        _ = &mut done_rx => {}
+                    }
+                });
+
+                let client =
+                    DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+                let err = client.call_local(method.clone()).await.unwrap_err();
+                let _ = done_tx.send(());
+                server.await.unwrap();
+
+                assert_eq!(
+                    accepted.load(Ordering::SeqCst),
+                    1,
+                    "fresh socket must never retry {method:?} on {fault:?}"
+                );
+                assert_eq!(received.load(Ordering::SeqCst), 1);
+                if matches!(method, RpcMethod::Act(_)) {
+                    assert_eq!(
+                        err.next.as_deref(),
+                        Some(LOCAL_POST_SEND_MUTATING_NEXT_HINT)
+                    );
+                }
+                assert!(client.conn.lock().await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_local_recovers_stale_pooled_socket_for_read_only_idempotent_rpcs() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::{
+            ActParams, FindParams, ListWindowsParams, ReadTextParams, SnapshotParams,
+        };
+        use tokio::net::UnixListener;
+
+        let idempotent_cases: Vec<(RpcMethod, PostSendFault)> = vec![
+            (RpcMethod::Status, PostSendFault::CloseAfterRequest),
+            (RpcMethod::Status, PostSendFault::MismatchedId),
+            (
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+                PostSendFault::CloseAfterRequest,
+            ),
+            (
+                RpcMethod::Snapshot(SnapshotParams::default()),
+                PostSendFault::CloseAfterRequest,
+            ),
+            (
+                RpcMethod::Find(FindParams {
+                    query: "Save".into(),
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    limit: 5,
+                }),
+                PostSendFault::CloseAfterRequest,
+            ),
+            (
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+                PostSendFault::CloseAfterRequest,
+            ),
+            (
+                RpcMethod::ReadText(ReadTextParams::default()),
+                PostSendFault::CloseAfterRequest,
+            ),
+            (RpcMethod::PolicyGet, PostSendFault::CloseAfterRequest),
+            (
+                RpcMethod::RequestPermissions,
+                PostSendFault::CloseAfterRequest,
+            ),
+            (
+                RpcMethod::Act(ActParams {
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+                PostSendFault::CloseAfterRequest,
+            ),
+        ];
+
+        for (method, fault) in idempotent_cases {
+            let tmp = TempDir::new().unwrap();
+            let sock = tmp.path().join("d.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_srv = Arc::clone(&accepted);
+
+            let server = tokio::spawn(async move {
+                // Connection 1: serve warm Status, then fault on the second request.
+                let (s1, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r1, mut w1) = s1.into_split();
+                let mut reader1 = BufReader::new(r1);
+                let req1 = read_uds_request(&mut reader1).await.unwrap();
+                write_uds_response(
+                    &mut w1,
+                    &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+                )
+                .await;
+
+                let req2 = read_uds_request(&mut reader1).await.unwrap();
+                match fault {
+                    PostSendFault::CloseAfterRequest => {
+                        drop(reader1);
+                        drop(w1);
+                    }
+                    PostSendFault::MalformedJson => {
+                        w1.write_all(b"bad\n").await.unwrap();
+                        w1.flush().await.unwrap();
+                    }
+                    PostSendFault::MismatchedId => {
+                        write_uds_response(
+                            &mut w1,
+                            &RpcResponse::ok(req2.id + 77, RpcResult::Status(mock_host_status())),
+                        )
+                        .await;
+                    }
+                }
+
+                // Connection 2: receive retried idempotent request and reply normally.
+                let (s2, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r2, mut w2) = s2.into_split();
+                let mut reader2 = BufReader::new(r2);
+                let retry_req = read_uds_request(&mut reader2).await.unwrap();
+                assert_eq!(retry_req.id, req2.id);
+                let ok = mock_ok_result_for_method(&retry_req.method);
+                write_uds_response(&mut w2, &RpcResponse::ok(retry_req.id, ok)).await;
+            });
+
+            let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+            client.call_local(RpcMethod::Status).await.unwrap();
+
+            let res = client.call_local(method.clone()).await.unwrap();
+            server.await.unwrap();
+
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                2,
+                "idempotent RPC {method:?} should recover via reconnect on {fault:?}"
+            );
+            assert!(
+                client.conn.lock().await.is_some(),
+                "healthy reconnected socket should stay pooled after {method:?}"
+            );
+            assert_eq!(res, mock_ok_result_for_method(&method));
+        }
+    }
+
+    #[tokio::test]
+    async fn call_local_retries_pre_send_write_failure_on_reused_socket_for_mutating_act() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::ActParams;
+        use tokio::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let act_count = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let act_srv = Arc::clone(&act_count);
+
+        let server = tokio::spawn(async move {
+            // Connection 1: serve warm Status and stay open while client shuts down its write
+            // half (so the idle read probe sees WouldBlock, while write_all fails with EPIPE).
+            let (s1, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let (r1, mut w1) = s1.into_split();
+            let mut reader1 = BufReader::new(r1);
+            let req1 = read_uds_request(&mut reader1).await.unwrap();
+            write_uds_response(
+                &mut w1,
+                &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+            )
+            .await;
+
+            // Connection 2: receive the mutating Act once and succeed.
+            let (s2, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let (r2, mut w2) = s2.into_split();
+            let mut reader2 = BufReader::new(r2);
+            let req2 = read_uds_request(&mut reader2).await.unwrap();
+            assert!(matches!(req2.method, RpcMethod::Act(ref p) if !p.dry_run));
+            act_srv.fetch_add(1, Ordering::SeqCst);
+            write_uds_response(
+                &mut w2,
+                &RpcResponse::ok(req2.id, RpcResult::Act(Box::new(mock_act_result(false)))),
+            )
+            .await;
+
+            // Confirm connection 1 never received any Act bytes before EOF.
+            assert!(read_uds_request(&mut reader1).await.is_none());
+            drop(w1);
+        });
+
+        let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+        client.call_local(RpcMethod::Status).await.unwrap();
+        // Shut down only the client's write half so `is_idle_uds_conn_alive` still sees WouldBlock
+        // on the read half, deterministically triggering a pre-send `SendOnError::Write` on reuse.
+        client
+            .conn
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .writer
+            .shutdown()
+            .await
+            .unwrap();
+
+        let act = client
+            .call_local(RpcMethod::Act(ActParams::default()))
+            .await
+            .unwrap();
+        assert!(matches!(act, RpcResult::Act(_)));
+
+        server.await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(act_count.load(Ordering::SeqCst), 1);
     }
 }
