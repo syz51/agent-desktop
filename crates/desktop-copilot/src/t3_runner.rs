@@ -549,6 +549,18 @@ impl LocalT3Runner {
         <Self as ThreadRunner>::interrupt_thread(self, thread_id, host, stop)
     }
 
+    /// Execute `t3 thread show <thread_id> --messages <n> --json` and return raw stdout.
+    pub(crate) fn show_thread_raw(
+        &self,
+        thread_id: &str,
+        messages: usize,
+        stop: &AtomicBool,
+    ) -> Result<String, CopilotError> {
+        let thread_id = require_non_empty("thread_id", thread_id)?;
+        let args = build_t3_show_args(thread_id, messages);
+        self.run_t3(&args, None, stop)
+    }
+
     fn run_t3(
         &self,
         args: &[OsString],
@@ -766,10 +778,8 @@ impl ThreadRunner for LocalT3Runner {
         stop: &AtomicBool,
     ) -> Result<ThreadSummary, CopilotError> {
         ensure_local_host(host)?;
-        let thread_id = require_non_empty("thread_id", thread_id)?;
-        let args = build_t3_show_args(thread_id, DEFAULT_T3_SHOW_MESSAGES);
-        let out = self.run_t3(&args, None, stop)?;
-        parse_t3_thread_show(&out, thread_id)
+        let out = self.show_thread_raw(thread_id, DEFAULT_T3_SHOW_MESSAGES, stop)?;
+        parse_t3_thread_show(&out, thread_id.trim())
     }
 
     fn interrupt_thread(

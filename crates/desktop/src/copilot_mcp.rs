@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,11 +24,10 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use desktop_copilot::{
-    BoardHostThreadRunner, Clock, CopilotConfig, DEFAULT_CLI_TIMEOUT_SECS,
-    DEFAULT_REMINDER_TARGET_HOST, EpisodicRecord, HostProject, HubNotifyRequest, HubRole,
-    HubSyncClient, MemoryStore, NotificationRequest, ReminderInput, SanitizedNotification,
-    SystemClock, ThreadRunner as _, ThreadSummary, load_layered_copilot_config,
-    sanitize_notification, send_os_notification, validate_target_host,
+    BoardHostThreadRunner, Clock, CopilotConfig, DEFAULT_REMINDER_TARGET_HOST, EpisodicRecord,
+    HostProject, HubNotifyRequest, HubRole, HubSyncClient, MemoryStore, NotificationRequest,
+    ReminderInput, SanitizedNotification, SystemClock, ThreadRunner as _, ThreadSummary,
+    load_layered_copilot_config, sanitize_notification, send_os_notification, validate_target_host,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -670,17 +669,6 @@ impl CopilotMcp {
             .flatten()
             .map(|l| l.config)
             .unwrap_or_else(|| self.config.clone());
-        if self.config.board_bin != Path::new("board") && cfg.board_bin == Path::new("board") {
-            cfg.board_bin = self.config.board_bin.clone();
-        }
-        if self.config.t3_bin != Path::new("t3") && cfg.t3_bin == Path::new("t3") {
-            cfg.t3_bin = self.config.t3_bin.clone();
-        }
-        if self.config.cli_timeout_secs != DEFAULT_CLI_TIMEOUT_SECS
-            && cfg.cli_timeout_secs == DEFAULT_CLI_TIMEOUT_SECS
-        {
-            cfg.cli_timeout_secs = self.config.cli_timeout_secs;
-        }
         if let Ok(raw_mode) = std::env::var(COPILOT_SANDBOX_MODE_ENV)
             && let Ok(mode) = raw_mode.parse::<desktop_copilot::SandboxMode>()
         {
@@ -696,10 +684,15 @@ impl CopilotMcp {
     ) -> (CopilotConfig, BoardHostThreadRunner) {
         let cfg = self.effective_live_config();
         let mut runner = BoardHostThreadRunner::from_config(&cfg);
-        if let Some(min_t) = min_timeout
-            && runner.timeout < min_t
-        {
-            runner.timeout = min_t;
+        if let Some(min_t) = min_timeout {
+            if runner.timeout < min_t {
+                runner.timeout = min_t;
+            }
+            if let Some(ref mut fb) = runner.fallback
+                && fb.timeout < min_t
+            {
+                fb.timeout = min_t;
+            }
         }
         (cfg, runner)
     }
@@ -709,10 +702,10 @@ impl CopilotMcp {
             .map_err(|e| format!("invalid arguments for host_projects_list: {e}"))?;
         let (cfg, runner) = self.build_host_runner(None);
         let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
-        let device_arg = req.device.clone();
+        let runner_host = (device_label != "local").then(|| device_label.clone());
 
         let projects =
-            run_host_blocking(move |stop| runner.list_projects(device_arg.as_deref(), stop))
+            run_host_blocking(move |stop| runner.list_projects(runner_host.as_deref(), stop))
                 .await?;
 
         let payload = json!({
@@ -729,14 +722,14 @@ impl CopilotMcp {
             .map_err(|e| format!("invalid arguments for host_sessions_list: {e}"))?;
         let (cfg, runner) = self.build_host_runner(None);
         let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
-        let device_arg = req.device.clone();
+        let runner_host = (device_label != "local").then(|| device_label.clone());
         let project_arg = req.project.clone();
         let active_only = req.active;
 
         let sessions = run_host_blocking(move |stop| {
             runner.list_threads_with_options(
                 project_arg.as_deref(),
-                device_arg.as_deref(),
+                runner_host.as_deref(),
                 active_only,
                 stop,
             )
@@ -773,12 +766,12 @@ impl CopilotMcp {
         };
         let (cfg, runner) = self.build_host_runner(None);
         let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
-        let device_arg = req.device.clone();
+        let runner_host = (device_label != "local").then(|| device_label.clone());
 
         let (summary, recent_messages) = run_host_blocking(move |stop| {
             runner.show_thread_with_recent_messages(
                 &session_id,
-                device_arg.as_deref(),
+                runner_host.as_deref(),
                 Some(messages),
                 stop,
             )
@@ -810,7 +803,7 @@ impl CopilotMcp {
         let (cfg, runner) =
             self.build_host_runner(Some(Duration::from_secs(MIN_HOST_LAUNCH_TIMEOUT_SECS)));
         let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
-        let device_arg = req.device.clone();
+        let runner_host = (device_label != "local").then(|| device_label.clone());
         let title_arg = req.title.clone();
         let worktree_arg = req.worktree.clone();
 
@@ -818,7 +811,7 @@ impl CopilotMcp {
             runner.start_thread_with_options(
                 &project,
                 &prompt,
-                device_arg.as_deref(),
+                runner_host.as_deref(),
                 title_arg.as_deref(),
                 worktree_arg.as_deref(),
                 stop,
@@ -845,14 +838,14 @@ impl CopilotMcp {
         }
         let (cfg, runner) = self.build_host_runner(None);
         let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
-        let device_arg = req.device.clone();
+        let runner_host = (device_label != "local").then(|| device_label.clone());
         let steer = req.steer;
 
         let summary = run_host_blocking(move |stop| {
             runner.send_thread_with_options(
                 &session_id,
                 &message,
-                device_arg.as_deref(),
+                runner_host.as_deref(),
                 steer,
                 stop,
             )
@@ -3024,13 +3017,30 @@ esac
                 .is_err()
         );
 
-        // Verify recorded board CLI invocations: remote alias mapped, leading-hyphen escaped, steer passed.
+        // Verify recorded board CLI invocations: self board_device omits --device,
+        // remote alias mapped, leading-hyphen escaped, steer passed.
         let log_body = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            !log_body.contains("--device mac-pro-dev"),
+            "self board_device alias must execute locally without --device: {log_body}"
+        );
         assert!(log_body.contains("host projects --device mac-air-dev --json"));
         assert!(log_body.contains("host sessions --project agent-desktop --active --json"));
         assert!(log_body.contains("host launch --project agent-desktop --prompt=-start investigating --title Fix Copilot launch --worktree auto --json"));
         assert!(
             log_body.contains("host send orca-sess-new --message Check tests too --steer --json")
+        );
+
+        // Verify launch min_timeout propagates to LocalT3Runner fallback too.
+        let (_, launch_runner) =
+            mcp.build_host_runner(Some(Duration::from_secs(MIN_HOST_LAUNCH_TIMEOUT_SECS)));
+        assert_eq!(
+            launch_runner.timeout,
+            Duration::from_secs(MIN_HOST_LAUNCH_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            launch_runner.fallback.as_ref().expect("fallback").timeout,
+            Duration::from_secs(MIN_HOST_LAUNCH_TIMEOUT_SECS)
         );
     }
 }
