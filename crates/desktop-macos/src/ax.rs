@@ -2749,6 +2749,62 @@ fn map_actions(raw: &[String], role: &str) -> Vec<ElementAction> {
     out
 }
 
+const MACOS_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
+    "Check the exact menu bar item title (e.g. [\"File\", \"New Window\"]).";
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_menu_nodes<T, FChildren, FTitle, FSubmenu, FEnabled, FPress>(
+    app_name: &str,
+    path: &[String],
+    root: T,
+    mut children_of: FChildren,
+    mut title_of: FTitle,
+    mut submenu_of: FSubmenu,
+    mut enabled_of: FEnabled,
+    mut press: FPress,
+) -> Result<String, RpcError>
+where
+    FChildren: FnMut(&T) -> Vec<T>,
+    FTitle: FnMut(&T) -> Option<String>,
+    FSubmenu: FnMut(&T) -> Option<T>,
+    FEnabled: FnMut(&T) -> Option<bool>,
+    FPress: FnMut(&T) -> Result<(), RpcError>,
+{
+    let mut current_container = root;
+    let mut last_item: Option<T> = None;
+
+    for (idx, segment) in path.iter().enumerate() {
+        let mut children = children_of(&current_container);
+        let titles: Vec<String> = children
+            .iter()
+            .map(|child| title_of(child).unwrap_or_default())
+            .collect();
+        let matched_idx = desktop_core::menu::resolve_menu_segment(
+            app_name,
+            segment,
+            titles.iter().map(String::as_str),
+            MACOS_MENU_NOT_FOUND_FALLBACK_NEXT,
+        )?;
+        let item = children.swap_remove(matched_idx);
+        if idx + 1 < path.len() {
+            let sub = submenu_of(&item).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("menu item {segment:?} has no submenu in {app_name}"),
+                    "Invoke this menu item directly without further path segments, or choose a submenu item.",
+                )
+            })?;
+            current_container = sub;
+        }
+        last_item = Some(item);
+    }
+
+    let target = last_item.ok_or_else(|| RpcError::new(ErrorCode::InvalidInput, "empty path"))?;
+    desktop_core::menu::ensure_menu_item_enabled(enabled_of(&target), app_name, path)?;
+    press(&target)?;
+    Ok(format!("invoked {} in {app_name}", path.join(" > ")))
+}
+
 /// Invoke a native macOS app menu-bar item directly via AX without visual menu animation.
 pub fn invoke_menu(app_query: &str, path: &[String]) -> Result<String, RpcError> {
     require_accessibility()?;
@@ -2767,49 +2823,27 @@ pub fn invoke_menu(app_query: &str, path: &[String]) -> Result<String, RpcError>
         )
     })?;
 
-    let mut current_container = menu_bar;
-    let mut last_item: Option<AxElement> = None;
-
-    for (idx, segment) in path.iter().enumerate() {
-        let wanted = segment.trim().to_ascii_lowercase();
-        let children = current_container.element_array_attr("AXChildren");
-        let found = children.into_iter().find(|child| {
-            child
-                .string_attr("AXTitle")
-                .is_some_and(|t| t.trim().to_ascii_lowercase() == wanted)
-        });
-        let item = found.ok_or_else(|| {
-            RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("menu item {segment:?} not found in {}", app.name),
-                "Check the exact menu bar item title (e.g. [\"File\", \"New Window\"]).",
-            )
-        })?;
-        if idx + 1 < path.len() {
-            // Descend into the submenu AXMenu child.
-            let sub = item
-                .element_array_attr("AXChildren")
+    invoke_menu_nodes(
+        &app.name,
+        path,
+        menu_bar,
+        |container| container.element_array_attr("AXChildren"),
+        |child| child.string_attr("AXTitle"),
+        |item| {
+            item.element_array_attr("AXChildren")
                 .into_iter()
                 .find(|c| c.string_attr("AXRole").as_deref() == Some("AXMenu"))
-                .ok_or_else(|| {
-                    RpcError::new(
-                        ErrorCode::NotFound,
-                        format!("menu item {segment:?} has no submenu"),
-                    )
-                })?;
-            current_container = sub;
-        }
-        last_item = Some(item);
-    }
-
-    let target = last_item.ok_or_else(|| RpcError::new(ErrorCode::InvalidInput, "empty path"))?;
-    target.perform_action("AXPress").map_err(|err| {
-        RpcError::new(
-            ErrorCode::BackendError,
-            format!("AXPress on menu item failed (AXError {err})"),
-        )
-    })?;
-    Ok(format!("invoked {} in {}", path.join(" > "), app.name))
+        },
+        |target| target.bool_attr("AXEnabled"),
+        |target| {
+            target.perform_action("AXPress").map_err(|err| {
+                RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("AXPress on menu item failed (AXError {err})"),
+                )
+            })
+        },
+    )
 }
 
 /// Bounded BFS node cap and wall-clock budget when locating a text/selection target inside a
@@ -4952,5 +4986,164 @@ mod tests {
             }),
             FocusedInputState::Unknown
         );
+    }
+
+    #[test]
+    fn invoke_menu_nodes_handles_ellipsis_precedence_not_found_hints_and_disabled_items() {
+        #[derive(Clone)]
+        struct FakeMenuNode {
+            id: &'static str,
+            title: Option<&'static str>,
+            enabled: Option<bool>,
+            children: Vec<FakeMenuNode>,
+            submenu: Option<Box<FakeMenuNode>>,
+        }
+
+        let menu_bar = FakeMenuNode {
+            id: "menubar",
+            title: None,
+            enabled: None,
+            submenu: None,
+            children: vec![
+                FakeMenuNode {
+                    id: "app",
+                    title: Some("Safari"),
+                    enabled: Some(true),
+                    children: vec![],
+                    submenu: Some(Box::new(FakeMenuNode {
+                        id: "app-menu",
+                        title: None,
+                        enabled: None,
+                        submenu: None,
+                        children: vec![
+                            FakeMenuNode {
+                                id: "about",
+                                title: Some("About Safari"),
+                                enabled: Some(true),
+                                children: vec![],
+                                submenu: None,
+                            },
+                            FakeMenuNode {
+                                id: "sep-1",
+                                title: Some(""),
+                                enabled: None,
+                                children: vec![],
+                                submenu: None,
+                            },
+                            FakeMenuNode {
+                                id: "settings",
+                                title: Some("Settings…"),
+                                enabled: Some(true),
+                                children: vec![],
+                                submenu: None,
+                            },
+                        ],
+                    })),
+                },
+                FakeMenuNode {
+                    id: "file",
+                    title: Some("File"),
+                    enabled: Some(true),
+                    children: vec![],
+                    submenu: Some(Box::new(FakeMenuNode {
+                        id: "file-menu",
+                        title: None,
+                        enabled: None,
+                        submenu: None,
+                        children: vec![
+                            FakeMenuNode {
+                                id: "open-ellipsis",
+                                title: Some("Open…"),
+                                enabled: Some(true),
+                                children: vec![],
+                                submenu: None,
+                            },
+                            FakeMenuNode {
+                                id: "open-exact",
+                                title: Some("Open"),
+                                enabled: Some(true),
+                                children: vec![],
+                                submenu: None,
+                            },
+                            FakeMenuNode {
+                                id: "copy-disabled",
+                                title: Some("Copy"),
+                                enabled: Some(false),
+                                children: vec![],
+                                submenu: None,
+                            },
+                            FakeMenuNode {
+                                id: "paste-unknown-enabled",
+                                title: Some("Paste"),
+                                enabled: None,
+                                children: vec![],
+                                submenu: None,
+                            },
+                        ],
+                    })),
+                },
+            ],
+        };
+
+        let run = |path: &[&str]| -> (Result<String, RpcError>, Vec<&'static str>) {
+            let owned: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+            let mut pressed = Vec::new();
+            let res = invoke_menu_nodes(
+                "Safari",
+                &owned,
+                menu_bar.clone(),
+                |n| n.children.clone(),
+                |n| n.title.map(str::to_string),
+                |n| n.submenu.as_deref().cloned(),
+                |n| n.enabled,
+                |n| {
+                    pressed.push(n.id);
+                    Ok(())
+                },
+            );
+            (res, pressed)
+        };
+
+        // Ellipsis normalization: ASCII `...` and omitted ellipsis both invoke `Settings…`.
+        let (res, pressed) = run(&["Safari", "Settings..."]);
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        assert_eq!(pressed, vec!["settings"]);
+
+        let (res, pressed) = run(&["Safari", "Settings"]);
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        assert_eq!(pressed, vec!["settings"]);
+
+        // Exact match strictly beats earlier ellipsis-relaxed sibling (`Open` over `Open…`).
+        let (res, pressed) = run(&["File", "Open"]);
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        assert_eq!(pressed, vec!["open-exact"]);
+
+        // ASCII `...` prefers `Open…` over plain `Open`.
+        let (res, pressed) = run(&["File", "Open..."]);
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        assert_eq!(pressed, vec!["open-ellipsis"]);
+
+        // Disabled item (`AXEnabled == Some(false)`) returns BackendError and never calls AXPress.
+        let (res, pressed) = run(&["File", "Copy"]);
+        let err = res.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("disabled"), "msg: {}", err.message);
+        assert!(err.next.is_some());
+        assert!(pressed.is_empty(), "disabled item must not be pressed");
+
+        // Missing AXEnabled (`None`) is still invocable.
+        let (res, pressed) = run(&["File", "Paste"]);
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        assert_eq!(pressed, vec!["paste-unknown-enabled"]);
+
+        // NotFound lists non-empty sibling titles and filters out empty separator titles.
+        let (res, pressed) = run(&["Safari", "Preferences"]);
+        let err = res.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        let next = err.next.as_deref().unwrap_or("");
+        assert!(next.contains("\"About Safari\""), "next: {next}");
+        assert!(next.contains("\"Settings…\""), "next: {next}");
+        assert!(!next.contains("\"\""), "separator must be filtered: {next}");
+        assert!(pressed.is_empty());
     }
 }
