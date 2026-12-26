@@ -5,10 +5,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use desktop_proto::rpc::{MAX_SLEEP_MS, MAX_WAIT_TIMEOUT_MS};
 use desktop_proto::{
-    DEFAULT_CONNECT_TIMEOUT_MS, ErrorCode, FleetConfig, HostEntryStatus, PeerHostConfig, RpcError,
-    RpcMethod, RpcRequest, RpcResponse, RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent,
-    StreamParams, resolve_token,
+    ActionStep, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode,
+    FleetConfig, HostEntryStatus, PeerHostConfig, RpcError, RpcMethod, RpcRequest, RpcResponse,
+    RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent, StreamParams, Target,
+    resolve_token,
 };
 use futures_util::future::join_all;
 use rand::RngExt as _;
@@ -19,6 +21,9 @@ use tokio::sync::Mutex;
 const CLIENT_ID_HEADER: &str = "x-desktop-client-id";
 const META_HEADER: &str = "x-desktop-meta";
 const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
+const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+const REMOTE_TIMEOUT_NEXT_HINT: &str = "The remote desktopd may still be finishing this operation. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
 
 /// Live NDJSON event stream opened over local UDS or authenticated remote HTTP `/v1/stream`.
 pub struct EventStream {
@@ -686,7 +691,7 @@ impl DesktopClient {
         let connect_ms = peer
             .connect_timeout_ms
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
-        let timeout = total_timeout.unwrap_or(Duration::from_secs(30));
+        let timeout = total_timeout.unwrap_or_else(|| default_rpc_timeout(&method));
         let client = self.pooled_http(connect_ms).await;
 
         // Fast binary screenshot transfer: avoid 33% Base64 wire bloat over Tailscale HTTP.
@@ -707,12 +712,7 @@ impl DesktopClient {
                 Ok(None) => {
                     // Older daemon without `/v1/screenshot`: fall back seamlessly to `/v1/rpc`.
                 }
-                Err(err) => {
-                    if error_may_have_acquired_lease(&method, err.code) {
-                        self.remote_leases.lock().await.insert(alias.to_string());
-                    }
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             }
         }
 
@@ -727,7 +727,7 @@ impl DesktopClient {
 
         let url = format!("{}/v1/rpc", peer.base_url());
         let may_acquire = method_may_acquire_lease(&req.method);
-        let resp = client
+        let resp = match client
             .post(&url)
             .bearer_auth(&token)
             .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
@@ -735,25 +735,20 @@ impl DesktopClient {
             .json(&req)
             .send()
             .await
-            .map_err(|err| {
+        {
+            Ok(resp) => resp,
+            Err(err) => {
                 // If the request may have reached the daemon (e.g. timed out waiting for a
                 // response rather than failing to connect), track `alias` so exit cleans up any
                 // server-side lease.
-                (err.is_timeout(), err)
-            });
-        let resp = match resp {
-            Ok(resp) => resp,
-            Err((timed_out, err)) => {
-                if may_acquire && timed_out {
+                if may_acquire && is_non_connect_timeout(&err) {
                     self.remote_leases.lock().await.insert(alias.to_string());
                 }
-                return Err(RpcError::with_next(
-                    ErrorCode::BackendError,
-                    format!(
-                        "could not reach host {alias:?} at {}: {err}",
-                        peer.base_url()
-                    ),
-                    "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
+                return Err(classify_remote_send_error(
+                    alias,
+                    &peer.base_url(),
+                    timeout,
+                    &err,
                 ));
             }
         };
@@ -791,9 +786,11 @@ impl DesktopClient {
                 if may_acquire {
                     self.remote_leases.lock().await.insert(alias.to_string());
                 }
-                return Err(RpcError::new(
-                    ErrorCode::BackendError,
-                    format!("read RPC response body from {alias:?}: {err}"),
+                return Err(classify_remote_body_error(
+                    alias,
+                    "RPC response body",
+                    timeout,
+                    &err,
                 ));
             }
         };
@@ -849,7 +846,7 @@ impl DesktopClient {
             "params": params,
         });
         let url = format!("{}/v1/screenshot", peer.base_url());
-        let resp = client
+        let resp = match client
             .post(&url)
             .bearer_auth(token)
             .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
@@ -857,13 +854,20 @@ impl DesktopClient {
             .json(&body)
             .send()
             .await
-            .map_err(|err| {
-                RpcError::with_next(
-                    ErrorCode::BackendError,
-                    format!("could not reach host {alias:?} at {}: {err}", peer.base_url()),
-                    "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
-                )
-            })?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_non_connect_timeout(&err) {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
+                return Err(classify_remote_send_error(
+                    alias,
+                    &peer.base_url(),
+                    timeout,
+                    &err,
+                ));
+            }
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -887,6 +891,12 @@ impl DesktopClient {
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             let text = resp.text().await.unwrap_or_default();
             if let Ok(rpc_err) = serde_json::from_str::<RpcError>(&text) {
+                if error_may_have_acquired_lease(
+                    &RpcMethod::Screenshot(params.clone()),
+                    rpc_err.code,
+                ) {
+                    self.remote_leases.lock().await.insert(alias.to_string());
+                }
                 return Err(rpc_err);
             }
             return Err(RpcError::new(
@@ -895,6 +905,9 @@ impl DesktopClient {
             ));
         }
         if !status.is_success() {
+            if status.is_server_error() {
+                self.remote_leases.lock().await.insert(alias.to_string());
+            }
             let text = resp.text().await.unwrap_or_default();
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -902,28 +915,39 @@ impl DesktopClient {
             ));
         }
 
-        let meta_raw = resp
+        let Some(meta_raw) = resp
             .headers()
             .get(META_HEADER)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                RpcError::new(
-                    ErrorCode::Internal,
-                    format!("host {alias:?} omitted {META_HEADER} header on /v1/screenshot"),
-                )
-            })?;
-        let mut meta: ScreenshotResult = serde_json::from_str(meta_raw).map_err(|e| {
-            RpcError::new(
+        else {
+            self.remote_leases.lock().await.insert(alias.to_string());
+            return Err(RpcError::new(
                 ErrorCode::Internal,
-                format!("decode {META_HEADER} from {alias:?}: {e}"),
-            )
-        })?;
-        let bytes = resp.bytes().await.map_err(|e| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("read binary screenshot body from {alias:?}: {e}"),
-            )
-        })?;
+                format!("host {alias:?} omitted {META_HEADER} header on /v1/screenshot"),
+            ));
+        };
+        let mut meta: ScreenshotResult = match serde_json::from_str(meta_raw) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.remote_leases.lock().await.insert(alias.to_string());
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!("decode {META_HEADER} from {alias:?}: {e}"),
+                ));
+            }
+        };
+        let bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.remote_leases.lock().await.insert(alias.to_string());
+                return Err(classify_remote_body_error(
+                    alias,
+                    "binary screenshot body",
+                    timeout,
+                    &err,
+                ));
+            }
+        };
         if !meta.unchanged && !bytes.is_empty() {
             meta.data_base64 = Some(BASE64.encode(&bytes));
         }
@@ -1034,6 +1058,116 @@ fn error_may_have_acquired_lease(method: &RpcMethod, code: ErrorCode) -> bool {
 fn list_hosts_peer_timeout(connect_timeout_ms: Option<u64>) -> Duration {
     let connect_ms = connect_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
     Duration::from_millis(connect_ms.saturating_add(500).min(2_000))
+}
+
+fn target_wait_budget_ms(target: &Target) -> u64 {
+    match target {
+        Target::Query { timeout_ms, .. } => timeout_ms
+            .unwrap_or(DEFAULT_QUERY_TARGET_TIMEOUT_MS)
+            .min(MAX_WAIT_TIMEOUT_MS),
+        Target::Ref { .. } | Target::Point { .. } => 0,
+    }
+}
+
+fn step_wait_budget_ms(step: &ActionStep) -> u64 {
+    match step {
+        ActionStep::Click { target, .. }
+        | ActionStep::Hover { target, .. }
+        | ActionStep::Scroll { target, .. } => target_wait_budget_ms(target),
+        ActionStep::Drag { from, to, .. } => {
+            target_wait_budget_ms(from).saturating_add(target_wait_budget_ms(to))
+        }
+        ActionStep::SetText {
+            query: Some(_),
+            timeout_ms,
+            ..
+        } => timeout_ms
+            .unwrap_or(DEFAULT_QUERY_TARGET_TIMEOUT_MS)
+            .min(MAX_WAIT_TIMEOUT_MS),
+        ActionStep::Wait { timeout_ms, .. } => (*timeout_ms).min(MAX_WAIT_TIMEOUT_MS),
+        ActionStep::Sleep { ms, .. } => (*ms).min(MAX_SLEEP_MS),
+        ActionStep::SetText { query: None, .. }
+        | ActionStep::Key { .. }
+        | ActionStep::OpenApp { .. }
+        | ActionStep::OpenUrl { .. }
+        | ActionStep::OpenFile { .. }
+        | ActionStep::FocusWindow { .. }
+        | ActionStep::MoveWindow { .. }
+        | ActionStep::Menu { .. }
+        | ActionStep::ReadText { .. }
+        | ActionStep::SetClipboard { .. }
+        | ActionStep::Overlay { .. }
+        | ActionStep::SessionEnd { .. } => 0,
+    }
+}
+
+/// Compute a method-aware total HTTP timeout for remote Tailscale RPCs.
+///
+/// Preserves the 30s baseline for fast RPCs while adding declared `Act` wait/sleep/query
+/// budgets, `Wait.timeout_ms`, and `SessionStart.wait_for_lease_ms` up to [`MAX_RPC_TIMEOUT_MS`].
+fn default_rpc_timeout(method: &RpcMethod) -> Duration {
+    let extra_ms: u64 = match method {
+        RpcMethod::Act(params) if !params.dry_run => {
+            params.steps.iter().fold(0_u64, |acc, step| {
+                acc.saturating_add(step_wait_budget_ms(step))
+            })
+        }
+        RpcMethod::Wait(params) => params.timeout_ms.min(MAX_WAIT_TIMEOUT_MS),
+        RpcMethod::SessionStart(params) => params
+            .wait_for_lease_ms
+            .unwrap_or(0)
+            .min(MAX_WAIT_TIMEOUT_MS),
+        _ => 0,
+    };
+    let total_ms = DEFAULT_RPC_TIMEOUT_MS
+        .saturating_add(extra_ms)
+        .min(MAX_RPC_TIMEOUT_MS);
+    Duration::from_millis(total_ms)
+}
+
+fn is_non_connect_timeout(err: &reqwest::Error) -> bool {
+    err.is_timeout() && !err.is_connect()
+}
+
+fn classify_remote_send_error(
+    alias: &str,
+    base_url: &str,
+    timeout: Duration,
+    err: &reqwest::Error,
+) -> RpcError {
+    if is_non_connect_timeout(err) {
+        return RpcError::with_next(
+            ErrorCode::Timeout,
+            format!(
+                "remote RPC to host {alias:?} at {base_url} timed out after {timeout:?}: {err}"
+            ),
+            REMOTE_TIMEOUT_NEXT_HINT,
+        );
+    }
+    RpcError::with_next(
+        ErrorCode::BackendError,
+        format!("could not reach host {alias:?} at {base_url}: {err}"),
+        "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
+    )
+}
+
+fn classify_remote_body_error(
+    alias: &str,
+    body_kind: &str,
+    timeout: Duration,
+    err: &reqwest::Error,
+) -> RpcError {
+    if is_non_connect_timeout(err) {
+        return RpcError::with_next(
+            ErrorCode::Timeout,
+            format!("reading {body_kind} from host {alias:?} timed out after {timeout:?}: {err}"),
+            REMOTE_TIMEOUT_NEXT_HINT,
+        );
+    }
+    RpcError::new(
+        ErrorCode::BackendError,
+        format!("read {body_kind} from {alias:?}: {err}"),
+    )
 }
 
 async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, RpcError> {
@@ -1243,5 +1377,505 @@ mod tests {
             list_hosts_peer_timeout(Some(5_000)),
             Duration::from_millis(2_000)
         );
+    }
+
+    #[test]
+    fn default_rpc_timeout_preserves_baseline_for_fast_and_dry_run_rpcs() {
+        use desktop_proto::{
+            ActParams, FindParams, PostAction, SessionStartParams, SnapshotParams, WaitCondition,
+        };
+
+        let baseline = Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS);
+        assert_eq!(default_rpc_timeout(&RpcMethod::Status), baseline);
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Snapshot(SnapshotParams::default())),
+            baseline
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Screenshot(ScreenshotParams::default())),
+            baseline
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Find(FindParams {
+                query: "Save".into(),
+                role: None,
+                app: None,
+                window_id: None,
+                limit: 10,
+            })),
+            baseline
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::SessionStart(SessionStartParams::default())),
+            baseline
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Act(ActParams {
+                steps: vec![
+                    ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        button: desktop_proto::MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    },
+                    ActionStep::Key {
+                        combo: "return".into(),
+                        repeat: 1,
+                        confirm: false,
+                    },
+                    ActionStep::SetText {
+                        ref_id: Some("@e2".into()),
+                        query: None,
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None,
+                        text: "hello".into(),
+                        replace: true,
+                        submit: false,
+                        method: desktop_proto::TextMethod::Auto,
+                        confirm: false,
+                    },
+                ],
+                after: PostAction::None,
+                ..ActParams::default()
+            })),
+            baseline
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Act(ActParams {
+                steps: vec![
+                    ActionStep::Wait {
+                        until: WaitCondition::FocusedApp {
+                            app: "Notes".into(),
+                        },
+                        timeout_ms: MAX_WAIT_TIMEOUT_MS,
+                        confirm: false,
+                    },
+                    ActionStep::Sleep {
+                        ms: MAX_SLEEP_MS,
+                        confirm: false,
+                    },
+                ],
+                dry_run: true,
+                ..ActParams::default()
+            })),
+            baseline
+        );
+    }
+
+    #[test]
+    fn default_rpc_timeout_scales_for_wait_and_session_start() {
+        use desktop_proto::{PostAction, SessionStartParams, WaitCondition, WaitParams};
+
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Wait(WaitParams {
+                condition: WaitCondition::FocusedApp {
+                    app: "Notes".into(),
+                },
+                timeout_ms: 10_000,
+                after: PostAction::None,
+            })),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Wait(WaitParams {
+                condition: WaitCondition::FocusedApp {
+                    app: "Notes".into(),
+                },
+                timeout_ms: MAX_WAIT_TIMEOUT_MS + 60_000,
+                after: PostAction::None,
+            })),
+            Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS + MAX_WAIT_TIMEOUT_MS)
+        );
+
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::SessionStart(SessionStartParams {
+                wait_for_lease_ms: Some(8_000),
+                ..SessionStartParams::default()
+            })),
+            Duration::from_secs(38)
+        );
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::SessionStart(SessionStartParams {
+                wait_for_lease_ms: Some(MAX_WAIT_TIMEOUT_MS + 60_000),
+                ..SessionStartParams::default()
+            })),
+            Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS + MAX_WAIT_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn default_rpc_timeout_sums_act_step_budgets_and_clamps_to_ceiling() {
+        use desktop_proto::{ActParams, ScrollDirection, WaitCondition};
+
+        let multi = RpcMethod::Act(ActParams {
+            steps: vec![
+                ActionStep::Wait {
+                    until: WaitCondition::FocusedApp {
+                        app: "Notes".into(),
+                    },
+                    timeout_ms: 15_000,
+                    confirm: false,
+                },
+                ActionStep::Sleep {
+                    ms: 5_000,
+                    confirm: false,
+                },
+                // Over-limit sleep clamps to MAX_SLEEP_MS (5_000 ms).
+                ActionStep::Sleep {
+                    ms: 20_000,
+                    confirm: false,
+                },
+                ActionStep::Click {
+                    target: Target::Query {
+                        query: "Save".into(),
+                        role: Some("button".into()),
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None, // DEFAULT_QUERY_TARGET_TIMEOUT_MS (3_000 ms)
+                    },
+                    button: desktop_proto::MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                    mode: desktop_proto::ClickMode::Auto,
+                    confirm: false,
+                },
+                ActionStep::Hover {
+                    target: Target::Query {
+                        query: "Menu".into(),
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: Some(7_000),
+                    },
+                    confirm: false,
+                },
+                ActionStep::Scroll {
+                    target: Target::Query {
+                        query: "Feed".into(),
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: Some(4_000),
+                    },
+                    direction: ScrollDirection::Down,
+                    amount: 3,
+                    confirm: false,
+                },
+                ActionStep::Drag {
+                    from: Target::Query {
+                        query: "Card".into(),
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: None, // 3_000 ms
+                    },
+                    to: Target::Query {
+                        query: "Done".into(),
+                        role: None,
+                        app: None,
+                        window_id: None,
+                        timeout_ms: Some(6_000),
+                    },
+                    modifiers: vec![],
+                    confirm: false,
+                },
+                ActionStep::SetText {
+                    ref_id: None,
+                    query: Some("Search".into()),
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    timeout_ms: None, // 3_000 ms
+                    text: "abc".into(),
+                    replace: false,
+                    submit: false,
+                    method: desktop_proto::TextMethod::Auto,
+                    confirm: false,
+                },
+                ActionStep::SetText {
+                    ref_id: None,
+                    query: Some("Note".into()),
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    timeout_ms: Some(9_000),
+                    text: "xyz".into(),
+                    replace: true,
+                    submit: false,
+                    method: desktop_proto::TextMethod::Auto,
+                    confirm: false,
+                },
+            ],
+            ..ActParams::default()
+        });
+        // 30_000 + (15 + 5 + 5 + 3 + 7 + 4 + 3 + 6 + 3 + 9) * 1_000 = 90_000 ms
+        assert_eq!(default_rpc_timeout(&multi), Duration::from_secs(90));
+
+        let huge = RpcMethod::Act(ActParams {
+            steps: (0..25)
+                .map(|_| ActionStep::Wait {
+                    until: WaitCondition::FocusedApp {
+                        app: "Notes".into(),
+                    },
+                    timeout_ms: MAX_WAIT_TIMEOUT_MS,
+                    confirm: false,
+                })
+                .collect(),
+            ..ActParams::default()
+        });
+        assert_eq!(
+            default_rpc_timeout(&huge),
+            Duration::from_millis(MAX_RPC_TIMEOUT_MS)
+        );
+    }
+
+    async fn spawn_stalling_http_server(
+        partial_response: Option<String>,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
+            if let Some(resp) = partial_response {
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+            let _ = (&mut rx).await;
+            drop(stream);
+        });
+
+        (addr, tx)
+    }
+
+    fn peer_for_addr(addr: std::net::SocketAddr) -> PeerHostConfig {
+        PeerHostConfig {
+            addr: addr.to_string(),
+            token: Some("test-token".into()),
+            token_file: None,
+            connect_timeout_ms: Some(1_000),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_peer_http_send_timeout_returns_timeout_and_tracks_remote_lease() {
+        use desktop_proto::SnapshotParams;
+
+        let (addr, shutdown) = spawn_stalling_http_server(None).await;
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = peer_for_addr(addr);
+
+        let err = client
+            .call_peer(
+                "peer",
+                &peer,
+                RpcMethod::Snapshot(SnapshotParams::default()),
+                Some(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(
+            err.message.contains("remote RPC to host"),
+            "unexpected send timeout message: {}",
+            err.message
+        );
+        assert_eq!(err.next.as_deref(), Some(REMOTE_TIMEOUT_NEXT_HINT));
+        assert!(
+            client.remote_leases.lock().await.contains("peer"),
+            "may-acquire RPC send timeout must record remote_leases for disconnect cleanup"
+        );
+        let _ = shutdown.send(());
+
+        // Non-lease RPC timeout returns Timeout without polluting remote_leases.
+        let (addr2, shutdown2) = spawn_stalling_http_server(None).await;
+        let client2 = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer2 = peer_for_addr(addr2);
+        let err2 = client2
+            .call_peer(
+                "peer",
+                &peer2,
+                RpcMethod::Status,
+                Some(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::Timeout);
+        assert!(!client2.remote_leases.lock().await.contains("peer"));
+        let _ = shutdown2.send(());
+    }
+
+    #[tokio::test]
+    async fn call_peer_http_body_read_timeout_returns_timeout_and_tracks_remote_lease() {
+        use desktop_proto::SnapshotParams;
+
+        let partial = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"id\":1".to_string();
+        let (addr, shutdown) = spawn_stalling_http_server(Some(partial)).await;
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = peer_for_addr(addr);
+
+        let err = client
+            .call_peer(
+                "peer",
+                &peer,
+                RpcMethod::Snapshot(SnapshotParams::default()),
+                Some(Duration::from_millis(250)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(
+            err.message.contains("reading RPC response body"),
+            "expected body read timeout, got: {}",
+            err.message
+        );
+        assert_eq!(err.next.as_deref(), Some(REMOTE_TIMEOUT_NEXT_HINT));
+        assert!(
+            client.remote_leases.lock().await.contains("peer"),
+            "body read timeout on may-acquire RPC must record remote_leases"
+        );
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn call_peer_screenshot_binary_timeouts_return_timeout_and_track_remote_lease() {
+        use desktop_proto::Rect;
+
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Send timeout before headers arrive on `/v1/screenshot`.
+        let (addr1, shutdown1) = spawn_stalling_http_server(None).await;
+        let client1 = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let err1 = client1
+            .call_peer(
+                "peer",
+                &peer_for_addr(addr1),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+                Some(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::Timeout);
+        assert!(
+            err1.message.contains("remote RPC to host"),
+            "unexpected screenshot send timeout message: {}",
+            err1.message
+        );
+        assert_eq!(err1.next.as_deref(), Some(REMOTE_TIMEOUT_NEXT_HINT));
+        assert!(client1.remote_leases.lock().await.contains("peer"));
+        let _ = shutdown1.send(());
+
+        // 2. Body read timeout after 200 OK + valid `x-desktop-meta` header on `/v1/screenshot`.
+        let meta = ScreenshotResult {
+            snapshot_id: None,
+            width: 100,
+            height: 100,
+            display_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            mime_type: "image/jpeg".into(),
+            hash: "abc".into(),
+            unchanged: false,
+            data_base64: None,
+            annotated_refs: vec![],
+        };
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        let partial = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n{META_HEADER}: {meta_json}\r\nContent-Length: 4096\r\n\r\npartial"
+        );
+        let (addr2, shutdown2) = spawn_stalling_http_server(Some(partial)).await;
+        let client2 = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let err2 = client2
+            .call_peer(
+                "peer",
+                &peer_for_addr(addr2),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+                Some(Duration::from_millis(250)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::Timeout);
+        assert!(
+            err2.message.contains("reading binary screenshot body"),
+            "expected binary screenshot body timeout, got: {}",
+            err2.message
+        );
+        assert_eq!(err2.next.as_deref(), Some(REMOTE_TIMEOUT_NEXT_HINT));
+        assert!(client2.remote_leases.lock().await.contains("peer"));
+        let _ = shutdown2.send(());
+    }
+
+    #[tokio::test]
+    async fn call_peer_connect_refused_stays_backend_error_without_lease() {
+        use desktop_proto::SnapshotParams;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = peer_for_addr(closed_addr);
+
+        for method in [
+            RpcMethod::Snapshot(SnapshotParams::default()),
+            RpcMethod::Screenshot(ScreenshotParams::default()),
+        ] {
+            let err = client
+                .call_peer("peer", &peer, method, Some(Duration::from_millis(500)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BackendError);
+            assert!(err.message.contains("could not reach host"));
+            assert!(
+                err.next
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Verify the peer machine is awake"))
+            );
+            assert!(!client.remote_leases.lock().await.contains("peer"));
+        }
     }
 }
