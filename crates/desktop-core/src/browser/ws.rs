@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -12,6 +13,9 @@ const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum socket read slice while polling `stop_flag` during a CDP handshake so user Stop
+/// interrupts a stalled Chromium consent modal promptly (`<= 200ms` per slice).
+const STOP_POLL_SLICE: Duration = Duration::from_millis(100);
 
 /// Minimal pure-Rust RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept`
 /// handshake verification.
@@ -135,41 +139,72 @@ fn remaining_deadline(deadline: Instant, op: &str) -> Result<Duration, RpcError>
     Ok(deadline.saturating_duration_since(now))
 }
 
+fn check_stopped(stop_flag: Option<&AtomicBool>, label: &str) -> Result<(), RpcError> {
+    if stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(RpcError::with_next(
+            ErrorCode::StoppedByUser,
+            format!("CDP {label} aborted by user stop signal"),
+            "Start a fresh session after the user is ready.",
+        ));
+    }
+    Ok(())
+}
+
 fn read_bounded_line(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
     deadline: Instant,
     label: &str,
+    stop_flag: Option<&AtomicBool>,
 ) -> Result<String, RpcError> {
-    let rem = remaining_deadline(deadline, label)?;
-    let _ = reader.get_ref().set_read_timeout(Some(rem));
     let mut buf = Vec::new();
-    let n = reader
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| {
-            let code = if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) {
-                ErrorCode::Timeout
-            } else {
-                ErrorCode::BackendError
-            };
-            RpcError::new(code, format!("CDP {label}: {e}"))
-        })?;
-    if n > max_bytes {
-        return Err(RpcError::new(
-            ErrorCode::BackendError,
-            format!("CDP {label} exceeded byte limit"),
-        ));
+    loop {
+        check_stopped(stop_flag, label)?;
+        let rem = remaining_deadline(deadline, label)?;
+        let slice = match stop_flag {
+            Some(_) => rem.min(STOP_POLL_SLICE),
+            None => rem,
+        };
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+        let remaining_budget = (max_bytes + 1).saturating_sub(buf.len());
+        match reader
+            .by_ref()
+            .take(remaining_budget as u64)
+            .read_until(b'\n', &mut buf)
+        {
+            Ok(_) => {
+                if buf.len() > max_bytes {
+                    return Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("CDP {label} exceeded byte limit"),
+                    ));
+                }
+                return String::from_utf8(buf).map_err(|_| {
+                    RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("CDP {label} was not valid UTF-8"),
+                    )
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                // Re-check stop_flag and overall deadline at the top of the loop.
+                continue;
+            }
+            Err(e) => {
+                return Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("CDP {label}: {e}"),
+                ));
+            }
+        }
     }
-    String::from_utf8(buf).map_err(|_| {
-        RpcError::new(
-            ErrorCode::BackendError,
-            format!("CDP {label} was not valid UTF-8"),
-        )
-    })
 }
 
 fn read_exact_bounded(
@@ -199,10 +234,11 @@ fn read_exact_bounded(
 fn read_chunked_body(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, RpcError> {
     let mut out = Vec::new();
     loop {
-        let size_line = read_bounded_line(reader, 128, deadline, "chunk size")?;
+        let size_line = read_bounded_line(reader, 128, deadline, "chunk size", stop_flag)?;
         if size_line.is_empty() {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -224,6 +260,7 @@ fn read_chunked_body(
                     MAX_HTTP_HEADER_BYTES.saturating_sub(trailer_bytes).max(1),
                     deadline,
                     "chunk trailer",
+                    stop_flag,
                 )?;
                 trailer_bytes = trailer_bytes.saturating_add(line.len());
                 if line.is_empty() || line == "\r\n" || line == "\n" {
@@ -240,7 +277,7 @@ fn read_chunked_body(
         }
         let chunk = read_exact_bounded(reader, chunk_len, deadline)?;
         out.extend_from_slice(&chunk);
-        let crlf = read_bounded_line(reader, 4, deadline, "chunk terminator")?;
+        let crlf = read_bounded_line(reader, 4, deadline, "chunk terminator", stop_flag)?;
         if crlf != "\r\n" && crlf != "\n" {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -257,12 +294,23 @@ pub fn resolve_http_version_ws_url(
     port: u16,
     timeout: Duration,
 ) -> Result<String, RpcError> {
+    resolve_http_version_ws_url_with_stop(host, port, timeout, None)
+}
+
+pub(crate) fn resolve_http_version_ws_url_with_stop(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<String, RpcError> {
+    check_stopped(stop_flag, "/json/version discovery")?;
     let deadline = Instant::now() + timeout;
     let mut stream = connect_loopback(
         host,
         port,
         remaining_deadline(deadline, "/json/version discovery")?,
     )?;
+    check_stopped(stop_flag, "/json/version discovery")?;
     let req =
         format!("GET /json/version HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     let _ = stream.set_write_timeout(Some(remaining_deadline(
@@ -277,7 +325,13 @@ pub fn resolve_http_version_ws_url(
     // sockets open after writing the response body. Parse headers with strict pre-read bounds and
     // honor `Transfer-Encoding: chunked` / `Content-Length` directly under one wall-clock deadline.
     let mut reader = BufReader::new(stream);
-    let status_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES, deadline, "status")?;
+    let status_line = read_bounded_line(
+        &mut reader,
+        MAX_HTTP_HEADER_BYTES,
+        deadline,
+        "status",
+        stop_flag,
+    )?;
     if status_line.is_empty() {
         return Err(RpcError::new(
             ErrorCode::BackendError,
@@ -306,7 +360,7 @@ pub fn resolve_http_version_ws_url(
                 "CDP /json/version headers exceeded limit",
             ));
         }
-        let line = read_bounded_line(&mut reader, remaining_hdr, deadline, "header")?;
+        let line = read_bounded_line(&mut reader, remaining_hdr, deadline, "header", stop_flag)?;
         if line.is_empty() {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -360,7 +414,7 @@ pub fn resolve_http_version_ws_url(
     }
 
     let body = if is_chunked {
-        read_chunked_body(&mut reader, deadline)?
+        read_chunked_body(&mut reader, deadline, stop_flag)?
     } else if let Some(len) = content_length {
         read_exact_bounded(&mut reader, len, deadline)?
     } else {
@@ -418,15 +472,19 @@ pub struct LoopbackWsClient {
 
 impl LoopbackWsClient {
     /// Open a loopback RFC 6455 WebSocket connection to `ws://<host>:<port><path>` enforcing a
-    /// single overall wall-clock `handshake_timeout` across the entire HTTP 101 upgrade exchange.
+    /// single overall wall-clock `handshake_timeout` across the entire HTTP 101 upgrade exchange
+    /// while polling an optional `stop_flag` in bounded slices (`<= 200ms`).
     pub fn connect(
         host: &str,
         port: u16,
         path: &str,
         connect_timeout: Duration,
         handshake_timeout: Duration,
+        stop_flag: Option<&AtomicBool>,
     ) -> Result<Self, RpcError> {
+        check_stopped(stop_flag, "WebSocket handshake")?;
         let mut stream = connect_loopback(host, port, connect_timeout)?;
+        check_stopped(stop_flag, "WebSocket handshake")?;
         let deadline = Instant::now() + handshake_timeout;
         let _ =
             stream.set_write_timeout(Some(remaining_deadline(deadline, "WebSocket handshake")?));
@@ -454,6 +512,7 @@ impl LoopbackWsClient {
             MAX_HTTP_HEADER_BYTES,
             deadline,
             "WebSocket handshake status",
+            stop_flag,
         )?;
         if status_line.is_empty() {
             return Err(RpcError::new(
@@ -487,6 +546,7 @@ impl LoopbackWsClient {
                 remaining_hdr,
                 deadline,
                 "WebSocket handshake header",
+                stop_flag,
             )?;
             if line.is_empty() {
                 return Err(RpcError::new(
@@ -807,6 +867,7 @@ mod tests {
             "/devtools/browser/test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
         client.send_text(r#"{"id":1}"#).unwrap();
@@ -988,6 +1049,7 @@ mod tests {
             "/devtools/browser/test",
             Duration::from_millis(400),
             Duration::from_millis(60),
+            None,
         )
         .err()
         .expect("stalled status line must time out");
@@ -1008,6 +1070,7 @@ mod tests {
             "/devtools/browser/test",
             Duration::from_millis(400),
             Duration::from_millis(60),
+            None,
         )
         .err()
         .expect("stalled header must time out");
@@ -1022,6 +1085,154 @@ mod tests {
         assert!(!header_err.message.contains("/json/version"));
         let _ = done_tx.send(());
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_handshake_aborts_promptly_when_stop_flag_becomes_true() {
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut req = [0u8; 512];
+            // 1. Stall before sending status line (simulates Chromium M144+ consent modal).
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = s1.read(&mut req);
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            drop(s1);
+
+            // 2. Send 101 status line, then stall before finishing headers.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut req);
+            let _ = s2.write_all(b"HTTP/1.1 101 Switching Protocols\r\n");
+            let _ = s2.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            drop(s2);
+        });
+
+        // 0. Pre-set stop_flag aborts immediately without dialing the server.
+        let pre_stopped = AtomicBool::new(true);
+        let pre_err = LoopbackWsClient::connect(
+            "127.0.0.1",
+            port,
+            "/devtools/browser/test",
+            Duration::from_millis(400),
+            Duration::from_secs(15),
+            Some(&pre_stopped),
+        )
+        .err()
+        .expect("pre-set stop_flag must abort immediately");
+        assert_eq!(pre_err.code, ErrorCode::StoppedByUser);
+
+        // 1. Mid-handshake stop during status line wait aborts within <= 500ms.
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let stop1_bg = Arc::clone(&stop1);
+        let trigger1 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop1_bg.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        let status_err = LoopbackWsClient::connect(
+            "127.0.0.1",
+            port,
+            "/devtools/browser/test",
+            Duration::from_millis(400),
+            Duration::from_secs(15),
+            Some(stop1.as_ref()),
+        )
+        .err()
+        .expect("stalled status line must abort on stop_flag");
+        let elapsed1 = t0.elapsed();
+        assert_eq!(status_err.code, ErrorCode::StoppedByUser);
+        assert!(
+            elapsed1 < Duration::from_millis(500),
+            "status handshake abort took {elapsed1:?}, expected < 500ms"
+        );
+        trigger1.join().unwrap();
+        let _ = done_tx.send(());
+
+        // 2. Mid-handshake stop during header wait aborts within <= 500ms.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_bg = Arc::clone(&stop2);
+        let trigger2 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop2_bg.store(true, Ordering::Release);
+        });
+        let t1 = Instant::now();
+        let header_err = LoopbackWsClient::connect(
+            "127.0.0.1",
+            port,
+            "/devtools/browser/test",
+            Duration::from_millis(400),
+            Duration::from_secs(15),
+            Some(stop2.as_ref()),
+        )
+        .err()
+        .expect("stalled header must abort on stop_flag");
+        let elapsed2 = t1.elapsed();
+        assert_eq!(header_err.code, ErrorCode::StoppedByUser);
+        assert!(
+            elapsed2 < Duration::from_millis(500),
+            "header handshake abort took {elapsed2:?}, expected < 500ms"
+        );
+        trigger2.join().unwrap();
+        let _ = done_tx.send(());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_handshake_preserves_partial_lines_across_stop_poll_slices() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((n, v)) = line.split_once(':')
+                    && n.trim().eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    key = v.trim().to_string();
+                }
+            }
+            let accept = compute_ws_accept(&key);
+            let s = reader.get_mut();
+            // Send a partial status line, sleep longer than STOP_POLL_SLICE, then send the rest.
+            s.write_all(b"HTTP/1.1 101").unwrap();
+            s.flush().unwrap();
+            thread::sleep(STOP_POLL_SLICE + Duration::from_millis(60));
+            let rest = format!(
+                " Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s.write_all(rest.as_bytes()).unwrap();
+            s.flush().unwrap();
+        });
+
+        let stop = AtomicBool::new(false);
+        let client = LoopbackWsClient::connect(
+            "127.0.0.1",
+            port,
+            "/devtools/browser/test",
+            Duration::from_millis(400),
+            Duration::from_secs(2),
+            Some(&stop),
+        );
+        assert!(
+            client.is_ok(),
+            "partial line split across poll slices must still succeed: {:?}",
+            client.err()
+        );
         server.join().unwrap();
     }
 }
