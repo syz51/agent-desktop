@@ -42,15 +42,30 @@ use crate::tree::find_in_snapshot;
 
 /// Short backoff after a transient transport error (e.g. browser not running or port closed).
 const CONNECT_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
-/// Long backoff (5 minutes) after Chromium M144+ rejects or times out a WebSocket consent
-/// handshake ("Allow remote debugging?" dismissed/denied), so `desktopd` never spams popups.
-const CONSENT_REJECTION_BACKOFF: Duration = Duration::from_secs(300);
+/// Escalating backoff schedule after Chromium M144+ rejects or times out a WebSocket consent
+/// handshake ("Allow remote debugging?" dismissed/denied), so unattended sessions never stall
+/// for 15s and re-trigger the modal every 5 minutes (5m -> 15m -> 30m -> 60m cap).
+const CONSENT_REJECTION_BACKOFFS: &[Duration] = &[
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+];
 
-fn backoff_for_connect_error(err: &RpcError) -> Duration {
-    if err.message.starts_with("CDP WebSocket upgrade rejected:")
+fn is_consent_connect_error(err: &RpcError) -> bool {
+    err.message.starts_with("CDP WebSocket upgrade rejected:")
         || (err.code == ErrorCode::Timeout && err.message.starts_with("CDP WebSocket handshake"))
-    {
-        CONSENT_REJECTION_BACKOFF
+}
+
+fn consent_backoff_for_failures(consecutive_failures: u32) -> Duration {
+    let idx = (consecutive_failures as usize).min(CONSENT_REJECTION_BACKOFFS.len() - 1);
+    CONSENT_REJECTION_BACKOFFS[idx]
+}
+
+#[cfg(test)]
+fn backoff_for_connect_error(err: &RpcError, prior_consent_failures: u32) -> Duration {
+    if is_consent_connect_error(err) {
+        consent_backoff_for_failures(prior_consent_failures)
     } else {
         CONNECT_FAILURE_BACKOFF
     }
@@ -59,6 +74,40 @@ fn backoff_for_connect_error(err: &RpcError) -> Duration {
 struct PoolEntry {
     conn: Option<CdpConnection>,
     backoff_until: Option<Instant>,
+    consecutive_consent_failures: u32,
+}
+
+impl PoolEntry {
+    fn new() -> Self {
+        Self {
+            conn: None,
+            backoff_until: None,
+            consecutive_consent_failures: 0,
+        }
+    }
+
+    fn record_connect_success(&mut self, conn: CdpConnection) {
+        self.conn = Some(conn);
+        self.backoff_until = None;
+        self.consecutive_consent_failures = 0;
+    }
+
+    /// Record a failed cold connect attempt and return the backoff duration applied (or `None`
+    /// when aborted by user stop, which never penalizes reconnect backoff).
+    fn record_connect_error(&mut self, err: &RpcError, now: Instant) -> Option<Duration> {
+        if err.code == ErrorCode::StoppedByUser {
+            return None;
+        }
+        let backoff = if is_consent_connect_error(err) {
+            let dur = consent_backoff_for_failures(self.consecutive_consent_failures);
+            self.consecutive_consent_failures = self.consecutive_consent_failures.saturating_add(1);
+            dur
+        } else {
+            CONNECT_FAILURE_BACKOFF
+        };
+        self.backoff_until = Some(now + backoff);
+        Some(backoff)
+    }
 }
 
 /// Decorator implementing [`PlatformBackend`] that transparently routes eligible Chromium
@@ -131,17 +180,17 @@ impl BrowserFastLaneBackend {
     where
         F: FnOnce(&mut CdpConnection) -> Result<T, RpcError>,
     {
+        self.check_not_stopped()?;
         let key = endpoint.pool_key();
         let entry_lock = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(pool.entry(key).or_insert_with(|| {
-                Arc::new(Mutex::new(PoolEntry {
-                    conn: None,
-                    backoff_until: None,
-                }))
-            }))
+            Arc::clone(
+                pool.entry(key)
+                    .or_insert_with(|| Arc::new(Mutex::new(PoolEntry::new()))),
+            )
         };
         let mut entry = entry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_stopped()?;
         let now = Instant::now();
         if entry.conn.is_none() && entry.backoff_until.is_some_and(|until| now < until) {
             return Err(RpcError::new(
@@ -151,13 +200,13 @@ impl BrowserFastLaneBackend {
         }
 
         if entry.conn.is_none() {
-            match CdpConnection::connect(endpoint) {
+            let stop_flag = self.inner.stop_flag();
+            match CdpConnection::connect(endpoint, Some(stop_flag.as_ref())) {
                 Ok(conn) => {
-                    entry.conn = Some(conn);
-                    entry.backoff_until = None;
+                    entry.record_connect_success(conn);
                 }
                 Err(err) => {
-                    entry.backoff_until = Some(Instant::now() + backoff_for_connect_error(&err));
+                    entry.record_connect_error(&err, Instant::now());
                     return Err(err);
                 }
             }
@@ -342,7 +391,7 @@ impl BrowserFastLaneBackend {
                 Ok(Some(snap))
             }
             Err(err) => {
-                if explicit_browser_root {
+                if explicit_browser_root || err.code == ErrorCode::StoppedByUser {
                     return Err(err);
                 }
                 // Keep fallback logging at debug level without printing visited tab origins at
@@ -663,6 +712,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
                     emitted_nodes: snap.emitted_nodes,
                 }))
             }
+            Err(err) if err.code == ErrorCode::StoppedByUser => Err(err),
             Err(_) => self.inner.find_elements(params, redact_passwords),
         }
     }
@@ -2500,49 +2550,351 @@ mod tests {
     }
 
     #[test]
-    fn consent_rejection_and_handshake_timeout_use_long_anti_popup_backoff() {
+    fn consent_rejection_and_handshake_timeout_use_bounded_exponential_backoff() {
         let rejected = RpcError::new(
             ErrorCode::BackendError,
             "CDP WebSocket upgrade rejected: HTTP/1.1 403 Forbidden",
-        );
-        assert_eq!(
-            backoff_for_connect_error(&rejected),
-            CONSENT_REJECTION_BACKOFF
         );
         let ws_timed_out = RpcError::new(
             ErrorCode::Timeout,
             "CDP WebSocket handshake status timed out",
         );
-        assert_eq!(
-            backoff_for_connect_error(&ws_timed_out),
-            CONSENT_REJECTION_BACKOFF
-        );
         let ws_hdr_timed_out = RpcError::new(
             ErrorCode::Timeout,
             "CDP WebSocket handshake header: Resource temporarily unavailable",
         );
-        assert_eq!(
-            backoff_for_connect_error(&ws_hdr_timed_out),
-            CONSENT_REJECTION_BACKOFF
-        );
         let discovery_timed_out =
             RpcError::new(ErrorCode::Timeout, "CDP /json/version discovery timed out");
-        assert_eq!(
-            backoff_for_connect_error(&discovery_timed_out),
-            CONNECT_FAILURE_BACKOFF
-        );
         let port_403_closed = RpcError::new(
             ErrorCode::BackendError,
             "CDP connect 127.0.0.1:54032: Connection refused",
-        );
-        assert_eq!(
-            backoff_for_connect_error(&port_403_closed),
-            CONNECT_FAILURE_BACKOFF
         );
         let closed = RpcError::new(
             ErrorCode::BackendError,
             "CDP connect 127.0.0.1:9222: Connection refused",
         );
-        assert_eq!(backoff_for_connect_error(&closed), CONNECT_FAILURE_BACKOFF);
+        let stopped = RpcError::new(
+            ErrorCode::StoppedByUser,
+            "CDP WebSocket handshake aborted by user stop signal",
+        );
+
+        assert_eq!(
+            backoff_for_connect_error(&rejected, 0),
+            CONSENT_REJECTION_BACKOFFS[0]
+        );
+        assert_eq!(
+            backoff_for_connect_error(&ws_timed_out, 0),
+            CONSENT_REJECTION_BACKOFFS[0]
+        );
+        assert_eq!(
+            backoff_for_connect_error(&ws_hdr_timed_out, 0),
+            CONSENT_REJECTION_BACKOFFS[0]
+        );
+        assert_eq!(
+            backoff_for_connect_error(&discovery_timed_out, 3),
+            CONNECT_FAILURE_BACKOFF
+        );
+        assert_eq!(
+            backoff_for_connect_error(&port_403_closed, 3),
+            CONNECT_FAILURE_BACKOFF
+        );
+        assert_eq!(
+            backoff_for_connect_error(&closed, 3),
+            CONNECT_FAILURE_BACKOFF
+        );
+
+        // PoolEntry progression: 5m -> 15m -> 30m -> 60m cap.
+        let mut entry = PoolEntry::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            entry.record_connect_error(&ws_timed_out, t0),
+            Some(Duration::from_secs(5 * 60))
+        );
+        assert_eq!(entry.consecutive_consent_failures, 1);
+        assert_eq!(entry.backoff_until, Some(t0 + Duration::from_secs(5 * 60)));
+
+        let t1 = t0 + Duration::from_secs(5 * 60);
+        assert_eq!(
+            entry.record_connect_error(&rejected, t1),
+            Some(Duration::from_secs(15 * 60))
+        );
+        assert_eq!(entry.consecutive_consent_failures, 2);
+        assert_eq!(entry.backoff_until, Some(t1 + Duration::from_secs(15 * 60)));
+
+        let t2 = t1 + Duration::from_secs(15 * 60);
+        assert_eq!(
+            entry.record_connect_error(&ws_hdr_timed_out, t2),
+            Some(Duration::from_secs(30 * 60))
+        );
+        assert_eq!(entry.consecutive_consent_failures, 3);
+        assert_eq!(entry.backoff_until, Some(t2 + Duration::from_secs(30 * 60)));
+
+        let t3 = t2 + Duration::from_secs(30 * 60);
+        assert_eq!(
+            entry.record_connect_error(&ws_timed_out, t3),
+            Some(Duration::from_secs(60 * 60))
+        );
+        assert_eq!(entry.consecutive_consent_failures, 4);
+        assert_eq!(entry.backoff_until, Some(t3 + Duration::from_secs(60 * 60)));
+
+        // Further consecutive failures stay capped at 60m.
+        let t4 = t3 + Duration::from_secs(60 * 60);
+        assert_eq!(
+            entry.record_connect_error(&rejected, t4),
+            Some(Duration::from_secs(60 * 60))
+        );
+        assert_eq!(entry.consecutive_consent_failures, 5);
+        assert_eq!(entry.backoff_until, Some(t4 + Duration::from_secs(60 * 60)));
+
+        // User stop never alters backoff_until or consecutive_consent_failures.
+        let prev_until = entry.backoff_until;
+        assert_eq!(entry.record_connect_error(&stopped, t4), None);
+        assert_eq!(entry.backoff_until, prev_until);
+        assert_eq!(entry.consecutive_consent_failures, 5);
+
+        // Transient connect error uses 5s backoff without escalating consent counter.
+        let t5 = t4 + Duration::from_secs(60 * 60);
+        assert_eq!(
+            entry.record_connect_error(&closed, t5),
+            Some(CONNECT_FAILURE_BACKOFF)
+        );
+        assert_eq!(entry.consecutive_consent_failures, 5);
+        assert_eq!(entry.backoff_until, Some(t5 + CONNECT_FAILURE_BACKOFF));
+
+        // Successful connect clears backoff and resets consecutive_consent_failures to 0.
+        let server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+        let ep = CdpEndpoint::Ws {
+            host: "127.0.0.1".into(),
+            port: server.port,
+            path: "/devtools/browser/reset-test".into(),
+        };
+        let conn = CdpConnection::connect(&ep, None).unwrap();
+        entry.record_connect_success(conn);
+        assert_eq!(entry.consecutive_consent_failures, 0);
+        assert_eq!(entry.backoff_until, None);
+
+        // Next consent timeout after reset starts fresh at 5m.
+        let t6 = Instant::now();
+        assert_eq!(
+            entry.record_connect_error(&ws_timed_out, t6),
+            Some(Duration::from_secs(5 * 60))
+        );
+        assert_eq!(entry.consecutive_consent_failures, 1);
+    }
+
+    #[test]
+    fn snapshot_and_find_elements_propagate_stopped_by_user_without_os_ax_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut req = [0u8; 512];
+            // Accept two stalled handshakes: one for snapshot, one for find_elements.
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut req);
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            }
+        });
+
+        let home = TempDir::new().unwrap();
+        let mut cfg = PolicyConfig::default();
+        cfg.browser.enabled = true;
+        let (engine, mock) = setup_helium_mock(&home, port, cfg);
+
+        // 1. Mid-handshake stop during snapshot aborts within <= 500ms and propagates
+        //    StoppedByUser without falling back to OS AX.
+        let stop_bg = Arc::clone(&mock.stop);
+        let t_snap_trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        let snap_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        let snap_elapsed = t0.elapsed();
+        assert_eq!(snap_err.code, ErrorCode::StoppedByUser);
+        assert!(
+            snap_elapsed < Duration::from_millis(500),
+            "snapshot handshake stop took {snap_elapsed:?}, expected < 500ms"
+        );
+        t_snap_trigger.join().unwrap();
+        let _ = done_tx.send(());
+
+        // 2. Pre-stopped snapshot fails immediately before dialing without falling back to OS AX.
+        let pre_snap_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    app: Some("Helium".into()),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(pre_snap_err.code, ErrorCode::StoppedByUser);
+
+        // 3. Pre-stopped find_elements fails immediately before dialing without falling back.
+        let pre_find_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Find(FindParams {
+                    query: "Submit".into(),
+                    role: None,
+                    app: Some("Helium".into()),
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(pre_find_err.code, ErrorCode::StoppedByUser);
+
+        // 4. Clear stop_flag: StoppedByUser did NOT place the endpoint in reconnect backoff, so
+        //    find_elements dials immediately and aborts mid-handshake within <= 500ms on Stop.
+        mock.stop.store(false, Ordering::Release);
+        let stop_bg2 = Arc::clone(&mock.stop);
+        let t_find_trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop_bg2.store(true, Ordering::Release);
+        });
+        let t1 = Instant::now();
+        let find_err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Find(FindParams {
+                    query: "Submit".into(),
+                    role: None,
+                    app: Some("Helium".into()),
+                    window_id: None,
+                    limit: 10,
+                }),
+            )
+            .unwrap_err();
+        let find_elapsed = t1.elapsed();
+        assert_eq!(find_err.code, ErrorCode::StoppedByUser);
+        assert!(
+            find_elapsed < Duration::from_millis(500),
+            "find_elements handshake stop took {find_elapsed:?}, expected < 500ms"
+        );
+        t_find_trigger.join().unwrap();
+        let _ = done_tx.send(());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_pool_keys_isolate_backoff_on_endpoint_restart_and_reset_on_connect() {
+        let home = TempDir::new().unwrap();
+        let mut cfg = PolicyConfig::default();
+        cfg.browser.enabled = true;
+        let policy_store = PolicyStore::new(home.path().join("policy.toml"));
+        policy_store.save(&cfg).unwrap();
+        let mock = Arc::new(MockBackend::new());
+        let fast_lane = BrowserFastLaneBackend::with_home_dir(
+            mock,
+            policy_store,
+            Some(home.path().to_path_buf()),
+        );
+
+        // Endpoint A rejects WebSocket upgrade with HTTP 403 twice (simulating repeated consent denial).
+        let reject_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reject_port = reject_listener.local_addr().unwrap().port();
+        let reject_server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = reject_listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = s.flush();
+            }
+        });
+
+        let ep_a = CdpEndpoint::Ws {
+            host: "127.0.0.1".into(),
+            port: reject_port,
+            path: "/devtools/browser/session-a".into(),
+        };
+        let err1 = fast_lane
+            .with_connection(&ep_a, |_| Ok(()))
+            .expect_err("403 upgrade must fail");
+        assert!(err1.message.starts_with("CDP WebSocket upgrade rejected:"));
+        // Immediate retry on ep_a hits reconnect backoff without dialing again.
+        let err2 = fast_lane
+            .with_connection(&ep_a, |_| Ok(()))
+            .expect_err("second attempt must hit backoff");
+        assert_eq!(err2.message, "CDP endpoint in temporary reconnect backoff");
+        {
+            let pool = fast_lane.pool.lock().unwrap();
+            let mut entry = pool.get(&ep_a.pool_key()).unwrap().lock().unwrap();
+            assert_eq!(entry.consecutive_consent_failures, 1);
+            assert!(entry.backoff_until.is_some());
+            // Expire the first 5m backoff to exercise escalation to 15m on the second rejection.
+            entry.backoff_until = None;
+        }
+        let err3 = fast_lane
+            .with_connection(&ep_a, |_| Ok(()))
+            .expect_err("second 403 upgrade must fail and escalate backoff");
+        assert!(err3.message.starts_with("CDP WebSocket upgrade rejected:"));
+        {
+            let pool = fast_lane.pool.lock().unwrap();
+            let entry = pool.get(&ep_a.pool_key()).unwrap().lock().unwrap();
+            assert_eq!(entry.consecutive_consent_failures, 2);
+            let remaining = entry
+                .backoff_until
+                .expect("backoff_until set")
+                .saturating_duration_since(Instant::now());
+            assert!(
+                remaining > Duration::from_secs(14 * 60),
+                "second consent rejection must escalate to 15m backoff, got {remaining:?}"
+            );
+        }
+        reject_server.join().unwrap();
+
+        // Endpoint B (new port/path after browser restart) gets a fresh PoolEntry and connects.
+        let live_server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+        let ep_b = CdpEndpoint::Ws {
+            host: "127.0.0.1".into(),
+            port: live_server.port,
+            path: "/devtools/browser/session-b".into(),
+        };
+        let targets = fast_lane
+            .with_connection(&ep_b, |conn| conn.get_targets())
+            .expect("new endpoint pool_key must connect without inheriting old backoff");
+        assert_eq!(targets.len(), 1);
+        {
+            let pool = fast_lane.pool.lock().unwrap();
+            let mut entry_b = pool.get(&ep_b.pool_key()).unwrap().lock().unwrap();
+            assert_eq!(entry_b.consecutive_consent_failures, 0);
+            assert_eq!(entry_b.backoff_until, None);
+            // Simulate prior consent failures whose backoff elapsed, then verify a successful
+            // reconnect via with_connection resets consecutive_consent_failures back to 0.
+            entry_b.conn = None;
+            entry_b.consecutive_consent_failures = 3;
+            entry_b.backoff_until = None;
+        }
+        let targets2 = fast_lane
+            .with_connection(&ep_b, |conn| conn.get_targets())
+            .expect("reconnect after backoff expiry must succeed");
+        assert_eq!(targets2.len(), 1);
+        {
+            let pool = fast_lane.pool.lock().unwrap();
+            let entry_b = pool.get(&ep_b.pool_key()).unwrap().lock().unwrap();
+            assert_eq!(entry_b.consecutive_consent_failures, 0);
+            assert_eq!(entry_b.backoff_until, None);
+        }
     }
 }
