@@ -20,7 +20,10 @@ use crate::tts::text::{
     ClauseLanguage, ClauseSplitConfig, ClauseSplitter, LoadedVoiceRefs, PreparedClause,
     prepare_spoken_clause,
 };
-use crate::types::{CopilotError, DEFAULT_TTS_MAX_ACK_CHARS, TtsConfig};
+use crate::types::{
+    CopilotError, DEFAULT_TTS_MAX_ACK_CHARS, HF_HUB_CACHE_ENV, TtsConfig,
+    default_legacy_hf_hub_cache_dir,
+};
 
 /// Embedded Python 3.12 MLX OmniVoice 4-bit worker script.
 pub const OMNIVOICE_WORKER_SCRIPT: &str = include_str!("omnivoice_worker.py");
@@ -218,6 +221,305 @@ fn is_tts_venv_ready(venv_dir: &Path, python_path: &Path) -> bool {
     python_path.is_file() && !venv_dir.join(TTS_VENV_INCOMPLETE_MARKER).exists()
 }
 
+/// Convert a HuggingFace model repo ID (e.g. `"mlx-community/OmniVoice-bf16"`) into the
+/// standard HuggingFace Hub cache folder name (`"models--mlx-community--OmniVoice-bf16"`).
+#[must_use]
+pub fn hf_repo_cache_dir_name(model: &str) -> String {
+    format!("models--{}", model.trim().replace('/', "--"))
+}
+
+fn expand_model_local_path(model: &str) -> PathBuf {
+    let trimmed = model.trim();
+    if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn dir_has_readable_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.path().is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locate a valid cached HuggingFace Hub snapshot directory for `model` under `cache_dir`
+/// (or return `model` itself if it already names an existing local directory).
+#[must_use]
+pub fn find_cached_hf_snapshot(cache_dir: &Path, model: &str) -> Option<PathBuf> {
+    let local_candidate = expand_model_local_path(model);
+    if local_candidate.is_dir() {
+        return Some(local_candidate);
+    }
+
+    let repo_dir = cache_dir.join(hf_repo_cache_dir_name(model));
+    let snapshots_dir = repo_dir.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return None;
+    }
+
+    let ref_main = repo_dir.join("refs").join("main");
+    if let Ok(rev) = std::fs::read_to_string(&ref_main) {
+        let rev = rev.trim();
+        if !rev.is_empty() && !rev.contains('/') && !rev.contains('\\') && !rev.contains("..") {
+            let snap = snapshots_dir.join(rev);
+            if snap.is_dir() && dir_has_readable_file(&snap) {
+                return Some(snap);
+            }
+        }
+    }
+
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&snapshots_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    subdirs.sort();
+    subdirs.into_iter().find(|snap| dir_has_readable_file(snap))
+}
+
+/// Read-only inspection result for OmniVoice's persistent HuggingFace Hub model cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsModelCacheInspection {
+    pub model: String,
+    pub cache_dir: PathBuf,
+    pub model_cached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<PathBuf>,
+    pub legacy_cached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_snapshot_path: Option<PathBuf>,
+    pub migrated_from_legacy: bool,
+}
+
+/// Inspect OmniVoice's persistent HuggingFace Hub cache (and check legacy
+/// `~/.cache/huggingface/hub` if absent) without mutating any files.
+#[must_use]
+pub fn inspect_tts_model_cache(model: &str, cache_dir: &Path) -> TtsModelCacheInspection {
+    let legacy = default_legacy_hf_hub_cache_dir();
+    inspect_tts_model_cache_with_legacy(model, cache_dir, Some(&legacy))
+}
+
+/// Deterministic helper for read-only inspection of persistent + optional legacy HF cache.
+#[must_use]
+pub fn inspect_tts_model_cache_with_legacy(
+    model: &str,
+    cache_dir: &Path,
+    legacy_cache_dir: Option<&Path>,
+) -> TtsModelCacheInspection {
+    let local_candidate = expand_model_local_path(model);
+    if local_candidate.is_dir() {
+        return TtsModelCacheInspection {
+            model: model.to_string(),
+            cache_dir: cache_dir.to_path_buf(),
+            model_cached: true,
+            snapshot_path: Some(local_candidate),
+            legacy_cached: false,
+            legacy_snapshot_path: None,
+            migrated_from_legacy: false,
+        };
+    }
+
+    if let Some(snapshot) = find_cached_hf_snapshot(cache_dir, model) {
+        return TtsModelCacheInspection {
+            model: model.to_string(),
+            cache_dir: cache_dir.to_path_buf(),
+            model_cached: true,
+            snapshot_path: Some(snapshot),
+            legacy_cached: false,
+            legacy_snapshot_path: None,
+            migrated_from_legacy: false,
+        };
+    }
+
+    let legacy_snapshot = legacy_cache_dir
+        .filter(|legacy| *legacy != cache_dir)
+        .and_then(|legacy| find_cached_hf_snapshot(legacy, model));
+
+    TtsModelCacheInspection {
+        model: model.to_string(),
+        cache_dir: cache_dir.to_path_buf(),
+        model_cached: false,
+        snapshot_path: None,
+        legacy_cached: legacy_snapshot.is_some(),
+        legacy_snapshot_path: legacy_snapshot,
+        migrated_from_legacy: false,
+    }
+}
+
+fn copy_hf_repo_tree(
+    src_root: &Path,
+    dst_root: &Path,
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            let link_target = std::fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            {
+                let target_to_write = if link_target.is_absolute()
+                    && let Ok(rel) = link_target.strip_prefix(src_root)
+                {
+                    dst_root.join(rel)
+                } else {
+                    link_target
+                };
+                std::os::unix::fs::symlink(&target_to_write, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (src_root, dst_root, link_target);
+                std::fs::copy(&src_path, &dst_path)?;
+            }
+        } else if meta.is_dir() {
+            copy_hf_repo_tree(src_root, dst_root, &src_path, &dst_path)?;
+        } else if meta.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensure the persistent `HF_HUB_CACHE` directory is ready for `model`, migrating an
+/// existing snapshot from `legacy_cache_dir` (e.g. `~/.cache/huggingface/hub`) when the
+/// persistent cache is empty so existing installs avoid a one-time ~1.6 GB re-download.
+///
+/// Returns `(effective_hf_hub_cache_dir, migrated_from_legacy)`. If migration fails (e.g.
+/// permissions or insufficient disk space), falls back to reusing `legacy_cache_dir` so
+/// the worker can still load offline without triggering a mid-turn download.
+pub fn prepare_tts_hf_cache_dir(
+    model: &str,
+    target_cache_dir: &Path,
+    legacy_cache_dir: Option<&Path>,
+) -> (PathBuf, bool) {
+    let local_candidate = expand_model_local_path(model);
+    if local_candidate.is_dir() {
+        return (target_cache_dir.to_path_buf(), false);
+    }
+    if find_cached_hf_snapshot(target_cache_dir, model).is_some() {
+        return (target_cache_dir.to_path_buf(), false);
+    }
+
+    if let Err(err) = std::fs::create_dir_all(target_cache_dir) {
+        tracing::warn!(
+            cache_dir = %target_cache_dir.display(),
+            error = %err,
+            "failed creating persistent OmniVoice HF cache directory"
+        );
+        if let Some(legacy) = legacy_cache_dir
+            && legacy != target_cache_dir
+            && find_cached_hf_snapshot(legacy, model).is_some()
+        {
+            return (legacy.to_path_buf(), false);
+        }
+        return (target_cache_dir.to_path_buf(), false);
+    }
+
+    let Some(legacy) = legacy_cache_dir.filter(|legacy| *legacy != target_cache_dir) else {
+        return (target_cache_dir.to_path_buf(), false);
+    };
+    if find_cached_hf_snapshot(legacy, model).is_none() {
+        return (target_cache_dir.to_path_buf(), false);
+    }
+
+    let repo_dir_name = hf_repo_cache_dir_name(model);
+    let src_repo_dir = legacy.join(&repo_dir_name);
+    let dst_repo_dir = target_cache_dir.join(&repo_dir_name);
+
+    // If a stale empty destination folder exists without a valid snapshot, remove it so
+    // an atomic rename can succeed.
+    if dst_repo_dir.exists() && find_cached_hf_snapshot(target_cache_dir, model).is_none() {
+        let _ = std::fs::remove_dir(&dst_repo_dir);
+    }
+
+    if !dst_repo_dir.exists() {
+        match std::fs::rename(&src_repo_dir, &dst_repo_dir) {
+            Ok(()) => {
+                tracing::info!(
+                    model = %model,
+                    from = %src_repo_dir.display(),
+                    to = %dst_repo_dir.display(),
+                    "migrated OmniVoice HF snapshot from legacy cache to persistent storage"
+                );
+                return (target_cache_dir.to_path_buf(), true);
+            }
+            Err(rename_err) => {
+                if find_cached_hf_snapshot(target_cache_dir, model).is_some() {
+                    return (target_cache_dir.to_path_buf(), false);
+                }
+                tracing::debug!(
+                    from = %src_repo_dir.display(),
+                    to = %dst_repo_dir.display(),
+                    error = %rename_err,
+                    "atomic rename of OmniVoice HF cache failed; attempting symlink-preserving copy"
+                );
+            }
+        }
+    }
+
+    static MIGRATE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = MIGRATE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = target_cache_dir.join(format!(
+        ".migrate-{repo_dir_name}.{}.{seq}",
+        std::process::id()
+    ));
+    let copy_res = copy_hf_repo_tree(&src_repo_dir, &dst_repo_dir, &src_repo_dir, &staging_dir)
+        .and_then(|()| {
+            if dst_repo_dir.exists() && find_cached_hf_snapshot(target_cache_dir, model).is_none() {
+                let _ = std::fs::remove_dir_all(&dst_repo_dir);
+            }
+            std::fs::rename(&staging_dir, &dst_repo_dir)
+        });
+    match copy_res {
+        Ok(()) if find_cached_hf_snapshot(target_cache_dir, model).is_some() => {
+            tracing::info!(
+                model = %model,
+                from = %src_repo_dir.display(),
+                to = %dst_repo_dir.display(),
+                "copied OmniVoice HF snapshot from legacy cache to persistent storage"
+            );
+            (target_cache_dir.to_path_buf(), true)
+        }
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            (legacy.to_path_buf(), false)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            if find_cached_hf_snapshot(target_cache_dir, model).is_some() {
+                return (target_cache_dir.to_path_buf(), false);
+            }
+            tracing::warn!(
+                model = %model,
+                from = %src_repo_dir.display(),
+                to = %dst_repo_dir.display(),
+                error = %err,
+                "failed migrating OmniVoice HF cache; reusing legacy cache directory"
+            );
+            (legacy.to_path_buf(), false)
+        }
+    }
+}
+
 /// Strategy describing how to launch the OmniVoice worker process.
 ///
 /// Uses the persistent `tts-venv` Python interpreter directly (`<venv_python> -u <script>`)
@@ -353,6 +655,7 @@ pub struct TtsSetupReport {
     pub venv_ready: bool,
     pub venv_provisioned: bool,
     pub launch_mode: String,
+    pub model_cache: TtsModelCacheInspection,
     pub voice_refs: VoiceRefInspection,
     pub worker_verified: bool,
     pub worker_ready: Option<WorkerReadyInfo>,
@@ -554,8 +857,17 @@ impl TtsWorkerProcess {
             .cloned()
             .unwrap_or_else(|| TtsWorkerLaunchSpec::from_config(cfg));
 
+        let configured_hf_cache = cfg.effective_hf_cache_dir();
+        let effective_hf_cache = if launch_spec.is_none() {
+            let legacy = default_legacy_hf_hub_cache_dir();
+            prepare_tts_hf_cache_dir(&cfg.model, &configured_hf_cache, Some(&legacy)).0
+        } else {
+            configured_hf_cache
+        };
+
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.prefix_args);
+        cmd.env(HF_HUB_CACHE_ENV, &effective_hf_cache);
 
         // Append materialized worker script + CLI args unless a custom test script
         // was already baked into `prefix_args` (signaled by `Some(empty_path)`).
@@ -959,12 +1271,81 @@ pub enum ClauseKind {
     Final,
 }
 
+/// Per-turn TTS latency and clause throughput telemetry snapshot for `desktop::voice_timing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TtsTurnMetricsSnapshot {
+    /// Elapsed milliseconds from turn submit to first non-empty PCM chunk enqueued to
+    /// [`AudioOutputSink`], or `None` if no non-empty audio chunk has been enqueued yet.
+    pub first_audio_ms: Option<u64>,
+    /// Whether the OmniVoice worker was actively loading (`TtsStatus::loading`) when this
+    /// turn was submitted.
+    pub tts_loading_at_submit: bool,
+    /// Total spoken clauses accepted into the TTS coordinator queue for this turn.
+    pub tts_clauses_enqueued: u64,
+    /// Total spoken clauses for this turn that completed synthesis with at least one
+    /// non-empty PCM chunk enqueued to [`AudioOutputSink`].
+    pub tts_clauses_synthesized: u64,
+}
+
+#[derive(Debug)]
+struct TtsTurnMetrics {
+    submit_started: Instant,
+    tts_loading_at_submit: bool,
+    first_audio_ms: AtomicU64,
+    clauses_enqueued: AtomicU64,
+    clauses_synthesized: AtomicU64,
+}
+
+impl TtsTurnMetrics {
+    fn new(submit_started: Instant, tts_loading_at_submit: bool) -> Self {
+        Self {
+            submit_started,
+            tts_loading_at_submit,
+            first_audio_ms: AtomicU64::new(u64::MAX),
+            clauses_enqueued: AtomicU64::new(0),
+            clauses_synthesized: AtomicU64::new(0),
+        }
+    }
+
+    fn record_clause_enqueued(&self) {
+        self.clauses_enqueued.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn record_first_audio(&self) -> Option<u64> {
+        let elapsed_ms = u64::try_from(self.submit_started.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1);
+        self.first_audio_ms
+            .compare_exchange(u64::MAX, elapsed_ms, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| elapsed_ms)
+    }
+
+    fn record_clause_synthesized(&self) {
+        self.clauses_synthesized.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn snapshot(&self) -> TtsTurnMetricsSnapshot {
+        let first_audio_ms = match self.first_audio_ms.load(Ordering::Acquire) {
+            u64::MAX => None,
+            ms => Some(ms),
+        };
+        TtsTurnMetricsSnapshot {
+            first_audio_ms,
+            tts_loading_at_submit: self.tts_loading_at_submit,
+            tts_clauses_enqueued: self.clauses_enqueued.load(Ordering::Acquire),
+            tts_clauses_synthesized: self.clauses_synthesized.load(Ordering::Acquire),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct QueuedClause {
     seq: u64,
     clause: PreparedClause,
     generation: u64,
     kind: ClauseKind,
+    turn_metrics: Option<Arc<TtsTurnMetrics>>,
 }
 
 enum ControllerMsg {
@@ -1130,11 +1511,18 @@ pub struct TtsTurnStream {
     generation: u64,
     splitter: Mutex<ClauseSplitter>,
     ack_state: Mutex<TurnAckState>,
+    metrics: Arc<TtsTurnMetrics>,
     fed_any_delta: AtomicBool,
     finished: AtomicBool,
 }
 
 impl TtsTurnStream {
+    /// Read the current per-turn TTS latency and clause throughput telemetry snapshot.
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> TtsTurnMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
     /// Feed an incremental `text_delta` chunk from `AgyStreamSession`.
     ///
     /// No-ops immediately if TTS is currently muted or if a barge-in has
@@ -1153,10 +1541,12 @@ impl TtsTurnStream {
             Err(_) => return,
         };
         for clause in clauses {
-            if let Some(seq) =
-                self.controller
-                    .enqueue_clause(clause, self.generation, ClauseKind::Final)
-                && let Ok(mut st) = self.ack_state.lock()
+            if let Some(seq) = self.controller.enqueue_clause(
+                clause,
+                self.generation,
+                ClauseKind::Final,
+                Some(Arc::clone(&self.metrics)),
+            ) && let Ok(mut st) = self.ack_state.lock()
             {
                 st.unclassified_segment_seqs.push(seq);
             }
@@ -1178,10 +1568,12 @@ impl TtsTurnStream {
             Err(_) => return,
         };
         for clause in clauses {
-            if let Some(seq) =
-                self.controller
-                    .enqueue_clause(clause, self.generation, ClauseKind::Final)
-                && let Ok(mut st) = self.ack_state.lock()
+            if let Some(seq) = self.controller.enqueue_clause(
+                clause,
+                self.generation,
+                ClauseKind::Final,
+                Some(Arc::clone(&self.metrics)),
+            ) && let Ok(mut st) = self.ack_state.lock()
             {
                 st.unclassified_segment_seqs.push(seq);
             }
@@ -1270,6 +1662,7 @@ impl TtsTurnStream {
                 ack_epoch,
                 enqueued_at: now,
             },
+            Some(Arc::clone(&self.metrics)),
         ) else {
             return false;
         };
@@ -1432,9 +1825,12 @@ impl TtsTurnStream {
             clauses.extend(s.finish());
         }
         for clause in clauses {
-            let _ = self
-                .controller
-                .enqueue_clause(clause, self.generation, ClauseKind::Final);
+            let _ = self.controller.enqueue_clause(
+                clause,
+                self.generation,
+                ClauseKind::Final,
+                Some(Arc::clone(&self.metrics)),
+            );
         }
     }
 
@@ -1714,17 +2110,26 @@ impl TtsController {
     /// Begin a new streaming TTS turn bound to the current generation.
     #[must_use]
     pub fn begin_turn(self: &Arc<Self>) -> TtsTurnStream {
+        self.begin_turn_at(Instant::now())
+    }
+
+    /// Begin a new streaming TTS turn anchored to an explicit turn-submit [`Instant`] so
+    /// `first_audio_ms` matches `first_spoken_ms` and `turn_total_ms` in `desktop::voice_timing`.
+    #[must_use]
+    pub fn begin_turn_at(self: &Arc<Self>, submit_started: Instant) -> TtsTurnStream {
         let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
         let split_cfg = ClauseSplitConfig {
             min_clause_chars: cfg.min_clause_chars,
             normalize_digits: cfg.normalize_digits,
             ..ClauseSplitConfig::default()
         };
+        let loading_at_submit = self.is_loading();
         TtsTurnStream {
             controller: Arc::clone(self),
             generation: self.current_generation(),
             splitter: Mutex::new(ClauseSplitter::new(split_cfg)),
             ack_state: Mutex::new(TurnAckState::default()),
+            metrics: Arc::new(TtsTurnMetrics::new(submit_started, loading_at_submit)),
             fed_any_delta: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         }
@@ -1848,6 +2253,7 @@ impl TtsController {
         clause: PreparedClause,
         generation: u64,
         kind: ClauseKind,
+        turn_metrics: Option<Arc<TtsTurnMetrics>>,
     ) -> Option<u64> {
         if !self.is_enabled() || self.current_generation() != generation {
             return None;
@@ -1859,7 +2265,9 @@ impl TtsController {
                 return false;
             }
             accepted = true;
-            if !paused && !s.synthesizing {
+            // Keep `synthesizing = false` while the worker is cold-loading so the HUD pill
+            // stays on `"Loading…"` instead of flipping to `"■ Stop"` during dead silence.
+            if !paused && !s.loading && !s.synthesizing {
                 s.synthesizing = true;
                 true
             } else {
@@ -1869,12 +2277,16 @@ impl TtsController {
         if !accepted {
             return None;
         }
+        if let Some(ref metrics) = turn_metrics {
+            metrics.record_clause_enqueued();
+        }
         let seq = self.next_clause_seq.fetch_add(1, Ordering::SeqCst);
         let _ = self.cmd_tx.send(ControllerMsg::SpeakClause(QueuedClause {
             seq,
             clause,
             generation,
             kind,
+            turn_metrics,
         }));
         Some(seq)
     }
@@ -2086,6 +2498,7 @@ async fn run_tts_coordinator(
             clause,
             generation: clause_gen,
             kind: clause_kind,
+            turn_metrics: clause_metrics,
         } = queued;
         let mut prune_seq = PruneSeqOnDrop {
             seq: clause_seq,
@@ -2172,6 +2585,7 @@ async fn run_tts_coordinator(
                     clause,
                     generation: clause_gen,
                     kind: clause_kind,
+                    turn_metrics: clause_metrics,
                 });
             }
             last_used = Some(Instant::now());
@@ -2238,6 +2652,7 @@ async fn run_tts_coordinator(
                     clause,
                     generation: clause_gen,
                     kind: clause_kind,
+                    turn_metrics: clause_metrics,
                 });
             }
             last_used = Some(Instant::now());
@@ -2259,6 +2674,7 @@ async fn run_tts_coordinator(
         let synth_has_overrides_ref = Arc::clone(&has_ephemeral_overrides);
         let synth_overrides_ref = Arc::clone(&ephemeral_overrides);
         let sink_ref = Arc::clone(&audio_sink);
+        let synth_metrics_ref = clause_metrics.clone();
         let error_seq_before_synth = status_tx.borrow().error_seq;
         let clause_for_requeue = (!is_ephemeral_effective).then(|| clause.clone());
         let clause_lang = clause.language;
@@ -2306,7 +2722,8 @@ async fn run_tts_coordinator(
                     {
                         return Ok(());
                     }
-                    if first_chunk_ms.is_none() && !chunk.samples.is_empty() {
+                    let is_non_empty = !chunk.samples.is_empty();
+                    if first_chunk_ms.is_none() && is_non_empty {
                         first_chunk_ms = Some(
                             u64::try_from(synth_started.elapsed().as_millis()).unwrap_or(u64::MAX),
                         );
@@ -2314,8 +2731,23 @@ async fn run_tts_coordinator(
                     if chunk.sample_rate > 0 {
                         sample_rate_seen = chunk.sample_rate;
                     }
-                    enqueued_any = true;
-                    sink_ref.enqueue(chunk.samples, chunk.sample_rate)
+                    let enqueue_res = sink_ref.enqueue(chunk.samples, chunk.sample_rate);
+                    if enqueue_res.is_ok() && is_non_empty {
+                        enqueued_any = true;
+                        if let Some(ref metrics) = synth_metrics_ref
+                            && let Some(first_audio_ms) = metrics.record_first_audio()
+                        {
+                            tracing::info!(
+                                target: "desktop::voice_timing",
+                                clause_seq,
+                                first_audio_ms,
+                                tts_loading_at_submit = metrics.tts_loading_at_submit,
+                                tts_clauses_enqueued = metrics.clauses_enqueued.load(Ordering::Acquire),
+                                "tts first audio chunk enqueued"
+                            );
+                        }
+                    }
+                    enqueue_res
                 },
             );
             let wall_ms = u64::try_from(synth_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2355,8 +2787,12 @@ async fn run_tts_coordinator(
                         clause: requeue_clause,
                         generation: clause_gen,
                         kind: clause_kind,
+                        turn_metrics: clause_metrics,
                     });
                 } else if enqueued_any {
+                    if let Some(ref metrics) = clause_metrics {
+                        metrics.record_clause_synthesized();
+                    }
                     let gen_ms = if worker_ms > 0 { worker_ms } else { wall_ms };
                     let audio_ms = if sample_rate_seen > 0 {
                         ((samples as u64).saturating_mul(1_000)) / u64::from(sample_rate_seen)
@@ -2443,6 +2879,7 @@ async fn spawn_worker_with_status(
     let error_seq_before_spawn = status_tx.borrow().error_seq;
     status_tx.send_modify(|s| {
         s.loading = true;
+        s.synthesizing = false;
     });
     let spawn_cfg = cfg.clone();
     let spawn_spec = launch_spec.clone();
@@ -2618,6 +3055,7 @@ fn handle_control_msg(
                 || new_cfg.voice_dir != cfg.voice_dir
                 || new_cfg.uv_bin != cfg.uv_bin
                 || new_cfg.venv_dir != cfg.venv_dir
+                || new_cfg.hf_cache_dir != cfg.hf_cache_dir
                 || new_cfg.python_version != cfg.python_version;
             *cfg = new_cfg;
             if needs_worker_recycle && let Some(old) = worker.take() {
@@ -2834,9 +3272,11 @@ pub fn setup_and_verify_tts_with_options(
         .status()
         .is_ok_and(|s| s.success());
     let venv_dir = cfg.effective_venv_dir();
+    let hf_cache_dir = cfg.effective_hf_cache_dir();
 
     if options.check_only || options.skip_model_download {
         let venv = inspect_tts_venv(&venv_dir);
+        let model_cache = inspect_tts_model_cache(&cfg.model, &hf_cache_dir);
         return Ok(TtsSetupReport {
             uv_bin: cfg.uv_bin.clone(),
             uv_available,
@@ -2846,6 +3286,7 @@ pub fn setup_and_verify_tts_with_options(
             venv_ready: venv.venv_ready,
             venv_provisioned: false,
             launch_mode: venv.launch_mode,
+            model_cache,
             voice_refs,
             worker_verified: false,
             worker_ready: None,
@@ -2853,6 +3294,13 @@ pub fn setup_and_verify_tts_with_options(
             check_only: options.check_only,
         });
     }
+
+    let (effective_hf_cache_dir, migrated_from_legacy) = if launch_spec.is_none() {
+        let legacy = default_legacy_hf_hub_cache_dir();
+        prepare_tts_hf_cache_dir(&cfg.model, &hf_cache_dir, Some(&legacy))
+    } else {
+        (hf_cache_dir.clone(), false)
+    };
 
     let venv_python = tts_venv_python_path(&venv_dir);
     let venv_already_import_ready = !options.force_venv
@@ -2879,6 +3327,9 @@ pub fn setup_and_verify_tts_with_options(
     let ready = worker.ready_info.clone();
     worker.shutdown();
 
+    let mut model_cache = inspect_tts_model_cache(&cfg.model, &effective_hf_cache_dir);
+    model_cache.migrated_from_legacy = migrated_from_legacy;
+
     Ok(TtsSetupReport {
         uv_bin: cfg.uv_bin.clone(),
         uv_available,
@@ -2888,6 +3339,7 @@ pub fn setup_and_verify_tts_with_options(
         venv_ready: venv.venv_ready,
         venv_provisioned,
         launch_mode: venv.launch_mode,
+        model_cache,
         voice_refs,
         worker_verified: true,
         worker_ready: Some(ready),
@@ -4753,6 +5205,439 @@ exit 1
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!sink.chunks().is_empty(), "turn 2 must play normally");
+
+        ctrl.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hf_cache_inspection_migration_and_worker_env_wiring() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = "mlx-community/OmniVoice-bf16";
+        let persistent_dir = dir.path().join("persistent-hf-cache");
+        let legacy_dir = dir.path().join("legacy-hf-cache");
+
+        // 1. Both absent -> uncached and non-mutating.
+        let empty = inspect_tts_model_cache_with_legacy(model, &persistent_dir, Some(&legacy_dir));
+        assert!(!empty.model_cached);
+        assert!(!empty.legacy_cached);
+        assert_eq!(empty.snapshot_path, None);
+        assert!(!persistent_dir.exists());
+
+        // 2. Populate realistic HF Hub snapshot in legacy dir with relative symlink into blobs/.
+        let repo_dir = legacy_dir.join(hf_repo_cache_dir_name(model));
+        let blobs_dir = repo_dir.join("blobs");
+        let refs_dir = repo_dir.join("refs");
+        let snap_dir = repo_dir.join("snapshots").join("abc123def");
+        std::fs::create_dir_all(&blobs_dir).expect("mkdir blobs");
+        std::fs::create_dir_all(&refs_dir).expect("mkdir refs");
+        std::fs::create_dir_all(&snap_dir).expect("mkdir snap");
+        std::fs::write(blobs_dir.join("blob_cfg"), r#"{"model_type":"omnivoice"}"#)
+            .expect("write blob");
+        std::fs::write(refs_dir.join("main"), "abc123def\n").expect("write ref");
+        symlink("../../blobs/blob_cfg", snap_dir.join("config.json")).expect("symlink config");
+
+        let legacy_only =
+            inspect_tts_model_cache_with_legacy(model, &persistent_dir, Some(&legacy_dir));
+        assert!(!legacy_only.model_cached);
+        assert!(legacy_only.legacy_cached);
+        assert_eq!(legacy_only.legacy_snapshot_path, Some(snap_dir.clone()));
+
+        // `--check-only` must report cache status without mutating either dir.
+        let check_cfg = TtsConfig {
+            model: model.to_string(),
+            hf_cache_dir: Some(persistent_dir.clone()),
+            venv_dir: Some(dir.path().join("tts-venv")),
+            voice_dir: dir.path().join("voice"),
+            uv_bin: PathBuf::from("/nonexistent/uv"),
+            ..TtsConfig::default()
+        };
+        let check_report = setup_and_verify_tts_with_options(
+            &check_cfg,
+            TtsSetupOptions {
+                skip_model_download: false,
+                check_only: true,
+                force_venv: false,
+            },
+            None,
+        )
+        .expect("check-only setup");
+        assert_eq!(check_report.model_cache.cache_dir, persistent_dir);
+        assert!(!check_report.model_cache.model_cached);
+        assert!(!persistent_dir.exists());
+
+        // 3. Migration moves legacy repo into persistent dir and keeps relative symlinks valid.
+        let (effective_dir, migrated) =
+            prepare_tts_hf_cache_dir(model, &persistent_dir, Some(&legacy_dir));
+        assert_eq!(effective_dir, persistent_dir);
+        assert!(migrated, "first prepare must migrate legacy snapshot");
+        let migrated_insp =
+            inspect_tts_model_cache_with_legacy(model, &persistent_dir, Some(&legacy_dir));
+        assert!(migrated_insp.model_cached);
+        assert!(!migrated_insp.legacy_cached);
+        let migrated_snap = migrated_insp.snapshot_path.expect("migrated snapshot path");
+        assert_eq!(
+            std::fs::read_to_string(migrated_snap.join("config.json")).expect("read via symlink"),
+            r#"{"model_type":"omnivoice"}"#
+        );
+
+        // Second prepare is an idempotent no-op.
+        let (effective_dir2, migrated2) =
+            prepare_tts_hf_cache_dir(model, &persistent_dir, Some(&legacy_dir));
+        assert_eq!(effective_dir2, persistent_dir);
+        assert!(!migrated2);
+
+        // 4. Local directory model path reports cached directly without HF repo layout.
+        let local_model_dir = dir.path().join("local-omnivoice");
+        std::fs::create_dir_all(&local_model_dir).expect("mkdir local model");
+        let local_insp = inspect_tts_model_cache_with_legacy(
+            &local_model_dir.to_string_lossy(),
+            &persistent_dir,
+            Some(&legacy_dir),
+        );
+        assert!(local_insp.model_cached);
+        assert_eq!(local_insp.snapshot_path, Some(local_model_dir));
+
+        // 5. Worker spawn passes `HF_HUB_CACHE` set to `cfg.effective_hf_cache_dir()`.
+        let env_log = dir.path().join("hf_env.log");
+        let env_script = dir.path().join("log_hf_env_worker.sh");
+        std::fs::write(
+            &env_script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{HF_HUB_CACHE:-}}\" > \"{}\"\necho '{{\"type\":\"ready\",\"model\":\"mock\",\"sample_rate\":24000,\"refs_loaded\":[],\"mode\":\"voice_design\",\"load_ms\":1}}'\n",
+                env_log.display()
+            ),
+        )
+        .expect("write env script");
+        std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod env script");
+        let custom_launch =
+            TtsWorkerLaunchSpec::custom("/bin/sh", vec![env_script.to_string_lossy().into()]);
+        let worker = TtsWorkerProcess::spawn(&check_cfg, Some(&custom_launch), true, None)
+            .expect("spawn env-logging worker");
+        worker.shutdown();
+        let observed_hf_cache = std::fs::read_to_string(&env_log).expect("read env log");
+        assert_eq!(
+            PathBuf::from(observed_hf_cache),
+            persistent_dir,
+            "worker process must receive HF_HUB_CACHE matching effective_hf_cache_dir()"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omnivoice_worker_resolves_offline_first_and_falls_back_on_cache_miss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worker_path = dir.path().join("omnivoice_worker.py");
+        std::fs::write(&worker_path, OMNIVOICE_WORKER_SCRIPT).expect("write worker script");
+        let local_model_dir = dir.path().join("local-model");
+        std::fs::create_dir_all(&local_model_dir).expect("mkdir local model");
+
+        let harness = r#"
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+worker_path = Path(sys.argv[1])
+local_dir = Path(sys.argv[2])
+
+spec = importlib.util.spec_from_file_location("omnivoice_worker", worker_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Existing local directory bypasses snapshot_download completely.
+calls = []
+def fail_download(*args, **kwargs):
+    calls.append((args, kwargs))
+    raise AssertionError("snapshot_download must not be called for local dir")
+
+resolved, source = mod.resolve_model_path(str(local_dir), snapshot_download_fn=fail_download)
+assert resolved == str(local_dir.resolve()), resolved
+assert source == "local_dir", source
+assert calls == [], calls
+
+# 2. Cached HF repo ID uses local_files_only=True ONLY (no network call).
+hit_calls = []
+def cache_hit_download(repo_id, *, local_files_only=False):
+    hit_calls.append((repo_id, local_files_only))
+    if local_files_only:
+        return "/tmp/cached-snapshot-path"
+    raise AssertionError("online download must not run on cache hit")
+
+resolved, source = mod.resolve_model_path(
+    "mlx-community/OmniVoice-bf16",
+    snapshot_download_fn=cache_hit_download,
+)
+assert resolved == "/tmp/cached-snapshot-path", resolved
+assert source == "local_cache", source
+assert hit_calls == [("mlx-community/OmniVoice-bf16", True)], hit_calls
+
+# 3. Cache miss (LocalEntryNotFoundError) falls back to local_files_only=False.
+class FakeLocalEntryNotFoundError(OSError):
+    pass
+
+miss_calls = []
+def cache_miss_download(repo_id, *, local_files_only=False):
+    miss_calls.append((repo_id, local_files_only))
+    if local_files_only:
+        raise FakeLocalEntryNotFoundError("not in local cache")
+    return "/tmp/downloaded-snapshot-path"
+
+resolved, source = mod.resolve_model_path(
+    "mlx-community/OmniVoice-bf16",
+    snapshot_download_fn=cache_miss_download,
+    local_entry_not_found_exc=(FakeLocalEntryNotFoundError,),
+)
+assert resolved == "/tmp/downloaded-snapshot-path", resolved
+assert source == "online_download", source
+assert miss_calls == [
+    ("mlx-community/OmniVoice-bf16", True),
+    ("mlx-community/OmniVoice-bf16", False),
+], miss_calls
+
+# 4. Non-cache-miss errors propagate without silently retrying online.
+err_calls = []
+def unexpected_error_download(repo_id, *, local_files_only=False):
+    err_calls.append((repo_id, local_files_only))
+    raise RuntimeError("corrupted cache")
+
+try:
+    mod.resolve_model_path(
+        "mlx-community/OmniVoice-bf16",
+        snapshot_download_fn=unexpected_error_download,
+        local_entry_not_found_exc=(FakeLocalEntryNotFoundError,),
+    )
+    raise AssertionError("expected RuntimeError to propagate")
+except RuntimeError as exc:
+    assert "corrupted cache" in str(exc)
+assert err_calls == [("mlx-community/OmniVoice-bf16", True)], err_calls
+
+# 5. End-to-end main() passes resolved local snapshot path to load_model() with HF_HUB_CACHE.
+stub_site = worker_path.parent / "stub_site"
+(stub_site / "mlx").mkdir(parents=True, exist_ok=True)
+(stub_site / "mlx_audio" / "tts").mkdir(parents=True, exist_ok=True)
+(stub_site / "huggingface_hub").mkdir(parents=True, exist_ok=True)
+(stub_site / "numpy.py").write_text("", encoding="utf-8")
+(stub_site / "mlx" / "__init__.py").write_text("", encoding="utf-8")
+(stub_site / "mlx" / "core.py").write_text(
+    "def set_cache_limit(_n): pass\ndef clear_cache(): pass\ndef eval(_x): pass\n",
+    encoding="utf-8",
+)
+(stub_site / "mlx" / "nn.py").write_text(
+    "class Linear: pass\ndef quantize(*args, **kwargs): pass\n",
+    encoding="utf-8",
+)
+(stub_site / "huggingface_hub" / "__init__.py").write_text(
+    f"""import os
+def snapshot_download(repo_id, *, local_files_only=False):
+    assert local_files_only is True, f"expected offline-first local_files_only=True, got {{local_files_only}}"
+    assert os.environ.get("HF_HUB_CACHE") == {str(worker_path.parent / "hf-cache")!r}
+    return {str(local_dir)!r}
+""",
+    encoding="utf-8",
+)
+(stub_site / "huggingface_hub" / "errors.py").write_text(
+    "class LocalEntryNotFoundError(OSError): pass\n",
+    encoding="utf-8",
+)
+(stub_site / "mlx_audio" / "__init__.py").write_text("", encoding="utf-8")
+(stub_site / "mlx_audio" / "tts" / "__init__.py").write_text("", encoding="utf-8")
+(stub_site / "mlx_audio" / "tts" / "utils.py").write_text(
+    f"""class _Model:
+    backbone = object()
+    sample_rate = 24000
+    def parameters(self): return []
+def load_model(path):
+    assert path == {str(local_dir)!r}, f"load_model must receive resolved local snapshot path, got {{path!r}}"
+    return _Model()
+""",
+    encoding="utf-8",
+)
+env = os.environ.copy()
+env["PYTHONPATH"] = str(stub_site) + os.pathsep + env.get("PYTHONPATH", "")
+env["HF_HUB_CACHE"] = str(worker_path.parent / "hf-cache")
+proc = subprocess.run(
+    [sys.executable, "-u", str(worker_path), "--model", "mlx-community/OmniVoice-bf16", "--verify-only"],
+    env=env,
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert proc.returncode == 0, f"worker failed: rc={proc.returncode} stderr={proc.stderr} stdout={proc.stdout}"
+ready = json.loads(proc.stdout.strip().splitlines()[-1])
+assert ready["type"] == "ready", ready
+assert ready["model"] == "mlx-community/OmniVoice-bf16", ready
+"#;
+
+        // Prefer `uv run --no-project python` when `uv` is available; fall back to `python3`
+        // for Linux CI runners that ship system Python without `uv`.
+        let uv_bin = TtsConfig::default().uv_bin;
+        let has_uv = Command::new(&uv_bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let output = if has_uv {
+            Command::new(&uv_bin)
+                .args(["run", "--no-project", "python", "-c", harness])
+                .arg(&worker_path)
+                .arg(&local_model_dir)
+                .output()
+                .expect("execute omnivoice_worker.py test via uv run")
+        } else {
+            Command::new("python3")
+                .args(["-c", harness])
+                .arg(&worker_path)
+                .arg(&local_model_dir)
+                .output()
+                .expect("execute omnivoice_worker.py test via python3")
+        };
+        assert!(
+            output.status.success(),
+            "omnivoice_worker.py offline-first test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_metrics_and_loading_pill_stay_accurate_during_cold_load_and_warm_synth() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("slow_cold_metrics.log");
+        let sample_bytes: Vec<u8> = [1000i16, 2000, -1000, -2000, 500, -500, 250, -250]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&sample_bytes);
+        let slow_startup_script = dir.path().join("slow_startup_worker.sh");
+        std::fs::write(
+            &slow_startup_script,
+            format!(
+                r#"#!/bin/sh
+sleep 0.35
+echo '{{"type":"ready","model":"mock-omnivoice","sample_rate":24000,"refs_loaded":["en"],"mode":"partial_ref","load_ms":350}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"type":"shutdown"'*)
+      echo '{{"type":"bye"}}'
+      exit 0
+      ;;
+    *'"type":"synthesize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9]*\).*/\1/p')
+      printf '{{"type":"audio","id":%s,"generation":%s,"route":"ref-en","sample_rate":24000,"encoding":"pcm_i16le","samples":8,"pcm_b64":"{b64}","rtf":0.2,"gen_ms":5}}\n' "$id" "$gen"
+      printf '{{"type":"done","id":%s,"generation":%s,"route":"ref-en","total_samples":8,"total_ms":5}}\n' "$id" "$gen"
+      ;;
+  esac
+done
+"#,
+                log = log_path.display(),
+                b64 = b64,
+            ),
+        )
+        .expect("write slow startup script");
+        std::fs::set_permissions(&slow_startup_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod slow startup script");
+
+        let cfg = TtsConfig {
+            enabled: true,
+            idle_unload_secs: 60,
+            hf_cache_dir: Some(dir.path().join("hf-cache")),
+            ..TtsConfig::default()
+        };
+        let echo_guard = Arc::new(TtsEchoGuard::new());
+        let sink = Arc::new(RecordingAudioSink::new(Arc::clone(&echo_guard)));
+        let launch = TtsWorkerLaunchSpec::custom(slow_startup_script, Vec::new());
+        let ctrl = TtsController::with_sink_and_launcher(
+            cfg,
+            Arc::clone(&echo_guard),
+            sink.clone(),
+            Some(launch),
+        );
+
+        // 1. Trigger cold prewarm and wait until `status.loading == true`.
+        let status_rx = ctrl.subscribe_status();
+        ctrl.prewarm();
+        let loading_dl = Instant::now() + Duration::from_secs(2);
+        while !status_rx.borrow().loading && Instant::now() < loading_dl {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ctrl.is_loading(), "worker should be loading during prewarm");
+        assert!(!ctrl.is_synthesizing());
+
+        // 2. Submit Turn 1 while worker is loading:
+        //    - `tts_loading_at_submit` must be true
+        //    - `enqueue_clause` must NOT flip `synthesizing = true` while `loading = true`!
+        let submit1 = Instant::now();
+        let turn1 = ctrl.begin_turn_at(submit1);
+        turn1.push_delta("First clause queued while worker is still loading. ");
+        turn1.finish(None);
+
+        assert!(
+            ctrl.is_loading(),
+            "worker should still be loading right after enqueue"
+        );
+        assert!(
+            !ctrl.is_synthesizing(),
+            "enqueue_clause must keep synthesizing=false while loading=true so HUD stays on Loading…"
+        );
+        let during_load = turn1.metrics_snapshot();
+        assert!(during_load.tts_loading_at_submit);
+        assert_eq!(during_load.tts_clauses_enqueued, 1);
+        assert_eq!(during_load.tts_clauses_synthesized, 0);
+        assert_eq!(during_load.first_audio_ms, None);
+
+        // 3. Wait for cold load + synthesis to complete; verify Turn 1 metrics recorded.
+        let synth_dl = Instant::now() + Duration::from_secs(5);
+        while (turn1.metrics_snapshot().tts_clauses_synthesized < 1 || ctrl.is_synthesizing())
+            && Instant::now() < synth_dl
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after_turn1 = turn1.metrics_snapshot();
+        assert!(after_turn1.tts_loading_at_submit);
+        assert_eq!(after_turn1.tts_clauses_enqueued, 1);
+        assert_eq!(after_turn1.tts_clauses_synthesized, 1);
+        assert!(
+            after_turn1.first_audio_ms.is_some(),
+            "first_audio_ms must be recorded once first non-empty PCM chunk is enqueued"
+        );
+        assert!(
+            after_turn1.first_audio_ms.unwrap() >= 150,
+            "first_audio_ms should reflect cold-load delay (got {:?})",
+            after_turn1.first_audio_ms
+        );
+
+        // 4. Turn 2 on warm worker: `tts_loading_at_submit` is false, 2 clauses enqueued & synthesized.
+        let submit2 = Instant::now();
+        let turn2 = ctrl.begin_turn_at(submit2);
+        turn2.push_delta("Warm clause number one is ready. ");
+        turn2.push_delta("Warm clause number two is also ready.");
+        turn2.finish(None);
+
+        let warm_dl = Instant::now() + Duration::from_secs(5);
+        while (turn2.metrics_snapshot().tts_clauses_synthesized < 2 || ctrl.is_synthesizing())
+            && Instant::now() < warm_dl
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after_turn2 = turn2.metrics_snapshot();
+        assert!(!after_turn2.tts_loading_at_submit);
+        assert_eq!(after_turn2.tts_clauses_enqueued, 2);
+        assert_eq!(after_turn2.tts_clauses_synthesized, 2);
+        assert!(after_turn2.first_audio_ms.is_some());
 
         ctrl.shutdown().await;
     }

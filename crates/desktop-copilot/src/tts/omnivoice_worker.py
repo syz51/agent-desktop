@@ -59,7 +59,7 @@ def _isolate_protocol_stdout():
     return os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
 
 
-PROTO_OUT = _isolate_protocol_stdout()
+PROTO_OUT: Any = sys.stdout
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -70,6 +70,65 @@ def emit(payload: dict[str, Any]) -> None:
 def log(msg: str) -> None:
     sys.stderr.write(f"[omnivoice-worker] {msg}\n")
     sys.stderr.flush()
+
+
+def resolve_model_path(
+    model_spec: str,
+    *,
+    snapshot_download_fn: Any = None,
+    local_entry_not_found_exc: type[BaseException] | tuple[type[BaseException], ...] | None = None,
+) -> tuple[str, str]:
+    """Resolve an OmniVoice model spec offline-first before handing it to `load_model()`.
+
+    - Existing local directories are returned directly (`source="local_dir"`).
+    - HuggingFace repo IDs first attempt `snapshot_download(model_spec, local_files_only=True)`
+      so wake-from-idle never triggers network calls (`HfApi.repo_info()`) or surprise
+      downloads (`source="local_cache"`).
+    - Only on cache miss (`LocalEntryNotFoundError` / `FileNotFoundError`) does this fall back
+      to online `snapshot_download(model_spec, local_files_only=False)` (`source="online_download"`).
+    """
+    local_candidate = Path(model_spec).expanduser()
+    if local_candidate.is_dir():
+        return str(local_candidate.resolve()), "local_dir"
+
+    if snapshot_download_fn is None:
+        try:
+            from huggingface_hub import snapshot_download as snapshot_download_fn
+        except Exception as exc:
+            log(
+                f"huggingface_hub unavailable ({exc}); passing {model_spec!r} directly to load_model"
+            )
+            return model_spec, "passthrough"
+
+    if local_entry_not_found_exc is None:
+        exc_types: list[type[BaseException]] = [FileNotFoundError]
+        for mod_name in ("huggingface_hub.errors", "huggingface_hub.utils"):
+            try:
+                mod = __import__(mod_name, fromlist=["LocalEntryNotFoundError"])
+                cls = getattr(mod, "LocalEntryNotFoundError", None)
+                if (
+                    isinstance(cls, type)
+                    and issubclass(cls, BaseException)
+                    and cls not in exc_types
+                ):
+                    exc_types.append(cls)
+            except Exception:
+                continue
+        local_entry_not_found_exc = tuple(exc_types)
+
+    try:
+        local_snapshot = snapshot_download_fn(model_spec, local_files_only=True)
+        if local_snapshot:
+            return str(local_snapshot), "local_cache"
+    except local_entry_not_found_exc as exc:
+        log(
+            f"local HF snapshot miss for {model_spec} "
+            f"(HF_HUB_CACHE={os.environ.get('HF_HUB_CACHE', '<default>')}): {exc}; "
+            "falling back to online download"
+        )
+
+    downloaded = snapshot_download_fn(model_spec, local_files_only=False)
+    return str(downloaded), "online_download"
 
 
 def load_voice_refs(voice_dir: Path, model: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -134,6 +193,9 @@ def load_voice_refs(voice_dir: Path, model: Any) -> tuple[dict[str, dict[str, An
 
 
 def main() -> int:
+    global PROTO_OUT
+    PROTO_OUT = _isolate_protocol_stdout()
+
     parser = argparse.ArgumentParser(description="OmniVoice 4-bit MLX stdio JSON worker")
     parser.add_argument("--model", default="mlx-community/OmniVoice-bf16")
     parser.add_argument("--voice-dir", default="")
@@ -154,11 +216,13 @@ def main() -> int:
 
     try:
         _set_mlx_cache_limit(mx, MLX_CACHE_LIMIT_BYTES)
+        resolved_model_path, model_source = resolve_model_path(args.model)
         log(
-            f"loading model {args.model} "
-            f"(mlx_cache_limit_mb={MLX_CACHE_LIMIT_BYTES // (1024 * 1024)})..."
+            f"loading model {args.model} -> {resolved_model_path} "
+            f"(source={model_source}, hf_hub_cache={os.environ.get('HF_HUB_CACHE', '<default>')}, "
+            f"mlx_cache_limit_mb={MLX_CACHE_LIMIT_BYTES // (1024 * 1024)})..."
         )
-        model = load_model(args.model)
+        model = load_model(resolved_model_path)
         # In-memory 4-bit MLX backbone quantization; keep audio_tokenizer,
         # audio_embeddings, audio_heads, embed_tokens, and norm in full precision.
         nn.quantize(

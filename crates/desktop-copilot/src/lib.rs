@@ -89,13 +89,16 @@ pub use tts::{
     ClauseVoiceRoute, DualTrackConfig, DualTrackDemuxer, DualTrackFinish, DualTrackMode,
     DualTrackStep, FALLBACK_TRUNCATION_CUE_EN, FALLBACK_TRUNCATION_CUE_ZH, LoadedVoiceRefs,
     NullAudioSink, OMNIVOICE_WORKER_SCRIPT, PreparedClause, RecordedAudioChunk, RecordingAudioSink,
-    TTS_VENV_PACKAGES, TtsClauseReport, TtsController, TtsEchoGuard, TtsSetupOptions,
-    TtsSetupReport, TtsStatus, TtsTestReport, TtsTurnStream, TtsVenvInspection,
-    TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig, VoiceRefEntry, VoiceRefInspection,
-    WorkerReadyInfo, fallback_truncation_cue, inspect_tts_venv, inspect_voice_refs,
-    is_technical_id_token, normalize_spoken_text, prepare_spoken_clause, route_clause_voice,
-    sanitize_for_speech, setup_and_verify_tts, setup_and_verify_tts_with_options,
-    split_dual_track_reply, synthesize_and_test_tts, tts_venv_python_path,
+    TTS_VENV_PACKAGES, TtsClauseReport, TtsController, TtsEchoGuard, TtsModelCacheInspection,
+    TtsSetupOptions, TtsSetupReport, TtsStatus, TtsTestReport, TtsTurnMetricsSnapshot,
+    TtsTurnStream, TtsVenvInspection, TtsWorkerLaunchSpec, VOICE_REFS_FILENAME, VoiceRefConfig,
+    VoiceRefEntry, VoiceRefInspection, WorkerReadyInfo, fallback_truncation_cue,
+    find_cached_hf_snapshot, hf_repo_cache_dir_name, inspect_tts_model_cache,
+    inspect_tts_model_cache_with_legacy, inspect_tts_venv, inspect_voice_refs,
+    is_technical_id_token, normalize_spoken_text, prepare_spoken_clause, prepare_tts_hf_cache_dir,
+    route_clause_voice, sanitize_for_speech, setup_and_verify_tts,
+    setup_and_verify_tts_with_options, split_dual_track_reply, synthesize_and_test_tts,
+    tts_venv_python_path,
 };
 pub use types::{
     ActionLogEntry, BackgroundEventRecord, COPILOT_MODEL_CHOICES, CliCommandOutput, CopilotConfig,
@@ -114,30 +117,32 @@ pub use types::{
     DEFAULT_TTS_MAX_ACK_CHARS, DEFAULT_TTS_MAX_FALLBACK_CHARS, DEFAULT_TTS_MIN_CLAUSE_CHARS,
     DEFAULT_TTS_MODEL, DEFAULT_TTS_PROGRESS_COOLDOWN_SECS, DEFAULT_TTS_PYTHON_VERSION,
     DEFAULT_TTS_SAMPLE_RATE, DEFAULT_TTS_STEPS, DEFAULT_TTS_VOICE_DESIGN_INSTRUCT,
-    DESKTOP_COPILOT_MODELS_DIR_ENV, DESKTOP_DICTATION_HISTORY_PATH_ENV, DeskState,
-    DesktopCallFuture, DesktopTransport, DictationConfig, DictationInsertMethod, DoubleTapModifier,
-    EpisodicRecord, ExecutionRung, FleetHostMeta, FleetPeerSummary, HostCapabilities, HostInfo,
-    HostProject, HubConfig, HubRole, LEGACY_COCKPIT_MCP_SERVERS, LEGACY_CONFIG_FILENAME,
-    LOCAL_CONFIG_FILENAME, LayeredConfigLoad, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS,
-    MAX_ALLOWED_MCP_SERVERS, MAX_DICTATION_HISTORY_MAX_ENTRIES,
-    MAX_DICTATION_HISTORY_RETENTION_DAYS, MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS,
-    MAX_FLEET_DELTA_CHARS, MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS,
-    MAX_HUB_CONNECT_TIMEOUT_MS, MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_PROJECTS,
-    MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES, MAX_SANDBOX_ALLOW_RULES, MAX_STT_THREADS,
-    MAX_TTS_ACK_FALLBACK_DELAY_MS, MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS,
-    MAX_TTS_MIN_CLAUSE_CHARS, MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS,
-    MIN_AUTO_RESET_CONTEXT_TOKENS, MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS,
-    MIN_HUB_SYNC_INTERVAL_SECS, MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS,
-    MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar, McpServerSpec, MemoryBundle, MemorySearchHit,
-    PruneThreadsReport, ReminderInput, ReminderRecord, ReminderStatus, RuntimeIdentity,
-    SHARED_CONFIG_FILENAME, SandboxMode, SttConfig, SttInputMode, T3ThreadSummary,
-    TERMINAL_THREAD_RETENTION_SECS, ThreadRunner, ThreadSummary, TrackedThread, TtsAckMode,
-    TtsConfig, TtsSpokenMode, WAITING_THREAD_STALE_TTL_SECS, default_stt_models_dir,
-    default_tts_venv_dir, display_model_name, format_dictated_text, hotkeys_conflict,
-    is_local_t3_environment_id, load_layered_copilot_config, merge_toml_tables,
+    DESKTOP_COPILOT_MODELS_DIR_ENV, DESKTOP_COPILOT_TTS_HF_CACHE_DIR_ENV,
+    DESKTOP_DICTATION_HISTORY_PATH_ENV, DeskState, DesktopCallFuture, DesktopTransport,
+    DictationConfig, DictationInsertMethod, DoubleTapModifier, EpisodicRecord, ExecutionRung,
+    FleetHostMeta, FleetPeerSummary, HF_HUB_CACHE_ENV, HostCapabilities, HostInfo, HostProject,
+    HubConfig, HubRole, LEGACY_COCKPIT_MCP_SERVERS, LEGACY_CONFIG_FILENAME, LOCAL_CONFIG_FILENAME,
+    LayeredConfigLoad, LlmEffort, LoadedPlaybook, MAX_ACTIVE_THREADS, MAX_ALLOWED_MCP_SERVERS,
+    MAX_DICTATION_HISTORY_MAX_ENTRIES, MAX_DICTATION_HISTORY_RETENTION_DAYS,
+    MAX_DICTATION_PASTE_SETTLE_MS, MAX_EXTRA_ADD_DIRS, MAX_FLEET_DELTA_CHARS,
+    MAX_FLEET_DELTA_EPISODES, MAX_HTTP_MCP_SETTLE_MS, MAX_HUB_CONNECT_TIMEOUT_MS,
+    MAX_HUB_SYNC_INTERVAL_SECS, MAX_KNOWN_PROJECTS, MAX_KNOWN_T3_PROJECTS, MAX_RECENT_FILES,
+    MAX_SANDBOX_ALLOW_RULES, MAX_STT_THREADS, MAX_TTS_ACK_FALLBACK_DELAY_MS,
+    MAX_TTS_ACK_MAX_AGE_MS, MAX_TTS_MAX_FALLBACK_CHARS, MAX_TTS_MIN_CLAUSE_CHARS,
+    MAX_TTS_PROGRESS_COOLDOWN_SECS, MAX_TTS_STEPS, MIN_AUTO_RESET_CONTEXT_TOKENS,
+    MIN_DICTATION_PASTE_SETTLE_MS, MIN_HUB_CONNECT_TIMEOUT_MS, MIN_HUB_SYNC_INTERVAL_SECS,
+    MIN_TTS_ACK_FALLBACK_DELAY_MS, MIN_TTS_ACK_MAX_AGE_MS, MIN_TTS_MAX_FALLBACK_CHARS, McpEnvVar,
+    McpServerSpec, MemoryBundle, MemorySearchHit, PruneThreadsReport, ReminderInput,
+    ReminderRecord, ReminderStatus, RuntimeIdentity, SHARED_CONFIG_FILENAME, SandboxMode,
+    SttConfig, SttInputMode, T3ThreadSummary, TERMINAL_THREAD_RETENTION_SECS, ThreadRunner,
+    ThreadSummary, TrackedThread, TtsAckMode, TtsConfig, TtsSpokenMode,
+    WAITING_THREAD_STALE_TTL_SECS, default_legacy_hf_hub_cache_dir, default_stt_models_dir,
+    default_tts_hf_cache_dir, default_tts_venv_dir, display_model_name, format_dictated_text,
+    hotkeys_conflict, is_local_t3_environment_id, load_layered_copilot_config, merge_toml_tables,
     parse_double_tap_modifier_hotkey, resolve_copilot_config_paths, resolve_executable,
-    resolve_local_config_write_path, resolve_shared_config_path, split_legacy_copilot_toml,
-    validate_allowlist_dir, validate_sandbox_allow_rule, validate_target_host,
+    resolve_local_config_write_path, resolve_shared_config_path, resolve_tts_hf_cache_dir,
+    split_legacy_copilot_toml, validate_allowlist_dir, validate_sandbox_allow_rule,
+    validate_target_host,
 };
 pub use watcher::{
     DEFAULT_WATCHER_MAX_CONSECUTIVE_ERRORS, DEFAULT_WATCHER_MAX_ERROR_BACKOFF_SECS,
@@ -772,6 +777,75 @@ mod tests {
         bad_venv.venv_dir = Some(PathBuf::from("   "));
         assert!(matches!(bad_venv.validate(), Err(CopilotError::Config(_))));
 
+        // Persistent HF cache dir defaults, env precedence, TOML round-trip, and validation.
+        assert_eq!(cfg.hf_cache_dir, None);
+        let fake_home = PathBuf::from("/tmp/fake-home");
+        assert_eq!(
+            resolve_tts_hf_cache_dir(None, None, None, &fake_home),
+            fake_home.join(".local/share/agent-desktop/models/hf-cache")
+        );
+        assert_eq!(
+            resolve_tts_hf_cache_dir(None, None, Some("/tmp/hf-env"), &fake_home),
+            PathBuf::from("/tmp/hf-env")
+        );
+        assert_eq!(
+            resolve_tts_hf_cache_dir(
+                None,
+                Some("/tmp/custom-env"),
+                Some("/tmp/hf-env"),
+                &fake_home
+            ),
+            PathBuf::from("/tmp/custom-env")
+        );
+        assert_eq!(
+            resolve_tts_hf_cache_dir(
+                Some(std::path::Path::new("/tmp/config-hf")),
+                Some("/tmp/custom-env"),
+                Some("/tmp/hf-env"),
+                &fake_home
+            ),
+            PathBuf::from("/tmp/config-hf")
+        );
+        assert!(
+            !default_toml.contains("hf_cache_dir"),
+            "None hf_cache_dir should be omitted from TOML: {default_toml}"
+        );
+        let custom_hf_cfg: TtsConfig = toml::from_str("hf_cache_dir = \"/tmp/custom-hf-cache\"\n")
+            .expect("parse explicit hf_cache_dir");
+        assert_eq!(
+            custom_hf_cfg.hf_cache_dir,
+            Some(PathBuf::from("/tmp/custom-hf-cache"))
+        );
+        assert_eq!(
+            custom_hf_cfg.effective_hf_cache_dir(),
+            PathBuf::from("/tmp/custom-hf-cache")
+        );
+        custom_hf_cfg
+            .validate()
+            .expect("explicit hf_cache_dir should validate");
+        let hf_rt_toml = toml::to_string(&custom_hf_cfg).expect("serialize custom hf_cache_dir");
+        let hf_rt_parsed: TtsConfig =
+            toml::from_str(&hf_rt_toml).expect("round-trip custom hf_cache_dir");
+        assert_eq!(hf_rt_parsed, custom_hf_cfg);
+
+        let tilde_hf_cfg: TtsConfig = toml::from_str("hf_cache_dir = \"~/custom/hf-cache\"\n")
+            .expect("parse tilde hf_cache_dir");
+        assert!(
+            tilde_hf_cfg
+                .effective_hf_cache_dir()
+                .ends_with("custom/hf-cache")
+        );
+        assert!(
+            !tilde_hf_cfg
+                .effective_hf_cache_dir()
+                .to_string_lossy()
+                .starts_with('~')
+        );
+
+        let mut bad_hf = cfg.clone();
+        bad_hf.hf_cache_dir = Some(PathBuf::from("   "));
+        assert!(matches!(bad_hf.validate(), Err(CopilotError::Config(_))));
+
         let partial: CopilotConfig = serde_json::from_str(r#"{"tts":{"enabled":true,"steps":12}}"#)
             .expect("partial tts config");
         assert!(partial.tts.enabled);
@@ -1134,6 +1208,7 @@ voice_dir = "/tmp/voice"
 voice_design_instruct = "warm, concise"
 uv_bin = "/usr/local/bin/uv"
 venv_dir = "/tmp/tts-venv"
+hf_cache_dir = "/tmp/tts-hf-cache"
 python_version = "3.12"
 min_clause_chars = 16
 sample_rate = 24000
@@ -1223,6 +1298,8 @@ t3_environment_id = "env-a"
         assert!(tts_local.contains_key("voice_dir"));
         assert!(tts_local.contains_key("venv_dir"));
         assert!(!tts_shared.contains_key("venv_dir"));
+        assert!(tts_local.contains_key("hf_cache_dir"));
+        assert!(!tts_shared.contains_key("hf_cache_dir"));
         assert!(tts_local.contains_key("unknown_tts_key"));
 
         let stt_shared = shared["stt"].as_table().unwrap();
