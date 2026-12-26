@@ -1679,14 +1679,14 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
-  - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?,target_host?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,target_host?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`, `fleet_status{include_tailscale?}`, `allowlist{action:\"list\"|\"add\"|\"remove\",rule?,dir?,reason?}`\n\
-  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`, and Layer-3-agnostic cockpit tools `host_projects_list{device?}`, `host_sessions_list{device?,project?,active?}`, `host_session_read{session_id,device?,messages?}`, `host_session_launch{project,prompt,title?,worktree?,device?}`, `host_session_send{session_id,message,steer?,device?}` (or `board host` CLI)\n\
+  - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?,target_host?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,target_host?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`, `fleet_status{include_tailscale?}`, `allowlist{action:\"list\"|\"add\"|\"remove\",rule?,dir?,reason?}`, and interactive cockpit host tools (running outside Seatbelt via `board host` with local T3 fallback) `host_projects_list{device?}`, `host_sessions_list{device?,project?,active?}`, `host_session_read{session_id,device?,messages?}`, `host_session_launch{project,prompt,title?,worktree?,device?}` (`project` accepts a repo/project name like `\"agent-desktop\"`, board slug, or path directly without calling `host_projects_list` first), `host_session_send{session_id,message,steer?,device?}`\n\
+  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}` (board task operations only — `host_*` tools live on `copilot` MCP, not `board` MCP)\n\
   - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}`, `t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}`, `t3_thread_send{threadId,message,environmentId?}`, `t3_thread_search{query,limit:5,environmentId?}`, `t3_thread_list{projectId?,environmentId?}` (pass `environmentId` on `t3_thread_search`/`t3_thread_list`/`t3_thread_send`/`t3_thread_read` for linked remote machines); for GitHub PRs, prefer `t3-code` MCP `pull_request_list`/`pull_request_read` over `gh` CLI (sandbox blocks `~/.config/gh`)\n\
   - `desktop`: `list_windows{include_displays:false}`, `screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}`\n\
 - For slide/browser navigation, prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`) over pointer-coordinate clicks so you do not fight the user's physical mouse.\n\
 - Inspect large offloaded tool outputs (`steps/*/output.txt`) with built-in `grep_search` first — avoid reading full spilled JSON files with `read_file` (which bloats conversation context by 20k+ tokens across subsequent turns; use narrow `read_file` line ranges only when needed) and NEVER shell out to `python3` or `uv run` to parse them.\n\
 - Avoid speculative broad calls (such as `t3_thread_list(allProjects: true)` or `task_list(all_boards: true)`) when the user only asked about one repo or board.\n\
-- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); use `copilot` MCP `reminder` for delayed follow-ups/timers and `threads(action:\"watch\", thread_id, notify_on_settle?, wake_prompt?)` after `t3_thread_launch`.\n\
+- NEVER call blocking `schedule` timers inside a HUD turn (they wedge `session/prompt` open until the timer fires); use `copilot` MCP `reminder` for delayed follow-ups/timers and `threads(action:\"watch\", thread_id, notify_on_settle?, wake_prompt?)` after `host_session_launch` or `t3_thread_launch`.\n\
 - For direct zero-cursor OS helpers (clipboard read/write, open app/URL/file, focus window), use `desktop` MCP `read_text(mode:\"clipboard\")` and `act` (`set_clipboard`, `open_app`, `open_url`, `open_file`, `focus_window`).\n\
 - For Fleet Hub reachability, `hub_seq`, peer presence, and Tailscale IP/alias mapping, call `copilot` MCP `fleet_status` directly instead of shelling out to `tailscale status`.\n\
 - In default `auto` sandbox mode, if a read-only host command (e.g. `ps`) is blocked by Seatbelt, avoid masking its exit code via `2>/dev/null | head` and retry with `BypassSandbox: true`; if recurring access to a safe command prefix, path, or domain is needed, call `copilot` MCP `allowlist(action:\"add\", rule|dir, reason)` so the user can explicitly Allow or Deny it in the HUD.\n\
@@ -1695,7 +1695,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
 - To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), read `desk_state_path`, or use `desktop copilot memory recent` for compact history reviews instead of raw `sqlite3 -line` dumps on `history_db_path`.
 - `profile.md` is fleet-shared across machines: keep standing rules host-agnostic, and never store unlabeled host-specific pointers (such as per-host T3 `projectId`s or directional SSH aliases) in `profile.md` — either explicitly host-label them (e.g. `HostA -> HostB SSH: ...`) or leave host/project mappings to `[fleet_meta]` and automatic `known_t3_projects_by_host`.\n\
-- For T3 Code threads (local or linked remote Macs): prefer `mcp_t3-code_*` tools (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_environment_links`) when available. If `t3-code` MCP tools are not connected, do NOT run bare `t3 thread list --json` from `$HOME` (it requires `--project <path>`); instead use `t3 environment list`, pass `--project <path>` for known repos, or inspect the visible `T3 Code` window directly with `desktop` tools (`find`/`snapshot`/`read_text`).\n\
+- For interactive coding sessions (Orca, T3 Code, or remote devices): ALWAYS call `copilot` MCP `host_*` tools (`host_session_launch`, `host_sessions_list`, `host_session_read`, `host_session_send`, `host_projects_list`) directly — they run outside Seatbelt with no approval prompt. Do NOT shell out to `board host` in `run_command` (Seatbelt blocks `~/.local/share/agent-board/config.toml` and Orca IPC, and `BypassSandbox: true` prompts for HUD approval). Only fall back to `t3-code` MCP (`t3_thread_*`) when connected or inspect visible app windows with `desktop` tools (`find`/`snapshot`/`read_text`) if host tools are unavailable.\n\
 - 2-strike rule: if a CLI lookup or search fails twice, stop retrying blindly — inspect the visible app window with `desktop` tools or concisely report the exact blocker.\n\
 - Follow standing user profile rules and any matched playbooks below.",
     );
@@ -2580,6 +2580,7 @@ fn command_invokes_board_host(cmd: &str) -> bool {
 fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
     if lower_name.starts_with("mcp_t3-code_")
         || lower_name.starts_with("t3_")
+        || lower_name.starts_with("mcp_copilot_host_")
         || lower_name.starts_with("mcp_board_host_")
         || is_board_host_mcp_tool_name(lower_name)
     {
@@ -2589,7 +2590,7 @@ fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
         return inputs.iter().any(|input| {
             let server = extract_mcp_server_name(Some(input));
             server.as_deref() == Some("t3-code")
-                || (server.as_deref() == Some("board")
+                || (matches!(server.as_deref(), Some("copilot" | "board"))
                     && extract_mcp_tool_name(Some(input))
                         .as_deref()
                         .is_some_and(is_board_host_mcp_tool_name))
@@ -3465,6 +3466,9 @@ fn is_spill_eligible_t3_tool(effective_name: &str) -> bool {
             | "host_projects_list"
             | "host_sessions_list"
             | "host_session_launch"
+            | "mcp_copilot_host_projects_list"
+            | "mcp_copilot_host_sessions_list"
+            | "mcp_copilot_host_session_launch"
             | "mcp_board_host_projects_list"
             | "mcp_board_host_sessions_list"
             | "mcp_board_host_session_launch"
@@ -8342,8 +8346,8 @@ done
         assert!(preamble.contains("[copilot-session]"));
         assert!(preamble.contains("## Runtime"));
         assert!(preamble.contains("local_machine: Workstation-Pro (macos)"));
-        assert!(preamble.contains("mcp_t3-code_*"));
-        assert!(preamble.contains("do NOT run bare `t3 thread list --json`"));
+        assert!(preamble.contains("host_session_launch"));
+        assert!(preamble.contains("Do NOT shell out to `board host` in `run_command`"));
         assert!(preamble.contains("2-strike rule"));
         assert!(preamble.contains(
             "- [background_ax] (ok): agy (gemini-4-hydrogen): Check T3 -> Found 2 threads"
@@ -9526,6 +9530,9 @@ done
         //    while Turn 2 has 0ms settle wait.
         let mut cfg1 = CopilotConfig::with_memory_dir(tmp.path().join("mem1"));
         cfg1.agy_bin = script.clone();
+        // Explicitly allow the test HTTP MCP server so the settle test does not
+        // depend on whether the host machine has `board host` installed.
+        cfg1.allowed_mcp_servers = vec!["desktop".into(), "board".into(), "t3-code".into()];
         let mem1 = Arc::new(MemoryStore::new(cfg1.clone(), clock.clone()));
         let session1 = AgyStreamSession::new(cfg1, clock.clone(), mem1)
             .with_http_mcp_settle_ms(220)
@@ -9644,6 +9651,7 @@ done
         //    exercise the 25ms slice sleep loop and never race ACP startup.
         let mut cfg3 = CopilotConfig::with_memory_dir(tmp.path().join("mem3"));
         cfg3.agy_bin = script;
+        cfg3.allowed_mcp_servers = vec!["desktop".into(), "board".into(), "t3-code".into()];
         let mem3 = Arc::new(MemoryStore::new(cfg3.clone(), clock.clone()));
         let session3 = Arc::new(
             AgyStreamSession::new(cfg3, clock, mem3)
@@ -9805,6 +9813,8 @@ done
         .unwrap();
         let mut cfg3 = CopilotConfig::with_memory_dir(tmp.path().join("mem3"));
         cfg3.agy_bin = fast_script;
+        // Explicitly allow the test HTTP MCP server regardless of host `board host` state.
+        cfg3.allowed_mcp_servers = vec!["desktop".into(), "board".into(), "t3-code".into()];
         let mem3 = Arc::new(MemoryStore::new(cfg3.clone(), clock.clone()));
         let session3 = AgyStreamSession::new(cfg3, clock.clone(), mem3)
             .with_http_mcp_settle_ms(u64::MAX)
@@ -12771,5 +12781,114 @@ done
         assert_eq!(dl_pointers.thread_id.as_deref(), Some("orca-deep-77"));
         assert_eq!(dl_pointers.observed_threads.len(), 1);
         assert_eq!(dl_pointers.observed_threads[0].thread_id, "orca-deep-77");
+    }
+
+    #[test]
+    fn turn1_preamble_and_memory_tracking_align_host_tools_with_copilot_mcp() {
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("mem");
+        fs::create_dir_all(&mem_dir).unwrap();
+        let cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        let bundle = MemoryBundle::default();
+        let preamble = build_turn1_preamble_at(&bundle, &cfg, None, Utc::now());
+
+        let copilot_line = preamble
+            .lines()
+            .find(|line| line.trim_start().starts_with("- `copilot`:"))
+            .expect("preamble must contain copilot MCP line");
+        let board_line = preamble
+            .lines()
+            .find(|line| line.trim_start().starts_with("- `board`:"))
+            .expect("preamble must contain board MCP line");
+
+        for tool in [
+            "host_projects_list",
+            "host_sessions_list",
+            "host_session_read",
+            "host_session_launch",
+            "host_session_send",
+        ] {
+            assert!(
+                copilot_line.contains(tool),
+                "expected copilot MCP line to advertise {tool}: {copilot_line}"
+            );
+            assert!(
+                !board_line.contains(tool),
+                "board MCP line must NOT advertise nonexistent {tool}: {board_line}"
+            );
+            assert!(
+                is_auto_allowed_permission(&format!("mcp_copilot_{tool}"), None, &mem_dir, false),
+                "mcp_copilot_{tool} must be auto-allowed"
+            );
+            assert!(
+                is_auto_allowed_permission(
+                    "call_mcp_tool",
+                    Some(&json!({
+                        "ServerName": "copilot",
+                        "ToolName": tool,
+                        "Arguments": {}
+                    })),
+                    &mem_dir,
+                    false,
+                ),
+                "call_mcp_tool(copilot/{tool}) must be auto-allowed"
+            );
+        }
+        assert!(
+            preamble.contains("Do NOT shell out to `board host` in `run_command`"),
+            "preamble must steer Copilot away from Seatbelt-blocked board host CLI"
+        );
+
+        // Memory pointer extraction tracks copilot MCP host_* launches and projects.
+        let tools = vec![
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "copilot",
+                    "ToolName": "host_projects_list",
+                    "Arguments": {"device": "mac-b"}
+                })],
+                outputs: vec![json!({
+                    "device": "mac-b",
+                    "projects": [
+                        {"id": "github.com/example/agent-desktop", "name": "agent-desktop"}
+                    ]
+                })],
+            },
+            ToolInvocationRecord {
+                name: "call_mcp_tool".into(),
+                inputs: vec![json!({
+                    "ServerName": "copilot",
+                    "ToolName": "host_session_launch",
+                    "Arguments": {"project": "agent-desktop", "title": "Copilot MCP launch"}
+                })],
+                outputs: vec![json!({
+                    "session_id": "orca-copilot-42",
+                    "host_kind": "orca",
+                    "project": "agent-desktop",
+                    "title": "Copilot MCP launch",
+                    "status": "starting",
+                    "device": "local"
+                })],
+            },
+        ];
+        let pointers = extract_memory_pointers(&tools, "Launch Orca thread", "Launched");
+        assert_eq!(
+            pointers
+                .observed_projects
+                .get("agent-desktop@mac-b")
+                .map(String::as_str),
+            Some("github.com/example/agent-desktop")
+        );
+        assert_eq!(pointers.thread_id.as_deref(), Some("orca-copilot-42"));
+        assert_eq!(pointers.observed_threads.len(), 1);
+        assert_eq!(pointers.observed_threads[0].thread_id, "orca-copilot-42");
+        assert_eq!(pointers.observed_threads[0].host.as_deref(), Some("local"));
+        assert_eq!(
+            pointers.observed_threads[0].status.as_deref(),
+            Some("starting")
+        );
+        assert!(is_spill_eligible_t3_tool("mcp_copilot_host_projects_list"));
+        assert!(is_spill_eligible_t3_tool("mcp_copilot_host_session_launch"));
     }
 }

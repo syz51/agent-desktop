@@ -21,8 +21,8 @@ use serde_json::Value;
 
 use crate::t3_runner::{
     DEFAULT_T3_MAX_OUTPUT_BYTES, DEFAULT_T3_SHOW_MESSAGES, LocalT3Runner, ProcessError,
-    extract_last_message, first_non_empty_str, require_non_empty, run_board_cli, run_process,
-    truncate_head_tail,
+    extract_last_message, first_non_empty_str, parse_t3_thread_show, require_non_empty,
+    run_board_cli, run_process, truncate_head_tail,
 };
 use crate::types::{
     CliCommandOutput, CopilotConfig, CopilotError, DEFAULT_CLI_MAX_OUTPUT_BYTES,
@@ -258,14 +258,33 @@ impl BoardHostThreadRunner {
         messages: Option<usize>,
         stop: &AtomicBool,
     ) -> Result<ThreadSummary, CopilotError> {
+        self.show_thread_with_recent_messages(thread_id, host, messages, stop)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Read bounded session state together with structured bounded recent message
+    /// items (when returned by `board host read --json` or `t3 thread show --json`).
+    pub fn show_thread_with_recent_messages(
+        &self,
+        thread_id: &str,
+        host: Option<&str>,
+        messages: Option<usize>,
+        stop: &AtomicBool,
+    ) -> Result<(ThreadSummary, Vec<Value>), CopilotError> {
         let device = self.resolve_device(host)?;
         let session_id = validate_session_id(thread_id)?;
+        let limit = messages.unwrap_or(DEFAULT_T3_SHOW_MESSAGES).clamp(1, 50);
         let args = build_board_host_read_args(device.as_deref(), session_id, messages);
         match self.run_board_host_raw(&args, stop) {
-            Ok(out) => parse_board_host_read(&out, session_id),
+            Ok(out) => parse_board_host_read_with_messages(&out, session_id, limit),
             Err(BoardHostExecError::Unavailable(reason)) => {
                 self.fallback_or_err(device.as_deref(), reason, |t3| {
-                    t3.show_thread(session_id, None, stop)
+                    let out = t3.show_thread_raw(session_id, limit, stop)?;
+                    let summary = parse_t3_thread_show(&out, session_id)?;
+                    let recent = serde_json::from_str::<Value>(out.trim())
+                        .map(|val| extract_bounded_read_messages(&val, limit))
+                        .unwrap_or_default();
+                    Ok((summary, recent))
                 })
             }
             Err(BoardHostExecError::Error(err)) => Err(err),
@@ -281,10 +300,15 @@ impl BoardHostThreadRunner {
         if raw.eq_ignore_ascii_case("local") {
             return Ok(None);
         }
-        if let Some(local_alias) = self.local_host_alias.as_deref()
-            && raw.eq_ignore_ascii_case(local_alias)
-        {
-            return Ok(None);
+        if let Some(local_alias) = self.local_host_alias.as_deref() {
+            if raw.eq_ignore_ascii_case(local_alias) {
+                return Ok(None);
+            }
+            if let Some(local_dev) = self.device_aliases.get(&local_alias.to_ascii_lowercase())
+                && raw.eq_ignore_ascii_case(local_dev)
+            {
+                return Ok(None);
+            }
         }
         let mapped = self
             .device_aliases
@@ -957,6 +981,16 @@ pub fn parse_board_host_read(
     raw: &str,
     fallback_session_id: &str,
 ) -> Result<ThreadSummary, CopilotError> {
+    parse_board_host_read_with_messages(raw, fallback_session_id, 0).map(|(summary, _)| summary)
+}
+
+/// Single-pass parser for `board host read --json` returning both the normalized
+/// [`ThreadSummary`] and up to `max_messages` bounded recent message items.
+fn parse_board_host_read_with_messages(
+    raw: &str,
+    fallback_session_id: &str,
+    max_messages: usize,
+) -> Result<(ThreadSummary, Vec<Value>), CopilotError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CopilotError::Cli(
@@ -970,7 +1004,7 @@ pub fn parse_board_host_read(
             "board host read error: {err_detail}"
         )));
     }
-    parse_host_session_envelope(
+    let summary = parse_host_session_envelope(
         &val,
         Some(fallback_session_id),
         Some("unknown"),
@@ -978,7 +1012,9 @@ pub fn parse_board_host_read(
         None,
         trimmed,
     )
-    .ok_or_else(|| CopilotError::Cli("unexpected JSON structure from board host read".into()))
+    .ok_or_else(|| CopilotError::Cli("unexpected JSON structure from board host read".into()))?;
+    let recent = extract_bounded_read_messages(&val, max_messages);
+    Ok((summary, recent))
 }
 
 /// Parse `board host interrupt --json` output:
@@ -1097,6 +1133,61 @@ fn parse_host_session_object(
         deep_link,
         updated_at,
     })
+}
+
+const MAX_RECENT_MESSAGE_BYTES: usize = 1500;
+
+/// Extract bounded recent message entries from a `board host read --json` payload
+/// so callers such as `copilot` MCP `host_session_read` can return up to `max_messages`
+/// recent turns even when the full raw JSON exceeds `ThreadSummary::raw_output`'s 4 KiB cap.
+pub(crate) fn extract_bounded_read_messages(val: &Value, max_messages: usize) -> Vec<Value> {
+    if max_messages == 0 {
+        return Vec::new();
+    }
+    let items = val.get("messages").and_then(Value::as_array).or_else(|| {
+        val.get("session")
+            .or_else(|| val.get("thread"))
+            .and_then(|s| s.get("messages"))
+            .and_then(Value::as_array)
+    });
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(max_messages));
+    // Scan backwards past non-text/empty entries so trailing tool-call records
+    // never crowd out earlier user/assistant messages, then restore chronological order.
+    for item in items.iter().rev() {
+        if out.len() >= max_messages {
+            break;
+        }
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let (bounded, _) = truncate_head_tail(trimmed.as_bytes(), MAX_RECENT_MESSAGE_BYTES);
+                out.push(serde_json::json!({ "text": bounded }));
+            }
+            continue;
+        }
+        let Some(map) = item.as_object() else {
+            continue;
+        };
+        let Some(text) = first_non_empty_str(map, &["text", "content", "body", "message"]) else {
+            continue;
+        };
+        let (bounded, _) = truncate_head_tail(text.as_bytes(), MAX_RECENT_MESSAGE_BYTES);
+        let mut obj = serde_json::Map::new();
+        if let Some(role) = first_non_empty_str(map, &["role", "author", "sender"]) {
+            obj.insert("role".to_string(), Value::String(role.to_string()));
+        }
+        obj.insert("text".to_string(), Value::String(bounded));
+        if let Some(at) = first_non_empty_str(map, &["at", "timestamp", "created_at", "createdAt"])
+        {
+            obj.insert("at".to_string(), Value::String(at.to_string()));
+        }
+        out.push(Value::Object(obj));
+    }
+    out.reverse();
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,5 +1833,79 @@ exit 1
         );
         let none_runner = BoardHostThreadRunner::new(&none_board);
         assert!(!none_runner.probe_board_host_available(&stop));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_thread_with_recent_messages_extracts_bounded_messages_past_raw_output_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let big_board = write_executable_script(
+            dir.path(),
+            "big-read-board",
+            r#"#!/bin/sh
+pad=$(printf 'a%.0s' $(seq 1 2500))
+printf '{"session_id":"sess-big","status":"running","title":"Long thread","messages":[{"role":"user","text":"first"},{"role":"assistant","text":"%s"},{"role":"assistant","text":"%s"},{"role":"assistant","text":"latest reply"}]}\n' "$pad" "$pad"
+"#,
+        );
+        let runner = BoardHostThreadRunner::new(&big_board);
+        let stop = AtomicBool::new(false);
+        let (summary, recent) = runner
+            .show_thread_with_recent_messages("sess-big", None, Some(3), &stop)
+            .expect("show_thread_with_recent_messages");
+        assert_eq!(summary.thread_id, "sess-big");
+        assert_eq!(summary.last_message.as_deref(), Some("latest reply"));
+        assert_eq!(recent.len(), 3, "only last 3 messages retained");
+        assert_eq!(recent[2]["text"], "latest reply");
+        assert!(
+            recent[0]["text"].as_str().unwrap().len() <= MAX_RECENT_MESSAGE_BYTES + 64,
+            "oversized message entry must be bounded"
+        );
+
+        // Trailing non-text/empty items must not crowd out earlier text messages.
+        let trailing_non_text = serde_json::json!({
+            "messages": [
+                {"role": "user", "text": "question"},
+                {"role": "assistant", "text": "answer"},
+                {"role": "tool", "tool_call": {"name": "read_file"}},
+                {"role": "tool", "text": "   "},
+                {"role": "tool", "tool_call": {"name": "grep_search"}}
+            ]
+        });
+        let extracted = extract_bounded_read_messages(&trailing_non_text, 2);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0]["text"], "question");
+        assert_eq!(extracted[1]["text"], "answer");
+
+        // Fallback to LocalT3Runner preserves requested `messages` count and extracts recent messages.
+        let old_board = write_executable_script(
+            dir.path(),
+            "old-board-read",
+            "#!/bin/sh\necho \"error: unrecognized subcommand 'host'\" >&2\nexit 2\n",
+        );
+        let t3_args_log = dir.path().join("t3-show-args.log");
+        let fake_t3 = write_executable_script(
+            dir.path(),
+            "fake-t3-read",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" > {log}
+printf '%s\n' '{{"id":"t3-fb-read","status":"running","title":"Fallback T3","messages":[{{"role":"user","text":"hello"}},{{"role":"assistant","text":"working on it"}}]}}'
+"#,
+                log = t3_args_log.display()
+            ),
+        );
+        let fb_runner = BoardHostThreadRunner::new(&old_board)
+            .with_fallback(LocalT3Runner::new(&fake_t3, &old_board));
+        let (fb_summary, fb_recent) = fb_runner
+            .show_thread_with_recent_messages("t3-fb-read", None, Some(12), &stop)
+            .expect("fallback show_thread_with_recent_messages");
+        assert_eq!(fb_summary.thread_id, "t3-fb-read");
+        assert_eq!(fb_recent.len(), 2);
+        assert_eq!(fb_recent[1]["text"], "working on it");
+        let recorded = fs::read_to_string(&t3_args_log).unwrap();
+        assert!(
+            recorded.contains("--messages 12"),
+            "expected fallback t3 show to pass --messages 12, got: {recorded}"
+        );
     }
 }
