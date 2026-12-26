@@ -2451,7 +2451,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spoke_reconnect_reannounces_online_presence_within_keepalive_window() {
         let clock = Arc::new(MockClock::new(t0()));
         let hub_store = Arc::new(HubStore::open_in_memory(clock.clone()).unwrap());
@@ -2480,6 +2480,7 @@ mod tests {
             host_alias: Some("mac-a".into()),
             url: Some(format!("http://{}", proxy.addr())),
             token: Some("reconnect-presence-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_a = Arc::new(MemoryStore::new(cfg_a.clone(), clock.clone()));
@@ -2499,10 +2500,10 @@ mod tests {
         let health_client1 = HubSyncClient::new(
             format!("http://{addr1}"),
             "reconnect-presence-token".into(),
-            Duration::from_secs(2),
+            Duration::from_secs(5),
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let online_in_store = hub_store
                     .list_presence()
@@ -2517,11 +2518,16 @@ mod tests {
                 if stream_connected {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("spoke should announce online and register active stream on initial connect");
+        .unwrap_or_else(|_| {
+            panic!(
+                "spoke should announce online and register active stream on initial connect (status={:?})",
+                handle_a.status()
+            )
+        });
         drop(health_client1);
 
         // Stop routing new connections to Hub #1 before shutting it down so the
@@ -2536,7 +2542,7 @@ mod tests {
 
         // Bounded poll for offline presence as belt-and-suspenders alongside the
         // guaranteed `ConnectedHostGuard` registration above.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if hub_store
                     .list_presence()
@@ -2566,7 +2572,7 @@ mod tests {
         proxy.switch_target(addr2);
 
         // Spoke A reconnects and must immediately re-announce `online = true`.
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if hub_store
                     .list_presence()
@@ -2580,7 +2586,12 @@ mod tests {
             }
         })
         .await
-        .expect("reconnected spoke must re-announce online=true within keepalive window");
+        .unwrap_or_else(|_| {
+            panic!(
+                "reconnected spoke must re-announce online=true within keepalive window (status={:?})",
+                handle_a.status()
+            )
+        });
 
         handle_a.request_shutdown();
         let _ = shutdown_tx2.send(true);

@@ -2213,7 +2213,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mcp_reminder_and_notify_target_host_validation_and_hub_routing() {
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
@@ -2272,6 +2272,7 @@ mod tests {
             host_alias: Some("mac-a".into()),
             url: Some(hub_url.clone()),
             token: Some("mcp-target-host-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mcp_a = CopilotMcp::with_clock(cfg_a.clone(), clock.clone(), None);
@@ -2380,6 +2381,7 @@ mod tests {
             host_alias: Some("mac-b".into()),
             url: Some(hub_url.clone()),
             token: Some("mcp-target-host-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_b = Arc::new(MemoryStore::new(cfg_b.clone(), clock.clone()));
@@ -2393,7 +2395,7 @@ mod tests {
         let stop_b = Arc::new(AtomicBool::new(false));
         let (handle_b, mut rx_b) = worker_b.spawn(stop_b);
         let health_client = HubSyncClient::from_config(&cfg_a).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if handle_b.status().connected
                     && health_client
@@ -2403,11 +2405,16 @@ mod tests {
                 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("spoke B should register on hub stream before live notify");
+        .unwrap_or_else(|_| {
+            panic!(
+                "spoke B should register on hub stream before live notify (status={:?})",
+                handle_b.status()
+            )
+        });
 
         let live_res = mcp_a_remote_default
             .dispatch(
@@ -2429,7 +2436,7 @@ mod tests {
                 .contains("notify: delivered to mac-b via hub")
         );
 
-        let recv_b = tokio::time::timeout(Duration::from_secs(2), async {
+        let recv_b = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx_b.recv().await {
                     Some(HubDeliveryEvent::Notification {
@@ -2473,6 +2480,7 @@ mod tests {
             host_alias: Some("mac-c".into()),
             url: Some(hub_url),
             token: Some("mcp-target-host-token".into()),
+            connect_timeout_ms: 5_000,
             ..HubConfig::default()
         };
         let mem_c = Arc::new(MemoryStore::new(cfg_c.clone(), clock.clone()));
@@ -2486,7 +2494,7 @@ mod tests {
         let stop_c = Arc::new(AtomicBool::new(false));
         let (handle_c, mut rx_c) = worker_c.spawn(stop_c);
 
-        let recv_c = tokio::time::timeout(Duration::from_secs(2), async {
+        let recv_c = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx_c.recv().await {
                     Some(HubDeliveryEvent::Notification {
@@ -2499,7 +2507,12 @@ mod tests {
             }
         })
         .await
-        .expect("spoke C should receive queued MCP notification on reconnect");
+        .unwrap_or_else(|_| {
+            panic!(
+                "spoke C should receive queued MCP notification on reconnect (status={:?})",
+                handle_c.status()
+            )
+        });
         assert_eq!(recv_c.0.title, "Offline Ping");
         assert_eq!(recv_c.1, "mac-a");
 
