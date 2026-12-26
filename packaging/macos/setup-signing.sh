@@ -8,7 +8,7 @@ set -euo pipefail
 CERT_NAME="${AGENT_DESKTOP_CERT_NAME:-AgentDesktop Local Signer}"
 KEYCHAIN="${AGENT_DESKTOP_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 
-if security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null | grep -Fq "\"$CERT_NAME\""; then
+if grep -Fq "\"$CERT_NAME\"" < <(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null); then
     echo "Code signing identity '$CERT_NAME' already exists in $KEYCHAIN."
     security find-identity -v -p codesigning "$KEYCHAIN" | grep -F "\"$CERT_NAME\""
     exit 0
@@ -44,7 +44,7 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 # OpenSSL 3+/4+ defaults to PBES2/SHA-256 MAC which macOS SecKeychainItemImport rejects unless `-legacy` is set.
 P12_PASS="agent-desktop-local-import"
 PKCS12_EXTRA=()
-if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
+if grep -q -- '-legacy' < <(openssl pkcs12 -help 2>&1); then
     PKCS12_EXTRA=(-legacy)
 fi
 openssl pkcs12 -export \

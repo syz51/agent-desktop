@@ -40,7 +40,7 @@ LAUNCH_AGENT_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$LAUNCH_AGENT_DIR/$BUNDLE_ID.plist"
 COPILOT_PLIST_PATH="$LAUNCH_AGENT_DIR/$COPILOT_LABEL.plist"
 
-if ! security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null | grep -Fq "\"$CERT_NAME\""; then
+if ! grep -Fq "\"$CERT_NAME\"" < <(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null); then
     echo "ERROR: Local signing certificate '$CERT_NAME' not found." >&2
     echo "Run ./packaging/macos/setup-signing.sh once first so TCC permissions survive rebuilds." >&2
     exit 1
@@ -166,8 +166,8 @@ if [[ "$INSTALL_COPILOT" -eq 1 ]]; then
     chmod 644 "$TMP_COPILOT_PLIST"
     mv -f "$TMP_COPILOT_PLIST" "$COPILOT_PLIST_PATH"
     TTS_VENV_READY=0
-    if PATH="$COPILOT_PATH" "$BIN_DIR/desktop" copilot voice setup --tts-only --check-only --json 2>/dev/null \
-        | grep -Eq '"venv_ready"[[:space:]]*:[[:space:]]*true'; then
+    if grep -Eq '"venv_ready"[[:space:]]*:[[:space:]]*true' \
+        < <(PATH="$COPILOT_PATH" "$BIN_DIR/desktop" copilot voice setup --tts-only --check-only --json 2>/dev/null); then
         TTS_VENV_READY=1
     fi
     if [[ "$TTS_VENV_READY" -eq 0 ]]; then
