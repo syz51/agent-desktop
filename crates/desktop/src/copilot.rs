@@ -1414,8 +1414,9 @@ impl HudControlRequest {
 
 /// Build the session-scoped ACP `mcpServers` specification for the built-in
 /// `desktop copilot mcp` stdio server so Copilot's `agy acp` session gets
-/// auto-allowed `notify`, `reminder`, `history_search`, and `threads` tools
-/// without touching global `mcp_config.json` or bloating `desktop mcp`.
+/// auto-allowed `notify`, `reminder`, `history_search`, `threads`, `fleet_status`,
+/// `allowlist`, and sandbox-free `host_*` cockpit session tools without touching
+/// global `mcp_config.json` or bloating `desktop mcp`.
 #[must_use]
 pub fn build_copilot_mcp_server_spec(
     cfg: &CopilotConfig,
@@ -2892,6 +2893,7 @@ fn tool_status_phrase(tool_name: &str, is_cjk: bool) -> &'static str {
         }
     } else if lower.starts_with("host_session")
         || lower.starts_with("host_project")
+        || lower.contains("mcp_copilot_host_")
         || lower.contains("mcp_board_host_")
     {
         if is_cjk {
@@ -11106,6 +11108,10 @@ done
         assert_eq!(
             tool_status_phrase("host_session_read", true),
             "正在查看会话。"
+        );
+        assert_eq!(
+            tool_status_phrase("mcp_copilot_host_session_launch", false),
+            "Checking your sessions."
         );
         assert_eq!(
             tool_status_phrase("mcp_board_host_projects_list", false),

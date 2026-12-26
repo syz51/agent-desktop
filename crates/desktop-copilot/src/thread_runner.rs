@@ -258,14 +258,35 @@ impl BoardHostThreadRunner {
         messages: Option<usize>,
         stop: &AtomicBool,
     ) -> Result<ThreadSummary, CopilotError> {
+        self.show_thread_with_recent_messages(thread_id, host, messages, stop)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Read bounded session state together with structured bounded recent message
+    /// items (when returned by `board host read --json`).
+    pub fn show_thread_with_recent_messages(
+        &self,
+        thread_id: &str,
+        host: Option<&str>,
+        messages: Option<usize>,
+        stop: &AtomicBool,
+    ) -> Result<(ThreadSummary, Vec<Value>), CopilotError> {
         let device = self.resolve_device(host)?;
         let session_id = validate_session_id(thread_id)?;
         let args = build_board_host_read_args(device.as_deref(), session_id, messages);
         match self.run_board_host_raw(&args, stop) {
-            Ok(out) => parse_board_host_read(&out, session_id),
+            Ok(out) => {
+                let summary = parse_board_host_read(&out, session_id)?;
+                let limit = messages.unwrap_or(DEFAULT_T3_SHOW_MESSAGES).clamp(1, 50);
+                let recent = serde_json::from_str::<Value>(out.trim())
+                    .map(|val| extract_bounded_read_messages(&val, limit))
+                    .unwrap_or_default();
+                Ok((summary, recent))
+            }
             Err(BoardHostExecError::Unavailable(reason)) => {
                 self.fallback_or_err(device.as_deref(), reason, |t3| {
-                    t3.show_thread(session_id, None, stop)
+                    let summary = t3.show_thread(session_id, None, stop)?;
+                    Ok((summary, Vec::new()))
                 })
             }
             Err(BoardHostExecError::Error(err)) => Err(err),
@@ -1099,6 +1120,56 @@ fn parse_host_session_object(
     })
 }
 
+const MAX_RECENT_MESSAGE_BYTES: usize = 1500;
+
+/// Extract bounded recent message entries from a `board host read --json` payload
+/// so callers such as `copilot` MCP `host_session_read` can return up to `max_messages`
+/// recent turns even when the full raw JSON exceeds `ThreadSummary::raw_output`'s 4 KiB cap.
+pub(crate) fn extract_bounded_read_messages(val: &Value, max_messages: usize) -> Vec<Value> {
+    if max_messages == 0 {
+        return Vec::new();
+    }
+    let items = val.get("messages").and_then(Value::as_array).or_else(|| {
+        val.get("session")
+            .or_else(|| val.get("thread"))
+            .and_then(|s| s.get("messages"))
+            .and_then(Value::as_array)
+    });
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let start = items.len().saturating_sub(max_messages);
+    let mut out = Vec::with_capacity(items.len().saturating_sub(start));
+    for item in &items[start..] {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let (bounded, _) = truncate_head_tail(trimmed.as_bytes(), MAX_RECENT_MESSAGE_BYTES);
+                out.push(serde_json::json!({ "text": bounded }));
+            }
+            continue;
+        }
+        let Some(map) = item.as_object() else {
+            continue;
+        };
+        let Some(text) = first_non_empty_str(map, &["text", "content", "body", "message"]) else {
+            continue;
+        };
+        let (bounded, _) = truncate_head_tail(text.as_bytes(), MAX_RECENT_MESSAGE_BYTES);
+        let mut obj = serde_json::Map::new();
+        if let Some(role) = first_non_empty_str(map, &["role", "author", "sender"]) {
+            obj.insert("role".to_string(), Value::String(role.to_string()));
+        }
+        obj.insert("text".to_string(), Value::String(bounded));
+        if let Some(at) = first_non_empty_str(map, &["at", "timestamp", "created_at", "createdAt"])
+        {
+            obj.insert("at".to_string(), Value::String(at.to_string()));
+        }
+        out.push(Value::Object(obj));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Unit & stubbed CLI tests
 // ---------------------------------------------------------------------------
@@ -1742,5 +1813,32 @@ exit 1
         );
         let none_runner = BoardHostThreadRunner::new(&none_board);
         assert!(!none_runner.probe_board_host_available(&stop));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_thread_with_recent_messages_extracts_bounded_messages_past_raw_output_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let big_board = write_executable_script(
+            dir.path(),
+            "big-read-board",
+            r#"#!/bin/sh
+pad=$(printf 'a%.0s' $(seq 1 2500))
+printf '{"session_id":"sess-big","status":"running","title":"Long thread","messages":[{"role":"user","text":"first"},{"role":"assistant","text":"%s"},{"role":"assistant","text":"%s"},{"role":"assistant","text":"latest reply"}]}\n' "$pad" "$pad"
+"#,
+        );
+        let runner = BoardHostThreadRunner::new(&big_board);
+        let stop = AtomicBool::new(false);
+        let (summary, recent) = runner
+            .show_thread_with_recent_messages("sess-big", None, Some(3), &stop)
+            .expect("show_thread_with_recent_messages");
+        assert_eq!(summary.thread_id, "sess-big");
+        assert_eq!(summary.last_message.as_deref(), Some("latest reply"));
+        assert_eq!(recent.len(), 3, "only last 3 messages retained");
+        assert_eq!(recent[2]["text"], "latest reply");
+        assert!(
+            recent[0]["text"].as_str().unwrap().len() <= MAX_RECENT_MESSAGE_BYTES + 64,
+            "oversized message entry must be bounded"
+        );
     }
 }

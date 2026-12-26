@@ -2,28 +2,33 @@
 //! `desktop-copilot`'s warm `agy acp --stdio` sessions via ACP `session/new`
 //! `mcpServers`.
 //!
-//! Exposes 6 lean Copilot-native tools without adding schema bloat to the
+//! Exposes 11 lean Copilot-native tools without adding schema bloat to the
 //! general-purpose 14-tool `desktop mcp` server:
 //! - `notify`: non-blocking native OS notification + HUD unread badge/toast
 //! - `reminder`: daemon-backed non-blocking timers/reminders (`add`/`list`/`cancel`)
 //! - `history_search`: fast SQLite FTS5 `bm25` recall over `history.db` episodes & events
-//! - `threads`: inspect, watch (settle notify / Copilot wakeup), pin/unpin, archive, and prune tracked T3 threads
+//! - `threads`: inspect, watch (settle notify / Copilot wakeup), pin/unpin, archive, and prune tracked sessions
 //! - `fleet_status`: read-only Fleet Hub reachability, `hub_seq`, peer presence, sandbox mode, and Tailscale peer resolution
 //! - `allowlist`: list (`auto-allowed`) or add/remove (explicit HUD Allow/Deny approval required) host-local sandbox allowlist rules & extra directories
+//! - `host_projects_list`, `host_sessions_list`, `host_session_read`, `host_session_launch`,
+//!   `host_session_send`: Layer-3-agnostic interactive host tools backed by `BoardHostThreadRunner`
+//!   (`board host` with automatic local `t3` fallback), running outside `agy`'s Seatbelt terminal sandbox
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use desktop_copilot::{
-    Clock, CopilotConfig, DEFAULT_REMINDER_TARGET_HOST, EpisodicRecord, HubNotifyRequest, HubRole,
+    BoardHostThreadRunner, Clock, CopilotConfig, DEFAULT_CLI_TIMEOUT_SECS,
+    DEFAULT_REMINDER_TARGET_HOST, EpisodicRecord, HostProject, HubNotifyRequest, HubRole,
     HubSyncClient, MemoryStore, NotificationRequest, ReminderInput, SanitizedNotification,
-    SystemClock, load_layered_copilot_config, sanitize_notification, send_os_notification,
-    validate_target_host,
+    SystemClock, ThreadRunner as _, ThreadSummary, load_layered_copilot_config,
+    sanitize_notification, send_os_notification, validate_target_host,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -43,17 +48,21 @@ use crate::copilot::{
 const MAX_REMINDER_DELAY_SECS: i64 = 365 * 24 * 3600;
 const DEFAULT_HISTORY_LIMIT: usize = 10;
 const MAX_HISTORY_LIMIT: usize = 50;
+const DEFAULT_HOST_READ_MESSAGES: usize = 6;
+const MAX_HOST_READ_MESSAGES: usize = 50;
+const MIN_HOST_LAUNCH_TIMEOUT_SECS: u64 = 90;
 const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_millis(2_500);
 #[cfg(target_os = "macos")]
 const MACOS_TAILSCALE_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
-const INSTRUCTIONS: &str = "Copilot-native helpers (zero focus steal, non-blocking). \
+const INSTRUCTIONS: &str = "Copilot-native helpers (zero focus steal, non-blocking, outside terminal sandbox). \
 Use `notify` to ping the user via macOS notification + HUD badge/toast; \
 `reminder` for daemon-backed delayed reminders or follow-up wakeup turns (never use blocking `schedule`); \
 `history_search` for fast SQLite FTS5 recall over past Copilot episodes and background events; \
-`threads` to watch (notify/wake on settle), pin/unpin, archive, or prune tracked T3 threads; \
+`threads` to watch (notify/wake on settle), pin/unpin, archive, or prune tracked sessions; \
 `fleet_status` for read-only Fleet Hub reachability, peer presence, and Tailscale IP/alias mapping; \
-`allowlist` to inspect (`list`) or request explicit user permission (`add`/`remove`) to manage host-local sandbox allowlist rules or extra directories.";
+`allowlist` to inspect (`list`) or request explicit user permission (`add`/`remove`) to manage host-local sandbox allowlist rules or extra directories; \
+`host_projects_list`, `host_sessions_list`, `host_session_read`, `host_session_launch`, and `host_session_send` to list, inspect, launch, and steer Orca / T3 Code / remote interactive coding sessions via `board host` outside the Seatbelt sandbox.";
 
 #[must_use]
 pub fn instructions() -> &'static str {
@@ -108,6 +117,11 @@ impl CopilotMcp {
             "threads" => self.handle_threads(args).await,
             "fleet_status" => self.handle_fleet_status(args).await,
             "allowlist" => self.handle_allowlist(args).await,
+            "host_projects_list" => self.handle_host_projects_list(args).await,
+            "host_sessions_list" => self.handle_host_sessions_list(args).await,
+            "host_session_read" => self.handle_host_session_read(args).await,
+            "host_session_launch" => self.handle_host_session_launch(args).await,
+            "host_session_send" => self.handle_host_session_send(args).await,
             other => Err(format!("unknown copilot tool {other:?}; call tools/list")),
         }
     }
@@ -656,6 +670,17 @@ impl CopilotMcp {
             .flatten()
             .map(|l| l.config)
             .unwrap_or_else(|| self.config.clone());
+        if self.config.board_bin != Path::new("board") && cfg.board_bin == Path::new("board") {
+            cfg.board_bin = self.config.board_bin.clone();
+        }
+        if self.config.t3_bin != Path::new("t3") && cfg.t3_bin == Path::new("t3") {
+            cfg.t3_bin = self.config.t3_bin.clone();
+        }
+        if self.config.cli_timeout_secs != DEFAULT_CLI_TIMEOUT_SECS
+            && cfg.cli_timeout_secs == DEFAULT_CLI_TIMEOUT_SECS
+        {
+            cfg.cli_timeout_secs = self.config.cli_timeout_secs;
+        }
         if let Ok(raw_mode) = std::env::var(COPILOT_SANDBOX_MODE_ENV)
             && let Ok(mode) = raw_mode.parse::<desktop_copilot::SandboxMode>()
         {
@@ -663,6 +688,181 @@ impl CopilotMcp {
             cfg.unsafe_skip_permissions = mode.is_bypass();
         }
         cfg
+    }
+
+    fn build_host_runner(
+        &self,
+        min_timeout: Option<Duration>,
+    ) -> (CopilotConfig, BoardHostThreadRunner) {
+        let cfg = self.effective_live_config();
+        let mut runner = BoardHostThreadRunner::from_config(&cfg);
+        if let Some(min_t) = min_timeout
+            && runner.timeout < min_t
+        {
+            runner.timeout = min_t;
+        }
+        (cfg, runner)
+    }
+
+    async fn handle_host_projects_list(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: HostProjectsListToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for host_projects_list: {e}"))?;
+        let (cfg, runner) = self.build_host_runner(None);
+        let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
+        let device_arg = req.device.clone();
+
+        let projects =
+            run_host_blocking(move |stop| runner.list_projects(device_arg.as_deref(), stop))
+                .await?;
+
+        let payload = json!({
+            "device": device_label,
+            "projects": projects.iter().map(format_host_project_json).collect::<Vec<_>>(),
+        });
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed serializing host_projects_list response: {e}"))?;
+        Ok(vec![ContentBlock::text(rendered)])
+    }
+
+    async fn handle_host_sessions_list(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: HostSessionsListToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for host_sessions_list: {e}"))?;
+        let (cfg, runner) = self.build_host_runner(None);
+        let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
+        let device_arg = req.device.clone();
+        let project_arg = req.project.clone();
+        let active_only = req.active;
+
+        let sessions = run_host_blocking(move |stop| {
+            runner.list_threads_with_options(
+                project_arg.as_deref(),
+                device_arg.as_deref(),
+                active_only,
+                stop,
+            )
+        })
+        .await?;
+
+        let payload = json!({
+            "device": device_label,
+            "sessions": sessions
+                .iter()
+                .map(|s| format_host_session_json(s, &device_label, None, None))
+                .collect::<Vec<_>>(),
+        });
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed serializing host_sessions_list response: {e}"))?;
+        Ok(vec![ContentBlock::text(rendered)])
+    }
+
+    async fn handle_host_session_read(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: HostSessionReadToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for host_session_read: {e}"))?;
+        let session_id = req.session_id.trim().to_string();
+        if session_id.is_empty() {
+            return Err("host_session_read requires a non-empty `session_id`".to_string());
+        }
+        let messages = match req.messages {
+            Some(0) => {
+                return Err(format!(
+                    "host_session_read `messages` must be between 1 and {MAX_HOST_READ_MESSAGES}"
+                ));
+            }
+            Some(n) => n.min(MAX_HOST_READ_MESSAGES),
+            None => DEFAULT_HOST_READ_MESSAGES,
+        };
+        let (cfg, runner) = self.build_host_runner(None);
+        let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
+        let device_arg = req.device.clone();
+
+        let (summary, recent_messages) = run_host_blocking(move |stop| {
+            runner.show_thread_with_recent_messages(
+                &session_id,
+                device_arg.as_deref(),
+                Some(messages),
+                stop,
+            )
+        })
+        .await?;
+
+        let payload = format_host_session_json(
+            &summary,
+            &device_label,
+            None,
+            (!recent_messages.is_empty()).then_some(recent_messages.as_slice()),
+        );
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed serializing host_session_read response: {e}"))?;
+        Ok(vec![ContentBlock::text(rendered)])
+    }
+
+    async fn handle_host_session_launch(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: HostSessionLaunchToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for host_session_launch: {e}"))?;
+        let project = req.project.trim().to_string();
+        if project.is_empty() {
+            return Err("host_session_launch requires a non-empty `project`".to_string());
+        }
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err("host_session_launch requires a non-empty `prompt`".to_string());
+        }
+        let (cfg, runner) =
+            self.build_host_runner(Some(Duration::from_secs(MIN_HOST_LAUNCH_TIMEOUT_SECS)));
+        let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
+        let device_arg = req.device.clone();
+        let title_arg = req.title.clone();
+        let worktree_arg = req.worktree.clone();
+
+        let summary = run_host_blocking(move |stop| {
+            runner.start_thread_with_options(
+                &project,
+                &prompt,
+                device_arg.as_deref(),
+                title_arg.as_deref(),
+                worktree_arg.as_deref(),
+                stop,
+            )
+        })
+        .await?;
+
+        let payload = format_host_session_json(&summary, &device_label, None, None);
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed serializing host_session_launch response: {e}"))?;
+        Ok(vec![ContentBlock::text(rendered)])
+    }
+
+    async fn handle_host_session_send(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
+        let req: HostSessionSendToolArgs = serde_json::from_value(args)
+            .map_err(|e| format!("invalid arguments for host_session_send: {e}"))?;
+        let session_id = req.session_id.trim().to_string();
+        if session_id.is_empty() {
+            return Err("host_session_send requires a non-empty `session_id`".to_string());
+        }
+        let message = req.message.trim().to_string();
+        if message.is_empty() {
+            return Err("host_session_send requires a non-empty `message`".to_string());
+        }
+        let (cfg, runner) = self.build_host_runner(None);
+        let device_label = normalize_host_mcp_device(&cfg, req.device.as_deref());
+        let device_arg = req.device.clone();
+        let steer = req.steer;
+
+        let summary = run_host_blocking(move |stop| {
+            runner.send_thread_with_options(
+                &session_id,
+                &message,
+                device_arg.as_deref(),
+                steer,
+                stop,
+            )
+        })
+        .await?;
+
+        let payload = format_host_session_json(&summary, &device_label, Some(true), None);
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed serializing host_session_send response: {e}"))?;
+        Ok(vec![ContentBlock::text(rendered)])
     }
 
     async fn handle_fleet_status(&self, args: Value) -> Result<Vec<ContentBlock>, String> {
@@ -1237,6 +1437,226 @@ struct AllowlistToolArgs {
     reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostProjectsListToolArgs {
+    #[serde(default)]
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostSessionsListToolArgs {
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostSessionReadToolArgs {
+    session_id: String,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    messages: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostSessionLaunchToolArgs {
+    project: String,
+    prompt: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostSessionSendToolArgs {
+    session_id: String,
+    message: String,
+    #[serde(default)]
+    steer: bool,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn run_host_blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> Result<T, desktop_copilot::CopilotError> + Send + 'static,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let guard = CancelOnDrop(Arc::clone(&stop));
+    let res = tokio::task::spawn_blocking(move || work(&stop))
+        .await
+        .map_err(|e| format!("host runner task failed: {e}"))?
+        .map_err(|e| e.to_string());
+    // Completed normally: disarm drop guard only after the blocking worker finished.
+    drop(guard);
+    res
+}
+
+fn normalize_host_mcp_device(cfg: &CopilotConfig, raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "local".to_string();
+    };
+    if trimmed.eq_ignore_ascii_case("local") {
+        return "local".to_string();
+    }
+    if let Some(local_alias) = cfg.canonical_host_alias() {
+        if trimmed.eq_ignore_ascii_case(local_alias) {
+            return "local".to_string();
+        }
+        if let Some(local_dev) = cfg
+            .fleet_meta
+            .get(local_alias)
+            .and_then(|m| m.board_device.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && trimmed.eq_ignore_ascii_case(local_dev)
+        {
+            return "local".to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn format_host_project_json(project: &HostProject) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".to_string(), Value::String(project.id.clone()));
+    map.insert("name".to_string(), Value::String(project.name.clone()));
+    if let Some(root) = project
+        .root_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("root_path".to_string(), Value::String(root.to_string()));
+    }
+    if let Some(branch) = project
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(
+            "default_branch".to_string(),
+            Value::String(branch.to_string()),
+        );
+    }
+    Value::Object(map)
+}
+
+fn format_host_session_json(
+    summary: &ThreadSummary,
+    device: &str,
+    delivered: Option<bool>,
+    messages: Option<&[Value]>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "session_id".to_string(),
+        Value::String(summary.thread_id.clone()),
+    );
+    if let Some(agent_id) = summary
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("agent_id".to_string(), Value::String(agent_id.to_string()));
+    }
+    if let Some(host_kind) = summary
+        .host_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(
+            "host_kind".to_string(),
+            Value::String(host_kind.to_string()),
+        );
+    }
+    if let Some(project) = summary
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("project".to_string(), Value::String(project.to_string()));
+    }
+    if let Some(cwd) = summary
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("cwd".to_string(), Value::String(cwd.to_string()));
+    }
+    if !summary.title.trim().is_empty() {
+        map.insert(
+            "title".to_string(),
+            Value::String(summary.title.trim().to_string()),
+        );
+    }
+    map.insert("status".to_string(), Value::String(summary.status.clone()));
+    if let Some(updated_at) = summary
+        .updated_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(
+            "updated_at".to_string(),
+            Value::String(updated_at.to_string()),
+        );
+    }
+    if let Some(deep_link) = summary
+        .deep_link
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(
+            "deep_link".to_string(),
+            Value::String(deep_link.to_string()),
+        );
+    }
+    map.insert("device".to_string(), Value::String(device.to_string()));
+    if let Some(ok) = delivered {
+        map.insert("delivered".to_string(), Value::Bool(ok));
+    }
+    if let Some(last) = summary
+        .last_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("last_message".to_string(), Value::String(last.to_string()));
+    }
+    if let Some(msgs) = messages {
+        map.insert("messages".to_string(), Value::Array(msgs.to_vec()));
+    }
+    Value::Object(map)
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -1357,6 +1777,75 @@ pub fn tools() -> Vec<Tool> {
                 "additionalProperties": false
             }),
         ),
+        make_tool(
+            "host_projects_list",
+            "List projects registered on the interactive cockpit host (Orca / T3 Code / remote device via `board host projects`, running outside the terminal sandbox).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Optional fleet host or board device alias (omit or pass \"local\" for the local machine)" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "host_sessions_list",
+            "List interactive coding sessions on the cockpit host (Orca / T3 Code / remote device via `board host sessions`, running outside the terminal sandbox).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Optional fleet host or board device alias (omit or pass \"local\" for the local machine)" },
+                    "project": { "type": "string", "description": "Optional project name, repo key, or path filter" },
+                    "active": { "type": "boolean", "default": false, "description": "Only return currently active/running sessions" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "host_session_read",
+            "Read normalized state and recent messages of an interactive coding session (via `board host read`, running outside the terminal sandbox).",
+            json!({
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session/thread ID to inspect" },
+                    "device": { "type": "string", "description": "Optional fleet host or board device alias" },
+                    "messages": { "type": "integer", "minimum": 1, "maximum": 50, "default": 6, "description": "Maximum number of recent messages to return" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "host_session_launch",
+            "Launch a new interactive coding session/thread on Orca, T3 Code, or a remote device (via `board host launch`, running outside the terminal sandbox). `project` accepts a repo/project name (e.g. \"agent-desktop\"), repo key, board slug, or absolute path directly.",
+            json!({
+                "type": "object",
+                "required": ["project", "prompt"],
+                "properties": {
+                    "project": { "type": "string", "description": "Project name (e.g. \"agent-desktop\"), repo key, board slug, or absolute directory path" },
+                    "prompt": { "type": "string", "description": "Initial prompt for the new session" },
+                    "title": { "type": "string", "description": "Optional short session title" },
+                    "worktree": { "type": "string", "description": "Optional worktree mode: \"auto\"/\"new\", \"none\"/\"local\", or a git base ref (e.g. \"origin/main\")" },
+                    "device": { "type": "string", "description": "Optional fleet host or board device alias" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        make_tool(
+            "host_session_send",
+            "Send a follow-up message to wake or steer an existing interactive coding session (via `board host send`, running outside the terminal sandbox).",
+            json!({
+                "type": "object",
+                "required": ["session_id", "message"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Target session/thread ID" },
+                    "message": { "type": "string", "description": "Message text to send" },
+                    "steer": { "type": "boolean", "default": false, "description": "Steer an active turn immediately when supported by the host" },
+                    "device": { "type": "string", "description": "Optional fleet host or board device alias" }
+                },
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -1422,7 +1911,7 @@ mod tests {
         let clock = Arc::new(MockClock::new(sample_time()));
         let mcp = CopilotMcp::with_clock(cfg.clone(), clock.clone(), None);
 
-        assert_eq!(tools().len(), 6);
+        assert_eq!(tools().len(), 11);
 
         // 1. Reminders: add, list, cancel.
         let added = mcp
@@ -2308,5 +2797,240 @@ mod tests {
         let _ = shutdown_tx.send(true);
         hub_handle.shutdown().await;
         let _ = server_task.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_mcp_host_tools_roundtrip_local_remote_and_validation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("mem");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let args_log = tmp.path().join("board-args.log");
+
+        let fake_board = tmp.path().join("fake-board");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log}
+if [ "$1" != "host" ]; then
+  echo "unexpected command $*" >&2
+  exit 2
+fi
+shift
+sub="$1"
+shift
+case "$sub" in
+  projects)
+    printf '%s\n' '[{{"id":"github.com/example/agent-desktop","name":"agent-desktop","root_path":"/work/agent-desktop","default_branch":"main"}}]'
+    ;;
+  sessions)
+    printf '%s\n' '[{{"session_id":"orca-sess-1","agent_id":"orca:orca-sess-1","host_kind":"orca","project":"agent-desktop","title":"Investigate latency","status":"running","updated_at":"2026-12-26T12:00:00Z","deep_link":"orca://session/orca-sess-1"}}]'
+    ;;
+  read)
+    big_msg=$(printf 'x%.0s' $(seq 1 2000))
+    printf '{{"session_id":"%s","host_kind":"orca","project":"agent-desktop","title":"Investigate latency","status":"running","messages":[{{"role":"user","text":"first prompt","at":"2026-12-26T12:00:00Z"}},{{"role":"assistant","text":"%s","at":"2026-12-26T12:01:00Z"}},{{"role":"assistant","text":"final status ok","at":"2026-12-26T12:02:00Z"}}]}}' "$1" "$big_msg"
+    ;;
+  launch)
+    printf '%s\n' '{{"session_id":"orca-sess-new","agent_id":"orca:orca-sess-new","host_kind":"orca","project":"agent-desktop","cwd":"/work/agent-desktop","title":"Fix Copilot launch","status":"starting","deep_link":"orca://session/orca-sess-new"}}'
+    ;;
+  send)
+    printf '%s\n' '{{"session_id":"orca-sess-new","delivered":true,"host_kind":"orca","status":"running","last_message":"steered update"}}'
+    ;;
+  *)
+    echo "unknown host subcommand $sub" >&2
+    exit 2
+    ;;
+esac
+"#,
+            log = args_log.display()
+        );
+        std::fs::write(&fake_board, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_board).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_board, perms).unwrap();
+
+        let mut cfg = CopilotConfig::with_memory_dir(&mem_dir);
+        cfg.board_bin = fake_board.clone();
+        cfg.hub.host_alias = Some("mac-pro".into());
+        cfg.fleet_meta.insert(
+            "mac-pro".into(),
+            desktop_copilot::FleetHostMeta {
+                board_device: Some("mac-pro-dev".into()),
+                ..Default::default()
+            },
+        );
+        cfg.fleet_meta.insert(
+            "mac-air".into(),
+            desktop_copilot::FleetHostMeta {
+                board_device: Some("mac-air-dev".into()),
+                ..Default::default()
+            },
+        );
+
+        let clock = Arc::new(MockClock::new(sample_time()));
+        let mcp = CopilotMcp::with_clock(cfg, clock, None);
+
+        // Verify all 5 host_* tools are registered with expected names.
+        let all_tools = tools();
+        let tool_names: Vec<&str> = all_tools.iter().map(|t| t.name.as_ref()).collect();
+        for expected in [
+            "host_projects_list",
+            "host_sessions_list",
+            "host_session_read",
+            "host_session_launch",
+            "host_session_send",
+        ] {
+            assert!(
+                tool_names.contains(&expected),
+                "missing expected copilot MCP tool {expected}"
+            );
+        }
+
+        // 1. host_projects_list (local + local alias normalization + remote device).
+        let proj_local = mcp
+            .dispatch("host_projects_list", json!({}))
+            .await
+            .expect("host_projects_list local");
+        let proj_local_json: Value =
+            serde_json::from_str(&proj_local[0].as_text().unwrap().text).unwrap();
+        assert_eq!(proj_local_json["device"], "local");
+        assert_eq!(proj_local_json["projects"][0]["name"], "agent-desktop");
+
+        let proj_self_alias = mcp
+            .dispatch("host_projects_list", json!({ "device": "mac-pro-dev" }))
+            .await
+            .expect("host_projects_list self board_device alias");
+        let proj_self_json: Value =
+            serde_json::from_str(&proj_self_alias[0].as_text().unwrap().text).unwrap();
+        assert_eq!(proj_self_json["device"], "local");
+
+        let proj_remote = mcp
+            .dispatch("host_projects_list", json!({ "device": "mac-air" }))
+            .await
+            .expect("host_projects_list remote");
+        let proj_remote_json: Value =
+            serde_json::from_str(&proj_remote[0].as_text().unwrap().text).unwrap();
+        assert_eq!(proj_remote_json["device"], "mac-air");
+
+        // 2. host_sessions_list with project + active filters.
+        let sessions = mcp
+            .dispatch(
+                "host_sessions_list",
+                json!({ "project": "agent-desktop", "active": true }),
+            )
+            .await
+            .expect("host_sessions_list");
+        let sessions_json: Value =
+            serde_json::from_str(&sessions[0].as_text().unwrap().text).unwrap();
+        assert_eq!(sessions_json["device"], "local");
+        assert_eq!(sessions_json["sessions"][0]["session_id"], "orca-sess-1");
+        assert_eq!(sessions_json["sessions"][0]["host_kind"], "orca");
+
+        // 3. host_session_read returns structured recent messages even on large payloads.
+        let read = mcp
+            .dispatch(
+                "host_session_read",
+                json!({ "session_id": "orca-sess-1", "messages": 3 }),
+            )
+            .await
+            .expect("host_session_read");
+        let read_json: Value = serde_json::from_str(&read[0].as_text().unwrap().text).unwrap();
+        assert_eq!(read_json["session_id"], "orca-sess-1");
+        assert_eq!(read_json["last_message"], "final status ok");
+        let msgs = read_json["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[2]["text"], "final status ok");
+
+        // 4. host_session_launch works directly by project name without host_projects_list.
+        let launched = mcp
+            .dispatch(
+                "host_session_launch",
+                json!({
+                    "project": "agent-desktop",
+                    "prompt": "-start investigating",
+                    "title": "Fix Copilot launch",
+                    "worktree": "auto"
+                }),
+            )
+            .await
+            .expect("host_session_launch");
+        let launched_json: Value =
+            serde_json::from_str(&launched[0].as_text().unwrap().text).unwrap();
+        assert_eq!(launched_json["session_id"], "orca-sess-new");
+        assert_eq!(launched_json["host_kind"], "orca");
+        assert_eq!(launched_json["status"], "starting");
+        assert_eq!(launched_json["device"], "local");
+
+        // 5. host_session_send with steer.
+        let sent = mcp
+            .dispatch(
+                "host_session_send",
+                json!({
+                    "session_id": "orca-sess-new",
+                    "message": "Check tests too",
+                    "steer": true
+                }),
+            )
+            .await
+            .expect("host_session_send");
+        let sent_json: Value = serde_json::from_str(&sent[0].as_text().unwrap().text).unwrap();
+        assert_eq!(sent_json["session_id"], "orca-sess-new");
+        assert_eq!(sent_json["delivered"], true);
+        assert_eq!(sent_json["last_message"], "steered update");
+
+        // 6. Boundary validation rejects blank required fields, messages=0, and unknown fields.
+        assert!(
+            mcp.dispatch("host_session_read", json!({ "session_id": "   " }))
+                .await
+                .is_err()
+        );
+        assert!(
+            mcp.dispatch(
+                "host_session_read",
+                json!({ "session_id": "orca-sess-1", "messages": 0 })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            mcp.dispatch(
+                "host_session_launch",
+                json!({ "project": "", "prompt": "hi" })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            mcp.dispatch(
+                "host_session_launch",
+                json!({ "project": "agent-desktop", "prompt": "  " })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            mcp.dispatch(
+                "host_session_send",
+                json!({ "session_id": "orca-sess-new", "message": "" })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            mcp.dispatch("host_projects_list", json!({ "unexpected": true }))
+                .await
+                .is_err()
+        );
+
+        // Verify recorded board CLI invocations: remote alias mapped, leading-hyphen escaped, steer passed.
+        let log_body = std::fs::read_to_string(&args_log).unwrap();
+        assert!(log_body.contains("host projects --device mac-air-dev --json"));
+        assert!(log_body.contains("host sessions --project agent-desktop --active --json"));
+        assert!(log_body.contains("host launch --project agent-desktop --prompt=-start investigating --title Fix Copilot launch --worktree auto --json"));
+        assert!(
+            log_body.contains("host send orca-sess-new --message Check tests too --steer --json")
+        );
     }
 }

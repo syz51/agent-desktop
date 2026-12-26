@@ -399,7 +399,7 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 11);
     for expected in [
         "notify",
         "reminder",
@@ -407,9 +407,43 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
         "threads",
         "fleet_status",
         "allowlist",
+        "host_projects_list",
+        "host_sessions_list",
+        "host_session_read",
+        "host_session_launch",
+        "host_session_send",
     ] {
-        assert!(tools.iter().any(|t| t["name"] == expected));
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "expected copilot MCP tool {expected} in tools/list"
+        );
     }
+
+    // Calling host_session_launch with blank project returns a validation error (not unknown tool).
+    let bad_launch = rpc_roundtrip(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "host_session_launch",
+                "arguments": {
+                    "project": "  ",
+                    "prompt": "test"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_launch["result"]["isError"], Value::Bool(true));
+    assert!(
+        bad_launch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non-empty `project`")
+    );
 
     // Add and list a reminder over live stdio MCP.
     let add_rem = rpc_roundtrip(
