@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use desktop_core::menu::{MenuTitleMatchRank, classify_menu_title_match, resolve_menu_segment};
 use desktop_core::tree::{
     AxNodeData, DEFAULT_PRIMARY_FANOUT, RecordOutcome, SnapshotWalkBuilder, WalkBudget,
     is_decorative_container,
@@ -918,6 +919,10 @@ pub fn read_atspi_text(
     })
 }
 
+const MAX_MENU_SEARCH_NODES: usize = 512;
+const LINUX_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
+    "Verify the menu item names with a snapshot of the application.";
+
 /// Invoke an application menu item via AT-SPI2 by path (e.g. `["File", "New"]`).
 pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
     if path.is_empty() {
@@ -942,16 +947,8 @@ pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
 
         let mut current = (bus, root_path);
         for segment in &path_owned {
-            let needle = segment.trim().to_ascii_lowercase();
-            let Some(found) = find_menu_child(&conn, &current.0, &current.1, &needle, 4).await
-            else {
-                return Err(RpcError::with_next(
-                    ErrorCode::NotFound,
-                    format!("menu item {segment:?} not found in {app_owned:?}"),
-                    "Verify the menu item names with a snapshot of the application.",
-                ));
-            };
-            current = found;
+            current =
+                find_menu_child(&conn, &app_owned, &current.0, &current.1, segment, 4).await?;
         }
         let proxy = uncached_proxy(
             &conn,
@@ -977,33 +974,89 @@ pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
 
 async fn find_menu_child(
     conn: &Connection,
+    app_name: &str,
     bus: &str,
     path: &str,
-    needle: &str,
-    depth: usize,
-) -> Option<(String, String)> {
-    if depth == 0 {
-        return None;
-    }
-    let Ok(proxy) = uncached_proxy(conn, bus, path, "org.a11y.atspi.Accessible").await else {
-        return None;
-    };
-    let children = get_children_via(&proxy).await;
-    for (cbus, cpath) in children {
-        let Ok(cproxy) = uncached_proxy(conn, &cbus, &cpath, "org.a11y.atspi.Accessible").await
-        else {
+    segment: &str,
+    max_depth: usize,
+) -> Result<(String, String), RpcError> {
+    find_menu_child_with(
+        app_name,
+        (bus.to_string(), path.to_string()),
+        segment,
+        max_depth,
+        MAX_MENU_SEARCH_NODES,
+        |cur_bus, cur_path| async move {
+            let Ok(proxy) =
+                uncached_proxy(conn, &cur_bus, &cur_path, "org.a11y.atspi.Accessible").await
+            else {
+                return Vec::new();
+            };
+            get_children_via(&proxy).await
+        },
+        |cbus, cpath| async move {
+            let Ok(cproxy) = uncached_proxy(conn, &cbus, &cpath, "org.a11y.atspi.Accessible").await
+            else {
+                return None;
+            };
+            Some(cproxy.get_property("Name").await.unwrap_or_default())
+        },
+    )
+    .await
+}
+
+async fn find_menu_child_with<FChildren, ChildrenFut, FName, NameFut>(
+    app_name: &str,
+    root: (String, String),
+    segment: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    mut fetch_children: FChildren,
+    mut fetch_name: FName,
+) -> Result<(String, String), RpcError>
+where
+    FChildren: FnMut(String, String) -> ChildrenFut,
+    ChildrenFut: std::future::Future<Output = Vec<(String, String)>>,
+    FName: FnMut(String, String) -> NameFut,
+    NameFut: std::future::Future<Output = Option<String>>,
+{
+    let mut queue = VecDeque::new();
+    queue.push_back((root.0, root.1, 0usize));
+    let mut visited = 0usize;
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+
+    while let Some((cur_bus, cur_path, depth)) = queue.pop_front() {
+        if depth >= max_depth || visited >= max_nodes {
             continue;
-        };
-        let name: String = cproxy.get_property("Name").await.unwrap_or_default();
-        if !name.is_empty() && name.trim().to_ascii_lowercase() == needle {
-            return Some((cbus, cpath));
         }
-        if let Some(found) = Box::pin(find_menu_child(conn, &cbus, &cpath, needle, depth - 1)).await
-        {
-            return Some(found);
+        for (cbus, cpath) in fetch_children(cur_bus, cur_path).await {
+            if visited >= max_nodes {
+                break;
+            }
+            visited += 1;
+            let Some(name) = fetch_name(cbus.clone(), cpath.clone()).await else {
+                continue;
+            };
+            if classify_menu_title_match(segment, &name) == Some(MenuTitleMatchRank::Exact) {
+                return Ok((cbus, cpath));
+            }
+            if !name.trim().is_empty() {
+                candidates.push((name, cbus.clone(), cpath.clone()));
+            }
+            if depth + 1 < max_depth {
+                queue.push_back((cbus, cpath, depth + 1));
+            }
         }
     }
-    None
+
+    let idx = resolve_menu_segment(
+        app_name,
+        segment,
+        candidates.iter().map(|(name, _, _)| name.as_str()),
+        LINUX_MENU_NOT_FOUND_FALLBACK_NEXT,
+    )?;
+    let (_, found_bus, found_path) = candidates.swap_remove(idx);
+    Ok((found_bus, found_path))
 }
 
 async fn find_atspi_target(
@@ -1620,5 +1673,87 @@ mod tests {
             );
         }
         assert_eq!(store.resolve("@e1").unwrap().ref_id, "@e1");
+    }
+
+    #[tokio::test]
+    async fn find_menu_child_with_matches_unicode_ellipsis_and_reports_available_titles() {
+        let tree: HashMap<&str, (&str, Vec<&str>)> = HashMap::from([
+            ("/file", ("File", vec!["/file/menu"])),
+            (
+                "/file/menu",
+                (
+                    "",
+                    vec![
+                        "/file/sep",
+                        "/file/open_ellipsis",
+                        "/file/open_exact",
+                        "/file/save_as",
+                        "/file/uber",
+                    ],
+                ),
+            ),
+            ("/file/sep", ("", vec![])),
+            ("/file/open_ellipsis", ("Open…", vec![])),
+            ("/file/open_exact", ("Open", vec![])),
+            ("/file/save_as", ("Save As…", vec![])),
+            ("/file/uber", ("Über…", vec![])),
+        ]);
+
+        let search = |segment: &str| {
+            let tree = &tree;
+            let segment = segment.to_string();
+            async move {
+                find_menu_child_with(
+                    "Editor",
+                    ("bus".into(), "/file".into()),
+                    &segment,
+                    4,
+                    64,
+                    |_, path| {
+                        let children = tree
+                            .get(path.as_str())
+                            .map(|(_, c)| {
+                                c.iter()
+                                    .map(|p| ("bus".to_string(), (*p).to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        async move { children }
+                    },
+                    |_, path| {
+                        let name = tree.get(path.as_str()).map(|(n, _)| (*n).to_string());
+                        async move { name }
+                    },
+                )
+                .await
+            }
+        };
+
+        // Exact match beats earlier ellipsis-relaxed sibling.
+        let (_, path) = search("Open").await.unwrap();
+        assert_eq!(path, "/file/open_exact");
+
+        // ASCII `...` prefers `Open…` over plain `Open`.
+        let (_, path) = search("Open...").await.unwrap();
+        assert_eq!(path, "/file/open_ellipsis");
+
+        // Omitted ellipsis and Unicode case-folding both match cleanly.
+        let (_, path) = search("save as").await.unwrap();
+        assert_eq!(path, "/file/save_as");
+        let (_, path) = search("über").await.unwrap();
+        assert_eq!(path, "/file/uber");
+
+        // NotFound lists discovered non-empty titles and omits empty container/separator names.
+        let err = search("Export").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        let next = err.next.as_deref().unwrap_or("");
+        assert!(next.contains("\"Open…\""), "next: {next}");
+        assert!(next.contains("\"Open\""), "next: {next}");
+        assert!(next.contains("\"Save As…\""), "next: {next}");
+        assert!(next.contains("\"Über…\""), "next: {next}");
+        assert!(
+            !next.contains("\"\""),
+            "empty titles must be filtered: {next}"
+        );
     }
 }

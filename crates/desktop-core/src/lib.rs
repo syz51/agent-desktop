@@ -8,6 +8,7 @@ pub mod clock;
 pub mod engine;
 pub mod frame_ring;
 pub mod kill_switch;
+pub mod menu;
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;
 pub mod policy;
