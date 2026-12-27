@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::ffi::OsStr;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,14 @@ use zbus::{Connection, OwnedObjectPath, Variant};
 use crate::atspi::{block_on_dbus, uncached_proxy};
 use crate::image_encode::{LinuxRawFrame, decode_to_rgba};
 use crate::session::command_exists;
+use crate::subprocess::{
+    CLIPBOARD_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, GRIM_MAX_OUTPUT_BYTES, OutputMode,
+    SubprocessError, run_command_with_timeout, timeout_rpc_error,
+};
+
+const GRIM_TIMEOUT: Duration = Duration::from_secs(5);
+const WAYLAND_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
+const WAYLAND_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Diagnostics summary of available Wayland helper capabilities on this host.
 #[derive(Debug, Clone)]
@@ -63,57 +71,10 @@ pub fn is_screenshot_portal_available() -> bool {
 /// Capture an unannotated RGBA8 frame on Wayland via `grim` or XDG Screenshot portal.
 pub fn capture_wayland_raw(target: &ScreenshotTarget) -> Result<LinuxRawFrame, RpcError> {
     // Fast path 1: `grim` on wlroots compositors (Sway, Hyprland, River, Wayfire).
-    if command_exists("grim") {
-        let mut cmd = Command::new("grim");
-        cmd.args(["-t", "png"]);
-        let mut custom_bounds: Option<Rect> = None;
-        if let ScreenshotTarget::Region {
-            x,
-            y,
-            width,
-            height,
-            ..
-        } = target
-        {
-            cmd.args([
-                "-g",
-                &format!(
-                    "{},{} {}x{}",
-                    x.round() as i32,
-                    y.round() as i32,
-                    width.round().max(1.0) as u32,
-                    height.round().max(1.0) as u32
-                ),
-            ]);
-            custom_bounds = Some(Rect {
-                x: *x,
-                y: *y,
-                width: *width,
-                height: *height,
-            });
-        }
-        cmd.arg("-");
-        let out = cmd.output().map_err(|e| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("grim execution failed: {e}"),
-            )
-        })?;
-        if out.status.success() && !out.stdout.is_empty() {
-            let (rgba, w, h) = decode_to_rgba(&out.stdout)?;
-            let bounds = custom_bounds.unwrap_or(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f64::from(w),
-                height: f64::from(h),
-            });
-            return Ok(LinuxRawFrame {
-                rgba,
-                width: w,
-                height: h,
-                display_bounds: bounds,
-            });
-        }
+    if command_exists("grim")
+        && let Some(frame) = capture_grim_with(OsStr::new("grim"), target, GRIM_TIMEOUT)?
+    {
+        return Ok(frame);
     }
 
     // Fast path 2: XDG Desktop Portal Screenshot (GNOME, KDE, wlroots portal).
@@ -131,6 +92,98 @@ pub fn capture_wayland_raw(target: &ScreenshotTarget) -> Result<LinuxRawFrame, R
         height: h,
         display_bounds: bounds,
     })
+}
+
+fn capture_grim_with(
+    bin: &OsStr,
+    target: &ScreenshotTarget,
+    timeout: Duration,
+) -> Result<Option<LinuxRawFrame>, RpcError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["-t", "png"]);
+    let mut custom_bounds: Option<Rect> = None;
+    if let ScreenshotTarget::Region {
+        x,
+        y,
+        width,
+        height,
+        ..
+    } = target
+    {
+        cmd.args([
+            "-g",
+            &format!(
+                "{},{} {}x{}",
+                x.round() as i32,
+                y.round() as i32,
+                width.round().max(1.0) as u32,
+                height.round().max(1.0) as u32
+            ),
+        ]);
+        custom_bounds = Some(Rect {
+            x: *x,
+            y: *y,
+            width: *width,
+            height: *height,
+        });
+    }
+    cmd.arg("-");
+    let out = match run_command_with_timeout(
+        cmd,
+        None,
+        OutputMode::Capture {
+            max_bytes: GRIM_MAX_OUTPUT_BYTES,
+        },
+        timeout,
+    ) {
+        Ok(out) => out,
+        Err(SubprocessError::TimedOut {
+            timeout: elapsed,
+            pid,
+        }) => {
+            tracing::warn!(
+                tool = "grim",
+                pid,
+                timeout_ms = elapsed.as_millis(),
+                "Wayland screenshot helper timed out"
+            );
+            return Err(timeout_rpc_error(
+                "grim",
+                elapsed,
+                "Check whether the Wayland compositor is responsive, or retry with XDG screenshot portal / Xvfb.",
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("grim execution failed: {err}"),
+            ));
+        }
+    };
+    if out.status.success() && !out.stdout.is_empty() {
+        let (rgba, w, h) = decode_to_rgba(&out.stdout)?;
+        let bounds = custom_bounds.unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(w),
+            height: f64::from(h),
+        });
+        return Ok(Some(LinuxRawFrame {
+            rgba,
+            width: w,
+            height: h,
+            display_bounds: bounds,
+        }));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        tracing::debug!(
+            status = %out.status,
+            stderr = stderr.trim(),
+            "grim did not produce a frame; falling back to Wayland screenshot portal"
+        );
+    }
+    Ok(None)
 }
 
 /// Capture a screenshot on a pure Wayland session via `grim` (wlroots) or XDG Screenshot portal.
@@ -312,16 +365,45 @@ fn portal_screenshot_bytes() -> Result<Vec<u8>, RpcError> {
 }
 
 pub fn read_wayland_clipboard() -> Result<String, RpcError> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain"])
-        .output()
-        .map_err(|e| {
-            RpcError::with_next(
+    read_wayland_clipboard_with(OsStr::new("wl-paste"), WAYLAND_CLIPBOARD_TIMEOUT)
+}
+
+fn read_wayland_clipboard_with(bin: &OsStr, timeout: Duration) -> Result<String, RpcError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["--no-newline", "--type", "text/plain"]);
+    let out = match run_command_with_timeout(
+        cmd,
+        None,
+        OutputMode::Capture {
+            max_bytes: CLIPBOARD_MAX_OUTPUT_BYTES,
+        },
+        timeout,
+    ) {
+        Ok(out) => out,
+        Err(SubprocessError::TimedOut {
+            timeout: elapsed,
+            pid,
+        }) => {
+            tracing::warn!(
+                tool = "wl-paste",
+                pid,
+                timeout_ms = elapsed.as_millis(),
+                "Wayland clipboard read helper timed out"
+            );
+            return Err(timeout_rpc_error(
+                "wl-paste",
+                elapsed,
+                "The Wayland clipboard owner did not respond in time; check whether the source application is frozen or retry.",
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::with_next(
                 ErrorCode::BackendError,
-                format!("wl-paste failed: {e}"),
+                format!("wl-paste failed: {err}"),
                 "Install wl-clipboard (`sudo apt install wl-clipboard`).",
-            )
-        })?;
+            ));
+        }
+    };
     if !out.status.success() {
         return Err(RpcError::new(
             ErrorCode::BackendError,
@@ -332,58 +414,100 @@ pub fn read_wayland_clipboard() -> Result<String, RpcError> {
 }
 
 pub fn write_wayland_clipboard(text: &str) -> Result<(), RpcError> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", "text/plain;charset=utf-8"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            RpcError::with_next(
+    write_wayland_clipboard_with(OsStr::new("wl-copy"), text, WAYLAND_CLIPBOARD_TIMEOUT)
+}
+
+fn write_wayland_clipboard_with(
+    bin: &OsStr,
+    text: &str,
+    timeout: Duration,
+) -> Result<(), RpcError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["--type", "text/plain;charset=utf-8"]);
+    // Preserve Stdio::null() on stdout/stderr so wl-copy's forked selection-owner child
+    // never holds captured pipes open after the parent exits.
+    let out = match run_command_with_timeout(cmd, Some(text.as_bytes()), OutputMode::Null, timeout)
+    {
+        Ok(out) => out,
+        Err(SubprocessError::TimedOut {
+            timeout: elapsed,
+            pid,
+        }) => {
+            tracing::warn!(
+                tool = "wl-copy",
+                pid,
+                timeout_ms = elapsed.as_millis(),
+                "Wayland clipboard write helper timed out"
+            );
+            return Err(timeout_rpc_error(
+                "wl-copy",
+                elapsed,
+                "The Wayland compositor or wl-copy did not respond in time; verify WAYLAND_DISPLAY is active and retry.",
+            ));
+        }
+        Err(SubprocessError::Spawn(err)) => {
+            return Err(RpcError::with_next(
                 ErrorCode::BackendError,
-                format!("wl-copy failed: {e}"),
+                format!("wl-copy failed: {err}"),
                 "Install wl-clipboard (`sudo apt install wl-clipboard`).",
-            )
-        })?;
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())
-    } else {
-        Ok(())
+            ));
+        }
+        Err(SubprocessError::Wait(err)) => {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("wl-copy wait: {err}"),
+            ));
+        }
     };
-    // Always reap the child process even if stdin write fails (e.g. BrokenPipe on early exit).
-    let status = child
-        .wait()
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("wl-copy wait: {e}")))?;
-    if !status.success() {
+    if !out.status.success() {
         return Err(RpcError::new(
             ErrorCode::BackendError,
             "wl-copy exited with non-zero status",
         ));
     }
-    write_res.map_err(|e| {
-        RpcError::new(
+    if let Some(err) = out.stdin_error {
+        return Err(RpcError::new(
             ErrorCode::BackendError,
-            format!("wl-copy write failed: {e}"),
-        )
-    })?;
+            format!("wl-copy write failed: {err}"),
+        ));
+    }
     Ok(())
 }
 
 pub fn clear_wayland_clipboard() -> Result<(), RpcError> {
-    let status = Command::new("wl-copy")
-        .arg("--clear")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| {
-            RpcError::with_next(
+    clear_wayland_clipboard_with(OsStr::new("wl-copy"), WAYLAND_CLIPBOARD_TIMEOUT)
+}
+
+fn clear_wayland_clipboard_with(bin: &OsStr, timeout: Duration) -> Result<(), RpcError> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--clear");
+    let out = match run_command_with_timeout(cmd, None, OutputMode::Null, timeout) {
+        Ok(out) => out,
+        Err(SubprocessError::TimedOut {
+            timeout: elapsed,
+            pid,
+        }) => {
+            tracing::warn!(
+                tool = "wl-copy --clear",
+                pid,
+                timeout_ms = elapsed.as_millis(),
+                "Wayland clipboard clear helper timed out"
+            );
+            return Err(timeout_rpc_error(
+                "wl-copy --clear",
+                elapsed,
+                "The Wayland compositor or wl-copy did not respond in time; verify WAYLAND_DISPLAY is active and retry.",
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::with_next(
                 ErrorCode::BackendError,
-                format!("wl-copy --clear failed: {e}"),
+                format!("wl-copy --clear failed: {err}"),
                 "Install wl-clipboard (`sudo apt install wl-clipboard`).",
-            )
-        })?;
-    if !status.success() {
+            ));
+        }
+    };
+    if !out.status.success() {
         return Err(RpcError::new(
             ErrorCode::BackendError,
             "wl-copy --clear exited with non-zero status",
@@ -490,11 +614,7 @@ pub fn wayland_scroll(
 
 pub fn wayland_type_text(text: &str) -> Result<StepExecInfo, RpcError> {
     if command_exists("wtype") {
-        let status = Command::new("wtype")
-            .arg("--")
-            .arg(text)
-            .status()
-            .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("wtype failed: {e}")))?;
+        let status = run_wtype_with(OsStr::new("wtype"), &["--", text], WAYLAND_INPUT_TIMEOUT)?;
         if status.success() {
             return Ok(StepExecInfo {
                 detail: format!("wtype entered {} chars", text.chars().count()),
@@ -775,10 +895,7 @@ pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, Rp
 
     let count = repeat.max(1);
     for _ in 0..count {
-        let status = Command::new("wtype")
-            .args(&args)
-            .status()
-            .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("wtype failed: {e}")))?;
+        let status = run_wtype_with(OsStr::new("wtype"), &args, WAYLAND_INPUT_TIMEOUT)?;
         if !status.success() {
             return Err(RpcError::new(
                 ErrorCode::BackendError,
@@ -792,15 +909,94 @@ pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, Rp
     })
 }
 
+fn run_wtype_with(bin: &OsStr, args: &[&str], timeout: Duration) -> Result<ExitStatus, RpcError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let out = match run_command_with_timeout(
+        cmd,
+        None,
+        OutputMode::Capture {
+            max_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        },
+        timeout,
+    ) {
+        Ok(out) => out,
+        Err(SubprocessError::TimedOut {
+            timeout: elapsed,
+            pid,
+        }) => {
+            tracing::warn!(
+                tool = "wtype",
+                pid,
+                timeout_ms = elapsed.as_millis(),
+                "Wayland keyboard helper timed out"
+            );
+            return Err(timeout_rpc_error(
+                "wtype",
+                elapsed,
+                "Check whether the Wayland compositor supports virtual-keyboard input and is responsive, or retry with ydotool / Xvfb.",
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("wtype failed: {err}"),
+            ));
+        }
+    };
+    Ok(out.status)
+}
+
 fn run_ydotool(args: &[&str]) -> Result<(), RpcError> {
-    let status = Command::new("ydotool")
-        .args(args)
-        .status()
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("ydotool failed: {e}")))?;
-    if !status.success() {
+    run_ydotool_with(OsStr::new("ydotool"), args, WAYLAND_INPUT_TIMEOUT)
+}
+
+fn run_ydotool_with(bin: &OsStr, args: &[&str], timeout: Duration) -> Result<(), RpcError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let out = match run_command_with_timeout(
+        cmd,
+        None,
+        OutputMode::Capture {
+            max_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        },
+        timeout,
+    ) {
+        Ok(out) => out,
+        Err(SubprocessError::TimedOut {
+            timeout: elapsed,
+            pid,
+        }) => {
+            tracing::warn!(
+                tool = "ydotool",
+                pid,
+                timeout_ms = elapsed.as_millis(),
+                "Wayland input helper timed out"
+            );
+            return Err(timeout_rpc_error(
+                "ydotool",
+                elapsed,
+                "Ensure ydotoold is running and responsive with /dev/uinput access, or run under X11/Xvfb.",
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!("ydotool failed: {err}"),
+            ));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("ydotool {:?} exited with {}", args, out.status)
+        } else {
+            format!("ydotool {:?} exited with {}: {detail}", args, out.status)
+        };
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
-            format!("ydotool {:?} exited with {status}", args),
+            msg,
             "Ensure ydotoold is running and your user has access to /dev/uinput.",
         ));
     }
@@ -1085,5 +1281,196 @@ mod tests {
             .unwrap_err();
             assert_eq!(concurrent_err.code, ErrorCode::StoppedByUser);
         }
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(
+        dir: &std::path::Path,
+        name: &str,
+        body: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write test script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wayland_helpers_handle_capture_stdin_non_zero_and_timeout_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. grim: valid 1x1 PNG capture, non-zero exit fallback (Ok(None)), and timeout.
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]));
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode 1x1 png");
+        }
+        let png_path = dir.path().join("frame.png");
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+
+        let grim_ok = write_executable_script(
+            dir.path(),
+            "grim-ok",
+            &format!("#!/bin/sh\ncat '{}'\n", png_path.display()),
+        );
+        let grim_fail = write_executable_script(dir.path(), "grim-fail", "#!/bin/sh\nexit 1\n");
+        let grim_slow =
+            write_executable_script(dir.path(), "grim-slow", "#!/bin/sh\nexec sleep 60\n");
+
+        let target = ScreenshotTarget::Display { index: None };
+        let frame = capture_grim_with(grim_ok.as_os_str(), &target, Duration::from_secs(2))
+            .expect("grim ok")
+            .expect("grim frame");
+        assert_eq!((frame.width, frame.height), (1, 1));
+
+        let fallback = capture_grim_with(grim_fail.as_os_str(), &target, Duration::from_secs(2))
+            .expect("grim non-zero should fall through");
+        assert!(fallback.is_none());
+
+        let err =
+            match capture_grim_with(grim_slow.as_os_str(), &target, Duration::from_millis(120)) {
+                Err(err) => err,
+                Ok(_) => panic!("stalled grim must time out"),
+            };
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        // 2. wl-paste: stdout capture, non-zero exit, and timeout.
+        let paste_ok = write_executable_script(
+            dir.path(),
+            "wl-paste-ok",
+            "#!/bin/sh\nprintf 'hello-wayland'\n",
+        );
+        let paste_fail =
+            write_executable_script(dir.path(), "wl-paste-fail", "#!/bin/sh\nexit 1\n");
+        let paste_slow =
+            write_executable_script(dir.path(), "wl-paste-slow", "#!/bin/sh\nexec sleep 60\n");
+
+        assert_eq!(
+            read_wayland_clipboard_with(paste_ok.as_os_str(), Duration::from_secs(2))
+                .expect("wl-paste ok"),
+            "hello-wayland"
+        );
+        let err = read_wayland_clipboard_with(paste_fail.as_os_str(), Duration::from_secs(2))
+            .expect_err("wl-paste non-zero");
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        let err = read_wayland_clipboard_with(paste_slow.as_os_str(), Duration::from_millis(120))
+            .expect_err("wl-paste timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        // 3. wl-copy write & --clear: stdin delivery with background fork, non-zero, and timeout.
+        let clip_out = dir.path().join("wl-copy.out");
+        let bg_pid_file = dir.path().join("wl-copy.bg.pid");
+        let copy_ok = write_executable_script(
+            dir.path(),
+            "wl-copy-ok",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--clear\" ]; then : > '{}'; exit 0; fi\ncat > '{}'\nsleep 30 </dev/null & echo $! > '{}'\nexit 0\n",
+                clip_out.display(),
+                clip_out.display(),
+                bg_pid_file.display()
+            ),
+        );
+        let copy_fail = write_executable_script(dir.path(), "wl-copy-fail", "#!/bin/sh\nexit 1\n");
+        let copy_slow =
+            write_executable_script(dir.path(), "wl-copy-slow", "#!/bin/sh\nexec sleep 60\n");
+
+        let start = Instant::now();
+        write_wayland_clipboard_with(copy_ok.as_os_str(), "copied-text", Duration::from_secs(3))
+            .expect("wl-copy write ok");
+        if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
+            let trimmed = bg_pid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("kill").args(["-9", trimmed]).status();
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(&clip_out).expect("read copied file"),
+            "copied-text"
+        );
+
+        clear_wayland_clipboard_with(copy_ok.as_os_str(), Duration::from_secs(2))
+            .expect("wl-copy --clear ok");
+        assert_eq!(
+            std::fs::read_to_string(&clip_out).expect("read cleared file"),
+            ""
+        );
+
+        let err = write_wayland_clipboard_with(copy_fail.as_os_str(), "x", Duration::from_secs(2))
+            .expect_err("wl-copy fail");
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        let err =
+            write_wayland_clipboard_with(copy_slow.as_os_str(), "x", Duration::from_millis(120))
+                .expect_err("wl-copy write timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        let err = clear_wayland_clipboard_with(copy_fail.as_os_str(), Duration::from_secs(2))
+            .expect_err("wl-copy --clear fail");
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        let err = clear_wayland_clipboard_with(copy_slow.as_os_str(), Duration::from_millis(120))
+            .expect_err("wl-copy --clear timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        // 4. wtype & ydotool: normal, non-zero exit, and timeout.
+        let tool_ok = write_executable_script(dir.path(), "tool-ok", "#!/bin/sh\nexit 0\n");
+        let tool_fail = write_executable_script(dir.path(), "tool-fail", "#!/bin/sh\nexit 2\n");
+        let tool_slow =
+            write_executable_script(dir.path(), "tool-slow", "#!/bin/sh\nexec sleep 60\n");
+
+        assert!(
+            run_wtype_with(tool_ok.as_os_str(), &["--", "hi"], Duration::from_secs(2))
+                .expect("wtype ok")
+                .success()
+        );
+        assert!(
+            !run_wtype_with(tool_fail.as_os_str(), &["--", "hi"], Duration::from_secs(2))
+                .expect("wtype non-zero returns status")
+                .success()
+        );
+        let err = run_wtype_with(
+            tool_slow.as_os_str(),
+            &["--", "hi"],
+            Duration::from_millis(120),
+        )
+        .expect_err("wtype timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        run_ydotool_with(
+            tool_ok.as_os_str(),
+            &["click", "0xC0"],
+            Duration::from_secs(2),
+        )
+        .expect("ydotool ok");
+        let err = run_ydotool_with(
+            tool_fail.as_os_str(),
+            &["click", "0xC0"],
+            Duration::from_secs(2),
+        )
+        .expect_err("ydotool fail");
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.next.is_some());
+
+        let err = run_ydotool_with(
+            tool_slow.as_os_str(),
+            &["click", "0xC0"],
+            Duration::from_millis(120),
+        )
+        .expect_err("ydotool timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
     }
 }
