@@ -3,7 +3,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use desktop_core::menu::{MenuTitleMatchRank, classify_menu_title_match, resolve_menu_segment};
+use desktop_core::menu::{
+    MenuTitleMatchRank, classify_menu_title_match, ensure_menu_item_enabled, resolve_menu_segment,
+};
 use desktop_core::tree::{
     AxNodeData, DEFAULT_PRIMARY_FANOUT, RecordOutcome, SnapshotWalkBuilder, WalkBudget,
     is_decorative_container,
@@ -923,6 +925,91 @@ const MAX_MENU_SEARCH_NODES: usize = 512;
 const LINUX_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
     "Verify the menu item names with a snapshot of the application.";
 
+/// AT-SPI2 `AtspiStateType` bit positions from `at-spi2-core/atspi/atspi-constants.h`
+/// (`org.a11y.atspi.Accessible.GetState` returns a `Vec<u32>` bitmask).
+const ATSPI_STATE_INVALID_BIT: u32 = 0;
+const ATSPI_STATE_ENABLED_BIT: u32 = 8;
+const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
+
+fn atspi_state_has_bit(states: &[u32], bit: u32) -> bool {
+    let word = (bit / 32) as usize;
+    let shift = bit % 32;
+    states
+        .get(word)
+        .is_some_and(|bits| (bits & (1u32 << shift)) != 0)
+}
+
+/// Decode whether an AT-SPI2 node is enabled and sensitive from `Accessible.GetState()`.
+///
+/// Returns `None` when the state bitset is empty or contains no valid state bits (e.g.
+/// toolkits that do not report AT-SPI2 states) so callers degrade safely. Otherwise requires
+/// both `ATSPI_STATE_ENABLED` (bit 8) and `ATSPI_STATE_SENSITIVE` (bit 24).
+fn decode_atspi_enabled(states: &[u32]) -> Option<bool> {
+    let has_valid_state = states.iter().enumerate().any(|(idx, &word)| {
+        let effective = if idx == 0 {
+            word & !(1u32 << ATSPI_STATE_INVALID_BIT)
+        } else {
+            word
+        };
+        effective != 0
+    });
+    if !has_valid_state {
+        return None;
+    }
+    Some(
+        atspi_state_has_bit(states, ATSPI_STATE_ENABLED_BIT)
+            && atspi_state_has_bit(states, ATSPI_STATE_SENSITIVE_BIT),
+    )
+}
+
+async fn get_states(conn: &Connection, bus: &str, path: &str) -> Option<Vec<u32>> {
+    let proxy = uncached_proxy(conn, bus, path, "org.a11y.atspi.Accessible")
+        .await
+        .ok()?;
+    match proxy.call::<_, _, Vec<u32>>("GetState", &()).await {
+        Ok(states) => Some(states),
+        Err(_) => {
+            evict_closed_atspi_conn(conn);
+            None
+        }
+    }
+}
+
+async fn invoke_menu_node_with<FStates, StatesFut, FAction, ActionFut>(
+    app_name: &str,
+    path: &[String],
+    fetch_states: FStates,
+    do_action: FAction,
+) -> Result<String, RpcError>
+where
+    FStates: FnOnce() -> StatesFut,
+    StatesFut: std::future::Future<Output = Option<Vec<u32>>>,
+    FAction: FnOnce() -> ActionFut,
+    ActionFut: std::future::Future<Output = Result<bool, RpcError>>,
+{
+    let enabled = fetch_states()
+        .await
+        .as_deref()
+        .and_then(decode_atspi_enabled);
+    ensure_menu_item_enabled(enabled, app_name, path)?;
+    let invoked = do_action().await?;
+    if !invoked {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!(
+                "AT-SPI menu action returned false for {} in {app_name}",
+                path.join(" > ")
+            ),
+            "Ensure the menu item is enabled and activatable in the current window state, or verify the menu path with a snapshot.",
+        ));
+    }
+    Ok(format!(
+        "invoked AT-SPI menu {} > {}",
+        app_name,
+        path.join(" > ")
+    ))
+}
+
 /// Invoke an application menu item via AT-SPI2 by path (e.g. `["File", "New"]`).
 pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
     if path.is_empty() {
@@ -950,25 +1037,30 @@ pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
             current =
                 find_menu_child(&conn, &app_owned, &current.0, &current.1, segment, 4).await?;
         }
-        let proxy = uncached_proxy(
-            &conn,
-            current.0.as_str(),
-            current.1.as_str(),
-            "org.a11y.atspi.Action",
+        let (target_bus, target_path) = current;
+        invoke_menu_node_with(
+            &app_owned,
+            &path_owned,
+            || get_states(&conn, &target_bus, &target_path),
+            || async {
+                let proxy = uncached_proxy(
+                    &conn,
+                    target_bus.as_str(),
+                    target_path.as_str(),
+                    "org.a11y.atspi.Action",
+                )
+                .await?;
+                proxy.call("DoAction", &(0i32,)).await.map_err(|e| {
+                    evict_closed_atspi_conn(&conn);
+                    RpcError::with_next(
+                        ErrorCode::BackendError,
+                        format!("menu DoAction failed: {e}"),
+                        "Verify the target app and menu item are still available with a snapshot.",
+                    )
+                })
+            },
         )
-        .await?;
-        let _: bool = proxy.call("DoAction", &(0i32,)).await.map_err(|e| {
-            evict_closed_atspi_conn(&conn);
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("menu DoAction failed: {e}"),
-            )
-        })?;
-        Ok(format!(
-            "invoked AT-SPI menu {} > {}",
-            app_owned,
-            path_owned.join(" > ")
-        ))
+        .await
     })
 }
 
@@ -1755,5 +1847,172 @@ mod tests {
             !next.contains("\"\""),
             "empty titles must be filtered: {next}"
         );
+    }
+
+    #[test]
+    fn decode_atspi_enabled_handles_enabled_disabled_insensitive_and_empty_bitsets() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        const SHOWING: u32 = 1u32 << 25;
+        const VISIBLE: u32 = 1u32 << 30;
+        const INVALID: u32 = 1u32 << ATSPI_STATE_INVALID_BIT;
+
+        // Enabled + sensitive (with or without extra states) => Some(true).
+        assert_eq!(decode_atspi_enabled(&[ENABLED | SENSITIVE, 0]), Some(true));
+        assert_eq!(
+            decode_atspi_enabled(&[ENABLED | SENSITIVE | SHOWING | VISIBLE, 1 << 9]),
+            Some(true)
+        );
+
+        // Missing ENABLED (disabled) => Some(false).
+        assert_eq!(decode_atspi_enabled(&[SENSITIVE | VISIBLE, 0]), Some(false));
+
+        // Missing SENSITIVE (insensitive) => Some(false).
+        assert_eq!(decode_atspi_enabled(&[ENABLED | VISIBLE, 0]), Some(false));
+
+        // Non-empty valid state bits lacking both ENABLED and SENSITIVE => Some(false).
+        assert_eq!(decode_atspi_enabled(&[VISIBLE, 0]), Some(false));
+        assert_eq!(decode_atspi_enabled(&[0, 1 << 9]), Some(false));
+
+        // Empty, all-zero, or INVALID-only bitsets => None (unavailable / degrade safely).
+        assert_eq!(decode_atspi_enabled(&[]), None);
+        assert_eq!(decode_atspi_enabled(&[0]), None);
+        assert_eq!(decode_atspi_enabled(&[0, 0]), None);
+        assert_eq!(decode_atspi_enabled(&[INVALID, 0]), None);
+    }
+
+    #[tokio::test]
+    async fn invoke_menu_node_with_guards_disabled_checks_do_action_and_succeeds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        const VISIBLE: u32 = 1u32 << 30;
+        let path = vec!["File".to_string(), "Save".to_string()];
+
+        // 1. Enabled + sensitive item succeeds when DoAction returns true.
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let ok = invoke_menu_node_with(
+            "Editor",
+            &path,
+            || async { Some(vec![ENABLED | SENSITIVE | VISIBLE, 0]) },
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, "invoked AT-SPI menu Editor > File > Save");
+        assert!(called.load(Ordering::SeqCst));
+
+        // 2. Disabled item (missing ENABLED) returns BackendError and never calls DoAction.
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let err = invoke_menu_node_with(
+            "Editor",
+            &path,
+            || async { Some(vec![SENSITIVE | VISIBLE, 0]) },
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(
+            err.message.contains("File > Save") && err.message.contains("disabled"),
+            "msg: {}",
+            err.message
+        );
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "disabled menu item must not invoke DoAction"
+        );
+
+        // 3. Insensitive item (missing SENSITIVE) returns BackendError and never calls DoAction.
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let err = invoke_menu_node_with(
+            "Editor",
+            &path,
+            || async { Some(vec![ENABLED | VISIBLE, 0]) },
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("disabled"), "msg: {}", err.message);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "insensitive menu item must not invoke DoAction"
+        );
+
+        // 4. Empty or unavailable GetState degrades safely and still invokes DoAction.
+        for states in [None, Some(Vec::new()), Some(vec![0, 0])] {
+            let called = Arc::new(AtomicBool::new(false));
+            let called_clone = Arc::clone(&called);
+            let res = invoke_menu_node_with(
+                "Editor",
+                &path,
+                || async move { states },
+                || async move {
+                    called_clone.store(true, Ordering::SeqCst);
+                    Ok(true)
+                },
+            )
+            .await;
+            assert!(res.is_ok(), "unavailable states should degrade safely");
+            assert!(called.load(Ordering::SeqCst));
+        }
+
+        // 5. DoAction returning false reports BackendError with actionable Next hint.
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let err = invoke_menu_node_with(
+            "Editor",
+            &path,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(
+            err.message.contains("File > Save") && err.message.contains("false"),
+            "msg: {}",
+            err.message
+        );
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(called.load(Ordering::SeqCst));
+
+        // 6. DoAction transport error propagates unchanged.
+        let err = invoke_menu_node_with(
+            "Editor",
+            &path,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async {
+                Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    "menu DoAction failed: bus error",
+                    "retry",
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("bus error"), "msg: {}", err.message);
     }
 }
