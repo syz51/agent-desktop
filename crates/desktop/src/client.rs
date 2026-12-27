@@ -5,12 +5,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::{DateTime, Utc};
 use desktop_proto::rpc::{MAX_SLEEP_MS, MAX_WAIT_TIMEOUT_MS};
 use desktop_proto::{
     ActionStep, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode,
-    FleetConfig, HostEntryStatus, PeerHostConfig, RpcError, RpcMethod, RpcRequest, RpcResponse,
-    RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent, StreamParams, Target,
-    resolve_token,
+    FleetConfig, HostEntryStatus, MAX_SECRET_PROMPT_TTL_SECS, PeerHostConfig, RpcError, RpcMethod,
+    RpcRequest, RpcResponse, RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent,
+    StreamParams, Target, resolve_token,
 };
 use futures_util::future::join_all;
 use rand::RngExt as _;
@@ -23,8 +24,13 @@ const META_HEADER: &str = "x-desktop-meta";
 const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+const SECRET_PROMPT_TIMEOUT_GRACE_MS: u64 = 15_000;
 const REMOTE_TIMEOUT_NEXT_HINT: &str = "The remote desktopd may still be finishing this operation. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
 const LOCAL_POST_SEND_MUTATING_NEXT_HINT: &str = "desktopd may have already executed this request. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
+const LOCAL_TIMEOUT_MUTATING_NEXT_HINT: &str = "The local desktopd may still be finishing or have already executed this request. The wedged UDS connection was dropped; check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
+const LOCAL_TIMEOUT_READONLY_NEXT_HINT: &str = "The wedged local UDS connection was dropped. You may retry this read-only request, or check/restart desktopd (`launchctl kickstart -k gui/$(id -u)/com.syz.agent-desktop`) if it remains unresponsive.";
+const LOCAL_TIMEOUT_PRE_SEND_NEXT_HINT: &str = "No complete request was sent to desktopd before timing out. Check whether desktopd is wedged or overloaded, or restart it (`launchctl kickstart -k gui/$(id -u)/com.syz.agent-desktop`) before retrying.";
+const LOCAL_TIMEOUT_LOCK_NEXT_HINT: &str = "Another local desktopd RPC is still in flight on this client. Wait for it to finish, or check/restart desktopd if it is wedged.";
 
 /// Live NDJSON event stream opened over local UDS or authenticated remote HTTP `/v1/stream`.
 pub struct EventStream {
@@ -380,7 +386,6 @@ impl DesktopClient {
     }
 
     async fn subscribe_local_stream(&self, params: StreamParams) -> Result<EventStream, RpcError> {
-        let mut conn = self.connect_uds().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = RpcRequest {
             id,
@@ -388,9 +393,17 @@ impl DesktopClient {
             caller: Some(self.caller.clone()),
             method: RpcMethod::Stream(params),
         };
-        let resp = send_on(&mut conn, &req)
+        let timeout = default_rpc_timeout(&req.method);
+        let deadline = deadline_for(timeout);
+        let mut conn = self.connect_uds_with_deadline(timeout, deadline).await?;
+        let resp = send_on_with_deadline(&mut conn, &req, timeout, deadline)
             .await
-            .map_err(SendOnError::into_rpc_error)?;
+            .map_err(|err| match err {
+                SendOnError::Timeout { post_send, err } => {
+                    with_local_timeout_hint(err, post_send, true)
+                }
+                other => other.into_rpc_error(),
+            })?;
         match resp.into_result()? {
             RpcResult::StreamStarted { .. } => Ok(EventStream {
                 inner: EventStreamInner::Uds {
@@ -494,7 +507,11 @@ impl DesktopClient {
 
         let local_fut = async {
             let start = Instant::now();
-            match self.call_local(RpcMethod::Status).await {
+            let timeout = list_hosts_peer_timeout(None);
+            match self
+                .call_local_with_timeout(RpcMethod::Status, Some(timeout))
+                .await
+            {
                 Ok(RpcResult::Status(st)) => HostEntryStatus {
                     alias: "local".into(),
                     addr: self.socket_path.display().to_string(),
@@ -614,7 +631,29 @@ impl DesktopClient {
     }
 
     async fn call_local(&self, method: RpcMethod) -> Result<RpcResult, RpcError> {
-        let mut guard = self.conn.lock().await;
+        self.call_local_with_timeout(method, None).await
+    }
+
+    async fn call_local_with_timeout(
+        &self,
+        method: RpcMethod,
+        total_timeout: Option<Duration>,
+    ) -> Result<RpcResult, RpcError> {
+        let timeout = total_timeout.unwrap_or_else(|| default_rpc_timeout(&method));
+        let deadline = deadline_for(timeout);
+
+        let mut guard = tokio::time::timeout_at(deadline, self.conn.lock())
+            .await
+            .map_err(|_| {
+                RpcError::with_next(
+                    ErrorCode::Timeout,
+                    format!(
+                        "local UDS RPC timed out waiting for an in-flight desktopd request after {timeout:?}"
+                    ),
+                    LOCAL_TIMEOUT_LOCK_NEXT_HINT,
+                )
+            })?;
+
         // Take the UDS connection out of `self.conn` while an RPC is in flight so cancelling
         // or timing out `call_local` drops the socket cleanly instead of leaving an unread
         // response frame on a reused stream. Probe pooled sockets before writing so dead or
@@ -623,9 +662,15 @@ impl DesktopClient {
             Some(conn) if is_idle_uds_conn_alive(&conn) => (conn, true),
             Some(stale) => {
                 drop(stale);
-                (self.connect_uds().await?, false)
+                (
+                    self.connect_uds_with_deadline(timeout, deadline).await?,
+                    false,
+                )
             }
-            None => (self.connect_uds().await?, false),
+            None => (
+                self.connect_uds_with_deadline(timeout, deadline).await?,
+                false,
+            ),
         };
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -643,7 +688,7 @@ impl DesktopClient {
         };
 
         let idempotent = method_is_idempotent_for_uds_retry(&req.method);
-        let first_try = send_on(&mut conn, &req).await;
+        let first_try = send_on_with_deadline(&mut conn, &req, timeout, deadline).await;
         let (conn, resp) = match first_try {
             Ok(resp) if resp.id == req.id => (conn, resp),
             Ok(resp) => {
@@ -656,7 +701,8 @@ impl DesktopClient {
                     ),
                 );
                 if reused && idempotent {
-                    self.retry_on_fresh_uds(&req, idempotent).await?
+                    self.retry_on_fresh_uds(&req, idempotent, timeout, deadline)
+                        .await?
                 } else {
                     return Err(with_mutating_post_send_hint(mismatch, idempotent));
                 }
@@ -665,7 +711,8 @@ impl DesktopClient {
             Err(SendOnError::Write(err)) => {
                 drop(conn);
                 if reused {
-                    self.retry_on_fresh_uds(&req, idempotent).await?
+                    self.retry_on_fresh_uds(&req, idempotent, timeout, deadline)
+                        .await?
                 } else {
                     return Err(err);
                 }
@@ -673,10 +720,15 @@ impl DesktopClient {
             Err(SendOnError::PostSend(err)) => {
                 drop(conn);
                 if reused && idempotent {
-                    self.retry_on_fresh_uds(&req, idempotent).await?
+                    self.retry_on_fresh_uds(&req, idempotent, timeout, deadline)
+                        .await?
                 } else {
                     return Err(with_mutating_post_send_hint(err, idempotent));
                 }
+            }
+            Err(SendOnError::Timeout { post_send, err }) => {
+                drop(conn);
+                return Err(with_local_timeout_hint(err, post_send, idempotent));
             }
         };
         *guard = Some(conn);
@@ -690,12 +742,17 @@ impl DesktopClient {
         &self,
         req: &RpcRequest,
         idempotent: bool,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<(Conn, RpcResponse), RpcError> {
-        let mut conn = self.connect_uds().await?;
-        let retry = match send_on(&mut conn, req).await {
+        let mut conn = self.connect_uds_with_deadline(timeout, deadline).await?;
+        let retry = match send_on_with_deadline(&mut conn, req, timeout, deadline).await {
             Ok(resp) => resp,
             Err(SendOnError::PostSend(err)) => {
                 return Err(with_mutating_post_send_hint(err, idempotent));
+            }
+            Err(SendOnError::Timeout { post_send, err }) => {
+                return Err(with_local_timeout_hint(err, post_send, idempotent));
             }
             Err(err) => return Err(err.into_rpc_error()),
         };
@@ -1030,17 +1087,33 @@ impl DesktopClient {
         }
     }
 
-    async fn connect_uds(&self) -> Result<Conn, RpcError> {
-        let stream = UnixStream::connect(&self.socket_path).await.map_err(|err| {
-            RpcError::with_next(
-                ErrorCode::BackendError,
-                format!(
-                    "could not connect to desktopd at {}: {err}",
-                    self.socket_path.display()
-                ),
-                "Start AgentDesktop.app (or run `desktopd` / `launchctl kickstart -k gui/$(id -u)/com.syz.agent-desktop`).",
-            )
-        })?;
+    async fn connect_uds_with_deadline(
+        &self,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<Conn, RpcError> {
+        let stream = tokio::time::timeout_at(deadline, UnixStream::connect(&self.socket_path))
+            .await
+            .map_err(|_| {
+                RpcError::with_next(
+                    ErrorCode::Timeout,
+                    format!(
+                        "connecting to desktopd at {} timed out after {timeout:?}",
+                        self.socket_path.display()
+                    ),
+                    LOCAL_TIMEOUT_PRE_SEND_NEXT_HINT,
+                )
+            })?
+            .map_err(|err| {
+                RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!(
+                        "could not connect to desktopd at {}: {err}",
+                        self.socket_path.display()
+                    ),
+                    "Start AgentDesktop.app (or run `desktopd` / `launchctl kickstart -k gui/$(id -u)/com.syz.agent-desktop`).",
+                )
+            })?;
         let (r, w) = stream.into_split();
         Ok(Conn {
             reader: BufReader::new(r),
@@ -1154,11 +1227,29 @@ fn step_wait_budget_ms(step: &ActionStep) -> u64 {
     }
 }
 
-/// Compute a method-aware total HTTP timeout for remote Tailscale RPCs.
+/// Compute a method-aware total RPC timeout for local UDS and remote Tailscale RPCs.
 ///
-/// Preserves the 30s baseline for fast RPCs while adding declared `Act` wait/sleep/query
-/// budgets, `Wait.timeout_ms`, and `SessionStart.wait_for_lease_ms` up to [`MAX_RPC_TIMEOUT_MS`].
+/// Preserves the 30s baseline for fast RPCs, adds declared `Act` wait/sleep/query budgets,
+/// `Wait.timeout_ms`, and `SessionStart.wait_for_lease_ms` up to [`MAX_RPC_TIMEOUT_MS`], and
+/// scales `RequestSecretPrompt` to the remaining time until `expires_at` (clamped to
+/// [`MAX_SECRET_PROMPT_TTL_SECS`]) plus [`SECRET_PROMPT_TIMEOUT_GRACE_MS`] so long human secret
+/// waits are never prematurely truncated at 30s.
 fn default_rpc_timeout(method: &RpcMethod) -> Duration {
+    default_rpc_timeout_at(method, Utc::now())
+}
+
+fn default_rpc_timeout_at(method: &RpcMethod, now: DateTime<Utc>) -> Duration {
+    if let RpcMethod::RequestSecretPrompt(params) = method {
+        let max_ttl = Duration::from_secs(u64::try_from(MAX_SECRET_PROMPT_TTL_SECS).unwrap_or(0));
+        let remaining = (params.expires_at - now)
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+            .min(max_ttl);
+        return remaining
+            .saturating_add(Duration::from_millis(SECRET_PROMPT_TIMEOUT_GRACE_MS))
+            .max(Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS));
+    }
+
     let extra_ms: u64 = match method {
         RpcMethod::Act(params) if !params.dry_run => {
             params.steps.iter().fold(0_u64, |acc, step| {
@@ -1176,6 +1267,12 @@ fn default_rpc_timeout(method: &RpcMethod) -> Duration {
         .saturating_add(extra_ms)
         .min(MAX_RPC_TIMEOUT_MS);
     Duration::from_millis(total_ms)
+}
+
+fn deadline_for(timeout: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(31_536_000))
 }
 
 fn is_non_connect_timeout(err: &reqwest::Error) -> bool {
@@ -1278,6 +1375,20 @@ fn with_mutating_post_send_hint(mut err: RpcError, idempotent: bool) -> RpcError
     err
 }
 
+fn with_local_timeout_hint(mut err: RpcError, post_send: bool, idempotent: bool) -> RpcError {
+    if err.next.is_none() {
+        let hint = if !post_send {
+            LOCAL_TIMEOUT_PRE_SEND_NEXT_HINT
+        } else if idempotent {
+            LOCAL_TIMEOUT_READONLY_NEXT_HINT
+        } else {
+            LOCAL_TIMEOUT_MUTATING_NEXT_HINT
+        };
+        err.next = Some(hint.into());
+    }
+    err
+}
+
 #[derive(Debug)]
 enum SendOnError {
     /// Failed to serialize the request before writing to the socket.
@@ -1286,17 +1397,33 @@ enum SendOnError {
     Write(RpcError),
     /// Failed while reading/decoding the response after request bytes were sent (post-send).
     PostSend(RpcError),
+    /// Timed out while writing (`post_send == false`) or waiting for a response (`post_send == true`).
+    Timeout { post_send: bool, err: RpcError },
 }
 
 impl SendOnError {
     fn into_rpc_error(self) -> RpcError {
         match self {
-            Self::Encode(err) | Self::Write(err) | Self::PostSend(err) => err,
+            Self::Encode(err)
+            | Self::Write(err)
+            | Self::PostSend(err)
+            | Self::Timeout { err, .. } => err,
         }
     }
 }
 
+#[cfg(test)]
 async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, SendOnError> {
+    let timeout = Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS);
+    send_on_with_deadline(conn, req, timeout, deadline_for(timeout)).await
+}
+
+async fn send_on_with_deadline(
+    conn: &mut Conn,
+    req: &RpcRequest,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<RpcResponse, SendOnError> {
     let mut payload = serde_json::to_vec(req).map_err(|e| {
         SendOnError::Encode(RpcError::new(
             ErrorCode::Internal,
@@ -1304,26 +1431,47 @@ async fn send_on(conn: &mut Conn, req: &RpcRequest) -> Result<RpcResponse, SendO
         ))
     })?;
     payload.push(b'\n');
-    conn.writer.write_all(&payload).await.map_err(|e| {
-        SendOnError::Write(RpcError::new(
-            ErrorCode::BackendError,
-            format!("socket write: {e}"),
-        ))
-    })?;
-    conn.writer.flush().await.map_err(|e| {
-        SendOnError::Write(RpcError::new(
-            ErrorCode::BackendError,
-            format!("socket flush: {e}"),
-        ))
-    })?;
+
+    tokio::time::timeout_at(deadline, async {
+        conn.writer.write_all(&payload).await.map_err(|e| {
+            SendOnError::Write(RpcError::new(
+                ErrorCode::BackendError,
+                format!("socket write: {e}"),
+            ))
+        })?;
+        conn.writer.flush().await.map_err(|e| {
+            SendOnError::Write(RpcError::new(
+                ErrorCode::BackendError,
+                format!("socket flush: {e}"),
+            ))
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| SendOnError::Timeout {
+        post_send: false,
+        err: RpcError::new(
+            ErrorCode::Timeout,
+            format!("writing local UDS RPC request timed out after {timeout:?}"),
+        ),
+    })??;
 
     let mut line = String::new();
-    let n = conn.reader.read_line(&mut line).await.map_err(|e| {
-        SendOnError::PostSend(RpcError::new(
-            ErrorCode::BackendError,
-            format!("socket read: {e}"),
-        ))
-    })?;
+    let n = tokio::time::timeout_at(deadline, conn.reader.read_line(&mut line))
+        .await
+        .map_err(|_| SendOnError::Timeout {
+            post_send: true,
+            err: RpcError::new(
+                ErrorCode::Timeout,
+                format!("local UDS RPC timed out waiting for desktopd response after {timeout:?}"),
+            ),
+        })?
+        .map_err(|e| {
+            SendOnError::PostSend(RpcError::new(
+                ErrorCode::BackendError,
+                format!("socket read: {e}"),
+            ))
+        })?;
     if n == 0 {
         return Err(SendOnError::PostSend(RpcError::new(
             ErrorCode::BackendError,
@@ -2888,5 +3036,461 @@ mod tests {
         server.await.unwrap();
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert_eq!(act_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn default_rpc_timeout_scales_request_secret_prompt_to_expires_at_plus_grace() {
+        use desktop_proto::RequestSecretPromptParams;
+
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let make_prompt = |delta: chrono::Duration| {
+            RpcMethod::RequestSecretPrompt(RequestSecretPromptParams {
+                request_id: "req-timeout".into(),
+                label: "API key".into(),
+                reason: "Unit test".into(),
+                fields: vec![],
+                url: None,
+                agent_id: "test-agent".into(),
+                expires_at: now + delta,
+            })
+        };
+
+        let baseline = Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS);
+        let grace = Duration::from_millis(SECRET_PROMPT_TIMEOUT_GRACE_MS);
+
+        // Already-expired or short prompts keep at least the standard 30s RPC baseline.
+        assert_eq!(
+            default_rpc_timeout_at(&make_prompt(chrono::Duration::seconds(-10)), now),
+            baseline
+        );
+        assert_eq!(
+            default_rpc_timeout_at(&make_prompt(chrono::Duration::seconds(5)), now),
+            baseline
+        );
+
+        // Prompts exceeding the baseline scale to remaining time + grace instead of truncating at 30s.
+        assert_eq!(
+            default_rpc_timeout_at(&make_prompt(chrono::Duration::seconds(45)), now),
+            Duration::from_secs(45) + grace
+        );
+
+        // Long human wait deadlines also exceed MAX_RPC_TIMEOUT_MS (300s).
+        assert_eq!(
+            default_rpc_timeout_at(&make_prompt(chrono::Duration::seconds(600)), now),
+            Duration::from_secs(600) + grace
+        );
+
+        // Excessively far-future deadlines clamp to MAX_SECRET_PROMPT_TTL_SECS + grace.
+        assert_eq!(
+            default_rpc_timeout_at(&make_prompt(chrono::Duration::hours(48)), now),
+            Duration::from_secs(u64::try_from(MAX_SECRET_PROMPT_TTL_SECS).unwrap()) + grace
+        );
+    }
+
+    #[tokio::test]
+    async fn send_on_with_deadline_classifies_write_and_read_timeouts() {
+        let req = RpcRequest {
+            id: 1,
+            session_id: None,
+            caller: Some("test-agent".into()),
+            method: RpcMethod::Status,
+        };
+
+        // 1. Saturated send buffer blocks `write_all` -> pre-send Timeout (`post_send == false`).
+        let (client_stream, _server_stream) = UnixStream::pair().unwrap();
+        let (r, w) = client_stream.into_split();
+        let chunk = [b'x'; 8192];
+        loop {
+            match w.try_write(&chunk) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected try_write error: {err}"),
+            }
+        }
+        let mut conn = Conn {
+            reader: BufReader::new(r),
+            writer: w,
+        };
+        let timeout = Duration::from_millis(50);
+        let err = send_on_with_deadline(&mut conn, &req, timeout, deadline_for(timeout))
+            .await
+            .unwrap_err();
+        match err {
+            SendOnError::Timeout { post_send, err } => {
+                assert!(!post_send, "write timeout must be classified pre-send");
+                assert_eq!(err.code, ErrorCode::Timeout);
+                assert_eq!(
+                    with_local_timeout_hint(err, post_send, false)
+                        .next
+                        .as_deref(),
+                    Some(LOCAL_TIMEOUT_PRE_SEND_NEXT_HINT)
+                );
+            }
+            other => panic!("expected pre-send write timeout, got {other:?}"),
+        }
+
+        // 2. Server reads request and stalls -> post-send Timeout (`post_send == true`).
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (sr, _sw) = server_stream.into_split();
+            let mut reader = BufReader::new(sr);
+            let received = read_uds_request(&mut reader).await.unwrap();
+            assert_eq!(received.id, 1);
+            let _ = done_rx.await;
+        });
+        let (r, w) = client_stream.into_split();
+        let mut conn = Conn {
+            reader: BufReader::new(r),
+            writer: w,
+        };
+        let timeout = Duration::from_millis(50);
+        let err = send_on_with_deadline(&mut conn, &req, timeout, deadline_for(timeout))
+            .await
+            .unwrap_err();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+        match err {
+            SendOnError::Timeout { post_send, err } => {
+                assert!(post_send, "read timeout must be classified post-send");
+                assert_eq!(err.code, ErrorCode::Timeout);
+                assert_eq!(
+                    with_local_timeout_hint(err.clone(), post_send, true)
+                        .next
+                        .as_deref(),
+                    Some(LOCAL_TIMEOUT_READONLY_NEXT_HINT)
+                );
+                assert_eq!(
+                    with_local_timeout_hint(err, post_send, false)
+                        .next
+                        .as_deref(),
+                    Some(LOCAL_TIMEOUT_MUTATING_NEXT_HINT)
+                );
+            }
+            other => panic!("expected post-send read timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_local_timeout_drops_wedged_socket_distinguishes_mutating_hint_and_recovers() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::ActParams;
+        use tokio::net::UnixListener;
+
+        let cases = [
+            (RpcMethod::Status, LOCAL_TIMEOUT_READONLY_NEXT_HINT),
+            (
+                RpcMethod::Act(ActParams::default()),
+                LOCAL_TIMEOUT_MUTATING_NEXT_HINT,
+            ),
+        ];
+
+        for (stalling_method, expected_hint) in cases {
+            let tmp = TempDir::new().unwrap();
+            let sock = tmp.path().join("d.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_srv = Arc::clone(&accepted);
+            let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                // Connection 1: serve warm Status, then stall on the second request until the
+                // client times out and tears down the wedged socket.
+                let (s1, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r1, mut w1) = s1.into_split();
+                let mut reader1 = BufReader::new(r1);
+                let req1 = read_uds_request(&mut reader1).await.unwrap();
+                assert!(matches!(req1.method, RpcMethod::Status));
+                write_uds_response(
+                    &mut w1,
+                    &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+                )
+                .await;
+
+                let req2 = read_uds_request(&mut reader1).await.unwrap();
+                assert_eq!(req2.id, 2);
+                // Do not reply; verify the client drops conn 1 without writing anything else.
+                assert!(read_uds_request(&mut reader1).await.is_none());
+                let _ = eof_tx.send(());
+                drop(w1);
+
+                // Connection 2: recovery call succeeds on a fresh UDS socket.
+                let (s2, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r2, mut w2) = s2.into_split();
+                let mut reader2 = BufReader::new(r2);
+                let req3 = read_uds_request(&mut reader2).await.unwrap();
+                assert!(matches!(req3.method, RpcMethod::Status));
+                write_uds_response(
+                    &mut w2,
+                    &RpcResponse::ok(req3.id, RpcResult::Status(mock_host_status())),
+                )
+                .await;
+            });
+
+            let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+            client.call_local(RpcMethod::Status).await.unwrap();
+            assert!(client.conn.lock().await.is_some());
+
+            let err = client
+                .call_local_with_timeout(stalling_method.clone(), Some(Duration::from_millis(80)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Timeout);
+            assert!(
+                err.message.contains("timed out"),
+                "unexpected timeout message: {}",
+                err.message
+            );
+            assert_eq!(err.next.as_deref(), Some(expected_hint));
+            assert!(
+                client.conn.lock().await.is_none(),
+                "timed-out UDS socket must be dropped from pool"
+            );
+
+            // Confirm the server observed EOF on the dropped wedged socket.
+            tokio::time::timeout(Duration::from_secs(2), eof_rx)
+                .await
+                .expect("server must observe EOF after client timeout")
+                .unwrap();
+
+            // Subsequent local call reconnects fresh and succeeds.
+            let recovered = client.call_local(RpcMethod::Status).await.unwrap();
+            assert!(matches!(recovered, RpcResult::Status(_)));
+            assert!(
+                client.conn.lock().await.is_some(),
+                "recovered fresh UDS socket should be pooled"
+            );
+
+            server.await.unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn call_local_retry_on_fresh_uds_enforces_total_timeout_budget() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use desktop_proto::ActParams;
+        use tokio::net::UnixListener;
+
+        // 1. Idempotent retry path: stale pooled socket fails post-send after 40ms, then fresh
+        //    retry socket stalls and hits the shared total timeout deadline cleanly.
+        {
+            let tmp = TempDir::new().unwrap();
+            let sock = tmp.path().join("d.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_srv = Arc::clone(&accepted);
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r1, mut w1) = s1.into_split();
+                let mut reader1 = BufReader::new(r1);
+                let req1 = read_uds_request(&mut reader1).await.unwrap();
+                write_uds_response(
+                    &mut w1,
+                    &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+                )
+                .await;
+
+                let req2 = read_uds_request(&mut reader1).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drop(reader1);
+                drop(w1);
+
+                // Connection 2: receive retried idempotent Status, then stall until EOF.
+                let (s2, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r2, _w2) = s2.into_split();
+                let mut reader2 = BufReader::new(r2);
+                let retry_req = read_uds_request(&mut reader2).await.unwrap();
+                assert_eq!(retry_req.id, req2.id);
+                assert!(read_uds_request(&mut reader2).await.is_none());
+            });
+
+            let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+            client.call_local(RpcMethod::Status).await.unwrap();
+
+            let err = client
+                .call_local_with_timeout(RpcMethod::Status, Some(Duration::from_millis(120)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Timeout);
+            assert_eq!(err.next.as_deref(), Some(LOCAL_TIMEOUT_READONLY_NEXT_HINT));
+            assert!(client.conn.lock().await.is_none());
+
+            server.await.unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        }
+
+        // 2. Pre-send write failure on reused socket for mutating Act retries on fresh socket;
+        //    if the fresh socket stalls post-send, returns Timeout with mutating post-send hint.
+        {
+            let tmp = TempDir::new().unwrap();
+            let sock = tmp.path().join("d.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let act_count = Arc::new(AtomicUsize::new(0));
+            let accepted_srv = Arc::clone(&accepted);
+            let act_srv = Arc::clone(&act_count);
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r1, mut w1) = s1.into_split();
+                let mut reader1 = BufReader::new(r1);
+                let req1 = read_uds_request(&mut reader1).await.unwrap();
+                write_uds_response(
+                    &mut w1,
+                    &RpcResponse::ok(req1.id, RpcResult::Status(mock_host_status())),
+                )
+                .await;
+
+                let (s2, _) = listener.accept().await.unwrap();
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (r2, _w2) = s2.into_split();
+                let mut reader2 = BufReader::new(r2);
+                let req2 = read_uds_request(&mut reader2).await.unwrap();
+                assert!(matches!(req2.method, RpcMethod::Act(ref p) if !p.dry_run));
+                act_srv.fetch_add(1, Ordering::SeqCst);
+                // Stall until client times out and closes conn 2.
+                assert!(read_uds_request(&mut reader2).await.is_none());
+
+                assert!(read_uds_request(&mut reader1).await.is_none());
+                drop(w1);
+            });
+
+            let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+            client.call_local(RpcMethod::Status).await.unwrap();
+            client
+                .conn
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .writer
+                .shutdown()
+                .await
+                .unwrap();
+
+            let err = client
+                .call_local_with_timeout(
+                    RpcMethod::Act(ActParams::default()),
+                    Some(Duration::from_millis(100)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Timeout);
+            assert_eq!(err.next.as_deref(), Some(LOCAL_TIMEOUT_MUTATING_NEXT_HINT));
+            assert!(client.conn.lock().await.is_none());
+
+            server.await.unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(act_count.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_hosts_bounds_stalling_local_uds_with_peer_timeout_and_recovers() {
+        use tokio::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Connection 1: stall local Status probe until list_hosts times out and drops socket.
+            let (s1, _) = listener.accept().await.unwrap();
+            let (r1, _w1) = s1.into_split();
+            let mut reader1 = BufReader::new(r1);
+            let req1 = read_uds_request(&mut reader1).await.unwrap();
+            assert!(matches!(req1.method, RpcMethod::Status));
+            assert!(read_uds_request(&mut reader1).await.is_none());
+            let _ = eof_tx.send(());
+
+            // Connection 2: subsequent list_hosts recovers on a fresh UDS socket.
+            let (s2, _) = listener.accept().await.unwrap();
+            let (r2, mut w2) = s2.into_split();
+            let mut reader2 = BufReader::new(r2);
+            let req2 = read_uds_request(&mut reader2).await.unwrap();
+            assert!(matches!(req2.method, RpcMethod::Status));
+            write_uds_response(
+                &mut w2,
+                &RpcResponse::ok(req2.id, RpcResult::Status(mock_host_status())),
+            )
+            .await;
+        });
+
+        let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
+        let expected_timeout = list_hosts_peer_timeout(None);
+
+        let start = Instant::now();
+        let hosts = client.list_hosts().await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "local");
+        assert!(!hosts[0].reachable);
+        assert!(hosts[0].status.is_none());
+        assert!(
+            hosts[0]
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("timed out")),
+            "expected timeout error from local list_hosts probe, got: {:?}",
+            hosts[0].error
+        );
+        assert!(
+            elapsed >= expected_timeout.saturating_sub(Duration::from_millis(50)),
+            "list_hosts returned too early ({elapsed:?} vs {expected_timeout:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "list_hosts should respect list_hosts_peer_timeout(None) ({expected_timeout:?}), took {elapsed:?}"
+        );
+        assert!(client.conn.lock().await.is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), eof_rx)
+            .await
+            .expect("stalling local socket must see EOF after list_hosts timeout")
+            .unwrap();
+
+        let recovered = client.list_hosts().await;
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].reachable);
+        assert!(recovered[0].status.is_some());
+        assert!(recovered[0].error.is_none());
+        assert!(client.conn.lock().await.is_some());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_local_timeout_waiting_for_in_flight_lock_returns_pre_send_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("d.sock"),
+            tmp.path().join("fleet.toml"),
+            "test",
+        );
+
+        let _held = client.conn.lock().await;
+        let err = client
+            .call_local_with_timeout(RpcMethod::Status, Some(Duration::from_millis(50)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(err.next.as_deref(), Some(LOCAL_TIMEOUT_LOCK_NEXT_HINT));
     }
 }
