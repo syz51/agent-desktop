@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -27,6 +28,12 @@ use x11rb::rust_connection::{DefaultStream, RustConnection};
 
 use crate::image_encode::{LinuxRawFrame, ZPixmapFormat, zpixmap_to_rgba};
 use crate::session::app_info_from_pid;
+use crate::subprocess::{
+    CLIPBOARD_MAX_OUTPUT_BYTES, OutputMode, SubprocessError, run_command_with_timeout,
+    timeout_rpc_error,
+};
+
+const X11_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
 
 const XK_SHIFT_L: u32 = 0xffe1;
 const XK_CONTROL_L: u32 = 0xffe3;
@@ -1322,20 +1329,63 @@ pub fn clip_rect_to_screen(
 
 /// Read X11 clipboard text using `xclip` or `xsel`.
 pub fn read_x11_clipboard(display: &str, xauth_path: Option<&Path>) -> Result<String, RpcError> {
-    for (bin, args) in [
-        ("xclip", &["-o", "-selection", "clipboard"][..]),
-        ("xsel", &["-ob"][..]),
-    ] {
+    read_x11_clipboard_with(
+        display,
+        xauth_path,
+        &[
+            (OsStr::new("xclip"), &["-o", "-selection", "clipboard"]),
+            (OsStr::new("xsel"), &["-ob"]),
+        ],
+        X11_CLIPBOARD_TIMEOUT,
+    )
+}
+
+fn read_x11_clipboard_with(
+    display: &str,
+    xauth_path: Option<&Path>,
+    tools: &[(&OsStr, &[&str])],
+    timeout: Duration,
+) -> Result<String, RpcError> {
+    let mut last_timeout: Option<RpcError> = None;
+    for &(bin, args) in tools {
         let mut cmd = Command::new(bin);
         cmd.args(args).env("DISPLAY", display);
         if let Some(auth) = xauth_path {
             cmd.env("XAUTHORITY", auth);
         }
-        if let Ok(out) = cmd.output()
-            && out.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        match run_command_with_timeout(
+            cmd,
+            None,
+            OutputMode::Capture {
+                max_bytes: CLIPBOARD_MAX_OUTPUT_BYTES,
+            },
+            timeout,
+        ) {
+            Ok(out) if out.status.success() => {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Err(SubprocessError::TimedOut {
+                timeout: elapsed,
+                pid,
+            }) => {
+                let tool_name = bin.to_string_lossy();
+                tracing::warn!(
+                    tool = %tool_name,
+                    pid,
+                    timeout_ms = elapsed.as_millis(),
+                    "X11 clipboard read helper timed out"
+                );
+                last_timeout = Some(timeout_rpc_error(
+                    &tool_name,
+                    elapsed,
+                    "The X11 clipboard owner did not respond in time; check whether the source application is frozen or retry.",
+                ));
+            }
+            Ok(_) | Err(SubprocessError::Spawn(_) | SubprocessError::Wait(_)) => {}
         }
+    }
+    if let Some(timeout_err) = last_timeout {
+        return Err(timeout_err);
     }
     Err(RpcError::with_next(
         ErrorCode::BackendError,
@@ -1350,31 +1400,60 @@ pub fn write_x11_clipboard(
     xauth_path: Option<&Path>,
     text: &str,
 ) -> Result<(), RpcError> {
-    use std::io::Write as _;
+    write_x11_clipboard_with(
+        display,
+        xauth_path,
+        text,
+        &[
+            (OsStr::new("xclip"), &["-i", "-selection", "clipboard"]),
+            (OsStr::new("xsel"), &["-ib"]),
+        ],
+        X11_CLIPBOARD_TIMEOUT,
+    )
+}
 
-    for (bin, args) in [
-        ("xclip", &["-i", "-selection", "clipboard"][..]),
-        ("xsel", &["-ib"][..]),
-    ] {
+fn write_x11_clipboard_with(
+    display: &str,
+    xauth_path: Option<&Path>,
+    text: &str,
+    tools: &[(&OsStr, &[&str])],
+    timeout: Duration,
+) -> Result<(), RpcError> {
+    let mut last_timeout: Option<RpcError> = None;
+    for &(bin, args) in tools {
         let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .env("DISPLAY", display)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args(args).env("DISPLAY", display);
         if let Some(auth) = xauth_path {
             cmd.env("XAUTHORITY", auth);
         }
-        if let Ok(mut child) = cmd.spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Ok(status) = child.wait()
-                && status.success()
-            {
+        // Preserve Stdio::null() on stdout/stderr so xclip/xsel's forked selection-owner child
+        // does not hold captured pipes open after the parent exits.
+        match run_command_with_timeout(cmd, Some(text.as_bytes()), OutputMode::Null, timeout) {
+            Ok(out) if out.status.success() && out.stdin_error.is_none() => {
                 return Ok(());
             }
+            Err(SubprocessError::TimedOut {
+                timeout: elapsed,
+                pid,
+            }) => {
+                let tool_name = bin.to_string_lossy();
+                tracing::warn!(
+                    tool = %tool_name,
+                    pid,
+                    timeout_ms = elapsed.as_millis(),
+                    "X11 clipboard write helper timed out"
+                );
+                last_timeout = Some(timeout_rpc_error(
+                    &tool_name,
+                    elapsed,
+                    "The X11 server or clipboard helper did not respond in time; verify DISPLAY is responsive and retry.",
+                ));
+            }
+            Ok(_) | Err(SubprocessError::Spawn(_) | SubprocessError::Wait(_)) => {}
         }
+    }
+    if let Some(timeout_err) = last_timeout {
+        return Err(timeout_err);
     }
     Err(RpcError::with_next(
         ErrorCode::BackendError,
@@ -1637,5 +1716,153 @@ mod tests {
         .unwrap_err();
         assert_eq!(exhausted_attempts, 3);
         assert!(err.message.contains("attempt 3 reset"));
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write test script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x11_clipboard_helpers_pass_env_bound_timeouts_and_fall_through_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xauth = dir.path().join("xauth.cookie");
+
+        let read_ok = write_executable_script(
+            dir.path(),
+            "xclip-read-ok",
+            "#!/bin/sh\nprintf '%s|%s' \"$DISPLAY\" \"$XAUTHORITY\"\n",
+        );
+        let read_fail = write_executable_script(dir.path(), "xclip-fail", "#!/bin/sh\nexit 1\n");
+        let read_slow =
+            write_executable_script(dir.path(), "xclip-slow", "#!/bin/sh\nexec sleep 60\n");
+
+        // 1. Normal read passes DISPLAY + XAUTHORITY and captures stdout.
+        let got = read_x11_clipboard_with(
+            ":99",
+            Some(&xauth),
+            &[(read_ok.as_os_str(), &["-o"])],
+            Duration::from_secs(2),
+        )
+        .expect("x11 read ok");
+        assert_eq!(got, format!(":99|{}", xauth.display()));
+
+        // 2. Primary tool timeout falls through cleanly to working fallback tool.
+        let start = std::time::Instant::now();
+        let got_fallback = read_x11_clipboard_with(
+            ":99",
+            Some(&xauth),
+            &[
+                (read_slow.as_os_str(), &["-o"]),
+                (read_ok.as_os_str(), &["-ob"]),
+            ],
+            Duration::from_millis(120),
+        )
+        .expect("xsel fallback should succeed after xclip timeout");
+        assert_eq!(got_fallback, format!(":99|{}", xauth.display()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 3. Timeout with no succeeding fallback maps to ErrorCode::Timeout with actionable next.
+        let err = read_x11_clipboard_with(
+            ":99",
+            None,
+            &[
+                (read_slow.as_os_str(), &["-o"]),
+                (read_fail.as_os_str(), &["-ob"]),
+            ],
+            Duration::from_millis(120),
+        )
+        .expect_err("read timeout without working fallback should return Timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        // 4. All tools failing non-zero without timeout preserves BackendError.
+        let err = read_x11_clipboard_with(
+            ":99",
+            None,
+            &[(read_fail.as_os_str(), &["-o"])],
+            Duration::from_secs(2),
+        )
+        .expect_err("non-zero read failure should return BackendError");
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        // 5. Write delivers stdin, passes env, and does not hang on forked background owner.
+        let clip_out = dir.path().join("x11-clip.out");
+        let bg_pid_file = dir.path().join("x11-clip.bg.pid");
+        let write_ok = write_executable_script(
+            dir.path(),
+            "xclip-write-ok",
+            &format!(
+                "#!/bin/sh\nprintf '%s|' \"$DISPLAY\" > '{}'\ncat >> '{}'\nsleep 30 </dev/null & echo $! > '{}'\nexit 0\n",
+                clip_out.display(),
+                clip_out.display(),
+                bg_pid_file.display()
+            ),
+        );
+
+        let start = std::time::Instant::now();
+        write_x11_clipboard_with(
+            ":42",
+            Some(&xauth),
+            "hello-x11",
+            &[(write_ok.as_os_str(), &["-i"])],
+            Duration::from_secs(3),
+        )
+        .expect("x11 write ok");
+        if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
+            let trimmed = bg_pid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("kill").args(["-9", trimmed]).status();
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(&clip_out).expect("read x11 clip out"),
+            ":42|hello-x11"
+        );
+
+        // 6. Write timeout falls through to working fallback, and reports Timeout if none work.
+        write_x11_clipboard_with(
+            ":42",
+            None,
+            "fallback-x11",
+            &[
+                (read_slow.as_os_str(), &["-i"]),
+                (write_ok.as_os_str(), &["-ib"]),
+            ],
+            Duration::from_millis(120),
+        )
+        .expect("xsel write fallback after xclip timeout");
+        if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
+            let trimmed = bg_pid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("kill").args(["-9", trimmed]).status();
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&clip_out).expect("read x11 fallback clip out"),
+            ":42|fallback-x11"
+        );
+
+        let err = write_x11_clipboard_with(
+            ":42",
+            None,
+            "timeout-x11",
+            &[
+                (read_slow.as_os_str(), &["-i"]),
+                (read_fail.as_os_str(), &["-ib"]),
+            ],
+            Duration::from_millis(120),
+        )
+        .expect_err("write timeout without working fallback should return Timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
     }
 }

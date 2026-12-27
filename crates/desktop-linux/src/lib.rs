@@ -3,6 +3,7 @@
 pub mod atspi;
 pub mod image_encode;
 pub mod session;
+pub(crate) mod subprocess;
 pub mod wayland;
 pub mod x11;
 pub mod xvfb;
