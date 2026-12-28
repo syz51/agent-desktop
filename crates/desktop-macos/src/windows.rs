@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::Command;
 use std::ptr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use desktop_proto::{
     AppInfo, AppMatchRank, DisplayInfo, ErrorCode, FocusMode, Point, Rect, RpcError, WindowInfo,
@@ -18,26 +20,42 @@ use crate::ffi::{
     K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, cf_dict_get,
     cf_to_bool, cf_to_f64, cf_to_i64, cf_to_string,
 };
+use crate::subprocess::{self, SubprocessError};
+
+const SCUTIL_TIMEOUT: Duration = Duration::from_secs(2);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 static LOCAL_HOST_NAME: OnceLock<String> = OnceLock::new();
+
+fn resolve_local_host_name_with(cmd: Command, timeout: Duration) -> String {
+    match subprocess::run_command_with_timeout(cmd, timeout) {
+        Ok(output) if output.status.success() => {
+            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if s.is_empty() { "local-mac".into() } else { s }
+        }
+        Ok(_) => "local-mac".into(),
+        Err(SubprocessError::TimedOut { timeout, pid }) => {
+            tracing::warn!(
+                pid,
+                timeout_ms = timeout.as_millis(),
+                "scutil --get LocalHostName timed out; falling back to local-mac"
+            );
+            "local-mac".into()
+        }
+        Err(err) => {
+            tracing::debug!(%err, "scutil --get LocalHostName failed; falling back to local-mac");
+            "local-mac".into()
+        }
+    }
+}
 
 #[must_use]
 pub fn local_host_name() -> String {
     LOCAL_HOST_NAME
         .get_or_init(|| {
-            std::process::Command::new("scutil")
-                .args(["--get", "LocalHostName"])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        (!s.is_empty()).then_some(s)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "local-mac".into())
+            let mut cmd = Command::new("scutil");
+            cmd.args(["--get", "LocalHostName"]);
+            resolve_local_host_name_with(cmd, SCUTIL_TIMEOUT)
         })
         .clone()
 }
@@ -357,34 +375,63 @@ pub(crate) fn open_url_command_args(url: &str, background: bool) -> Vec<String> 
     args
 }
 
-pub fn open_url(url: &str, background: bool) -> Result<(), RpcError> {
-    let trimmed = desktop_proto::validate_open_url(url)?;
-    let args = open_url_command_args(trimmed, background);
-    let output = std::process::Command::new("/usr/bin/open")
-        .args(&args)
-        .output()
-        .map_err(|e| {
-            RpcError::with_next(
+fn run_open_subprocess(
+    cmd: Command,
+    timeout: Duration,
+    spawn_context: &str,
+    exit_prefix: &str,
+    exit_next: &str,
+    timeout_next: &str,
+) -> Result<(), RpcError> {
+    let output = match subprocess::run_command_with_timeout(cmd, timeout) {
+        Ok(output) => output,
+        Err(SubprocessError::TimedOut { timeout, pid }) => {
+            tracing::warn!(
+                pid,
+                timeout_ms = timeout.as_millis(),
+                context = spawn_context,
+                "/usr/bin/open timed out"
+            );
+            return Err(subprocess::timeout_rpc_error(
+                "/usr/bin/open",
+                timeout,
+                timeout_next,
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::with_next(
                 ErrorCode::BackendError,
-                format!("failed to invoke /usr/bin/open for URL: {e}"),
+                format!("failed to invoke /usr/bin/open for {spawn_context}: {err}"),
                 "Verify macOS LaunchServices is available on this host.",
-            )
-        })?;
+            ));
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         let msg = if detail.is_empty() {
-            format!("/usr/bin/open exited with {}", output.status)
+            format!("{exit_prefix} exited with {}", output.status)
         } else {
-            format!("/usr/bin/open exited with {}: {detail}", output.status)
+            format!("{exit_prefix} exited with {}: {detail}", output.status)
         };
-        return Err(RpcError::with_next(
-            ErrorCode::BackendError,
-            msg,
-            "Ensure a default web browser is registered and the URL is well-formed.",
-        ));
+        return Err(RpcError::with_next(ErrorCode::BackendError, msg, exit_next));
     }
     Ok(())
+}
+
+pub fn open_url(url: &str, background: bool) -> Result<(), RpcError> {
+    let trimmed = desktop_proto::validate_open_url(url)?;
+    let args = open_url_command_args(trimmed, background);
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(&args);
+    run_open_subprocess(
+        cmd,
+        OPEN_TIMEOUT,
+        "URL",
+        "/usr/bin/open",
+        "Ensure a default web browser is registered and the URL is well-formed.",
+        "macOS LaunchServices or the default web browser may be stalled or showing a modal dialog. Retry or inspect running browser processes.",
+    )
 }
 
 fn expand_open_file_path(path: &str) -> Result<std::path::PathBuf, RpcError> {
@@ -463,31 +510,16 @@ pub fn open_file(
         )
     })?;
     let args = open_file_command_args(resolved_str, app, reveal, background);
-    let output = std::process::Command::new("/usr/bin/open")
-        .args(&args)
-        .output()
-        .map_err(|e| {
-            RpcError::with_next(
-                ErrorCode::BackendError,
-                format!("failed to invoke /usr/bin/open for file: {e}"),
-                "Verify macOS LaunchServices is available on this host.",
-            )
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let msg = if detail.is_empty() {
-            format!("/usr/bin/open exited with {}", output.status)
-        } else {
-            format!("/usr/bin/open exited with {}: {detail}", output.status)
-        };
-        return Err(RpcError::with_next(
-            ErrorCode::BackendError,
-            msg,
-            "Ensure the file exists and any requested application is installed.",
-        ));
-    }
-    Ok(())
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(&args);
+    run_open_subprocess(
+        cmd,
+        OPEN_TIMEOUT,
+        "file",
+        "/usr/bin/open",
+        "Ensure the file exists and any requested application is installed.",
+        "macOS LaunchServices or the target application may be stalled (for example on a quarantine or permission prompt). Retry or verify the target app is responsive.",
+    )
 }
 
 pub fn open_app(query: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
@@ -507,16 +539,17 @@ pub fn open_app(query: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError>
         }
     }
     let args = open_command_args(app.path.as_deref(), query, focus_mode);
-    let status = std::process::Command::new("/usr/bin/open")
-        .args(&args)
-        .status()
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("open failed: {e}")))?;
-    if !status.success() {
-        return Err(RpcError::new(
-            ErrorCode::BackendError,
-            format!("open {} exited with {status}", args.join(" ")),
-        ));
-    }
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(&args);
+    let exit_prefix = format!("/usr/bin/open {}", args.join(" "));
+    run_open_subprocess(
+        cmd,
+        OPEN_TIMEOUT,
+        "app",
+        &exit_prefix,
+        "Verify the application is installed, undamaged, and permitted to launch on this host.",
+        "macOS LaunchServices or the application may be stalled on launch or a quarantine dialog. Check the desktop and retry.",
+    )?;
     Ok(app)
 }
 
@@ -1445,6 +1478,88 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn local_host_name_helper_trims_output_and_falls_back_on_error_or_timeout() {
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "printf '  studio-mac  \\n'"]);
+        assert_eq!(
+            resolve_local_host_name_with(ok_cmd, Duration::from_secs(2)),
+            "studio-mac"
+        );
+
+        let mut empty_cmd = Command::new("/bin/sh");
+        empty_cmd.args(["-c", "printf '   \\n'"]);
+        assert_eq!(
+            resolve_local_host_name_with(empty_cmd, Duration::from_secs(2)),
+            "local-mac"
+        );
+
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", "echo 'host' && exit 1"]);
+        assert_eq!(
+            resolve_local_host_name_with(fail_cmd, Duration::from_secs(2)),
+            "local-mac"
+        );
+
+        let mut stalled_cmd = Command::new("/bin/sh");
+        stalled_cmd.args(["-c", "exec sleep 60"]);
+        let start = std::time::Instant::now();
+        assert_eq!(
+            resolve_local_host_name_with(stalled_cmd, Duration::from_millis(120)),
+            "local-mac"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stalled scutil fallback should not block"
+        );
+    }
+
+    #[test]
+    fn open_subprocess_surfaces_stderr_and_classifies_timeout_with_next_hint() {
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args([
+            "-c",
+            "echo 'Unable to find application named Foo' >&2; exit 1",
+        ]);
+        let fail_err = run_open_subprocess(
+            fail_cmd,
+            Duration::from_secs(2),
+            "app",
+            "/usr/bin/open -a Foo",
+            "Verify app.",
+            "Retry app.",
+        )
+        .unwrap_err();
+        assert_eq!(fail_err.code, ErrorCode::BackendError);
+        assert!(
+            fail_err
+                .message
+                .contains("Unable to find application named Foo"),
+            "stderr must be surfaced, got: {}",
+            fail_err.message
+        );
+        assert_eq!(fail_err.next.as_deref(), Some("Verify app."));
+
+        let mut stalled_cmd = Command::new("/bin/sh");
+        stalled_cmd.args(["-c", "exec sleep 60"]);
+        let start = std::time::Instant::now();
+        let timeout_err = run_open_subprocess(
+            stalled_cmd,
+            Duration::from_millis(120),
+            "app",
+            "/usr/bin/open -a Foo",
+            "Verify app.",
+            "Retry app.",
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err.code, ErrorCode::Timeout);
+        assert_eq!(timeout_err.next.as_deref(), Some("Retry app."));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timed-out open subprocess should return promptly"
         );
     }
 }

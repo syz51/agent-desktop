@@ -20,6 +20,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use crate::ffi::{self, K_CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_MARK};
 use crate::input;
+use crate::subprocess::{self, SubprocessError};
 
 const PILL_WIDTH: f64 = 440.0;
 const PILL_HEIGHT: f64 = 36.0;
@@ -1007,14 +1008,41 @@ fn run_ns_alert(mtm: MainThreadMarker, title: &str, message: &str) -> bool {
     alert.runModal() == NSAlertFirstButtonReturn
 }
 
+fn run_confirm_dialog_command(
+    cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<bool, RpcError> {
+    let output = match subprocess::run_command_with_timeout(cmd, timeout) {
+        Ok(output) => output,
+        Err(SubprocessError::TimedOut { timeout, pid }) => {
+            tracing::warn!(
+                pid,
+                timeout_ms = timeout.as_millis(),
+                "osascript confirmation dialog timed out"
+            );
+            return Err(subprocess::timeout_rpc_error(
+                "/usr/bin/osascript",
+                timeout,
+                "The headless confirmation dialog timed out or could not be shown in a locked/headless session. Run desktopd in GUI mode or retry once the desktop is unlocked.",
+            ));
+        }
+        Err(err) => {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("osascript failed: {err}"),
+                "Verify /usr/bin/osascript is available or run desktopd in GUI mode.",
+            ));
+        }
+    };
+    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "Allow")
+}
+
 /// Fallback dialog when running headless without `run_main_loop` (only reached if Confirm mode is opted in).
 pub fn confirm_dialog_fallback(title: &str, message: &str) -> Result<bool, RpcError> {
     let script = "on run argv\ndisplay dialog (item 1 of argv) with title (item 2 of argv) buttons {\"Deny\", \"Allow\"} default button \"Deny\" cancel button \"Deny\" giving up after 120\nreturn button returned of result\nend run";
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", script, message, title])
-        .output()
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("osascript failed: {e}")))?;
-    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "Allow")
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.args(["-e", script, message, title]);
+    run_confirm_dialog_command(cmd, CONFIRM_PILL_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -1123,5 +1151,31 @@ mod tests {
             .wait_with_stop(&stop3, &active3, Duration::from_millis(30))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn confirm_dialog_command_handles_allow_deny_and_timeout() {
+        let mut allow_cmd = std::process::Command::new("/bin/sh");
+        allow_cmd.args(["-c", "printf 'Allow\\n'"]);
+        assert!(run_confirm_dialog_command(allow_cmd, Duration::from_secs(2)).unwrap());
+
+        let mut gave_up_cmd = std::process::Command::new("/bin/sh");
+        gave_up_cmd.args(["-c", "printf '\\n'"]);
+        assert!(!run_confirm_dialog_command(gave_up_cmd, Duration::from_secs(2)).unwrap());
+
+        let mut deny_cmd = std::process::Command::new("/bin/sh");
+        deny_cmd.args(["-c", "exit 1"]);
+        assert!(!run_confirm_dialog_command(deny_cmd, Duration::from_secs(2)).unwrap());
+
+        let mut stalled_cmd = std::process::Command::new("/bin/sh");
+        stalled_cmd.args(["-c", "exec sleep 60"]);
+        let start = Instant::now();
+        let err = run_confirm_dialog_command(stalled_cmd, Duration::from_millis(120)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timed-out confirm dialog fallback should return promptly"
+        );
     }
 }
