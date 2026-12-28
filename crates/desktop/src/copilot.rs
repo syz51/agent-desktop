@@ -3429,6 +3429,12 @@ const BOOTOUT_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 const START_WAIT_POLLS: usize = 30;
 #[cfg(any(target_os = "macos", test))]
 const START_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(any(target_os = "macos", test))]
+const LAUNCHCTL_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(any(target_os = "macos", test))]
+const LAUNCHCTL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(any(target_os = "macos", test))]
+const LAUNCHCTL_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3703,6 +3709,16 @@ fn format_pid_suffix(pid: Option<u32>) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn is_launch_agent_ready(status: &LaunchAgentStatus, previous_pid: Option<u32>) -> bool {
+    status.loaded
+        && status.running
+        && match previous_pid {
+            Some(old_pid) => status.pid.is_some_and(|p| p != old_pid),
+            None => true,
+        }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn wait_until_running<F>(
     target: &LaunchctlTarget,
     action: CopilotLifecycleAction,
@@ -3713,25 +3729,16 @@ fn wait_until_running<F>(
 where
     F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
 {
-    let is_ready = |st: &LaunchAgentStatus| {
-        st.loaded
-            && st.running
-            && match previous_pid {
-                Some(old_pid) => st.pid.is_some_and(|p| p != old_pid),
-                None => true,
-            }
-    };
-
     let mut status = query_launch_agent_status(target, run_launchctl)?;
     for _ in 0..START_WAIT_POLLS {
-        if is_ready(&status) {
+        if is_launch_agent_ready(&status, previous_pid) {
             return Ok(status);
         }
         sleep_fn(START_WAIT_INTERVAL);
         status = query_launch_agent_status(target, run_launchctl)?;
     }
 
-    if is_ready(&status) {
+    if is_launch_agent_ready(&status, previous_pid) {
         return Ok(status);
     }
 
@@ -3755,6 +3762,184 @@ where
         target.service(),
         action.as_str()
     )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bootout_and_wait<F>(
+    target: &LaunchctlTarget,
+    run_launchctl: &mut F,
+    sleep_fn: &mut impl FnMut(std::time::Duration),
+) -> Result<LaunchAgentStatus>
+where
+    F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
+{
+    let bootout_args = target.bootout_args();
+    let out = run_launchctl(&bootout_args)?;
+    if !out.success()
+        && !is_launchctl_service_not_found(out.exit_code, &out.stderr)
+        && !is_launchctl_bootout_in_progress(out.exit_code, &out.stderr)
+    {
+        return Err(format_launchctl_failure(&bootout_args, &out));
+    }
+
+    let mut after = query_launch_agent_status(target, run_launchctl)?;
+    for _ in 0..BOOTOUT_WAIT_POLLS {
+        if !after.loaded {
+            break;
+        }
+        sleep_fn(BOOTOUT_WAIT_INTERVAL);
+        after = query_launch_agent_status(target, run_launchctl)?;
+    }
+    if after.loaded {
+        anyhow::bail!(
+            "timed out waiting for Copilot HUD LaunchAgent ({}) to unload after `launchctl bootout`",
+            target.service()
+        );
+    }
+    Ok(after)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn restart_loaded_launch_agent<F>(
+    target: &LaunchctlTarget,
+    action: CopilotLifecycleAction,
+    previous_pid: Option<u32>,
+    allow_not_found_bootstrap: bool,
+    run_launchctl: &mut F,
+    sleep_fn: &mut impl FnMut(std::time::Duration),
+) -> Result<CopilotLifecycleReport>
+where
+    F: FnMut(&[std::ffi::OsString]) -> Result<CommandOutput>,
+{
+    let kickstart_args = target.kickstart_args(true);
+    match run_launchctl(&kickstart_args) {
+        Ok(out) => {
+            if !out.success() {
+                if allow_not_found_bootstrap
+                    && is_launchctl_service_not_found(out.exit_code, &out.stderr)
+                {
+                    // Agent was unloaded concurrently between `print` and `kickstart -k`.
+                    match bootstrap_and_start(target, action, run_launchctl, sleep_fn)? {
+                        BootstrapOutcome::Bootstrapped(after)
+                        | BootstrapOutcome::AlreadyLoaded(after) => {
+                            let msg = format!(
+                                "Started Copilot HUD LaunchAgent ({}{}; was not loaded).",
+                                target.label,
+                                format_pid_suffix(after.pid)
+                            );
+                            return Ok(build_lifecycle_report(
+                                action,
+                                "bootstrapped",
+                                target,
+                                after,
+                                msg,
+                            ));
+                        }
+                    }
+                }
+                return Err(format_launchctl_failure(&kickstart_args, &out));
+            }
+            let after = wait_until_running(target, action, previous_pid, run_launchctl, sleep_fn)?;
+            let msg = format!(
+                "Restarted Copilot HUD LaunchAgent ({}{}).",
+                target.label,
+                format_pid_suffix(after.pid)
+            );
+            Ok(build_lifecycle_report(
+                action,
+                "restarted",
+                target,
+                after,
+                msg,
+            ))
+        }
+        Err(kickstart_err) if is_bounded_command_timeout(&kickstart_err) => {
+            tracing::warn!(
+                service = %target.service(),
+                error = %kickstart_err,
+                "launchctl kickstart -k timed out; falling back to status check and bootout+bootstrap"
+            );
+            let post_timeout = query_launch_agent_status(target, run_launchctl).map_err(|err| {
+                anyhow::anyhow!(
+                    "{kickstart_err}; fallback status check after `launchctl kickstart -k` timeout also failed: {err}"
+                )
+            })?;
+            if is_launch_agent_ready(&post_timeout, previous_pid) {
+                let msg = format!(
+                    "Restarted Copilot HUD LaunchAgent ({}{}; recovered after launchctl kickstart -k timeout).",
+                    target.label,
+                    format_pid_suffix(post_timeout.pid)
+                );
+                return Ok(build_lifecycle_report(
+                    action,
+                    "restarted",
+                    target,
+                    post_timeout,
+                    msg,
+                ));
+            }
+
+            let fallback_label = if post_timeout.loaded {
+                bootout_and_wait(target, run_launchctl, sleep_fn).map_err(|bootout_err| {
+                    anyhow::anyhow!(
+                        "{kickstart_err}; fallback `launchctl bootout` failed: {bootout_err}"
+                    )
+                })?;
+                "bootout+bootstrap"
+            } else {
+                "bootstrap"
+            };
+
+            let after = match bootstrap_and_start(target, action, run_launchctl, sleep_fn).map_err(
+                |boot_err| {
+                    anyhow::anyhow!(
+                        "{kickstart_err}; fallback `launchctl bootstrap` failed: {boot_err}"
+                    )
+                },
+            )? {
+                BootstrapOutcome::Bootstrapped(after) => after,
+                BootstrapOutcome::AlreadyLoaded(loaded) => {
+                    if is_launch_agent_ready(&loaded, previous_pid) {
+                        loaded
+                    } else {
+                        if !loaded.running {
+                            let ks_args = target.kickstart_args(false);
+                            let ks = run_launchctl(&ks_args).map_err(|ks_err| {
+                                anyhow::anyhow!(
+                                    "{kickstart_err}; fallback `launchctl kickstart` failed: {ks_err}"
+                                )
+                            })?;
+                            if !ks.success() {
+                                return Err(anyhow::anyhow!(
+                                    "{kickstart_err}; fallback failed: {}",
+                                    format_launchctl_failure(&ks_args, &ks)
+                                ));
+                            }
+                        }
+                        wait_until_running(target, action, previous_pid, run_launchctl, sleep_fn)
+                            .map_err(|wait_err| {
+                                anyhow::anyhow!(
+                                    "{kickstart_err}; fallback startup check failed: {wait_err}"
+                                )
+                            })?
+                    }
+                }
+            };
+            let msg = format!(
+                "Restarted Copilot HUD LaunchAgent ({}{}; via {fallback_label} fallback after launchctl kickstart -k timeout).",
+                target.label,
+                format_pid_suffix(after.pid)
+            );
+            Ok(build_lifecycle_report(
+                action,
+                "restarted",
+                target,
+                after,
+                msg,
+            ))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -3952,29 +4137,7 @@ where
                 ));
             }
 
-            let bootout_args = target.bootout_args();
-            let out = run_launchctl(&bootout_args)?;
-            if !out.success()
-                && !is_launchctl_service_not_found(out.exit_code, &out.stderr)
-                && !is_launchctl_bootout_in_progress(out.exit_code, &out.stderr)
-            {
-                return Err(format_launchctl_failure(&bootout_args, &out));
-            }
-
-            let mut after = query_launch_agent_status(target, &mut run_launchctl)?;
-            for _ in 0..BOOTOUT_WAIT_POLLS {
-                if !after.loaded {
-                    break;
-                }
-                sleep_fn(BOOTOUT_WAIT_INTERVAL);
-                after = query_launch_agent_status(target, &mut run_launchctl)?;
-            }
-            if after.loaded {
-                anyhow::bail!(
-                    "timed out waiting for Copilot HUD LaunchAgent ({}) to unload after `launchctl bootout`",
-                    target.service()
-                );
-            }
+            let after = bootout_and_wait(target, &mut run_launchctl, &mut sleep_fn)?;
 
             let msg = if plist_exists {
                 format!(
@@ -3999,55 +4162,14 @@ where
             }
             let current = query_launch_agent_status(target, &mut run_launchctl)?;
             if current.loaded {
-                let kickstart_args = target.kickstart_args(true);
-                let out = run_launchctl(&kickstart_args)?;
-                if !out.success() {
-                    if is_launchctl_service_not_found(out.exit_code, &out.stderr) {
-                        // Agent was unloaded concurrently between `print` and `kickstart -k`.
-                        match bootstrap_and_start(
-                            target,
-                            action,
-                            &mut run_launchctl,
-                            &mut sleep_fn,
-                        )? {
-                            BootstrapOutcome::Bootstrapped(after)
-                            | BootstrapOutcome::AlreadyLoaded(after) => {
-                                let msg = format!(
-                                    "Started Copilot HUD LaunchAgent ({}{}; was not loaded).",
-                                    target.label,
-                                    format_pid_suffix(after.pid)
-                                );
-                                return Ok(build_lifecycle_report(
-                                    action,
-                                    "bootstrapped",
-                                    target,
-                                    after,
-                                    msg,
-                                ));
-                            }
-                        }
-                    }
-                    return Err(format_launchctl_failure(&kickstart_args, &out));
-                }
-                let after = wait_until_running(
+                restart_loaded_launch_agent(
                     target,
                     action,
                     current.pid,
+                    true,
                     &mut run_launchctl,
                     &mut sleep_fn,
-                )?;
-                let msg = format!(
-                    "Restarted Copilot HUD LaunchAgent ({}{}).",
-                    target.label,
-                    format_pid_suffix(after.pid)
-                );
-                Ok(build_lifecycle_report(
-                    action,
-                    "restarted",
-                    target,
-                    after,
-                    msg,
-                ))
+                )
             } else {
                 match bootstrap_and_start(target, action, &mut run_launchctl, &mut sleep_fn)? {
                     BootstrapOutcome::Bootstrapped(after) => {
@@ -4064,63 +4186,199 @@ where
                             msg,
                         ))
                     }
-                    BootstrapOutcome::AlreadyLoaded(loaded) => {
-                        let kickstart_args = target.kickstart_args(true);
-                        let out = run_launchctl(&kickstart_args)?;
-                        if !out.success() {
-                            return Err(format_launchctl_failure(&kickstart_args, &out));
-                        }
-                        let after = wait_until_running(
-                            target,
-                            action,
-                            loaded.pid,
-                            &mut run_launchctl,
-                            &mut sleep_fn,
-                        )?;
-                        let msg = format!(
-                            "Restarted Copilot HUD LaunchAgent ({}{}).",
-                            target.label,
-                            format_pid_suffix(after.pid)
-                        );
-                        Ok(build_lifecycle_report(
-                            action,
-                            "restarted",
-                            target,
-                            after,
-                            msg,
-                        ))
-                    }
+                    BootstrapOutcome::AlreadyLoaded(loaded) => restart_loaded_launch_agent(
+                        target,
+                        action,
+                        loaded.pid,
+                        false,
+                        &mut run_launchctl,
+                        &mut sleep_fn,
+                    ),
                 }
             }
         }
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+enum BoundedCommandError {
+    Spawn {
+        cmd: String,
+        source: std::io::Error,
+    },
+    Wait {
+        cmd: String,
+        source: std::io::Error,
+    },
+    TimedOut {
+        cmd: String,
+        timeout: std::time::Duration,
+        pid: u32,
+    },
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::fmt::Display for BoundedCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn { cmd, source } => write!(f, "failed to execute `{cmd}`: {source}"),
+            Self::Wait { cmd, source } => write!(f, "failed waiting for `{cmd}`: {source}"),
+            Self::TimedOut { cmd, timeout, pid } => write!(
+                f,
+                "`{cmd}` timed out after {}ms (killed pid {pid})",
+                timeout.as_millis()
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::error::Error for BoundedCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            Self::TimedOut { .. } => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_bounded_command_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<BoundedCommandError>(),
+            Some(BoundedCommandError::TimedOut { .. })
+        )
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_command_display(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(program.to_string_lossy().into_owned());
+    for arg in args {
+        parts.push(arg.to_string_lossy().into_owned());
+    }
+    parts.join(" ")
+}
+
+/// Drain a child pipe to EOF so the OS pipe buffer can never fill and deadlock the child,
+/// while bounding retained memory to `max_bytes`.
+#[cfg(any(target_os = "macos", test))]
+fn drain_bounded_pipe<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let keep = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Run a subprocess with a bounded wall-clock timeout, draining stdout and stderr concurrently
+/// to prevent pipe deadlocks and killing + reaping the child on timeout or wait failure.
+#[cfg(any(target_os = "macos", test))]
+fn run_command_with_timeout(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+    timeout: std::time::Duration,
+) -> std::result::Result<CommandOutput, BoundedCommandError> {
+    use std::process::{Command, Stdio};
+
+    let cmd_display = format_command_display(program, args);
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| BoundedCommandError::Spawn {
+            cmd: cmd_display.clone(),
+            source,
+        })?;
+    let pid = child.id();
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || drain_bounded_pipe(stdout, LAUNCHCTL_MAX_OUTPUT_BYTES))
+    });
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || drain_bounded_pipe(stderr, LAUNCHCTL_MAX_OUTPUT_BYTES))
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BoundedCommandError::TimedOut {
+                        cmd: cmd_display,
+                        timeout,
+                        pid,
+                    });
+                }
+                std::thread::sleep(
+                    LAUNCHCTL_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BoundedCommandError::Wait {
+                    cmd: cmd_display,
+                    source,
+                });
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
+    Ok(CommandOutput {
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn current_numeric_uid() -> Result<u32> {
-    let out = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .map_err(|err| anyhow::anyhow!("failed to run `id -u`: {err}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("`id -u` failed: {}", stderr.trim());
+    let args = [std::ffi::OsString::from("-u")];
+    let out =
+        run_command_with_timeout(std::ffi::OsStr::new("id"), &args, LAUNCHCTL_COMMAND_TIMEOUT)
+            .map_err(anyhow::Error::new)?;
+    if !out.success() {
+        anyhow::bail!("`id -u` failed: {}", out.stderr.trim());
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_uid_output(&stdout)
+    parse_uid_output(&out.stdout)
 }
 
 #[cfg(target_os = "macos")]
 fn run_system_launchctl(args: &[std::ffi::OsString]) -> Result<CommandOutput> {
-    let out = std::process::Command::new("launchctl")
-        .args(args)
-        .output()
-        .map_err(|err| anyhow::anyhow!("failed to execute `launchctl`: {err}"))?;
-    Ok(CommandOutput {
-        exit_code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    run_command_with_timeout(
+        std::ffi::OsStr::new("launchctl"),
+        args,
+        LAUNCHCTL_COMMAND_TIMEOUT,
+    )
+    .map_err(anyhow::Error::new)
 }
 
 /// Start, stop, or restart the macOS Copilot HUD LaunchAgent (`com.syz.agent-desktop-copilot`).
@@ -11013,6 +11271,491 @@ done
         assert!(err.contains("launchctl print"));
         assert!(err.contains("exit 125"));
         assert!(err.contains("Domain does not support specified action"));
+    }
+
+    #[cfg(unix)]
+    fn write_executable_test_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write test script");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod +x");
+        path
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_reaped(pid: u32) {
+        let pid_str = pid.to_string();
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid_str])
+            .output()
+            .expect("run ps");
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        assert!(
+            !ps.status.success() || stat.trim().is_empty(),
+            "child pid {pid} should be killed and reaped, ps stat={stat:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_captures_output_handles_exit_code_and_avoids_pipe_deadlock() {
+        // Interleave 128 KiB (>64 KiB OS pipe buffer) across stdout and stderr to ensure
+        // concurrent pipe draining never deadlocks.
+        let script = r#"
+o64='oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo'
+e64='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+oblock="$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64$o64"
+eblock="$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64$e64"
+i=0
+while [ "$i" -lt 128 ]; do
+    printf '%s' "$oblock"
+    printf '%s' "$eblock" >&2
+    i=$((i + 1))
+done
+"#;
+        let args = vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from(script),
+        ];
+        let out = run_command_with_timeout(
+            std::ffi::OsStr::new("/bin/sh"),
+            &args,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("bounded capture should succeed");
+        assert!(out.success());
+        assert_eq!(out.stdout.len(), 128 * 1024);
+        assert_eq!(out.stderr.len(), 128 * 1024);
+        assert!(out.stdout.bytes().all(|b| b == b'o'));
+        assert!(out.stderr.bytes().all(|b| b == b'e'));
+
+        // drain_bounded_pipe caps retained memory while draining the entire stream.
+        let big = vec![b'z'; 16 * 1024];
+        let drained = drain_bounded_pipe(std::io::Cursor::new(big), 1024);
+        assert_eq!(drained.len(), 1024);
+
+        // Non-zero exit code is returned as Ok(CommandOutput).
+        let fail_args = vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from("echo 'boom' >&2; exit 42"),
+        ];
+        let fail_out = run_command_with_timeout(
+            std::ffi::OsStr::new("/bin/sh"),
+            &fail_args,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("non-zero exit should return CommandOutput");
+        assert!(!fail_out.success());
+        assert_eq!(fail_out.exit_code, Some(42));
+        assert_eq!(fail_out.stderr.trim(), "boom");
+
+        // Missing binary returns BoundedCommandError::Spawn.
+        let spawn_err = run_command_with_timeout(
+            std::ffi::OsStr::new("/nonexistent/definitely-not-a-launchctl-binary"),
+            &[],
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("missing binary should fail with Spawn");
+        assert!(matches!(spawn_err, BoundedCommandError::Spawn { .. }));
+        assert!(!is_bounded_command_timeout(&anyhow::Error::new(spawn_err)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_timeout_kills_and_reaps_stalled_subprocess() {
+        assert!(LAUNCHCTL_COMMAND_TIMEOUT >= std::time::Duration::from_secs(1));
+        assert!(LAUNCHCTL_COMMAND_TIMEOUT <= std::time::Duration::from_secs(30));
+
+        let args = vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from("exec sleep 60"),
+        ];
+        let start = std::time::Instant::now();
+        let err = run_command_with_timeout(
+            std::ffi::OsStr::new("/bin/sh"),
+            &args,
+            std::time::Duration::from_millis(150),
+        )
+        .expect_err("stalled child should time out");
+        let elapsed = start.elapsed();
+
+        let (cmd, pid) = match &err {
+            BoundedCommandError::TimedOut { cmd, pid, .. } => (cmd.clone(), *pid),
+            other => panic!("expected BoundedCommandError::TimedOut, got {other:?}"),
+        };
+        assert!(cmd.contains("/bin/sh"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "timeout should bound wait time, took {elapsed:?}"
+        );
+        assert_pid_reaped(pid);
+
+        let anyhow_err = anyhow::Error::new(err);
+        assert!(is_bounded_command_timeout(&anyhow_err));
+        let msg = anyhow_err.to_string();
+        assert!(msg.contains("timed out after 150ms"), "msg={msg}");
+        assert!(msg.contains(&format!("killed pid {pid}")), "msg={msg}");
+    }
+
+    #[test]
+    fn lifecycle_restart_falls_back_to_bootout_bootstrap_on_kickstart_timeout() {
+        let target = sample_launchctl_target();
+        let make_timeout = |subcmd: &str| {
+            anyhow::Error::new(BoundedCommandError::TimedOut {
+                cmd: format!("launchctl {subcmd} {}", target.service()),
+                timeout: std::time::Duration::from_millis(200),
+                pid: 99999,
+            })
+        };
+
+        // 1. Loaded & running (pid 4242) -> kickstart -k times out -> status still pid 4242 ->
+        //    falls back to bootout + bootstrap and succeeds with new PID.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies: std::collections::VecDeque<Result<CommandOutput>> =
+            std::collections::VecDeque::from([
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)),
+                Err(make_timeout("kickstart -k")),
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)), // post-timeout check: still old pid 4242
+                Ok(ok_out("")),                   // bootout
+                Ok(not_found_out()),              // unloaded
+                Ok(ok_out("")),                   // bootstrap
+                Ok(ok_out(
+                    "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 9001\n}\n",
+                )),
+            ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                replies.pop_front().expect("stubbed reply")
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "restarted");
+        assert!(report.running);
+        assert_eq!(report.pid, Some(9001));
+        assert!(report.message.contains("bootout+bootstrap fallback"));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["kickstart", "-k", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["bootout", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/alice/Library/LaunchAgents/com.syz.agent-desktop-copilot.plist",
+                ],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        // 2. kickstart -k times out, but post-timeout status already shows a new PID ->
+        //    succeeds without redundant bootout/bootstrap.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies: std::collections::VecDeque<Result<CommandOutput>> =
+            std::collections::VecDeque::from([
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)),
+                Err(make_timeout("kickstart -k")),
+                Ok(ok_out(
+                    "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 9002\n}\n",
+                )),
+            ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                replies.pop_front().expect("stubbed reply")
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "restarted");
+        assert_eq!(report.pid, Some(9002));
+        assert!(
+            report
+                .message
+                .contains("recovered after launchctl kickstart -k timeout")
+        );
+        assert_eq!(
+            calls,
+            vec![
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["kickstart", "-k", "gui/501/com.syz.agent-desktop-copilot"],
+                vec!["print", "gui/501/com.syz.agent-desktop-copilot"],
+            ]
+        );
+
+        // 3. kickstart -k times out and service is now unloaded -> skips bootout and bootstraps.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies: std::collections::VecDeque<Result<CommandOutput>> =
+            std::collections::VecDeque::from([
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)),
+                Err(make_timeout("kickstart -k")),
+                Ok(not_found_out()),
+                Ok(ok_out("")),
+                Ok(ok_out(
+                    "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 9003\n}\n",
+                )),
+            ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                replies.pop_front().expect("stubbed reply")
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "restarted");
+        assert_eq!(report.pid, Some(9003));
+        assert!(report.message.contains("via bootstrap fallback"));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("bootout"))
+        );
+
+        // 4. TOCTOU path: initially unloaded -> concurrent bootstrap yields AlreadyLoaded ->
+        //    kickstart -k times out -> falls back to bootout + bootstrap.
+        let mut replies: std::collections::VecDeque<Result<CommandOutput>> =
+            std::collections::VecDeque::from([
+                Ok(not_found_out()), // initial print
+                Ok(CommandOutput {
+                    exit_code: Some(5),
+                    stdout: String::new(),
+                    stderr: "Bootstrap failed: 5: Input/output error".into(),
+                }),
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)), // concurrent bootstrap check -> AlreadyLoaded
+                Err(make_timeout("kickstart -k")),
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)), // post-timeout check
+                Ok(ok_out("")),                   // bootout
+                Ok(not_found_out()),              // unloaded
+                Ok(ok_out("")),                   // bootstrap
+                Ok(ok_out(
+                    "gui/501/com.syz.agent-desktop-copilot = {\n\tstate = running\n\tpid = 9004\n}\n",
+                )),
+            ]);
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |_| replies.pop_front().expect("stubbed reply"),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.operation, "restarted");
+        assert_eq!(report.pid, Some(9004));
+
+        // 5. kickstart -k times out and fallback bootout also times out -> clear combined error.
+        let mut replies: std::collections::VecDeque<Result<CommandOutput>> =
+            std::collections::VecDeque::from([
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)),
+                Err(make_timeout("kickstart -k")),
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)),
+                Err(make_timeout("bootout")),
+            ]);
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |_| replies.pop_front().expect("stubbed reply"),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("kickstart -k"), "err={err}");
+        assert!(
+            err.contains("fallback `launchctl bootout` failed"),
+            "err={err}"
+        );
+        assert!(err.contains("timed out"), "err={err}");
+
+        // 6. Non-timeout errors from kickstart -k do not trigger fallback and propagate directly.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut replies: std::collections::VecDeque<Result<CommandOutput>> =
+            std::collections::VecDeque::from([
+                Ok(ok_out(SAMPLE_RUNNING_PRINT)),
+                Err(anyhow::Error::new(BoundedCommandError::Spawn {
+                    cmd: "launchctl kickstart -k".into(),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+                })),
+            ]);
+        let err = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                calls.push(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                replies.pop_front().expect("stubbed reply")
+            },
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("failed to execute `launchctl kickstart -k`"),
+            "err={err}"
+        );
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_restart_with_real_stalled_kickstart_subprocess_recovers_within_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_file = dir.path().join("agent.state");
+        let kickstart_pid_file = dir.path().join("kickstart.pid");
+        std::fs::write(&state_file, "running_old\n").expect("write initial state");
+
+        let fake_launchctl = write_executable_test_script(
+            dir.path(),
+            "fake-launchctl",
+            &format!(
+                r#"#!/bin/sh
+STATE_FILE="{state_file}"
+KICKSTART_PID_FILE="{kickstart_pid_file}"
+case "$1" in
+  print)
+    state=unloaded
+    if [ -r "$STATE_FILE" ]; then
+      IFS= read -r state < "$STATE_FILE" || true
+    fi
+    case "$state" in
+      running_old)
+        printf 'gui/501/com.syz.agent-desktop-copilot = {{\n\tstate = running\n\tpid = 4242\n}}\n'
+        exit 0
+        ;;
+      running_new)
+        printf 'gui/501/com.syz.agent-desktop-copilot = {{\n\tstate = running\n\tpid = 7777\n}}\n'
+        exit 0
+        ;;
+      *)
+        printf 'Could not find service "com.syz.agent-desktop-copilot" in domain for user gui: 501\n' >&2
+        exit 113
+        ;;
+    esac
+    ;;
+  kickstart)
+    echo $$ > "$KICKSTART_PID_FILE"
+    exec sleep 60
+    ;;
+  bootout)
+    echo unloaded > "$STATE_FILE"
+    exit 0
+    ;;
+  bootstrap)
+    echo running_new > "$STATE_FILE"
+    exit 0
+    ;;
+  *)
+    echo "unexpected subcommand: $1" >&2
+    exit 1
+    ;;
+esac
+"#,
+                state_file = state_file.display(),
+                kickstart_pid_file = kickstart_pid_file.display()
+            ),
+        );
+
+        let target = sample_launchctl_target();
+        let start = std::time::Instant::now();
+        let report = execute_copilot_launch_agent_action(
+            CopilotLifecycleAction::Restart,
+            &target,
+            true,
+            |args| {
+                run_command_with_timeout(
+                    fake_launchctl.as_os_str(),
+                    args,
+                    std::time::Duration::from_millis(500),
+                )
+                .map_err(anyhow::Error::new)
+            },
+            |_| {},
+        )
+        .expect("restart should recover via bootout+bootstrap after stalled kickstart -k");
+        let elapsed = start.elapsed();
+
+        assert_eq!(report.operation, "restarted");
+        assert!(report.running);
+        assert_eq!(report.pid, Some(7777));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "restart should recover promptly after timeout, took {elapsed:?}"
+        );
+        let ks_pid: u32 = std::fs::read_to_string(&kickstart_pid_file)
+            .expect("kickstart pid file should be written")
+            .trim()
+            .parse()
+            .expect("valid kickstart pid");
+        assert_pid_reaped(ks_pid);
+
+        // When every launchctl call stalls, Start/Stop/Restart all fail promptly with a timeout.
+        let always_stalled = write_executable_test_script(
+            dir.path(),
+            "fake-launchctl-stalled",
+            "#!/bin/sh\nexec sleep 60\n",
+        );
+        for action in [
+            CopilotLifecycleAction::Start,
+            CopilotLifecycleAction::Stop,
+            CopilotLifecycleAction::Restart,
+        ] {
+            let start = std::time::Instant::now();
+            let err = execute_copilot_launch_agent_action(
+                action,
+                &target,
+                true,
+                |args| {
+                    run_command_with_timeout(
+                        always_stalled.as_os_str(),
+                        args,
+                        std::time::Duration::from_millis(200),
+                    )
+                    .map_err(anyhow::Error::new)
+                },
+                |_| {},
+            )
+            .expect_err("always-stalled launchctl must time out");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "action {action:?} blocked too long"
+            );
+            assert!(
+                is_bounded_command_timeout(&err),
+                "expected timeout, got {err}"
+            );
+        }
     }
 
     #[test]
