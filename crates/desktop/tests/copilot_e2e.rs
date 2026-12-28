@@ -1642,3 +1642,78 @@ async fn desktop_copilot_fleet_status_sync_and_split_config_work_end_to_end() {
     hub_handle.shutdown().await;
     let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn desktop_copilot_fleet_status_tolerates_slow_derp_health_check() {
+    use desktop_copilot::LOCAL_CONFIG_FILENAME;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Stub Hub HTTP server that delays `/v1/copilot/health` by ~1s (past the old 750ms
+    // default connect timeout) to verify `desktop copilot fleet status` reports online
+    // with default `[hub]` timeout settings.
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/copilot/health") {
+                    tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+                    r#"{"ok":true,"version":"0.1.0","hub_seq":42,"pending_reminders":0,"connected_hosts":["mac-a"]}"#
+                } else {
+                    r#"{"hub_seq":42,"episodes":[],"reminders":[],"docs":[],"threads":[],"presence":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mem_dir = tmp.path().join("spoke-derp");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    // Intentionally omit `connect_timeout_ms` to exercise the default config.
+    std::fs::write(
+        mem_dir.join(LOCAL_CONFIG_FILENAME),
+        format!(
+            "[hub]\nrole = \"spoke\"\nhost_alias = \"mac-a\"\nurl = \"http://{addr}\"\ntoken = \"derp-e2e-token\"\n"
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_desktop");
+    let out_status = Command::new(bin)
+        .args([
+            "--json",
+            "copilot",
+            "--memory-dir",
+            mem_dir.to_str().unwrap(),
+            "fleet",
+            "status",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_status.status.success(),
+        "fleet status failed: {}",
+        String::from_utf8_lossy(&out_status.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&out_status.stdout).unwrap();
+    assert_eq!(status_json["role"], "spoke");
+    assert_eq!(status_json["hub_reachable"], true);
+    assert!(status_json["hub_error"].is_null());
+    assert_eq!(status_json["hub_health"]["hub_seq"], 42);
+
+    server.abort();
+}
