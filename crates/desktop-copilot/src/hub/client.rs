@@ -132,9 +132,11 @@ impl HubSyncClient {
         token: String,
         connect_timeout: Duration,
     ) -> Result<Self, CopilotError> {
+        let request_timeout =
+            Duration::from_secs(10).max(connect_timeout.saturating_add(Duration::from_secs(5)));
         let http = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
-            .timeout(Duration::from_secs(10))
+            .timeout(request_timeout)
             .build()
             .map_err(|err| CopilotError::Hub(format!("build hub http client: {err}")))?;
         let stream_http = reqwest::Client::builder()
@@ -2727,5 +2729,69 @@ mod tests {
         hub_handle2.shutdown().await;
         let _ = server_task2.await;
         proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn default_hub_connect_timeout_survives_slow_tls_handshake_beyond_750ms() {
+        // Simulate a DERP-relayed HTTPS peer whose TLS handshake stalls past the
+        // legacy 750ms connect timeout (900ms) before closing. Because reqwest's
+        // `connect_timeout` covers TCP + TLS handshake, the default config must
+        // stay connected until the peer closes after 900ms rather than aborting
+        // early with a premature connect timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall = Duration::from_millis(900);
+        let closed = [
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ];
+        let closed_server = [Arc::clone(&closed[0]), Arc::clone(&closed[1])];
+        let server = tokio::spawn(async move {
+            for flag in closed_server {
+                if let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let _keep_open = stream;
+                        tokio::time::sleep(stall).await;
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                }
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let mut default_cfg = CopilotConfig::with_memory_dir(dir.path());
+        default_cfg.hub = HubConfig {
+            role: HubRole::Spoke,
+            host_alias: Some("mac-a".into()),
+            url: Some(format!("https://{addr}")),
+            token: Some("derp-timeout-test-token".into()),
+            ..HubConfig::default()
+        };
+        assert_eq!(default_cfg.hub.connect_timeout_ms, 5_000);
+
+        let default_client = HubSyncClient::from_config(&default_cfg).unwrap();
+        let err = default_client
+            .health()
+            .await
+            .expect_err("mock TLS listener closes without completing handshake");
+        assert!(
+            closed[0].load(Ordering::SeqCst),
+            "default connect_timeout aborted before 900ms TLS handshake stall completed (err={err})"
+        );
+
+        // Contrast: a tight 200ms connect_timeout aborts before the 900ms peer close.
+        let mut short_cfg = default_cfg;
+        short_cfg.hub.connect_timeout_ms = 200;
+        let short_client = HubSyncClient::from_config(&short_cfg).unwrap();
+        let short_err = short_client
+            .health()
+            .await
+            .expect_err("200ms connect_timeout must abort before 900ms peer close");
+        assert!(
+            !closed[1].load(Ordering::SeqCst),
+            "200ms connect_timeout did not abort before 900ms peer close (err={short_err})"
+        );
+
+        server.abort();
     }
 }

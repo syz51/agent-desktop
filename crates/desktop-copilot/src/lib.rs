@@ -191,6 +191,8 @@ mod tests {
         assert_eq!(cfg.max_action_log, 10);
         assert_eq!(cfg.default_effort, LlmEffort::Low);
         assert_eq!(cfg.default_host, "local");
+        assert_eq!(cfg.hub.connect_timeout_ms, DEFAULT_HUB_CONNECT_TIMEOUT_MS);
+        assert_eq!(DEFAULT_HUB_CONNECT_TIMEOUT_MS, 5_000);
         assert_eq!(cfg.hotkey.as_deref(), Some(DEFAULT_HOTKEY));
         assert_eq!(DEFAULT_HOTKEY, "option+space");
         assert_eq!(cfg.stt.hotkey.as_deref(), Some(DEFAULT_STT_HOTKEY));
