@@ -8,8 +8,9 @@ pub mod wayland;
 pub mod x11;
 pub mod xvfb;
 
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,8 +27,19 @@ use desktop_proto::{
 
 use crate::atspi::{AtSpiSnapshotResult, LinuxRefStore};
 use crate::session::{SessionKind, command_exists, detect_session, local_host_name};
+use crate::subprocess::{
+    DEFAULT_MAX_OUTPUT_BYTES, OutputMode, SubprocessError, run_command_with_timeout,
+    timeout_rpc_error,
+};
 use crate::x11::X11Session;
 use crate::xvfb::{ManagedXvfb, XvfbConfig};
+
+/// Zenity's `--timeout` duration (seconds), matching macOS `CONFIRM_PILL_TIMEOUT` (120s).
+const ZENITY_CONFIRM_TIMEOUT_SECS: u64 = 120;
+
+/// Wall-clock subprocess timeout slightly longer than `--timeout` so zenity normally exits with
+/// code 5 first, while a wedged zenity process is still killed and reaped cleanly.
+const ZENITY_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(ZENITY_CONFIRM_TIMEOUT_SECS + 5);
 
 /// Configuration for starting [`LinuxBackend`].
 #[derive(Debug, Clone, Default)]
@@ -336,18 +348,15 @@ impl PlatformBackend for LinuxBackend {
 
     fn confirm_dialog(&self, title: &str, message: &str) -> Result<bool, RpcError> {
         if command_exists("zenity") {
-            let mut cmd = Command::new("zenity");
-            cmd.args(["--question", "--title", title, "--text", message]);
-            if let Some(dpy) = self.launch_env_display() {
-                cmd.env("DISPLAY", dpy);
-            }
-            if let Some(auth) = self.xauth_path() {
-                cmd.env("XAUTHORITY", auth);
-            }
-            let status = cmd.status().map_err(|e| {
-                RpcError::new(ErrorCode::BackendError, format!("zenity failed: {e}"))
-            })?;
-            return Ok(status.success());
+            return run_zenity_confirm_with(
+                OsStr::new("zenity"),
+                title,
+                message,
+                self.launch_env_display(),
+                self.xauth_path(),
+                ZENITY_CONFIRM_TIMEOUT_SECS,
+                ZENITY_SUBPROCESS_TIMEOUT,
+            );
         }
         Err(RpcError::with_next(
             ErrorCode::BackendError,
@@ -985,6 +994,121 @@ impl PlatformBackend for LinuxBackend {
             wayland::write_wayland_clipboard(text)
         }
     }
+}
+
+fn build_zenity_confirm_args(title: &str, message: &str, timeout_secs: u64) -> [String; 5] {
+    [
+        "--question".to_string(),
+        "--no-markup".to_string(),
+        format!("--timeout={timeout_secs}"),
+        format!("--title={title}"),
+        format!("--text={message}"),
+    ]
+}
+
+fn map_zenity_confirm_status(
+    status: ExitStatus,
+    stderr: &[u8],
+    timeout_secs: u64,
+) -> Result<bool, RpcError> {
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        Some(5) => Err(RpcError::with_next(
+            ErrorCode::Timeout,
+            format!("confirmation dialog timed out after {timeout_secs}s"),
+            "Respond to the zenity confirmation dialog on the desktop, or set policy mode to Open if running headless/unattended.",
+        )),
+        other => {
+            let detail = String::from_utf8_lossy(stderr).trim().to_string();
+            let reason = match (other, detail.is_empty()) {
+                (Some(code), true) => format!("zenity exited with unexpected status {code}"),
+                (Some(code), false) => {
+                    format!("zenity exited with unexpected status {code}: {detail}")
+                }
+                (None, true) => "zenity terminated by signal".to_string(),
+                (None, false) => format!("zenity terminated by signal: {detail}"),
+            };
+            Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                reason,
+                "Verify DISPLAY/XAUTHORITY and zenity work in this graphical session, or set policy mode to Open if running headless.",
+            ))
+        }
+    }
+}
+
+fn run_zenity_confirm_inner(
+    bin: &OsStr,
+    title: &str,
+    message: &str,
+    display: Option<&str>,
+    xauth: Option<&Path>,
+    dialog_timeout_secs: u64,
+    subprocess_timeout: Duration,
+) -> (Result<bool, RpcError>, Option<u32>) {
+    let mut cmd = Command::new(bin);
+    cmd.args(build_zenity_confirm_args(
+        title,
+        message,
+        dialog_timeout_secs,
+    ));
+    if let Some(dpy) = display {
+        cmd.env("DISPLAY", dpy);
+    }
+    if let Some(auth) = xauth {
+        cmd.env("XAUTHORITY", auth);
+    }
+    match run_command_with_timeout(
+        cmd,
+        None,
+        OutputMode::Capture {
+            max_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        },
+        subprocess_timeout,
+    ) {
+        Ok(out) => (
+            map_zenity_confirm_status(out.status, &out.stderr, dialog_timeout_secs),
+            None,
+        ),
+        Err(SubprocessError::TimedOut { timeout, pid }) => (
+            Err(timeout_rpc_error(
+                "zenity confirmation dialog",
+                timeout,
+                "Respond to the zenity confirmation dialog on the desktop, or set policy mode to Open if running headless/unattended.",
+            )),
+            Some(pid),
+        ),
+        Err(err) => (
+            Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("zenity failed: {err}"),
+                "Ensure zenity is installed and executable, or set policy mode to Open if running headless.",
+            )),
+            None,
+        ),
+    }
+}
+
+fn run_zenity_confirm_with(
+    bin: &OsStr,
+    title: &str,
+    message: &str,
+    display: Option<&str>,
+    xauth: Option<&Path>,
+    dialog_timeout_secs: u64,
+    subprocess_timeout: Duration,
+) -> Result<bool, RpcError> {
+    run_zenity_confirm_inner(
+        bin,
+        title,
+        message,
+        display,
+        xauth,
+        dialog_timeout_secs,
+        subprocess_timeout,
+    )
+    .0
 }
 
 fn ensure_hid_allowed_in_focus_mode(
@@ -1723,6 +1847,223 @@ mod x11_cache_tests {
         assert!(ensure_open_url_allowed_in_focus_mode(&interactive_x11, false).is_ok());
         assert!(ensure_open_url_allowed_in_focus_mode(&interactive_wayland, false).is_ok());
         assert!(ensure_open_url_allowed_in_focus_mode(&headless, true).is_ok());
+    }
+
+    #[test]
+    fn zenity_confirm_args_include_no_markup_timeout_and_bind_special_chars() {
+        assert_eq!(ZENITY_CONFIRM_TIMEOUT_SECS, 120);
+        assert!(
+            ZENITY_SUBPROCESS_TIMEOUT > Duration::from_secs(ZENITY_CONFIRM_TIMEOUT_SECS),
+            "subprocess timeout must exceed zenity --timeout"
+        );
+
+        let title = "--help <Agent & Desktop>";
+        let message = "-n Open https://example.com/search?a=1&b=2&tag=<script>alert(1)</script>";
+        let args = build_zenity_confirm_args(title, message, ZENITY_CONFIRM_TIMEOUT_SECS);
+        assert_eq!(
+            args,
+            [
+                "--question",
+                "--no-markup",
+                "--timeout=120",
+                "--title=--help <Agent & Desktop>",
+                "--text=-n Open https://example.com/search?a=1&b=2&tag=<script>alert(1)</script>",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(
+        dir: &std::path::Path,
+        name: &str,
+        body: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write test script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zenity_confirm_maps_exit_codes_forwards_args_and_env_and_handles_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args_file = dir.path().join("args.txt");
+        let env_file = dir.path().join("env.txt");
+        let xauth_path = dir.path().join("xauth.cookie");
+
+        let stub_allow = write_executable_script(
+            dir.path(),
+            "zenity-allow",
+            &format!(
+                "#!/bin/sh\n: > '{args}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{args}'; done\nprintf '%s|%s' \"$DISPLAY\" \"$XAUTHORITY\" > '{env}'\nexit 0\n",
+                args = args_file.display(),
+                env = env_file.display(),
+            ),
+        );
+        let stub_deny = write_executable_script(dir.path(), "zenity-deny", "#!/bin/sh\nexit 1\n");
+        let stub_timeout =
+            write_executable_script(dir.path(), "zenity-timeout", "#!/bin/sh\nexit 5\n");
+        let stub_error = write_executable_script(
+            dir.path(),
+            "zenity-error",
+            "#!/bin/sh\necho 'cannot open display: :99' >&2\nexit 255\n",
+        );
+        let stub_signal =
+            write_executable_script(dir.path(), "zenity-signal", "#!/bin/sh\nkill -TERM $$\n");
+
+        let title = "--confirm <Allow & Run>";
+        let message = "-x Visit https://example.com/?x=1&y=2 <now>";
+        let allowed = run_zenity_confirm_with(
+            stub_allow.as_os_str(),
+            title,
+            message,
+            Some(":99"),
+            Some(&xauth_path),
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_secs(3),
+        )
+        .expect("exit 0 should return Ok(true)");
+        assert!(allowed);
+
+        let recorded_args: Vec<String> = std::fs::read_to_string(&args_file)
+            .expect("read recorded args")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            recorded_args,
+            vec![
+                "--question",
+                "--no-markup",
+                "--timeout=120",
+                "--title=--confirm <Allow & Run>",
+                "--text=-x Visit https://example.com/?x=1&y=2 <now>",
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&env_file).expect("read recorded env"),
+            format!(":99|{}", xauth_path.display())
+        );
+
+        // Exit code 1: user declined or closed dialog.
+        let denied = run_zenity_confirm_with(
+            stub_deny.as_os_str(),
+            title,
+            message,
+            None,
+            None,
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_secs(3),
+        )
+        .expect("exit 1 should return Ok(false)");
+        assert!(!denied);
+
+        // Exit code 5: zenity --timeout fired.
+        let timed_out = run_zenity_confirm_with(
+            stub_timeout.as_os_str(),
+            title,
+            message,
+            None,
+            None,
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_secs(3),
+        )
+        .expect_err("exit 5 should map to Timeout");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(timed_out.next.is_some());
+
+        // Unexpected exit code (e.g. 255 / GTK display error): BackendError with stderr detail.
+        let unexpected = run_zenity_confirm_with(
+            stub_error.as_os_str(),
+            title,
+            message,
+            None,
+            None,
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_secs(3),
+        )
+        .expect_err("exit 255 should map to BackendError");
+        assert_eq!(unexpected.code, ErrorCode::BackendError);
+        assert!(
+            unexpected.message.contains("cannot open display: :99"),
+            "unexpected error should include stderr: {}",
+            unexpected.message
+        );
+        assert!(unexpected.next.is_some());
+
+        // Signal termination: BackendError with actionable Next hint.
+        let signaled = run_zenity_confirm_with(
+            stub_signal.as_os_str(),
+            title,
+            message,
+            None,
+            None,
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_secs(3),
+        )
+        .expect_err("signal termination should map to BackendError");
+        assert_eq!(signaled.code, ErrorCode::BackendError);
+        assert!(signaled.message.contains("terminated by signal"));
+        assert!(signaled.next.is_some());
+
+        // Missing executable: BackendError with actionable Next hint.
+        let missing_bin = dir.path().join("does-not-exist-zenity");
+        let spawn_err = run_zenity_confirm_with(
+            missing_bin.as_os_str(),
+            title,
+            message,
+            None,
+            None,
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_secs(3),
+        )
+        .expect_err("missing binary should fail with BackendError");
+        assert_eq!(spawn_err.code, ErrorCode::BackendError);
+        assert!(spawn_err.next.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zenity_confirm_subprocess_timeout_kills_and_reaps_wedged_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_wedged =
+            write_executable_script(dir.path(), "zenity-wedged", "#!/bin/sh\nexec sleep 60\n");
+
+        let start = std::time::Instant::now();
+        let (res, timed_out_pid) = run_zenity_confirm_inner(
+            stub_wedged.as_os_str(),
+            "Confirm",
+            "Proceed?",
+            None,
+            None,
+            ZENITY_CONFIRM_TIMEOUT_SECS,
+            Duration::from_millis(150),
+        );
+        let elapsed = start.elapsed();
+
+        let err = res.expect_err("wedged zenity must time out");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "bounded subprocess timeout should return promptly, took {elapsed:?}"
+        );
+
+        let pid = timed_out_pid.expect("timeout should report killed child pid");
+        let pid_str = pid.to_string();
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid_str])
+            .output()
+            .expect("run ps");
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        assert!(
+            !ps.status.success() || stat.trim().is_empty(),
+            "wedged zenity pid {pid_str} should be killed and reaped, ps stat={stat:?}"
+        );
     }
 }
 
