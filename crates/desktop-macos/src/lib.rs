@@ -21,6 +21,8 @@ mod secret_prompt;
 #[cfg(target_os = "macos")]
 mod stream;
 #[cfg(target_os = "macos")]
+mod subprocess;
+#[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "macos")]
 mod windows;
