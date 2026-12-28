@@ -46,8 +46,10 @@ pub const DEFAULT_HOST: &str = "local";
 pub const DEFAULT_HOTKEY: &str = "option+space";
 /// Default TCP port for the Tailscale Fleet Copilot Hub (`desktop copilot hub`).
 pub const DEFAULT_HUB_PORT: u16 = 9488;
-/// Default connect timeout (ms) for spoke-to-hub HTTP calls (bounded so HUD turns never stall).
-pub const DEFAULT_HUB_CONNECT_TIMEOUT_MS: u64 = 750;
+/// Default connect timeout (ms) for spoke-to-hub HTTP calls (tolerates Tailscale DERP-relayed
+/// TCP + TLS handshakes without stalling offline failures; interactive HUD turns never block on
+/// Hub I/O).
+pub const DEFAULT_HUB_CONNECT_TIMEOUT_MS: u64 = 5_000;
 /// Minimum allowed spoke-to-hub connect timeout (ms).
 pub const MIN_HUB_CONNECT_TIMEOUT_MS: u64 = 100;
 /// Maximum allowed spoke-to-hub connect timeout (ms).
@@ -752,7 +754,7 @@ pub struct HubConfig {
         deserialize_with = "deserialize_optional_expanded_path"
     )]
     pub db_path: Option<PathBuf>,
-    /// Connect timeout (ms) for spoke-to-hub HTTP calls (default `750`).
+    /// Connect timeout (ms) for spoke-to-hub HTTP calls (default `5000`).
     #[serde(default = "default_hub_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
     /// Periodic fallback reconciliation interval (seconds) when the NDJSON stream is disconnected
