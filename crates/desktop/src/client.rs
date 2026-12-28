@@ -26,6 +26,7 @@ const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
 const SECRET_PROMPT_TIMEOUT_GRACE_MS: u64 = 15_000;
 const REMOTE_TIMEOUT_NEXT_HINT: &str = "The remote desktopd may still be finishing this operation. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
+const REMOTE_STREAM_TIMEOUT_NEXT_HINT: &str = "Verify the peer machine is awake, Tailscale is connected, and desktopd is responsive (`desktop hosts` or `status`), then retry subscribing to the stream.";
 const LOCAL_POST_SEND_MUTATING_NEXT_HINT: &str = "desktopd may have already executed this request. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
 const LOCAL_TIMEOUT_MUTATING_NEXT_HINT: &str = "The local desktopd may still be finishing or have already executed this request. The wedged UDS connection was dropped; check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
 const LOCAL_TIMEOUT_READONLY_NEXT_HINT: &str = "The wedged local UDS connection was dropped. You may retry this read-only request, or check/restart desktopd (`launchctl kickstart -k gui/$(id -u)/com.syz.agent-desktop`) if it remains unresponsive.";
@@ -435,29 +436,59 @@ impl DesktopClient {
                 ),
             )
         })?;
+        self.subscribe_peer_stream(alias, peer, params, None).await
+    }
+
+    async fn subscribe_peer_stream(
+        &self,
+        alias: &str,
+        peer: &PeerHostConfig,
+        params: StreamParams,
+        handshake_timeout: Option<Duration>,
+    ) -> Result<EventStream, RpcError> {
         let token = self.resolve_token_cached(peer).await?;
         let connect_ms = peer
             .connect_timeout_ms
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let timeout = handshake_timeout
+            .unwrap_or_else(|| default_rpc_timeout(&RpcMethod::Stream(params.clone())));
+        let deadline = deadline_for(timeout);
         let client = self.pooled_http(connect_ms).await;
         let url = format!("{}/v1/stream", peer.base_url());
-        let resp = client
-            .post(&url)
-            .bearer_auth(&token)
-            .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
-            .json(&params)
-            .send()
-            .await
-            .map_err(|err| {
-                RpcError::with_next(
-                    ErrorCode::BackendError,
+        // Bound only the initial HTTP handshake and any non-2xx error body read with a shared
+        // deadline; never attach reqwest `.timeout(...)` to this request so the post-200 OK live
+        // NDJSON `EventStream::next_event` body remains unbounded.
+        let resp = match tokio::time::timeout_at(
+            deadline,
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
+                .json(&params)
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                return Err(classify_remote_stream_send_error(
+                    alias,
+                    &peer.base_url(),
+                    timeout,
+                    &err,
+                ));
+            }
+            Err(_) => {
+                return Err(RpcError::with_next(
+                    ErrorCode::Timeout,
                     format!(
-                        "could not reach host {alias:?} at {}: {err}",
+                        "remote stream subscribe handshake to host {alias:?} at {} timed out after {timeout:?}",
                         peer.base_url()
                     ),
-                    "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
-                )
-            })?;
+                    REMOTE_STREAM_TIMEOUT_NEXT_HINT,
+                ));
+            }
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -468,7 +499,8 @@ impl DesktopClient {
             ));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            let body = resp.text().await.unwrap_or_default();
+            let body =
+                read_remote_stream_error_body(alias, status, resp, timeout, deadline).await?;
             return Err(RpcError::with_next(
                 ErrorCode::PermissionDenied,
                 format!("host {alias:?} refused Tailscale peer (403 Forbidden): {body}"),
@@ -476,7 +508,8 @@ impl DesktopClient {
             ));
         }
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            let body = resp.text().await.unwrap_or_default();
+            let body =
+                read_remote_stream_error_body(alias, status, resp, timeout, deadline).await?;
             if let Ok(rpc_err) = serde_json::from_str::<RpcError>(&body) {
                 return Err(rpc_err);
             }
@@ -486,7 +519,8 @@ impl DesktopClient {
             ));
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body =
+                read_remote_stream_error_body(alias, status, resp, timeout, deadline).await?;
             return Err(RpcError::new(
                 ErrorCode::BackendError,
                 format!("host {alias:?} returned HTTP {status}: {body}"),
@@ -1299,6 +1333,55 @@ fn classify_remote_send_error(
         format!("could not reach host {alias:?} at {base_url}: {err}"),
         "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
     )
+}
+
+fn classify_remote_stream_send_error(
+    alias: &str,
+    base_url: &str,
+    timeout: Duration,
+    err: &reqwest::Error,
+) -> RpcError {
+    if is_non_connect_timeout(err) {
+        return RpcError::with_next(
+            ErrorCode::Timeout,
+            format!(
+                "remote stream subscribe handshake to host {alias:?} at {base_url} timed out after {timeout:?}: {err}"
+            ),
+            REMOTE_STREAM_TIMEOUT_NEXT_HINT,
+        );
+    }
+    RpcError::with_next(
+        ErrorCode::BackendError,
+        format!("could not reach host {alias:?} at {base_url}: {err}"),
+        "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
+    )
+}
+
+async fn read_remote_stream_error_body(
+    alias: &str,
+    status: reqwest::StatusCode,
+    resp: reqwest::Response,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<String, RpcError> {
+    match tokio::time::timeout_at(deadline, resp.text()).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(err)) if is_non_connect_timeout(&err) => Err(RpcError::with_next(
+            ErrorCode::Timeout,
+            format!(
+                "reading HTTP {status} stream error body from host {alias:?} timed out after {timeout:?}: {err}"
+            ),
+            REMOTE_STREAM_TIMEOUT_NEXT_HINT,
+        )),
+        Ok(Err(_)) => Ok(String::new()),
+        Err(_) => Err(RpcError::with_next(
+            ErrorCode::Timeout,
+            format!(
+                "reading HTTP {status} stream error body from host {alias:?} timed out after {timeout:?}"
+            ),
+            REMOTE_STREAM_TIMEOUT_NEXT_HINT,
+        )),
+    }
 }
 
 fn classify_remote_body_error(
@@ -3492,5 +3575,323 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
         assert_eq!(err.next.as_deref(), Some(LOCAL_TIMEOUT_LOCK_NEXT_HINT));
+    }
+
+    #[tokio::test]
+    async fn subscribe_remote_stream_stalled_headers_returns_timeout() {
+        let (addr, shutdown) = spawn_stalling_http_server(None).await;
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = peer_for_addr(addr);
+        let timeout = Duration::from_millis(100);
+
+        let start = Instant::now();
+        assert_eq!(
+            default_rpc_timeout(&RpcMethod::Stream(StreamParams::default())),
+            Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS)
+        );
+        let err = match client
+            .subscribe_peer_stream("peer", &peer, StreamParams::default(), Some(timeout))
+            .await
+        {
+            Ok(_) => panic!("expected handshake timeout error"),
+            Err(err) => err,
+        };
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(
+            err.message.contains("remote stream subscribe handshake"),
+            "unexpected handshake timeout message: {}",
+            err.message
+        );
+        assert_eq!(err.next.as_deref(), Some(REMOTE_STREAM_TIMEOUT_NEXT_HINT));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled headers should time out promptly, took {elapsed:?}"
+        );
+        assert!(
+            !client.remote_leases.lock().await.contains("peer"),
+            "stream subscribe must not record a remote lease"
+        );
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn subscribe_remote_stream_stalled_error_body_returns_timeout_within_shared_deadline() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let cases = [
+            (
+                "403",
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\nnot-same-tailnet",
+            ),
+            (
+                "422",
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"code\":",
+            ),
+            (
+                "500",
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\ninternal",
+            ),
+        ];
+
+        let tmp = TempDir::new().unwrap();
+        for (status_label, partial_response) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let resp_owned = partial_response.to_string();
+
+            tokio::spawn(async move {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
+                // Delay headers past half the timeout to prove the error-body read shares the same
+                // deadline (an unshared deadline would take >= 150ms + 220ms = 370ms).
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = stream.write_all(resp_owned.as_bytes()).await;
+                let _ = stream.flush().await;
+                let _ = rx.await;
+                drop(stream);
+            });
+
+            let client = DesktopClient::new_with_fleet(
+                tmp.path().join("desktopd.sock"),
+                tmp.path().join("fleet.toml"),
+                "test-agent",
+            );
+            let peer = peer_for_addr(addr);
+            let timeout = Duration::from_millis(220);
+
+            let start = Instant::now();
+            let err = match client
+                .subscribe_peer_stream("peer", &peer, StreamParams::default(), Some(timeout))
+                .await
+            {
+                Ok(_) => panic!("expected timeout for stalled {status_label} error body"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
+
+            assert_eq!(
+                err.code,
+                ErrorCode::Timeout,
+                "status {status_label}: expected Timeout"
+            );
+            assert!(
+                err.message.contains("stream error body") && err.message.contains(status_label),
+                "status {status_label}: unexpected message: {}",
+                err.message
+            );
+            assert_eq!(err.next.as_deref(), Some(REMOTE_STREAM_TIMEOUT_NEXT_HINT));
+            assert!(
+                elapsed < Duration::from_millis(340),
+                "status {status_label}: error body read must share handshake deadline ({timeout:?}), took {elapsed:?}"
+            );
+            let _ = tx.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_remote_stream_stays_unbounded_after_200_headers() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handshake_timeout = Duration::from_millis(100);
+        let ev1 = StreamEvent::Heartbeat {
+            timestamp: DateTime::<Utc>::from_timestamp(1_700_000_001, 0).unwrap(),
+            active_subscribers: 1,
+            frames_emitted: 7,
+        };
+        let ev2 = StreamEvent::Heartbeat {
+            timestamp: DateTime::<Utc>::from_timestamp(1_700_000_002, 0).unwrap(),
+            active_subscribers: 1,
+            frames_emitted: 8,
+        };
+        let line1 = format!("{}\n", serde_json::to_string(&ev1).unwrap());
+        let line2 = format!("{}\n", serde_json::to_string(&ev2).unwrap());
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+
+            // Wait well past `handshake_timeout` before sending the first NDJSON event.
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let chunk1 = format!("{:x}\r\n{}\r\n", line1.len(), line1);
+            stream.write_all(chunk1.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+
+            // Wait past `handshake_timeout` again before sending the second event and closing.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let chunk2 = format!("{:x}\r\n{}\r\n0\r\n\r\n", line2.len(), line2);
+            stream.write_all(chunk2.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = peer_for_addr(addr);
+
+        let mut stream = client
+            .subscribe_peer_stream(
+                "peer",
+                &peer,
+                StreamParams::default(),
+                Some(handshake_timeout),
+            )
+            .await
+            .expect("200 OK headers arrived within handshake timeout");
+
+        let got1 = tokio::time::timeout(Duration::from_secs(2), stream.next_event())
+            .await
+            .expect("first event must arrive")
+            .expect("stream must stay open past handshake timeout")
+            .expect("expected first StreamEvent");
+        assert_eq!(got1, ev1);
+
+        let got2 = tokio::time::timeout(Duration::from_secs(2), stream.next_event())
+            .await
+            .expect("second event must arrive")
+            .expect("stream must stay open for subsequent events")
+            .expect("expected second StreamEvent");
+        assert_eq!(got2, ev2);
+
+        let eof = tokio::time::timeout(Duration::from_secs(2), stream.next_event())
+            .await
+            .expect("EOF must arrive")
+            .expect("clean EOF");
+        assert!(eof.is_none());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_remote_stream_preserves_http_status_and_connect_error_mapping() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+
+        let rpc_422 = RpcError::with_next(
+            ErrorCode::ScreenLocked,
+            "screen is locked",
+            "Unlock the screen before streaming.",
+        );
+        let rpc_422_body = serde_json::to_string(&rpc_422).unwrap();
+
+        let status_cases: Vec<(String, ErrorCode, &str)> = vec![
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into(),
+                ErrorCode::PermissionDenied,
+                "401 Unauthorized",
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\n\r\nwrong-net!".into(),
+                ErrorCode::PermissionDenied,
+                "wrong-net!",
+            ),
+            (
+                format!(
+                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    rpc_422_body.len(),
+                    rpc_422_body
+                ),
+                ErrorCode::ScreenLocked,
+                "screen is locked",
+            ),
+            (
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 10\r\n\r\nbad-params".into(),
+                ErrorCode::InvalidInput,
+                "bad-params",
+            ),
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy".into(),
+                ErrorCode::BackendError,
+                "busy",
+            ),
+        ];
+
+        for (raw_resp, expected_code, expected_substr) in status_cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
+                stream.write_all(raw_resp.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            });
+
+            let err = match client
+                .subscribe_peer_stream(
+                    "peer",
+                    &peer_for_addr(addr),
+                    StreamParams::default(),
+                    Some(Duration::from_secs(2)),
+                )
+                .await
+            {
+                Ok(_) => panic!("expected HTTP error for {expected_substr}"),
+                Err(err) => err,
+            };
+            server.await.unwrap();
+
+            assert_eq!(err.code, expected_code);
+            assert!(
+                err.message.contains(expected_substr),
+                "expected {:?} in {:?}",
+                expected_substr,
+                err.message
+            );
+        }
+
+        // Connection refused stays BackendError (not Timeout).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = match client
+            .subscribe_peer_stream(
+                "peer",
+                &peer_for_addr(closed_addr),
+                StreamParams::default(),
+                Some(Duration::from_millis(500)),
+            )
+            .await
+        {
+            Ok(_) => panic!("expected connect error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("could not reach host"));
     }
 }
