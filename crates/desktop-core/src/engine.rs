@@ -973,6 +973,7 @@ impl DesktopEngine {
                 "Set expires_at within 24 hours of the current UTC time.",
             ));
         }
+        self.ensure_screen_unlocked_for_secret_prompt()?;
 
         {
             let mut coord = self
@@ -1071,10 +1072,22 @@ impl DesktopEngine {
                 req_id,
             )));
         }
+        self.ensure_screen_unlocked_for_secret_prompt()?;
 
         // Never audit-log secret values or persist them anywhere; return strictly to caller.
         let result = self.backend.prompt_secret(&params, timeout, cancel)?;
         Ok(RpcResult::SecretPrompt(result))
+    }
+
+    fn ensure_screen_unlocked_for_secret_prompt(&self) -> Result<(), RpcError> {
+        if self.backend.screen_state() == ScreenState::ScreenLocked {
+            return Err(RpcError::with_next(
+                ErrorCode::ScreenLocked,
+                "this machine's screen is locked (loginwindow is active); cannot present secret prompt",
+                "Unlock this machine, or fall back to remote/web secret entry.",
+            ));
+        }
+        Ok(())
     }
 
     fn handle_cancel_secret_prompt(
@@ -9708,5 +9721,201 @@ mod tests {
             }
             other => panic!("expected Cancelled for live prompt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn secret_prompt_rejects_when_screen_locked_before_queueing_and_while_queued() {
+        use desktop_proto::SecretPromptStatus;
+        use tempfile::TempDir;
+
+        use crate::clock::SystemClock;
+        use crate::mock::{MockBackend, MockSecretPromptOutcome};
+
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            Arc::clone(&backend) as Arc<dyn PlatformBackend>,
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let make_params = |id: &str| RequestSecretPromptParams {
+            request_id: id.into(),
+            label: "API Token".into(),
+            reason: "Authenticate remote task".into(),
+            fields: vec![],
+            url: None,
+            agent_id: "antigravity:t3-1".into(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+        };
+
+        // 1. Screen already locked: both handle() and handle_request_secret_prompt_with_cancel()
+        //    fail fast with ErrorCode::ScreenLocked without invoking backend.prompt_secret().
+        backend.state.lock().unwrap().screen_state = Some(ScreenState::ScreenLocked);
+
+        let err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(make_params("sec-locked-1")),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScreenLocked);
+        assert!(err.next.is_some());
+
+        let err_with_cancel = engine
+            .handle_request_secret_prompt_with_cancel(
+                Some(1),
+                make_params("sec-locked-2"),
+                Arc::new(SecretPromptCancel::new()),
+            )
+            .unwrap_err();
+        assert_eq!(err_with_cancel.code, ErrorCode::ScreenLocked);
+        assert!(err_with_cancel.next.is_some());
+
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .secret_prompt_requests
+                .is_empty(),
+            "prompt_secret must not be called when screen is locked"
+        );
+        {
+            let coord = engine.secret_prompts.lock().unwrap();
+            assert!(coord.active.is_empty());
+            assert!(coord.queue.is_empty());
+        }
+
+        // 2. Screen locks while a second request is waiting in the queue: once the first prompt
+        //    finishes, the queued prompt must fail with ScreenLocked without calling prompt_secret.
+        backend.state.lock().unwrap().screen_state = Some(ScreenState::Unlocked);
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::WaitUntilCancelled);
+
+        let eng1 = Arc::clone(&engine);
+        let params1 = make_params("sec-first");
+        let h1 = std::thread::spawn(move || {
+            eng1.handle(
+                Some(10),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(params1),
+            )
+        });
+
+        for _ in 0..100 {
+            if backend.state.lock().unwrap().secret_prompt_requests.len() == 1 {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().secret_prompt_requests.len(),
+            1
+        );
+
+        let eng2 = Arc::clone(&engine);
+        let params2 = make_params("sec-queued-lock");
+        let h2 = std::thread::spawn(move || {
+            eng2.handle(
+                Some(11),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(params2),
+            )
+        });
+
+        for _ in 0..100 {
+            if engine
+                .secret_prompts
+                .lock()
+                .unwrap()
+                .active
+                .contains_key("sec-queued-lock")
+            {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+        assert!(
+            engine
+                .secret_prompts
+                .lock()
+                .unwrap()
+                .active
+                .contains_key("sec-queued-lock")
+        );
+
+        // Lock screen while sec-queued-lock is waiting behind sec-first, then cancel sec-first.
+        backend.state.lock().unwrap().screen_state = Some(ScreenState::ScreenLocked);
+        let cancel_res = engine
+            .handle(
+                Some(12),
+                None,
+                Some("agent-board"),
+                RpcMethod::CancelSecretPrompt(CancelSecretPromptParams {
+                    request_id: "sec-first".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            cancel_res,
+            RpcResult::SecretPromptCancelled {
+                request_id: "sec-first".into(),
+                cancelled: true,
+            }
+        );
+
+        let res1 = h1.join().unwrap().unwrap();
+        assert!(matches!(
+            res1,
+            RpcResult::SecretPrompt(ref r) if r.status == SecretPromptStatus::Cancelled
+        ));
+
+        let err2 = h2.join().unwrap().unwrap_err();
+        assert_eq!(err2.code, ErrorCode::ScreenLocked);
+        assert_eq!(
+            backend.state.lock().unwrap().secret_prompt_requests.len(),
+            1,
+            "queued prompt must not invoke backend.prompt_secret after screen locks"
+        );
+        {
+            let coord = engine.secret_prompts.lock().unwrap();
+            assert!(coord.active.is_empty());
+            assert!(coord.queue.is_empty());
+        }
+
+        // 3. DisplayAsleep (unlocked session) is not rejected as ScreenLocked.
+        backend.state.lock().unwrap().screen_state = Some(ScreenState::DisplayAsleep);
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_secret_outcomes
+            .push_back(MockSecretPromptOutcome::Decline);
+        let asleep_res = engine
+            .handle(
+                Some(13),
+                None,
+                Some("agent-board"),
+                RpcMethod::RequestSecretPrompt(make_params("sec-asleep")),
+            )
+            .unwrap();
+        assert!(matches!(
+            asleep_res,
+            RpcResult::SecretPrompt(ref r) if r.status == SecretPromptStatus::Declined
+        ));
+        assert_eq!(
+            backend.state.lock().unwrap().secret_prompt_requests.len(),
+            2
+        );
     }
 }
