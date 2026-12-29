@@ -8,10 +8,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use desktop_proto::rpc::{MAX_SLEEP_MS, MAX_WAIT_TIMEOUT_MS};
 use desktop_proto::{
-    ActionStep, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode,
-    FleetConfig, HostEntryStatus, MAX_SECRET_PROMPT_TTL_SECS, PeerHostConfig, RpcError, RpcMethod,
-    RpcRequest, RpcResponse, RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent,
-    StreamParams, Target, resolve_token,
+    ActionStep, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HTTPS_CONNECT_TIMEOUT_MS,
+    DEFAULT_QUERY_TARGET_TIMEOUT_MS, ErrorCode, FleetConfig, HostEntryStatus,
+    MAX_SECRET_PROMPT_TTL_SECS, PeerHostConfig, RpcError, RpcMethod, RpcRequest, RpcResponse,
+    RpcResult, ScreenshotParams, ScreenshotResult, StreamEvent, StreamParams, Target,
+    resolve_token,
 };
 use futures_util::future::join_all;
 use rand::RngExt as _;
@@ -25,6 +26,10 @@ const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
 const SECRET_PROMPT_TIMEOUT_GRACE_MS: u64 = 15_000;
+const LIST_HOSTS_HTTP_READ_MARGIN_MS: u64 = 500;
+const LIST_HOSTS_HTTP_MAX_TIMEOUT_MS: u64 = 2_000;
+const LIST_HOSTS_HTTPS_READ_MARGIN_MS: u64 = 1_500;
+const LIST_HOSTS_HTTPS_MAX_TIMEOUT_MS: u64 = 7_500;
 const REMOTE_TIMEOUT_NEXT_HINT: &str = "The remote desktopd may still be finishing this operation. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
 const REMOTE_STREAM_TIMEOUT_NEXT_HINT: &str = "Verify the peer machine is awake, Tailscale is connected, and desktopd is responsive (`desktop hosts` or `status`), then retry subscribing to the stream.";
 const LOCAL_POST_SEND_MUTATING_NEXT_HINT: &str = "desktopd may have already executed this request. Check `status` or inspect screen state (`snapshot`/`screenshot`) before retrying to avoid duplicate actions.";
@@ -232,11 +237,7 @@ impl DesktopClient {
         caller: impl Into<String>,
     ) -> Self {
         let remote_client_id = rand::rng().random::<u64>().max(1);
-        let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(60))
-            .tcp_nodelay(true)
-            .build()
-            .expect("build reqwest client");
+        let http = build_http_client(None).expect("build reqwest client");
         Self {
             socket_path,
             fleet_path,
@@ -323,11 +324,7 @@ impl DesktopClient {
         if let Some(existing) = pool.get(&connect_ms) {
             return existing.clone();
         }
-        let built = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(connect_ms))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .tcp_nodelay(true)
-            .build()
+        let built = build_http_client(Some(Duration::from_millis(connect_ms)))
             .unwrap_or_else(|_| self.http.clone());
         pool.insert(connect_ms, built.clone());
         built
@@ -447,9 +444,7 @@ impl DesktopClient {
         handshake_timeout: Option<Duration>,
     ) -> Result<EventStream, RpcError> {
         let token = self.resolve_token_cached(peer).await?;
-        let connect_ms = peer
-            .connect_timeout_ms
-            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let connect_ms = peer.effective_connect_timeout_ms();
         let timeout = handshake_timeout
             .unwrap_or_else(|| default_rpc_timeout(&RpcMethod::Stream(params.clone())));
         let deadline = deadline_for(timeout);
@@ -541,7 +536,7 @@ impl DesktopClient {
 
         let local_fut = async {
             let start = Instant::now();
-            let timeout = list_hosts_peer_timeout(None);
+            let timeout = list_hosts_peer_timeout(None, false);
             match self
                 .call_local_with_timeout(RpcMethod::Status, Some(timeout))
                 .await
@@ -577,8 +572,8 @@ impl DesktopClient {
             let start = Instant::now();
             let addr = peer.base_url();
             // Honor configured connect_timeout_ms for fast offline detection while allowing a
-            // small read margin after TCP/TLS connects.
-            let timeout = list_hosts_peer_timeout(peer.connect_timeout_ms);
+            // read margin after TCP/TLS connects (larger for HTTPS / Tailscale Serve peers).
+            let timeout = list_hosts_peer_timeout(peer.connect_timeout_ms, peer.is_https());
             match self
                 .call_peer(&alias, &peer, RpcMethod::Status, Some(timeout))
                 .await
@@ -633,13 +628,15 @@ impl DesktopClient {
             return Ok(());
         };
         let token = self.resolve_token_cached(peer).await?;
+        let connect_ms = peer.effective_connect_timeout_ms();
+        let client = self.pooled_http(connect_ms).await;
+        let disconnect_timeout = Duration::from_millis(connect_ms.clamp(2_000, 5_000));
         let url = format!("{}/v1/disconnect", peer.base_url());
-        let _ = self
-            .http
+        let _ = client
             .post(url)
             .bearer_auth(token)
             .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
-            .timeout(Duration::from_secs(2))
+            .timeout(disconnect_timeout)
             .send()
             .await;
         Ok(())
@@ -832,9 +829,7 @@ impl DesktopClient {
         total_timeout: Option<Duration>,
     ) -> Result<RpcResult, RpcError> {
         let token = self.resolve_token_cached(peer).await?;
-        let connect_ms = peer
-            .connect_timeout_ms
-            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let connect_ms = peer.effective_connect_timeout_ms();
         let timeout = total_timeout.unwrap_or_else(|| default_rpc_timeout(&method));
         let client = self.pooled_http(connect_ms).await;
 
@@ -1215,9 +1210,35 @@ fn error_may_have_acquired_lease(method: &RpcMethod, code: ErrorCode) -> bool {
     true
 }
 
-fn list_hosts_peer_timeout(connect_timeout_ms: Option<u64>) -> Duration {
-    let connect_ms = connect_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
-    Duration::from_millis(connect_ms.saturating_add(500).min(2_000))
+fn build_http_client(connect_timeout: Option<Duration>) -> reqwest::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        // Fleet peers are direct Tailscale/loopback endpoints authenticated by tailscale whois;
+        // never route them through ambient HTTP_PROXY/HTTPS_PROXY environment variables.
+        .no_proxy()
+        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_nodelay(true);
+    if let Some(timeout) = connect_timeout {
+        builder = builder.connect_timeout(timeout);
+    }
+    builder.build()
+}
+
+fn list_hosts_peer_timeout(connect_timeout_ms: Option<u64>, is_https: bool) -> Duration {
+    if is_https {
+        let connect_ms = connect_timeout_ms.unwrap_or(DEFAULT_HTTPS_CONNECT_TIMEOUT_MS);
+        Duration::from_millis(
+            connect_ms
+                .saturating_add(LIST_HOSTS_HTTPS_READ_MARGIN_MS)
+                .min(LIST_HOSTS_HTTPS_MAX_TIMEOUT_MS),
+        )
+    } else {
+        let connect_ms = connect_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        Duration::from_millis(
+            connect_ms
+                .saturating_add(LIST_HOSTS_HTTP_READ_MARGIN_MS)
+                .min(LIST_HOSTS_HTTP_MAX_TIMEOUT_MS),
+        )
+    }
 }
 
 fn target_wait_budget_ms(target: &Target) -> u64 {
@@ -1313,25 +1334,47 @@ fn is_non_connect_timeout(err: &reqwest::Error) -> bool {
     err.is_timeout() && !err.is_connect()
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
+fn remote_connect_error_next_hint(err: &reqwest::Error) -> &'static str {
+    if err.is_connect() && err.is_timeout() {
+        "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening; for high-latency HTTPS/DERP peers, raise connect_timeout_ms in fleet.toml."
+    } else {
+        "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening."
+    }
+}
+
 fn classify_remote_send_error(
     alias: &str,
     base_url: &str,
     timeout: Duration,
     err: &reqwest::Error,
 ) -> RpcError {
+    let detail = format_reqwest_error(err);
     if is_non_connect_timeout(err) {
         return RpcError::with_next(
             ErrorCode::Timeout,
             format!(
-                "remote RPC to host {alias:?} at {base_url} timed out after {timeout:?}: {err}"
+                "remote RPC to host {alias:?} at {base_url} timed out after {timeout:?}: {detail}"
             ),
             REMOTE_TIMEOUT_NEXT_HINT,
         );
     }
     RpcError::with_next(
         ErrorCode::BackendError,
-        format!("could not reach host {alias:?} at {base_url}: {err}"),
-        "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
+        format!("could not reach host {alias:?} at {base_url}: {detail}"),
+        remote_connect_error_next_hint(err),
     )
 }
 
@@ -1341,19 +1384,20 @@ fn classify_remote_stream_send_error(
     timeout: Duration,
     err: &reqwest::Error,
 ) -> RpcError {
+    let detail = format_reqwest_error(err);
     if is_non_connect_timeout(err) {
         return RpcError::with_next(
             ErrorCode::Timeout,
             format!(
-                "remote stream subscribe handshake to host {alias:?} at {base_url} timed out after {timeout:?}: {err}"
+                "remote stream subscribe handshake to host {alias:?} at {base_url} timed out after {timeout:?}: {detail}"
             ),
             REMOTE_STREAM_TIMEOUT_NEXT_HINT,
         );
     }
     RpcError::with_next(
         ErrorCode::BackendError,
-        format!("could not reach host {alias:?} at {base_url}: {err}"),
-        "Verify the peer machine is awake, Tailscale is connected, and desktopd is listening.",
+        format!("could not reach host {alias:?} at {base_url}: {detail}"),
+        remote_connect_error_next_hint(err),
     )
 }
 
@@ -1369,7 +1413,8 @@ async fn read_remote_stream_error_body(
         Ok(Err(err)) if is_non_connect_timeout(&err) => Err(RpcError::with_next(
             ErrorCode::Timeout,
             format!(
-                "reading HTTP {status} stream error body from host {alias:?} timed out after {timeout:?}: {err}"
+                "reading HTTP {status} stream error body from host {alias:?} timed out after {timeout:?}: {}",
+                format_reqwest_error(&err)
             ),
             REMOTE_STREAM_TIMEOUT_NEXT_HINT,
         )),
@@ -1390,16 +1435,19 @@ fn classify_remote_body_error(
     timeout: Duration,
     err: &reqwest::Error,
 ) -> RpcError {
+    let detail = format_reqwest_error(err);
     if is_non_connect_timeout(err) {
         return RpcError::with_next(
             ErrorCode::Timeout,
-            format!("reading {body_kind} from host {alias:?} timed out after {timeout:?}: {err}"),
+            format!(
+                "reading {body_kind} from host {alias:?} timed out after {timeout:?}: {detail}"
+            ),
             REMOTE_TIMEOUT_NEXT_HINT,
         );
     }
     RpcError::new(
         ErrorCode::BackendError,
-        format!("read {body_kind} from {alias:?}: {err}"),
+        format!("read {body_kind} from {alias:?}: {detail}"),
     )
 }
 
@@ -1736,16 +1784,30 @@ mod tests {
     #[test]
     fn list_hosts_peer_timeout_honors_configured_connect_timeout_without_1500ms_floor() {
         assert_eq!(
-            list_hosts_peer_timeout(None),
-            Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS + 500)
+            list_hosts_peer_timeout(None, false),
+            Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS + LIST_HOSTS_HTTP_READ_MARGIN_MS)
         );
         assert_eq!(
-            list_hosts_peer_timeout(Some(300)),
+            list_hosts_peer_timeout(Some(300), false),
             Duration::from_millis(800)
         );
         assert_eq!(
-            list_hosts_peer_timeout(Some(5_000)),
-            Duration::from_millis(2_000)
+            list_hosts_peer_timeout(Some(5_000), false),
+            Duration::from_millis(LIST_HOSTS_HTTP_MAX_TIMEOUT_MS)
+        );
+        assert_eq!(
+            list_hosts_peer_timeout(None, true),
+            Duration::from_millis(
+                DEFAULT_HTTPS_CONNECT_TIMEOUT_MS + LIST_HOSTS_HTTPS_READ_MARGIN_MS
+            )
+        );
+        assert_eq!(
+            list_hosts_peer_timeout(Some(300), true),
+            Duration::from_millis(300 + LIST_HOSTS_HTTPS_READ_MARGIN_MS)
+        );
+        assert_eq!(
+            list_hosts_peer_timeout(Some(10_000), true),
+            Duration::from_millis(LIST_HOSTS_HTTPS_MAX_TIMEOUT_MS)
         );
     }
 
@@ -3516,7 +3578,7 @@ mod tests {
         });
 
         let client = DesktopClient::new_with_fleet(sock, tmp.path().join("fleet.toml"), "test");
-        let expected_timeout = list_hosts_peer_timeout(None);
+        let expected_timeout = list_hosts_peer_timeout(None, false);
 
         let start = Instant::now();
         let hosts = client.list_hosts().await;
@@ -3893,5 +3955,120 @@ mod tests {
         };
         assert_eq!(err.code, ErrorCode::BackendError);
         assert!(err.message.contains("could not reach host"));
+    }
+
+    #[tokio::test]
+    async fn call_peer_stalled_tls_handshake_reports_connect_timeout_cause_and_hint() {
+        use tokio::net::TcpListener;
+
+        // Accept TCP and hold the socket open without replying to TLS ClientHello so
+        // reqwest's connect_timeout fires mid-TLS-handshake (mirroring Tailscale Serve
+        // HTTPS timing out under an undersized connect_timeout_ms).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = done_rx.await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = PeerHostConfig {
+            addr: format!("https://{addr}"),
+            token: Some("test-token".into()),
+            token_file: None,
+            connect_timeout_ms: Some(150),
+        };
+        assert!(peer.is_https());
+        assert_eq!(peer.effective_connect_timeout_ms(), 150);
+
+        let err = client
+            .call_peer(
+                "https-peer",
+                &peer,
+                RpcMethod::Status,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap_err();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(
+            err.message.contains("could not reach host"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert!(
+            err.message.to_ascii_lowercase().contains("timed out"),
+            "expected nested timeout cause in message, got: {}",
+            err.message
+        );
+        assert!(
+            err.next
+                .as_deref()
+                .is_some_and(|n| n.contains("connect_timeout_ms")),
+            "expected connect_timeout_ms hint, got: {:?}",
+            err.next
+        );
+        assert!(!client.remote_leases.lock().await.contains("https-peer"));
+        assert!(client.http_pool.lock().await.contains_key(&150));
+    }
+
+    #[tokio::test]
+    async fn call_peer_connect_refused_surfaces_nested_error_source() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let peer = PeerHostConfig {
+            addr: format!("https://{closed_addr}"),
+            token: Some("test-token".into()),
+            token_file: None,
+            connect_timeout_ms: None,
+        };
+        assert_eq!(
+            peer.effective_connect_timeout_ms(),
+            DEFAULT_HTTPS_CONNECT_TIMEOUT_MS
+        );
+
+        let err = client
+            .call_peer(
+                "https-peer",
+                &peer,
+                RpcMethod::Status,
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(
+            err.message.contains("client error (Connect)")
+                || err.message.to_ascii_lowercase().contains("refused"),
+            "expected nested connect error source in message, got: {}",
+            err.message
+        );
+        // HTTPS peer with omitted connect_timeout_ms must use the 5000 ms pool, not 750 ms.
+        assert!(
+            client
+                .http_pool
+                .lock()
+                .await
+                .contains_key(&DEFAULT_HTTPS_CONNECT_TIMEOUT_MS)
+        );
     }
 }

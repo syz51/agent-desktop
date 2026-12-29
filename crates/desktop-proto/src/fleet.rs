@@ -10,6 +10,12 @@ use crate::types::HostStatus;
 
 pub const DEFAULT_REMOTE_PORT: u16 = 9487;
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 750;
+/// Default connect timeout (DNS + TCP + TLS handshake + certificate verification) for HTTPS peers.
+///
+/// Tailscale Serve HTTPS endpoints over DERP/WAN routinely require 1.5-2.5 s across TCP connect,
+/// TLS 1.3 handshake, and platform certificate verification, so the plain-HTTP 750 ms default
+/// aborts mid-TLS-handshake.
+pub const DEFAULT_HTTPS_CONNECT_TIMEOUT_MS: u64 = 5_000;
 
 /// Fleet configuration loaded from `~/.config/agent-desktop/fleet.toml` (private, `0600`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,12 +75,21 @@ pub struct PeerHostConfig {
 }
 
 impl PeerHostConfig {
-    /// Normalized `http://host:port` base URL.
+    /// Normalized `http://host:port` (or explicit `https://...`) base URL.
     #[must_use]
     pub fn base_url(&self) -> String {
         let trimmed = self.addr.trim().trim_end_matches('/');
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return trimmed.to_string();
+        if trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        {
+            return format!("http://{}", &trimmed[7..]);
+        }
+        if trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            return format!("https://{}", &trimmed[8..]);
         }
         let has_port = (trimmed.contains(':') && !trimmed.starts_with('['))
             || (trimmed.starts_with('[') && trimmed.contains("]:"));
@@ -83,6 +98,28 @@ impl PeerHostConfig {
         } else {
             format!("http://{trimmed}:{DEFAULT_REMOTE_PORT}")
         }
+    }
+
+    /// Returns true when this peer uses HTTPS (`https://...`), such as Tailscale Serve.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.base_url().starts_with("https://")
+    }
+
+    /// Effective connect timeout in milliseconds (covering DNS + TCP + TLS handshake for HTTPS).
+    ///
+    /// Honors an explicit `connect_timeout_ms` when set; otherwise defaults to
+    /// [`DEFAULT_HTTPS_CONNECT_TIMEOUT_MS`] for HTTPS peers and [`DEFAULT_CONNECT_TIMEOUT_MS`]
+    /// for plain HTTP peers.
+    #[must_use]
+    pub fn effective_connect_timeout_ms(&self) -> u64 {
+        self.connect_timeout_ms.unwrap_or_else(|| {
+            if self.is_https() {
+                DEFAULT_HTTPS_CONNECT_TIMEOUT_MS
+            } else {
+                DEFAULT_CONNECT_TIMEOUT_MS
+            }
+        })
     }
 }
 
@@ -251,11 +288,42 @@ token_file = "~/.config/agent-desktop/token"
 
 [hosts.air]
 addr = "100.64.0.11"
+
+[hosts.https_peer]
+addr = "https://peer.example.ts.net:9487/"
+
+[hosts.https_upper]
+addr = "HTTPS://peer-upper.example.ts.net:9487"
+connect_timeout_ms = 2500
 "#,
         )
         .unwrap();
         assert_eq!(cfg.listen.as_ref().unwrap().port, 9487);
         assert_eq!(cfg.hosts["pro"].base_url(), "http://100.64.0.10:9487");
+        assert!(!cfg.hosts["pro"].is_https());
+        assert_eq!(
+            cfg.hosts["pro"].effective_connect_timeout_ms(),
+            DEFAULT_CONNECT_TIMEOUT_MS
+        );
         assert_eq!(cfg.hosts["air"].base_url(), "http://100.64.0.11:9487");
+        assert!(!cfg.hosts["air"].is_https());
+        assert_eq!(
+            cfg.hosts["https_peer"].base_url(),
+            "https://peer.example.ts.net:9487"
+        );
+        assert!(cfg.hosts["https_peer"].is_https());
+        assert_eq!(
+            cfg.hosts["https_peer"].effective_connect_timeout_ms(),
+            DEFAULT_HTTPS_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(
+            cfg.hosts["https_upper"].base_url(),
+            "https://peer-upper.example.ts.net:9487"
+        );
+        assert!(cfg.hosts["https_upper"].is_https());
+        assert_eq!(
+            cfg.hosts["https_upper"].effective_connect_timeout_ms(),
+            2500
+        );
     }
 }

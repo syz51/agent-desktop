@@ -9,8 +9,9 @@ pub mod types;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 pub use fleet::{
-    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_REMOTE_PORT, FleetConfig, HostEntryStatus, ListenConfig,
-    PeerHostConfig, expand_tilde, is_tailscale_ip, resolve_token, validate_bind_ip,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HTTPS_CONNECT_TIMEOUT_MS, DEFAULT_REMOTE_PORT, FleetConfig,
+    HostEntryStatus, ListenConfig, PeerHostConfig, expand_tilde, is_tailscale_ip, resolve_token,
+    validate_bind_ip,
 };
 
 pub use keys::{
