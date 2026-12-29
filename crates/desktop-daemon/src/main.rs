@@ -5,6 +5,8 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 
+#[cfg(unix)]
+use anyhow::Context as _;
 use anyhow::Result;
 use clap::Parser;
 use desktop_core::{AuditLog, BrowserFastLaneBackend, DesktopEngine, PolicyStore, SystemClock};
@@ -160,8 +162,24 @@ async fn run_with_signals(
 ) -> Result<()> {
     let (tx, rx) = watch::channel(false);
     let sig_tx = tx.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("install SIGINT handler")?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        let signal_name = tokio::select! {
+            _ = sigint.recv() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+        };
+        #[cfg(not(unix))]
+        let signal_name = {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        };
+        tracing::info!(signal = signal_name, "received shutdown signal");
         let _ = sig_tx.send(true);
     });
 
@@ -210,6 +228,7 @@ async fn run_with_signals(
     let res = serve_uds(socket, Arc::clone(&engine), rx).await;
     engine.shutdown_streams();
     let _ = tx.send(true);
+    signal_task.abort();
     let _ = reaper_task.await;
     if let Some(task) = remote_task {
         let _ = task.await;
