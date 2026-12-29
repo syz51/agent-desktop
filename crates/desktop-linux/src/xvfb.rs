@@ -200,8 +200,9 @@ pub fn encode_xauthority_record(display_num: u32, cookie: &[u8; 16]) -> Vec<u8> 
     out
 }
 
-/// Build command-line arguments for `Xvfb` with mandatory `-auth` cookie protection (never `-ac`)
-/// and `-noreset` so disconnecting a client never triggers an X server reset.
+/// Build command-line arguments for `Xvfb` with mandatory `-auth` cookie protection (never `-ac`),
+/// `-noreset` so disconnecting a client never triggers an X server reset, and `-s 0 -dpms` so
+/// Xvfb's built-in 10-minute screensaver never blanks a headless display or reports `DisplayAsleep`.
 #[must_use]
 pub fn xvfb_args(display_num: u32, cfg: &XvfbConfig, xauth_path: &Path) -> Vec<String> {
     vec![
@@ -212,6 +213,9 @@ pub fn xvfb_args(display_num: u32, cfg: &XvfbConfig, xauth_path: &Path) -> Vec<S
         "-nolisten".to_string(),
         "tcp".to_string(),
         "-noreset".to_string(),
+        "-s".to_string(),
+        "0".to_string(),
+        "-dpms".to_string(),
         "-auth".to_string(),
         xauth_path.to_string_lossy().into_owned(),
     ]
@@ -436,6 +440,9 @@ mod tests {
                 "-nolisten",
                 "tcp",
                 "-noreset",
+                "-s",
+                "0",
+                "-dpms",
                 "-auth",
                 "/tmp/test.xauth"
             ]
