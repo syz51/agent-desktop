@@ -447,8 +447,8 @@ impl DesktopClient {
         let connect_ms = peer.effective_connect_timeout_ms();
         let timeout = handshake_timeout
             .unwrap_or_else(|| default_rpc_timeout(&RpcMethod::Stream(params.clone())));
-        let deadline = deadline_for(timeout);
         let client = self.pooled_http(connect_ms).await;
+        let deadline = deadline_for(timeout);
         let url = format!("{}/v1/stream", peer.base_url());
         // Bound only the initial HTTP handshake and any non-2xx error body read with a shared
         // deadline; never attach reqwest `.timeout(...)` to this request so the post-200 OK live
@@ -3704,37 +3704,49 @@ mod tests {
         ];
 
         let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+        let header_delay = Duration::from_millis(250);
+        let timeout = Duration::from_millis(500);
+        // An unshared deadline would take >= header_delay + timeout (750ms); keep 200ms of
+        // scheduling slack above `timeout` while staying strictly below the unshared floor.
+        let shared_upper_bound = Duration::from_millis(700);
+
         for (status_label, partial_response) in cases {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let peer = peer_for_addr(addr);
+            // Warm the pooled HTTP client before timing starts so cold client/TLS setup never
+            // eats into the handshake/body deadline under parallel test load.
+            let _ = client
+                .pooled_http(peer.effective_connect_timeout_ms())
+                .await;
+
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let resp_owned = partial_response.to_string();
+            let start = tokio::time::Instant::now();
+            let header_at = start + header_delay;
 
-            tokio::spawn(async move {
+            let server = tokio::spawn(async move {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let mut buf = [0u8; 4096];
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
-                // Delay headers past half the timeout to prove the error-body read shares the same
-                // deadline (an unshared deadline would take >= 150ms + 220ms = 370ms).
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+                // Hold response headers until `start + header_delay` (half the total timeout) so
+                // connect/accept/read scheduling jitter does not stack on top of the delay while
+                // still proving the error-body read shares the same deadline (an unshared deadline
+                // would take >= 250ms + 500ms = 750ms).
+                tokio::time::sleep_until(header_at).await;
                 let _ = stream.write_all(resp_owned.as_bytes()).await;
                 let _ = stream.flush().await;
                 let _ = rx.await;
                 drop(stream);
             });
 
-            let client = DesktopClient::new_with_fleet(
-                tmp.path().join("desktopd.sock"),
-                tmp.path().join("fleet.toml"),
-                "test-agent",
-            );
-            let peer = peer_for_addr(addr);
-            let timeout = Duration::from_millis(220);
-
-            let start = Instant::now();
             let err = match client
                 .subscribe_peer_stream("peer", &peer, StreamParams::default(), Some(timeout))
                 .await
@@ -3756,10 +3768,11 @@ mod tests {
             );
             assert_eq!(err.next.as_deref(), Some(REMOTE_STREAM_TIMEOUT_NEXT_HINT));
             assert!(
-                elapsed < Duration::from_millis(340),
+                elapsed < shared_upper_bound,
                 "status {status_label}: error body read must share handshake deadline ({timeout:?}), took {elapsed:?}"
             );
             let _ = tx.send(());
+            let _ = server.await;
         }
     }
 
