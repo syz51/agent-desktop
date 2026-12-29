@@ -29,7 +29,7 @@ use crate::atspi::{AtSpiSnapshotResult, LinuxRefStore};
 use crate::session::{SessionKind, command_exists, detect_session, local_host_name};
 use crate::subprocess::{
     ChildReaper, DEFAULT_MAX_OUTPUT_BYTES, OutputMode, SubprocessError, run_command_with_timeout,
-    timeout_rpc_error,
+    spawn_with_etxtbsy_retry, timeout_rpc_error,
 };
 use crate::x11::X11Session;
 use crate::xvfb::{ManagedXvfb, XvfbConfig};
@@ -186,11 +186,10 @@ impl LinuxBackend {
         if let Some(auth) = self.xauth_path() {
             cmd.env("XAUTHORITY", auth);
         }
-        let child = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let child = spawn_with_etxtbsy_retry(&mut cmd)?;
         let pid = child.id();
         self.reaper.register(child);
         Ok(pid)
@@ -2091,20 +2090,14 @@ mod x11_cache_tests {
     #[cfg(unix)]
     fn wait_for_reaped(backend: &LinuxBackend, pid: u32, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        let pid_str = pid.to_string();
         loop {
-            let ps = Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid_str])
-                .output()
-                .expect("run ps");
-            let stat = String::from_utf8_lossy(&ps.stdout);
-            let gone = !ps.status.success() || stat.trim().is_empty();
-            if backend.reaper.pending_count() == 0 && gone {
+            let state = crate::subprocess::process_state_for_test(pid);
+            if backend.reaper.pending_count() == 0 && state.is_none() {
                 return;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "child pid {pid_str} should be reaped (pending={}, ps stat={stat:?})",
+                "child pid {pid} should be reaped (pending={}, state={state:?})",
                 backend.reaper.pending_count()
             );
             std::thread::sleep(Duration::from_millis(20));

@@ -18,6 +18,43 @@ const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Poll interval for the detached launcher child reaper while any tracked child is still alive.
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Retry budget for Linux's transient `ETXTBSY` (`ExecutableFileBusy`) when spawning a newly
+/// written executable concurrently with another thread's `fork()`/`spawn()`.
+const SPAWN_ETXTBSY_MAX_RETRIES: usize = 20;
+const SPAWN_ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+fn retry_on_etxtbsy<T>(
+    max_retries: usize,
+    retry_delay: Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempts = 0;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts < max_retries =>
+            {
+                attempts += 1;
+                std::thread::sleep(retry_delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Spawn `cmd`, retrying briefly on Linux's transient `ETXTBSY` (`ExecutableFileBusy`).
+///
+/// On Linux, a concurrent `fork()`/`spawn()` on another thread can briefly inherit an open
+/// writable file descriptor (even with `O_CLOEXEC`) until the forked child completes `execve()`,
+/// causing an immediate `execve()` of a freshly written script or binary to fail with `ETXTBSY`.
+pub(crate) fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<Child> {
+    retry_on_etxtbsy(SPAWN_ETXTBSY_MAX_RETRIES, SPAWN_ETXTBSY_RETRY_DELAY, || {
+        cmd.spawn()
+    })
+}
+
 /// Default per-stream capture cap (4 MiB) for bounded stdout/stderr draining.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -133,7 +170,7 @@ pub fn run_command_with_timeout(
         }
     }
 
-    let mut child = cmd.spawn().map_err(SubprocessError::Spawn)?;
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(SubprocessError::Spawn)?;
     let pid = child.id();
 
     let stdin_handle = stdin_bytes.and_then(|bytes| {
@@ -373,21 +410,101 @@ fn reaper_loop(inner: &ReaperInner, poll_interval: Duration) {
 }
 
 #[cfg(test)]
+fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.trim_start().chars().next()
+}
+
+/// Inspect a process's single-character state (e.g. `'Z'` for zombie), or `None` once reaped.
+///
+/// On Linux this reads `/proc/<pid>/stat` directly without spawning `ps`, avoiding unnecessary
+/// `fork()` churn in parallel tests.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn process_state_for_test(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_state(&stat)
+}
+
+#[cfg(all(test, unix, not(target_os = "linux")))]
+pub(crate) fn process_state_for_test(pid: u32) -> Option<char> {
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    if !ps.status.success() {
+        return None;
+    }
+    let stat = String::from_utf8_lossy(&ps.stdout);
+    stat.trim().chars().next()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(unix)]
     fn assert_pid_reaped(pid: u32) {
-        let pid_str = pid.to_string();
-        let ps = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid_str])
-            .output()
-            .expect("run ps");
-        let stat = String::from_utf8_lossy(&ps.stdout);
+        let state = process_state_for_test(pid);
         assert!(
-            !ps.status.success() || stat.trim().is_empty(),
-            "child pid {pid} should be killed and reaped, ps stat={stat:?}"
+            state.is_none(),
+            "child pid {pid} should be killed and reaped, state={state:?}"
         );
+    }
+
+    #[test]
+    fn retry_on_etxtbsy_recovers_exhausts_and_propagates_other_errors() {
+        let mut attempts = 0;
+        let recovered = retry_on_etxtbsy(5, Duration::ZERO, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "text file busy",
+                ))
+            } else {
+                Ok("spawned")
+            }
+        })
+        .expect("should recover after transient ETXTBSY");
+        assert_eq!(recovered, "spawned");
+        assert_eq!(attempts, 3);
+
+        let mut exhausted_attempts = 0;
+        let exhausted = retry_on_etxtbsy::<()>(2, Duration::ZERO, || {
+            exhausted_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "still busy",
+            ))
+        })
+        .expect_err("should stop after max retries");
+        assert_eq!(exhausted.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(exhausted_attempts, 3);
+
+        let mut other_attempts = 0;
+        let other = retry_on_etxtbsy::<()>(5, Duration::ZERO, || {
+            other_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing binary",
+            ))
+        })
+        .expect_err("non-ETXTBSY error must fail immediately");
+        assert_eq!(other.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(other_attempts, 1);
+    }
+
+    #[test]
+    fn parse_proc_stat_state_handles_normal_and_parenthesized_comm() {
+        assert_eq!(
+            parse_proc_stat_state("1234 (sh) Z 1 1234 1234 0 -1 0\n"),
+            Some('Z')
+        );
+        assert_eq!(
+            parse_proc_stat_state("5678 (my (weird) proc) S 1 2 3\n"),
+            Some('S')
+        );
+        assert_eq!(parse_proc_stat_state("malformed"), None);
     }
 
     #[cfg(unix)]
@@ -560,14 +677,9 @@ done
         let deadline = Instant::now() + timeout;
         loop {
             let all_reaped = reaper.pending_count() == 0
-                && pids.iter().all(|&pid| {
-                    let pid_str = pid.to_string();
-                    let ps = Command::new("ps")
-                        .args(["-o", "stat=", "-p", &pid_str])
-                        .output()
-                        .expect("run ps");
-                    !ps.status.success() || String::from_utf8_lossy(&ps.stdout).trim().is_empty()
-                });
+                && pids
+                    .iter()
+                    .all(|&pid| process_state_for_test(pid).is_none());
             if all_reaped {
                 return;
             }
@@ -596,12 +708,7 @@ done
         let quick_pid = quick.id();
         let wait_deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < wait_deadline {
-            let ps = Command::new("ps")
-                .args(["-o", "stat=", "-p", &quick_pid.to_string()])
-                .output()
-                .expect("run ps");
-            let stat = String::from_utf8_lossy(&ps.stdout);
-            if stat.trim().starts_with('Z') {
+            if process_state_for_test(quick_pid) == Some('Z') {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
