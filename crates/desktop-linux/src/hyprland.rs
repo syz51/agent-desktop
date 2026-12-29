@@ -20,6 +20,13 @@ use crate::subprocess::{
 
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Stacking layer for normal tiled Hyprland windows (matches `WindowInfo.layer == 0`).
+pub const LAYER_TILED: i32 = 0;
+/// Stacking layer for floating Hyprland windows (rendered above tiled windows).
+pub const LAYER_FLOATING: i32 = 1;
+/// Stacking layer for pinned Hyprland windows (rendered above regular floating windows).
+pub const LAYER_PINNED: i32 = 2;
+
 /// Cached mapping from synthetic `WindowInfo.id` -> Hyprland hex window address (`0x...`).
 static HYPR_WINDOW_ADDRESSES: LazyLock<Mutex<HashMap<u32, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -70,6 +77,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_focus_history_id() -> i32 {
+    -1
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HyprWorkspaceRef {
     #[serde(default)]
@@ -105,7 +116,32 @@ pub struct HyprClient {
     #[serde(default)]
     pub floating: bool,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(
+        default = "default_focus_history_id",
+        rename = "focusHistoryID",
+        alias = "focusHistoryId"
+    )]
     pub focus_history_id: i32,
+}
+
+impl HyprClient {
+    /// Map Hyprland stacking level (`pinned > floating > tiled`) into `WindowInfo.layer`,
+    /// preserving `0` for normal tiled windows for `/v1` wire compatibility.
+    #[must_use]
+    pub fn stacking_layer(&self) -> i32 {
+        if self.pinned {
+            LAYER_PINNED
+        } else if self.floating {
+            LAYER_FLOATING
+        } else {
+            LAYER_TILED
+        }
+    }
+}
+
+fn focus_history_sort_key(focus_history_id: i32) -> u32 {
+    u32::try_from(focus_history_id).unwrap_or(u32::MAX)
 }
 
 /// Resolved `grim` capture parameters derived from live Hyprland monitor/window state.
@@ -538,6 +574,7 @@ pub fn windows_from_clients(
             .unwrap_or((None, !c.hidden));
         ranked.push((
             match_rank,
+            focus_history_sort_key(c.focus_history_id),
             WindowInfo {
                 id,
                 title: c.title.clone(),
@@ -548,7 +585,7 @@ pub fn windows_from_clients(
                     width: f64::from(c.size[0]),
                     height: f64::from(c.size[1]),
                 },
-                layer: 0,
+                layer: c.stacking_layer(),
                 alpha: 1.0,
                 focused,
                 minimized: c.hidden,
@@ -557,14 +594,18 @@ pub fn windows_from_clients(
             },
         ));
     }
-    // Sort by app match specificity first (when filtered), then focused, on_screen, and id.
-    ranked.sort_by(|(ra, a), (rb, b)| {
+    // Sort by app match specificity first (when filtered), then front-to-back stacking order:
+    // on_screen desc, layer desc (pinned > floating > tiled), valid focus_history_id asc
+    // (negative/unfocused last), focused desc tie-break, and id asc.
+    ranked.sort_by(|(ra, hist_a, a), (rb, hist_b, b)| {
         rb.cmp(ra)
-            .then_with(|| b.focused.cmp(&a.focused))
             .then_with(|| b.on_screen.cmp(&a.on_screen))
+            .then_with(|| b.layer.cmp(&a.layer))
+            .then_with(|| hist_a.cmp(hist_b))
+            .then_with(|| b.focused.cmp(&a.focused))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let result = ranked.into_iter().map(|(_, w)| w).collect();
+    let result = ranked.into_iter().map(|(_, _, w)| w).collect();
     (result, addr_map)
 }
 
@@ -1283,5 +1324,340 @@ mod tests {
             window_id_from_address("0x55d6df410f00")
         );
         assert_ne!(window_id_from_address("0x0"), 0);
+    }
+
+    #[test]
+    fn stacking_order_maps_pinned_floating_tiled_layers_and_app_at_point() {
+        let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        // Give tiled a smaller hashed ID (`0x10`) than floating (`0x20`) and pinned (`0x30`),
+        // and mark the tiled window as focused so layer ordering must beat both focused and id.
+        let clients_json = r#"[
+          {
+            "address": "0x10",
+            "mapped": true,
+            "hidden": false,
+            "at": [0, 0],
+            "size": [1920, 1080],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "google-chrome",
+            "initialClass": "google-chrome",
+            "title": "Tiled Browser",
+            "pid": 0,
+            "floating": false,
+            "pinned": false,
+            "focusHistoryID": 0
+          },
+          {
+            "address": "0x20",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [600, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "polkit-dialog",
+            "initialClass": "polkit-dialog",
+            "title": "Authenticate",
+            "pid": 0,
+            "floating": true,
+            "pinned": false,
+            "focusHistoryID": 1
+          },
+          {
+            "address": "0x30",
+            "mapped": true,
+            "hidden": false,
+            "at": [200, 200],
+            "size": [300, 200],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "pip-player",
+            "initialClass": "pip-player",
+            "title": "Picture in Picture",
+            "pid": 0,
+            "floating": true,
+            "pinned": true,
+            "focusHistoryID": 2
+          },
+          {
+            "address": "0x40",
+            "mapped": true,
+            "hidden": false,
+            "at": [0, 0],
+            "size": [1920, 1080],
+            "workspace": { "id": 1, "name": "1" },
+            "monitor": 1,
+            "class": "offscreen-pinned",
+            "initialClass": "offscreen-pinned",
+            "title": "Inactive Workspace Pinned",
+            "pid": 0,
+            "floating": true,
+            "pinned": true,
+            "focusHistoryID": 0
+          }
+        ]"#;
+        let clients = parse_clients_json(clients_json).unwrap();
+        assert_eq!(clients[0].focus_history_id, 0);
+        assert_eq!(clients[1].focus_history_id, 1);
+        assert_eq!(clients[2].focus_history_id, 2);
+        assert!(clients[2].pinned);
+
+        let (wins, _) = windows_from_clients(&clients, &mons, Some("0x10"), None);
+        let names: Vec<&str> = wins.iter().map(|w| w.app.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "pip-player",
+                "polkit-dialog",
+                "google-chrome",
+                "offscreen-pinned"
+            ]
+        );
+        assert_eq!(wins[0].layer, LAYER_PINNED);
+        assert_eq!(wins[1].layer, LAYER_FLOATING);
+        assert_eq!(wins[2].layer, LAYER_TILED);
+        assert!(wins[2].focused);
+        assert!(!wins[3].on_screen);
+
+        // Inside pinned ∩ floating ∩ tiled => pinned wins app_at_point.
+        assert_eq!(
+            crate::app_at_point_in_windows(&wins, Point { x: 250.0, y: 250.0 }).map(|a| a.name),
+            Some("pip-player".to_string())
+        );
+        // Inside floating ∩ tiled (outside pinned) => floating beats focused tiled window.
+        assert_eq!(
+            crate::app_at_point_in_windows(&wins, Point { x: 150.0, y: 150.0 }).map(|a| a.name),
+            Some("polkit-dialog".to_string())
+        );
+        // Outside floating and pinned => focused tiled window wins (never offscreen pinned).
+        assert_eq!(
+            crate::app_at_point_in_windows(&wins, Point { x: 50.0, y: 50.0 }).map(|a| a.name),
+            Some("google-chrome".to_string())
+        );
+
+        // Pinned still beats a focused floating window.
+        let (wins_focused_float, _) = windows_from_clients(&clients, &mons, Some("0x20"), None);
+        assert_eq!(wins_focused_float[0].app.name, "pip-player");
+        assert_eq!(wins_focused_float[1].app.name, "polkit-dialog");
+        assert!(wins_focused_float[1].focused);
+    }
+
+    #[test]
+    fn overlapping_floating_windows_order_by_focus_history_and_focused_tiebreak() {
+        let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        // Older floating window has a smaller address ID (`0x11`) than newer (`0x99`);
+        // negative/missing focusHistoryID windows sort below valid non-negative history IDs.
+        let clients_json = r#"[
+          {
+            "address": "0x10",
+            "mapped": true,
+            "hidden": false,
+            "at": [0, 0],
+            "size": [1920, 1080],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "tiled-focused",
+            "initialClass": "tiled-focused",
+            "title": "Tiled",
+            "pid": 0,
+            "floating": false,
+            "focusHistoryID": 0
+          },
+          {
+            "address": "0x11",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [500, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "float-older",
+            "initialClass": "float-older",
+            "title": "Older Floating",
+            "pid": 0,
+            "floating": true,
+            "focusHistoryID": 3
+          },
+          {
+            "address": "0x99",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [500, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "float-newer",
+            "initialClass": "float-newer",
+            "title": "Newer Floating",
+            "pid": 0,
+            "floating": true,
+            "focusHistoryID": 1
+          },
+          {
+            "address": "0x12",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [500, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "float-never-focused",
+            "initialClass": "float-never-focused",
+            "title": "Negative History",
+            "pid": 0,
+            "floating": true,
+            "focusHistoryID": -1
+          },
+          {
+            "address": "0x13",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [500, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "float-missing-history",
+            "initialClass": "float-missing-history",
+            "title": "Omitted History",
+            "pid": 0,
+            "floating": true
+          },
+          {
+            "address": "0x14",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [500, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "float-camel-alias",
+            "initialClass": "float-camel-alias",
+            "title": "CamelCase Alias History",
+            "pid": 0,
+            "floating": true,
+            "focusHistoryId": 2
+          }
+        ]"#;
+        let clients = parse_clients_json(clients_json).unwrap();
+        assert_eq!(clients[4].focus_history_id, -1);
+        assert_eq!(clients[5].focus_history_id, 2);
+
+        // When tiled window (`0x10`) is active, unfocused floating windows sort by valid
+        // focus_history_id ascending (1, 2, 3), then negative/omitted by id asc, then tiled.
+        let (wins, _) = windows_from_clients(&clients, &mons, Some("0x10"), None);
+        let names: Vec<&str> = wins.iter().map(|w| w.app.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "float-newer",
+                "float-camel-alias",
+                "float-older",
+                "float-never-focused",
+                "float-missing-history",
+                "tiled-focused",
+            ]
+        );
+        assert_eq!(
+            crate::app_at_point_in_windows(&wins, Point { x: 200.0, y: 200.0 }).map(|a| a.name),
+            Some("float-newer".to_string())
+        );
+
+        // When two windows tie on focus_history_id (both negative/omitted), `focused` breaks the tie
+        // before `id` asc (`0x13` focused beats `0x12` unfocused despite larger id).
+        let (tie_wins, _) = windows_from_clients(&clients[3..5], &mons, Some("0x13"), None);
+        assert_eq!(tie_wins[0].app.name, "float-missing-history");
+        assert!(tie_wins[0].focused);
+        assert_eq!(tie_wins[1].app.name, "float-never-focused");
+        assert!(!tie_wins[1].focused);
+
+        // With active_address = None, omitted focusHistoryID (-1) is NOT spuriously marked focused.
+        let (no_active, _) = windows_from_clients(&clients[3..5], &mons, None, None);
+        assert!(no_active.iter().all(|w| !w.focused));
+    }
+
+    #[test]
+    fn app_filter_preserves_match_rank_precedence_over_stacking_order() {
+        let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let clients_json = r#"[
+          {
+            "address": "0x10",
+            "mapped": true,
+            "hidden": false,
+            "at": [0, 0],
+            "size": [1200, 800],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "code",
+            "initialClass": "code",
+            "title": "Exact Tiled",
+            "pid": 0,
+            "floating": false,
+            "pinned": false,
+            "focusHistoryID": 4
+          },
+          {
+            "address": "0x15",
+            "mapped": true,
+            "hidden": false,
+            "at": [50, 50],
+            "size": [600, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "code",
+            "initialClass": "code",
+            "title": "Exact Floating",
+            "pid": 0,
+            "floating": true,
+            "pinned": false,
+            "focusHistoryID": 2
+          },
+          {
+            "address": "0x20",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [600, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "code-insiders",
+            "initialClass": "code-insiders",
+            "title": "WordPrefix Pinned Focused",
+            "pid": 0,
+            "floating": true,
+            "pinned": true,
+            "focusHistoryID": 0
+          },
+          {
+            "address": "0x30",
+            "mapped": true,
+            "hidden": false,
+            "at": [120, 120],
+            "size": [600, 400],
+            "workspace": { "id": 2, "name": "2" },
+            "monitor": 1,
+            "class": "mycode",
+            "initialClass": "mycode",
+            "title": "Substring Floating",
+            "pid": 0,
+            "floating": true,
+            "pinned": false,
+            "focusHistoryID": 1
+          }
+        ]"#;
+        let clients = parse_clients_json(clients_json).unwrap();
+        let (wins, _) = windows_from_clients(&clients, &mons, Some("0x20"), Some("code"));
+        let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
+        // Exact matches come first (with floating ordered above tiled inside the Exact bucket),
+        // followed by WordPrefix, then Substring — even though WordPrefix is pinned and focused.
+        assert_eq!(
+            titles,
+            vec![
+                "Exact Floating",
+                "Exact Tiled",
+                "WordPrefix Pinned Focused",
+                "Substring Floating",
+            ]
+        );
     }
 }
