@@ -2485,8 +2485,8 @@ fn should_query_action_names(
     let has_text = title.is_some_and(|s| !s.trim().is_empty())
         || label.is_some_and(|s| !s.trim().is_empty())
         || value.is_some_and(|s| !s.is_empty());
-    if !has_text
-        && matches!(
+    has_text
+        || !matches!(
             role,
             "image"
                 | "group"
@@ -2499,10 +2499,6 @@ fn should_query_action_names(
                 | "cell"
                 | "table_cell"
         )
-    {
-        return false;
-    }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
