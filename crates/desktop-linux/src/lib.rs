@@ -282,6 +282,13 @@ fn run_cached_action<S, T>(
     result
 }
 
+pub(crate) fn app_at_point_in_windows(windows: &[WindowInfo], point: Point) -> Option<AppInfo> {
+    windows
+        .iter()
+        .find(|w| w.on_screen && !w.minimized && w.bounds.contains(point))
+        .map(|w| w.app.clone())
+}
+
 fn select_snapshot_window<'a>(
     wins: &'a [WindowInfo],
     params: &SnapshotParams,
@@ -525,10 +532,7 @@ impl PlatformBackend for LinuxBackend {
 
     fn app_at_point(&self, point: Point) -> Result<Option<AppInfo>, RpcError> {
         let wins = self.windows(None)?;
-        Ok(wins
-            .into_iter()
-            .find(|w| w.on_screen && !w.minimized && w.bounds.contains(point))
-            .map(|w| w.app))
+        Ok(app_at_point_in_windows(&wins, point))
     }
 
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {
