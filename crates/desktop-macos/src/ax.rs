@@ -21,9 +21,11 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
 use crate::ffi::{
     self, AXError, AXObserverRef, AXUIElementRef, CFArrayRef, CFRunLoopRef, CFStringRef, CFTypeRef,
-    CGPoint, CGRect, CGSize, CfOwned, K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE, K_AX_ERROR_SUCCESS,
-    K_AX_VALUE_CGPOINT_TYPE, K_AX_VALUE_CGRECT_TYPE, K_AX_VALUE_CGSIZE_TYPE,
-    K_CF_NUMBER_FLOAT64_TYPE, cf_string, cf_to_bool, cf_to_f64, cf_to_string,
+    CGPoint, CGRect, CGSize, CfOwned, K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE,
+    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_FAILURE, K_AX_ERROR_NO_VALUE,
+    K_AX_ERROR_NOT_IMPLEMENTED, K_AX_ERROR_SUCCESS, K_AX_VALUE_CGPOINT_TYPE,
+    K_AX_VALUE_CGRECT_TYPE, K_AX_VALUE_CGSIZE_TYPE, K_CF_NUMBER_FLOAT64_TYPE, cf_string,
+    cf_to_bool, cf_to_f64, cf_to_string,
 };
 use crate::windows;
 
@@ -32,6 +34,9 @@ const DEFAULT_MAX_NODES: usize = 250;
 const FIND_MAX_DEPTH: usize = 16;
 const FIND_MAX_VISITS: usize = 2_500;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(250);
+/// Bounded per-element Accessibility messaging timeout applied to application, window, and
+/// unpacked child elements so stalled renderers never inherit macOS's 6-second default.
+const AX_ELEMENT_TIMEOUT_SECS: f32 = 0.5;
 const WEB_AX_READY_MAX_WAIT: Duration = Duration::from_millis(600);
 const WEB_AX_PROBE_MAX_DEPTH: usize = 16;
 const WEB_AX_PROBE_MAX_NODES: usize = 192;
@@ -41,14 +46,27 @@ const MAX_WEB_AX_WAIT_ATTEMPTS: u8 = 2;
 const BOUNDS_RETRY_DELAY: Duration = Duration::from_millis(15);
 const MAX_BOUNDS_RETRIES: usize = 1;
 
+#[cfg(test)]
+std::thread_local! {
+    static RECORDED_TIMEOUTS: std::cell::RefCell<Option<Vec<(usize, f32)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Thread-safe RAII wrapper over `AXUIElementRef`.
 #[derive(Clone)]
 pub struct AxElement(CfOwned);
 
 impl AxElement {
+    fn from_owned_bounded(owned: CfOwned) -> Self {
+        let elem = Self(owned);
+        elem.set_timeout(AX_ELEMENT_TIMEOUT_SECS);
+        elem
+    }
+
     pub fn system_wide() -> Self {
         // SAFETY: `AXUIElementCreateSystemWide` returns an owned +1 AXUIElementRef.
         let ptr = unsafe { ffi::AXUIElementCreateSystemWide() };
+        // SAFETY: `ptr` is a newly created +1 AXUIElementRef (or null on failure).
         let owned = unsafe { CfOwned::from_owned(ptr.cast_const()) }
             .expect("AXUIElementCreateSystemWide returned null");
         Self(owned)
@@ -57,11 +75,10 @@ impl AxElement {
     pub fn application(pid: i32) -> Self {
         // SAFETY: `AXUIElementCreateApplication` returns an owned +1 AXUIElementRef.
         let ptr = unsafe { ffi::AXUIElementCreateApplication(pid) };
+        // SAFETY: `ptr` is a newly created +1 AXUIElementRef (or null on failure).
         let owned = unsafe { CfOwned::from_owned(ptr.cast_const()) }
             .expect("AXUIElementCreateApplication returned null");
-        let elem = Self(owned);
-        elem.set_timeout(0.5);
-        elem
+        Self::from_owned_bounded(owned)
     }
 
     #[must_use]
@@ -74,6 +91,12 @@ impl AxElement {
         unsafe {
             ffi::AXUIElementSetMessagingTimeout(self.as_raw(), secs);
         }
+        #[cfg(test)]
+        RECORDED_TIMEOUTS.with(|slot| {
+            if let Some(log) = slot.borrow_mut().as_mut() {
+                log.push((self.as_raw() as usize, secs));
+            }
+        });
     }
 
     pub fn pid(&self) -> Option<i32> {
@@ -92,7 +115,8 @@ impl AxElement {
         if err != K_AX_ERROR_SUCCESS {
             return Err(err);
         }
-        unsafe { CfOwned::from_owned(value) }.ok_or(-25212)
+        // SAFETY: `value` is a newly created +1 CF object on `K_AX_ERROR_SUCCESS` (or null).
+        unsafe { CfOwned::from_owned(value) }.ok_or(K_AX_ERROR_NO_VALUE)
     }
 
     pub fn string_attr(&self, name: &str) -> Option<String> {
@@ -123,7 +147,7 @@ impl AxElement {
                 (&value as *const f64).cast(),
             ))
         }
-        .ok_or(-25200)?;
+        .ok_or(K_AX_ERROR_FAILURE)?;
         // SAFETY: `self.as_raw()`, `attr`, and `num` are valid CF refs.
         let err = unsafe {
             ffi::AXUIElementSetAttributeValue(self.as_raw(), attr.as_ptr(), num.as_ptr())
@@ -162,14 +186,16 @@ impl AxElement {
                 &mut raw_values,
             )
         };
-        if err == K_AX_ERROR_SUCCESS
-            && let Some(arr) = (unsafe { CfOwned::from_owned(raw_values) })
-        {
-            let base_count = if include_bounds { 12 } else { 9 };
-            let expected = base_count + isize::from(include_children);
-            // SAFETY: `arr` is an owned CFArray returned by `AXUIElementCopyMultipleAttributeValues`.
-            let count = unsafe { ffi::CFArrayGetCount(arr.as_ptr()) };
-            if count >= expected {
+        let batch_result: Result<Option<BatchedNodeAttrs>, AXError> = if err == K_AX_ERROR_SUCCESS {
+            // SAFETY: `raw_values` is an owned +1 CFArray on `K_AX_ERROR_SUCCESS` (or null).
+            let parsed = unsafe { CfOwned::from_owned(raw_values) }.and_then(|arr| {
+                let base_count = if include_bounds { 12 } else { 9 };
+                let expected = base_count + isize::from(include_children);
+                // SAFETY: `arr` is an owned CFArray returned by `AXUIElementCopyMultipleAttributeValues`.
+                let count = unsafe { ffi::CFArrayGetCount(arr.as_ptr()) };
+                if count < expected {
+                    return None;
+                }
                 // SAFETY: Indices `0..expected` are in bounds; `cf_to_*`, `unpack_ax_bounds`,
                 // `unpack_ax_frame`, and `unpack_ax_children` validate CFTypeIDs so
                 // `kAXValueAXErrorType` placeholders cleanly yield `None`/`Vec::new()`.
@@ -198,7 +224,7 @@ impl AxElement {
                     } else {
                         Vec::new()
                     };
-                    return BatchedNodeAttrs {
+                    Some(BatchedNodeAttrs {
                         raw_role,
                         raw_subrole,
                         title,
@@ -209,52 +235,58 @@ impl AxElement {
                         enabled,
                         bounds,
                         children,
-                    };
+                    })
                 }
-            }
-        }
+            });
+            Ok(parsed)
+        } else {
+            Err(err)
+        };
 
-        // Fallback for apps that do not support `AXUIElementCopyMultipleAttributeValues`.
-        let raw_role = self.string_attr("AXRole").unwrap_or_default();
-        let raw_subrole = self.string_attr("AXSubrole");
-        let title = self.string_attr("AXTitle").filter(|s| !s.trim().is_empty());
-        let label = self
-            .string_attr("AXDescription")
-            .or_else(|| self.string_attr("AXHelp"))
-            .filter(|s| !s.trim().is_empty());
-        let value = self.string_attr("AXValue").filter(|s| !s.is_empty());
-        let focused = self.bool_attr("AXFocused").unwrap_or(false);
-        let selected = self.bool_attr("AXSelected").unwrap_or(false);
-        let enabled = self.bool_attr("AXEnabled").unwrap_or(true);
-        let bounds = if include_bounds {
-            self.bounds_once()
-        } else {
-            None
-        };
-        let children = if include_children {
-            self.element_array_attr("AXChildren")
-        } else {
-            Vec::new()
-        };
-        BatchedNodeAttrs {
-            raw_role,
-            raw_subrole,
-            title,
-            label,
-            value,
-            focused,
-            selected,
-            enabled,
-            bounds,
-            children,
-        }
+        resolve_batched_node_attrs(batch_result, || {
+            // Fallback for apps that do not support `AXUIElementCopyMultipleAttributeValues`
+            // or returned a truncated batch array.
+            let raw_role = self.string_attr("AXRole").unwrap_or_default();
+            let raw_subrole = self.string_attr("AXSubrole");
+            let title = self.string_attr("AXTitle").filter(|s| !s.trim().is_empty());
+            let label = self
+                .string_attr("AXDescription")
+                .or_else(|| self.string_attr("AXHelp"))
+                .filter(|s| !s.trim().is_empty());
+            let value = self.string_attr("AXValue").filter(|s| !s.is_empty());
+            let focused = self.bool_attr("AXFocused").unwrap_or(false);
+            let selected = self.bool_attr("AXSelected").unwrap_or(false);
+            let enabled = self.bool_attr("AXEnabled").unwrap_or(true);
+            let bounds = if include_bounds {
+                self.bounds_once()
+            } else {
+                None
+            };
+            let children = if include_children {
+                self.element_array_attr("AXChildren")
+            } else {
+                Vec::new()
+            };
+            BatchedNodeAttrs {
+                raw_role,
+                raw_subrole,
+                title,
+                label,
+                value,
+                focused,
+                selected,
+                enabled,
+                bounds,
+                children,
+            }
+        })
     }
 
     pub fn element_attr(&self, name: &str) -> Option<AxElement> {
         let val = self.copy_attr(name).ok()?;
         // SAFETY: Verify CFTypeID matches AXUIElement before wrapping.
         if unsafe { ffi::CFGetTypeID(val.as_ptr()) == ffi::AXUIElementGetTypeID() } {
-            Some(AxElement(val))
+            Some(Self::from_owned_bounded(val))
         } else {
             None
         }
@@ -264,25 +296,8 @@ impl AxElement {
         let Ok(arr) = self.copy_attr(name) else {
             return Vec::new();
         };
-        // SAFETY: Verify CFArray type before iterating elements.
-        unsafe {
-            if ffi::CFGetTypeID(arr.as_ptr()) != ffi::CFArrayGetTypeID() {
-                return Vec::new();
-            }
-            let count = ffi::CFArrayGetCount(arr.as_ptr());
-            let ax_type = ffi::AXUIElementGetTypeID();
-            let mut out = Vec::with_capacity(count.max(0) as usize);
-            for i in 0..count {
-                let item = ffi::CFArrayGetValueAtIndex(arr.as_ptr(), i);
-                if !item.is_null()
-                    && ffi::CFGetTypeID(item) == ax_type
-                    && let Some(owned) = CfOwned::from_borrowed(item)
-                {
-                    out.push(AxElement(owned));
-                }
-            }
-            out
-        }
+        // SAFETY: `arr` is a valid retained `CFTypeRef`.
+        unsafe { unpack_ax_children(arr.as_ptr()) }
     }
 
     fn bounds_pos_size(&self) -> Option<Rect> {
@@ -411,7 +426,7 @@ impl AxElement {
         };
         // SAFETY: `raw` is a newly created +1 owned CF object (or null on failure).
         let Some(val) = (unsafe { CfOwned::from_owned(raw) }) else {
-            return Err(-25200);
+            return Err(K_AX_ERROR_FAILURE);
         };
         let attr = cf_string("AXPosition");
         // SAFETY: `self.as_raw()`, `attr`, and `val` are valid CF refs.
@@ -433,7 +448,7 @@ impl AxElement {
         };
         // SAFETY: `raw` is a newly created +1 owned CF object (or null on failure).
         let Some(val) = (unsafe { CfOwned::from_owned(raw) }) else {
-            return Err(-25200);
+            return Err(K_AX_ERROR_FAILURE);
         };
         let attr = cf_string("AXSize");
         // SAFETY: `self.as_raw()`, `attr`, and `val` are valid CF refs.
@@ -461,7 +476,54 @@ pub struct BatchedNodeAttrs {
     pub children: Vec<AxElement>,
 }
 
-/// Unpack a borrowed `CFTypeRef` from `AXChildren` into owned [`AxElement`] handles.
+impl Default for BatchedNodeAttrs {
+    fn default() -> Self {
+        Self {
+            raw_role: String::new(),
+            raw_subrole: None,
+            title: None,
+            label: None,
+            value: None,
+            focused: false,
+            selected: false,
+            enabled: true,
+            bounds: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+/// Decide whether an error returned by `AXUIElementCopyMultipleAttributeValues` warrants
+/// falling back to individual `AXUIElementCopyAttributeValue` IPCs.
+///
+/// Only errors indicating that batched attribute queries are unsupported by the target app
+/// (`kAXErrorNotImplemented = -25208`, `kAXErrorAttributeUnsupported = -25205`) fall back.
+/// Terminal or timeout errors (`kAXErrorCannotComplete = -25204`,
+/// `kAXErrorInvalidUIElement = -25202`, `kAXErrorAPIDisabled = -25211`,
+/// `kAXErrorNoValue = -25212`, etc.) short-circuit immediately so a stalled or destroyed node
+/// never multiplies a single timeout into 10-13 serial Mach IPCs.
+#[must_use]
+fn should_fallback_from_batch_ax_error(err: AXError) -> bool {
+    matches!(
+        err,
+        K_AX_ERROR_NOT_IMPLEMENTED | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED
+    )
+}
+
+fn resolve_batched_node_attrs<T: Default>(
+    batch_result: Result<Option<T>, AXError>,
+    fallback: impl FnOnce() -> T,
+) -> T {
+    match batch_result {
+        Ok(Some(attrs)) => attrs,
+        Ok(None) => fallback(),
+        Err(err) if should_fallback_from_batch_ax_error(err) => fallback(),
+        Err(_) => T::default(),
+    }
+}
+
+/// Unpack a borrowed `CFTypeRef` from `AXChildren` (or any `AXUIElement` array attribute) into
+/// owned [`AxElement`] handles with a bounded [`AX_ELEMENT_TIMEOUT_SECS`] messaging timeout.
 ///
 /// # Safety
 /// `val` must be null or a valid `CFTypeRef`.
@@ -470,7 +532,8 @@ unsafe fn unpack_ax_children(val: CFTypeRef) -> Vec<AxElement> {
         return Vec::new();
     }
     // SAFETY: Verify `val` is a `CFArray` before reading its items; `kAXValueAXErrorType`
-    // placeholders cleanly return an empty vector.
+    // placeholders cleanly return an empty vector. Each valid `AXUIElementRef` item is retained
+    // via `CfOwned::from_borrowed` and assigned a bounded messaging timeout.
     unsafe {
         if ffi::CFGetTypeID(val) != ffi::CFArrayGetTypeID() {
             return Vec::new();
@@ -484,7 +547,7 @@ unsafe fn unpack_ax_children(val: CFTypeRef) -> Vec<AxElement> {
                 && ffi::CFGetTypeID(item) == ax_type
                 && let Some(owned) = CfOwned::from_borrowed(item)
             {
-                out.push(AxElement(owned));
+                out.push(AxElement::from_owned_bounded(owned));
             }
         }
         out
@@ -5141,5 +5204,172 @@ mod tests {
         assert!(next.contains("\"Settings…\""), "next: {next}");
         assert!(!next.contains("\"\""), "separator must be filtered: {next}");
         assert!(pressed.is_empty());
+    }
+
+    #[test]
+    fn should_fallback_from_batch_ax_error_classifies_terminal_vs_unsupported_errors() {
+        // Unsupported batch query errors must fall back to individual attribute IPCs.
+        assert!(should_fallback_from_batch_ax_error(
+            ffi::K_AX_ERROR_NOT_IMPLEMENTED
+        ));
+        assert!(should_fallback_from_batch_ax_error(
+            ffi::K_AX_ERROR_ATTRIBUTE_UNSUPPORTED
+        ));
+
+        // Terminal, timeout, invalid-element, and no-value errors must short-circuit.
+        for err in [
+            ffi::K_AX_ERROR_CANNOT_COMPLETE,
+            ffi::K_AX_ERROR_INVALID_UI_ELEMENT,
+            ffi::K_AX_ERROR_API_DISABLED,
+            ffi::K_AX_ERROR_NO_VALUE,
+            ffi::K_AX_ERROR_FAILURE,
+            ffi::K_AX_ERROR_ILLEGAL_ARGUMENT,
+            ffi::K_AX_ERROR_SUCCESS,
+        ] {
+            assert!(
+                !should_fallback_from_batch_ax_error(err),
+                "expected no fallback for AXError {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_batched_node_attrs_short_circuits_terminal_errors_and_falls_back_on_unsupported_or_truncated()
+     {
+        let make_attrs = |role: &str| BatchedNodeAttrs {
+            raw_role: role.to_string(),
+            title: Some("ok".to_string()),
+            ..BatchedNodeAttrs::default()
+        };
+
+        // Complete batch result returns directly without running fallback.
+        let mut fallback_calls = 0usize;
+        let attrs = resolve_batched_node_attrs(Ok(Some(make_attrs("AXButton"))), || {
+            fallback_calls += 1;
+            make_attrs("AXFallback")
+        });
+        assert_eq!(attrs.raw_role, "AXButton");
+        assert_eq!(fallback_calls, 0);
+
+        // Truncated or null batch array (`Ok(None)`) runs fallback.
+        let mut fallback_calls = 0usize;
+        let attrs = resolve_batched_node_attrs(Ok(None), || {
+            fallback_calls += 1;
+            make_attrs("AXFallback")
+        });
+        assert_eq!(attrs.raw_role, "AXFallback");
+        assert_eq!(fallback_calls, 1);
+
+        // Batch-unsupported errors run fallback.
+        for err in [
+            ffi::K_AX_ERROR_NOT_IMPLEMENTED,
+            ffi::K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+        ] {
+            let mut fallback_calls = 0usize;
+            let attrs = resolve_batched_node_attrs(Err(err), || {
+                fallback_calls += 1;
+                make_attrs("AXFallback")
+            });
+            assert_eq!(attrs.raw_role, "AXFallback", "AXError {err}");
+            assert_eq!(fallback_calls, 1, "AXError {err}");
+        }
+
+        // Terminal/timeout errors skip fallback and return default empty attrs (`enabled: true`).
+        for err in [
+            ffi::K_AX_ERROR_CANNOT_COMPLETE,
+            ffi::K_AX_ERROR_INVALID_UI_ELEMENT,
+            ffi::K_AX_ERROR_API_DISABLED,
+            ffi::K_AX_ERROR_NO_VALUE,
+        ] {
+            let mut fallback_calls = 0usize;
+            let attrs = resolve_batched_node_attrs(Err(err), || {
+                fallback_calls += 1;
+                make_attrs("AXFallback")
+            });
+            assert_eq!(fallback_calls, 0, "AXError {err} must not invoke fallback");
+            assert!(attrs.raw_role.is_empty());
+            assert!(attrs.raw_subrole.is_none());
+            assert!(attrs.title.is_none());
+            assert!(attrs.label.is_none());
+            assert!(attrs.value.is_none());
+            assert!(!attrs.focused);
+            assert!(!attrs.selected);
+            assert!(attrs.enabled);
+            assert!(attrs.bounds.is_none());
+            assert!(attrs.children.is_empty());
+        }
+    }
+
+    #[test]
+    fn unpack_ax_children_sets_bounded_timeout_on_every_unpacked_child() {
+        struct TimeoutRecorderGuard;
+        impl TimeoutRecorderGuard {
+            fn start() -> Self {
+                RECORDED_TIMEOUTS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                Self
+            }
+            fn take(&self) -> Vec<(usize, f32)> {
+                RECORDED_TIMEOUTS.with(|slot| {
+                    slot.borrow_mut()
+                        .as_mut()
+                        .map(std::mem::take)
+                        .unwrap_or_default()
+                })
+            }
+        }
+        impl Drop for TimeoutRecorderGuard {
+            fn drop(&mut self) {
+                RECORDED_TIMEOUTS.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
+        const {
+            assert!(AX_ELEMENT_TIMEOUT_SECS > 0.0 && AX_ELEMENT_TIMEOUT_SECS <= 0.5);
+        }
+
+        let pid = std::process::id() as i32;
+        let child_a = AxElement::application(pid);
+        let child_b = AxElement::application(1);
+        let placeholder = cf_string("not-an-ax-element");
+        let ptrs: [CFTypeRef; 3] = [
+            child_a.as_raw().cast_const(),
+            placeholder.as_ptr(),
+            child_b.as_raw().cast_const(),
+        ];
+        // SAFETY: `ptrs` holds 3 valid CoreFoundation object pointers and `&raw const` passes
+        // CoreFoundation's static callback table without creating a Rust reference.
+        let raw_arr = unsafe {
+            ffi::CFArrayCreate(
+                ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as ffi::CFIndex,
+                (&raw const ffi::kCFTypeArrayCallBacks).cast(),
+            )
+        };
+        // SAFETY: `raw_arr` is a newly created +1 owned CFArrayRef (or null on failure).
+        let arr = unsafe { CfOwned::from_owned(raw_arr) }.expect("CFArrayCreate failed");
+
+        let recorder = TimeoutRecorderGuard::start();
+
+        // SAFETY: `arr` is a valid retained `CFArrayRef`.
+        let children = unsafe { unpack_ax_children(arr.as_ptr()) };
+        let recorded = recorder.take();
+
+        assert_eq!(children.len(), 2, "non-AX placeholder must be filtered out");
+        assert_eq!(recorded.len(), 2, "each unpacked child must get a timeout");
+        for (child, (raw_ptr, secs)) in children.iter().zip(recorded.iter()) {
+            assert_eq!(*raw_ptr, child.as_raw() as usize);
+            assert!(
+                (*secs - AX_ELEMENT_TIMEOUT_SECS).abs() < f32::EPSILON && *secs <= 0.5,
+                "expected timeout <= 0.5s, got {secs}"
+            );
+        }
+
+        // Null and non-array inputs cleanly return empty and record no timeouts.
+        // SAFETY: `unpack_ax_children` explicitly accepts null or any valid `CFTypeRef`.
+        assert!(unsafe { unpack_ax_children(ptr::null()) }.is_empty());
+        // SAFETY: `placeholder` is a valid retained `CFStringRef`.
+        assert!(unsafe { unpack_ax_children(placeholder.as_ptr()) }.is_empty());
+        assert!(recorder.take().is_empty());
     }
 }

@@ -92,6 +92,18 @@ pub const K_CARBON_OPTION_KEY: u32 = 1 << 11;
 pub const K_CARBON_CONTROL_KEY: u32 = 1 << 12;
 
 pub const K_AX_ERROR_SUCCESS: AXError = 0;
+pub const K_AX_ERROR_FAILURE: AXError = -25200;
+#[cfg(test)]
+pub const K_AX_ERROR_ILLEGAL_ARGUMENT: AXError = -25201;
+#[cfg(test)]
+pub const K_AX_ERROR_INVALID_UI_ELEMENT: AXError = -25202;
+#[cfg(test)]
+pub const K_AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
+pub const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
+pub const K_AX_ERROR_NOT_IMPLEMENTED: AXError = -25208;
+#[cfg(test)]
+pub const K_AX_ERROR_API_DISABLED: AXError = -25211;
+pub const K_AX_ERROR_NO_VALUE: AXError = -25212;
 pub const K_AX_COPY_MULTIPLE_ATTRIBUTE_OPTION_NONE: u32 = 0;
 pub const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 pub const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
