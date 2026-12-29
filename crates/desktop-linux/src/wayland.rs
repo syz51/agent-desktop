@@ -70,27 +70,167 @@ pub fn is_screenshot_portal_available() -> bool {
 
 /// Capture an unannotated RGBA8 frame on Wayland via `grim` or XDG Screenshot portal.
 pub fn capture_wayland_raw(target: &ScreenshotTarget) -> Result<LinuxRawFrame, RpcError> {
+    capture_wayland_raw_with(
+        target,
+        || {
+            if command_exists("grim") {
+                capture_grim_with(OsStr::new("grim"), target, GRIM_TIMEOUT)
+            } else {
+                Ok(None)
+            }
+        },
+        portal_screenshot_bytes,
+    )
+}
+
+fn capture_wayland_raw_with<FGrim, FPortal>(
+    target: &ScreenshotTarget,
+    try_grim: FGrim,
+    portal_bytes: FPortal,
+) -> Result<LinuxRawFrame, RpcError>
+where
+    FGrim: FnOnce() -> Result<Option<LinuxRawFrame>, RpcError>,
+    FPortal: FnOnce() -> Result<Vec<u8>, RpcError>,
+{
     // Fast path 1: `grim` on wlroots compositors (Sway, Hyprland, River, Wayfire).
-    if command_exists("grim")
-        && let Some(frame) = capture_grim_with(OsStr::new("grim"), target, GRIM_TIMEOUT)?
-    {
+    if let Some(frame) = try_grim()? {
         return Ok(frame);
     }
 
     // Fast path 2: XDG Desktop Portal Screenshot (GNOME, KDE, wlroots portal).
-    let png_bytes = portal_screenshot_bytes()?;
+    let png_bytes = portal_bytes()?;
     let (rgba, w, h) = decode_to_rgba(&png_bytes)?;
-    let bounds = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: f64::from(w),
-        height: f64::from(h),
+    portal_frame_for_target(rgba, w, h, target)
+}
+
+/// Apply `ScreenshotTarget::Region` cropping to a full-screen RGBA8 portal capture.
+fn portal_frame_for_target(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    target: &ScreenshotTarget,
+) -> Result<LinuxRawFrame, RpcError> {
+    match target {
+        ScreenshotTarget::Region {
+            x,
+            y,
+            width: req_w,
+            height: req_h,
+            ..
+        } => crop_rgba_region(
+            rgba,
+            width,
+            height,
+            Rect {
+                x: *x,
+                y: *y,
+                width: *req_w,
+                height: *req_h,
+            },
+        ),
+        _ => Ok(LinuxRawFrame {
+            rgba,
+            width,
+            height,
+            display_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(width),
+                height: f64::from(height),
+            },
+        }),
+    }
+}
+
+/// Clip `region` to `[0, img_w) x [0, img_h)` and crop the RGBA8 pixel buffer to the intersection.
+fn crop_rgba_region(
+    rgba: Vec<u8>,
+    img_w: u32,
+    img_h: u32,
+    region: Rect,
+) -> Result<LinuxRawFrame, RpcError> {
+    if !region.x.is_finite()
+        || !region.y.is_finite()
+        || !region.width.is_finite()
+        || !region.height.is_finite()
+        || region.width <= 0.0
+        || region.height <= 0.0
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "requested capture region requires finite coordinates and positive width/height",
+            "Pass a region with finite coordinates and positive width and height overlapping the active display bounds.",
+        ));
+    }
+
+    let expected_len = (img_w as usize)
+        .checked_mul(img_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("captured frame dimensions overflow RGBA buffer size: {img_w}x{img_h}"),
+            )
+        })?;
+    if rgba.len() < expected_len {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            format!(
+                "short RGBA frame buffer for {img_w}x{img_h}: got {} bytes, expected {expected_len}",
+                rgba.len()
+            ),
+        ));
+    }
+
+    let sw = i64::from(img_w);
+    let sh = i64::from(img_h);
+    let x0 = (region.x.round() as i64).clamp(0, sw);
+    let y0 = (region.y.round() as i64).clamp(0, sh);
+    let x1 = ((region.x + region.width).round() as i64).clamp(0, sw);
+    let y1 = ((region.y + region.height).round() as i64).clamp(0, sh);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw <= 0 || ch <= 0 {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "requested capture region lies completely outside the captured Wayland display",
+            "Pass a region overlapping the active display bounds.",
+        ));
+    }
+
+    let cx = x0 as u32;
+    let cy = y0 as u32;
+    let cw = cw as u32;
+    let ch = ch as u32;
+    let clipped = Rect {
+        x: f64::from(cx),
+        y: f64::from(cy),
+        width: f64::from(cw),
+        height: f64::from(ch),
     };
+
+    if cx == 0 && cy == 0 && cw == img_w && ch == img_h && rgba.len() == expected_len {
+        return Ok(LinuxRawFrame {
+            rgba,
+            width: cw,
+            height: ch,
+            display_bounds: clipped,
+        });
+    }
+
+    let src_stride = (img_w as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+    let mut cropped = Vec::with_capacity(dst_stride * (ch as usize));
+    for row in (cy as usize)..(cy as usize + ch as usize) {
+        let start = row * src_stride + (cx as usize) * 4;
+        cropped.extend_from_slice(&rgba[start..start + dst_stride]);
+    }
+
     Ok(LinuxRawFrame {
-        rgba,
-        width: w,
-        height: h,
-        display_bounds: bounds,
+        rgba: cropped,
+        width: cw,
+        height: ch,
+        display_bounds: clipped,
     })
 }
 
@@ -1472,5 +1612,266 @@ mod tests {
         .expect_err("ydotool timeout");
         assert_eq!(err.code, ErrorCode::Timeout);
         assert!(err.next.is_some());
+    }
+
+    fn synthetic_pixel(x: u32, y: u32) -> [u8; 4] {
+        [
+            (x * 17 + 1) as u8,
+            (y * 31 + 2) as u8,
+            ((x + y) * 13 + 3) as u8,
+            255,
+        ]
+    }
+
+    fn encode_synthetic_png(width: u32, height: u32) -> Vec<u8> {
+        let img =
+            image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(synthetic_pixel(x, y)));
+        let mut png_bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode synthetic png");
+        png_bytes
+    }
+
+    fn assert_cropped_pixels(frame: &LinuxRawFrame, origin_x: u32, origin_y: u32) {
+        assert_eq!(
+            frame.rgba.len(),
+            (frame.width as usize) * (frame.height as usize) * 4
+        );
+        for dy in 0..frame.height {
+            for dx in 0..frame.width {
+                let off = ((dy * frame.width + dx) * 4) as usize;
+                assert_eq!(
+                    &frame.rgba[off..off + 4],
+                    &synthetic_pixel(origin_x + dx, origin_y + dy),
+                    "pixel mismatch at cropped ({dx}, {dy}) from source ({}, {})",
+                    origin_x + dx,
+                    origin_y + dy
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn portal_fallback_crops_in_bounds_and_preserves_full_display_captures() {
+        let png = encode_synthetic_png(8, 6);
+
+        // Full display target keeps full frame and bounds.
+        let full = capture_wayland_raw_with(
+            &ScreenshotTarget::Display { index: None },
+            || Ok(None),
+            || Ok(png.clone()),
+        )
+        .expect("full portal capture");
+        assert_eq!((full.width, full.height), (8, 6));
+        assert_eq!(
+            full.display_bounds,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 6.0,
+            }
+        );
+        assert_cropped_pixels(&full, 0, 0);
+
+        // In-bounds region crops exact pixels and updates width, height, and display_bounds.
+        let region_target = ScreenshotTarget::Region {
+            x: 2.0,
+            y: 1.0,
+            width: 4.0,
+            height: 3.0,
+            display: None,
+        };
+        let cropped = capture_wayland_raw_with(&region_target, || Ok(None), || Ok(png.clone()))
+            .expect("in-bounds region crop");
+        assert_eq!((cropped.width, cropped.height), (4, 3));
+        assert_eq!(
+            cropped.display_bounds,
+            Rect {
+                x: 2.0,
+                y: 1.0,
+                width: 4.0,
+                height: 3.0,
+            }
+        );
+        assert_cropped_pixels(&cropped, 2, 1);
+
+        // Coordinate mapping from cropped screenshot back to global screen coords stays exact.
+        let pt = desktop_proto::screenshot_to_global(
+            cropped.display_bounds,
+            cropped.width,
+            cropped.height,
+            1.0,
+            2.0,
+        )
+        .expect("map cropped coords");
+        assert_eq!(pt, Point { x: 3.0, y: 3.0 });
+
+        // Finalizing the cropped frame encodes the cropped PNG with matching bounds.
+        let encoded = Box::new(cropped)
+            .finalize(ImageFormat::Png, &[], None)
+            .expect("finalize cropped portal frame");
+        assert_eq!((encoded.width, encoded.height), (4, 3));
+        assert_eq!(
+            encoded.display_bounds,
+            Rect {
+                x: 2.0,
+                y: 1.0,
+                width: 4.0,
+                height: 3.0,
+            }
+        );
+
+        // When grim succeeds, portal fallback is not invoked.
+        let grim_frame = capture_wayland_raw_with(
+            &region_target,
+            || {
+                Ok(Some(LinuxRawFrame {
+                    rgba: vec![9, 8, 7, 255],
+                    width: 1,
+                    height: 1,
+                    display_bounds: Rect {
+                        x: 2.0,
+                        y: 1.0,
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                }))
+            },
+            || unreachable!("portal must not run when grim succeeds"),
+        )
+        .expect("grim fast path");
+        assert_eq!((grim_frame.width, grim_frame.height), (1, 1));
+    }
+
+    #[test]
+    fn portal_fallback_clips_partially_offscreen_regions() {
+        let png = encode_synthetic_png(8, 6);
+
+        // Negative origin partially off top-left: (-2, -1) 5x4 -> (0, 0) 3x3.
+        let top_left = capture_wayland_raw_with(
+            &ScreenshotTarget::Region {
+                x: -2.0,
+                y: -1.0,
+                width: 5.0,
+                height: 4.0,
+                display: None,
+            },
+            || Ok(None),
+            || Ok(png.clone()),
+        )
+        .expect("top-left clipped crop");
+        assert_eq!((top_left.width, top_left.height), (3, 3));
+        assert_eq!(
+            top_left.display_bounds,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 3.0,
+                height: 3.0,
+            }
+        );
+        assert_cropped_pixels(&top_left, 0, 0);
+
+        // Overflowing bottom-right: (5, 4) 10x10 -> (5, 4) 3x2.
+        let bottom_right = capture_wayland_raw_with(
+            &ScreenshotTarget::Region {
+                x: 5.0,
+                y: 4.0,
+                width: 10.0,
+                height: 10.0,
+                display: None,
+            },
+            || Ok(None),
+            || Ok(png.clone()),
+        )
+        .expect("bottom-right clipped crop");
+        assert_eq!((bottom_right.width, bottom_right.height), (3, 2));
+        assert_eq!(
+            bottom_right.display_bounds,
+            Rect {
+                x: 5.0,
+                y: 4.0,
+                width: 3.0,
+                height: 2.0,
+            }
+        );
+        assert_cropped_pixels(&bottom_right, 5, 4);
+
+        // Enclosing full screen: (-5, -5) 20x20 -> (0, 0) 8x6.
+        let enclosing = capture_wayland_raw_with(
+            &ScreenshotTarget::Region {
+                x: -5.0,
+                y: -5.0,
+                width: 20.0,
+                height: 20.0,
+                display: None,
+            },
+            || Ok(None),
+            || Ok(png),
+        )
+        .expect("enclosing clipped crop");
+        assert_eq!((enclosing.width, enclosing.height), (8, 6));
+        assert_eq!(
+            enclosing.display_bounds,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 6.0,
+            }
+        );
+        assert_cropped_pixels(&enclosing, 0, 0);
+    }
+
+    #[test]
+    fn portal_fallback_rejects_out_of_bounds_and_invalid_regions() {
+        let png = encode_synthetic_png(8, 6);
+
+        let out_of_bounds_cases = [
+            // Past right edge
+            (8.0, 0.0, 4.0, 4.0),
+            // Past bottom edge
+            (0.0, 6.0, 4.0, 4.0),
+            // Completely left of origin
+            (-4.0, 0.0, 4.0, 4.0),
+            // Completely above origin
+            (0.0, -4.0, 4.0, 4.0),
+            // Far outside display
+            (100.0, 100.0, 10.0, 10.0),
+            // Non-positive dimensions
+            (1.0, 1.0, 0.0, 2.0),
+            (1.0, 1.0, 2.0, -3.0),
+            // Non-finite coordinates
+            (f64::NAN, 0.0, 2.0, 2.0),
+            (0.0, f64::INFINITY, 2.0, 2.0),
+        ];
+
+        for (x, y, width, height) in out_of_bounds_cases {
+            let err = match capture_wayland_raw_with(
+                &ScreenshotTarget::Region {
+                    x,
+                    y,
+                    width,
+                    height,
+                    display: None,
+                },
+                || Ok(None),
+                || Ok(png.clone()),
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("expected InvalidInput for ({x}, {y}, {width}, {height})"),
+            };
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "expected InvalidInput for ({x}, {y}, {width}, {height}), got {err:?}"
+            );
+            assert!(
+                err.next.is_some(),
+                "expected actionable Next hint for ({x}, {y}, {width}, {height})"
+            );
+        }
     }
 }
