@@ -1,7 +1,8 @@
-//! Regression tests for `packaging/macos/build-app.sh` LaunchAgent reload logic.
+//! Regression tests for `packaging/macos/build-app.sh` signing and LaunchAgent reload logic.
 //!
-//! These tests source `packaging/macos/build-app.sh` under `bash` with a fake `launchctl`
-//! shim on `PATH`, so they exercise the real shell helper functions on both macOS and Linux CI.
+//! These tests source `packaging/macos/build-app.sh` under `bash` with fake `codesign` and
+//! `launchctl` shims on `PATH`, so they exercise the real shell helper functions on both macOS
+//! and Linux CI.
 
 #![cfg(unix)]
 
@@ -534,5 +535,118 @@ fn launch_agent_print_parser_ignores_nested_blocks_and_handles_pid_fallback() {
     assert!(
         !run_parser(not_running),
         "state=spawn scheduled must not be treated as running"
+    );
+}
+
+#[test]
+fn sign_app_bundle_signs_desktop_before_desktopd_and_bundle() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let bin_dir = dir.path().join("bin");
+    let stage_app = dir.path().join("AgentDesktop.app");
+    let macos_dir = stage_app.join("Contents/MacOS");
+    fs::create_dir_all(&bin_dir).expect("create mock bin dir");
+    fs::create_dir_all(&macos_dir).expect("create staged MacOS dir");
+    fs::write(macos_dir.join("desktop"), b"stub").expect("write desktop stub");
+    fs::write(macos_dir.join("desktopd"), b"stub").expect("write desktopd stub");
+
+    let log_path = dir.path().join("codesign.log");
+    let state_dir = dir.path().join("signed");
+    fs::create_dir_all(&state_dir).expect("create signed state dir");
+
+    // Simulate Intel macOS (x86_64) codesign behavior: signing the bundle's
+    // CFBundleExecutable (`desktopd`) or the bundle itself fails if helper binary
+    // `Contents/MacOS/desktop` has not already been signed.
+    let codesign_path = bin_dir.join("codesign");
+    let codesign_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+LOG_FILE="{log}"
+STATE_DIR="{state}"
+target="${{@: -1}}"
+printf '%s\n' "$*" >> "$LOG_FILE"
+if [[ "${{1:-}}" == "--verify" ]]; then
+    [[ -f "$STATE_DIR/desktop" && -f "$STATE_DIR/desktopd" && -f "$STATE_DIR/bundle" ]] || {{
+        echo "code object is not signed at all" >&2
+        exit 1
+    }}
+    exit 0
+fi
+case "$target" in
+    */Contents/MacOS/desktop)
+        touch "$STATE_DIR/desktop"
+        ;;
+    */Contents/MacOS/desktopd)
+        if [[ ! -f "$STATE_DIR/desktop" ]]; then
+            echo "$target: code object is not signed at all" >&2
+            echo "In subcomponent: Contents/MacOS/desktop" >&2
+            exit 1
+        fi
+        touch "$STATE_DIR/desktopd"
+        ;;
+    *.app)
+        if [[ ! -f "$STATE_DIR/desktop" || ! -f "$STATE_DIR/desktopd" ]]; then
+            echo "$target: code object is not signed at all" >&2
+            exit 1
+        fi
+        touch "$STATE_DIR/bundle"
+        ;;
+    *)
+        echo "unexpected codesign target: $target" >&2
+        exit 1
+        ;;
+esac
+"#,
+        log = log_path.display(),
+        state = state_dir.display(),
+    );
+    fs::write(&codesign_path, codesign_script).expect("write fake codesign");
+    fs::set_permissions(&codesign_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake codesign");
+
+    let script_path = build_app_script_path();
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{existing_path}", bin_dir.display());
+    let req = r#"designated => identifier "com.syz.agent-desktop" and certificate leaf = H"0123456789ABCDEF0123456789ABCDEF01234567""#;
+    let cmd_body = format!(
+        "source \"{}\" && sign_app_bundle \"{}\" \"0123456789ABCDEF0123456789ABCDEF01234567\" \"com.syz.agent-desktop\" '{}'",
+        script_path.display(),
+        stage_app.display(),
+        req
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(cmd_body)
+        .env("PATH", test_path)
+        .output()
+        .expect("spawn bash for sign_app_bundle");
+    assert!(
+        output.status.success(),
+        "sign_app_bundle should sign desktop before desktopd; stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let calls: Vec<String> = fs::read_to_string(&log_path)
+        .expect("read codesign log")
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(calls.len(), 4, "expected 4 codesign invocations: {calls:?}");
+    assert!(
+        calls[0].ends_with("/Contents/MacOS/desktop"),
+        "first codesign call must sign desktop: {calls:?}"
+    );
+    assert!(
+        calls[1].ends_with("/Contents/MacOS/desktopd"),
+        "second codesign call must sign desktopd: {calls:?}"
+    );
+    assert!(
+        calls[2].ends_with("/AgentDesktop.app"),
+        "third codesign call must sign bundle: {calls:?}"
+    );
+    assert!(
+        calls[3].starts_with("--verify --deep --strict"),
+        "fourth codesign call must verify bundle: {calls:?}"
     );
 }

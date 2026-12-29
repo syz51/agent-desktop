@@ -216,6 +216,22 @@ reload_launch_agent() {
     return 1
 }
 
+sign_app_bundle() {
+    local stage_app="$1"
+    local cert_sha1="$2"
+    local bundle_id="$3"
+    local req="$4"
+
+    # Sign helper executables inside-out before the bundle's CFBundleExecutable
+    # (desktopd) and the bundle itself: signing CFBundleExecutable inspects
+    # subcomponents in Contents/MacOS/, which fails on Intel macOS (x86_64)
+    # where ld does not ad-hoc sign Mach-O binaries.
+    codesign --force --sign "$cert_sha1" --identifier "$bundle_id" --requirements "=$req" "$stage_app/Contents/MacOS/desktop"
+    codesign --force --sign "$cert_sha1" --identifier "$bundle_id" --requirements "=$req" "$stage_app/Contents/MacOS/desktopd"
+    codesign --force --sign "$cert_sha1" --requirements "=$req" "$stage_app"
+    codesign --verify --deep --strict --verbose=2 "$stage_app"
+}
+
 STAGE_DIR=""
 cleanup_stage_dir() {
     if [[ -n "${STAGE_DIR:-}" ]]; then
@@ -297,10 +313,7 @@ main() {
     local REQ="designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_SHA1\""
 
     echo "Signing $STAGE_APP with '$CERT_NAME' ($CERT_SHA1)..."
-    codesign --force --sign "$CERT_SHA1" --identifier "$BUNDLE_ID" --requirements "=$REQ" "$STAGE_APP/Contents/MacOS/desktopd"
-    codesign --force --sign "$CERT_SHA1" --identifier "$BUNDLE_ID" --requirements "=$REQ" "$STAGE_APP/Contents/MacOS/desktop"
-    codesign --force --sign "$CERT_SHA1" --requirements "=$REQ" "$STAGE_APP"
-    codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
+    sign_app_bundle "$STAGE_APP" "$CERT_SHA1" "$BUNDLE_ID" "$REQ"
 
     echo "Installing $APP_BUNDLE..."
     rm -rf "$APP_BUNDLE"
