@@ -489,6 +489,117 @@ struct AtSpiNodeProps {
     decorative: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn build_atspi_node_props_with<FText, TextFut, FExtents, ExtentsFut>(
+    depth: usize,
+    raw_role: &str,
+    raw_name: Option<&str>,
+    raw_desc: Option<&str>,
+    interfaces: &[String],
+    states: &[u32],
+    redact_passwords: bool,
+    fetch_text_preview: FText,
+    fetch_extents: FExtents,
+) -> AtSpiNodeProps
+where
+    FText: FnOnce() -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+    FExtents: FnOnce() -> ExtentsFut,
+    ExtentsFut: std::future::Future<Output = Option<Rect>>,
+{
+    let (role, is_password) = normalize_atspi_role(raw_role);
+    let name = raw_name
+        .map(|s| sanitize_text(s, 120))
+        .filter(|s| !s.is_empty());
+    let desc = raw_desc
+        .map(|s| sanitize_text(s, 120))
+        .filter(|s| !s.is_empty());
+
+    let node_states = decode_atspi_node_states(states);
+    let has_action = interfaces.iter().any(|i| i == "org.a11y.atspi.Action");
+    let has_editable = interfaces
+        .iter()
+        .any(|i| i == "org.a11y.atspi.EditableText");
+    let has_text = interfaces.iter().any(|i| i == "org.a11y.atspi.Text");
+    let has_component = interfaces.iter().any(|i| i == "org.a11y.atspi.Component");
+
+    let mut actions = Vec::new();
+    if has_action {
+        actions.push(ElementAction::Press);
+    }
+    if has_editable {
+        actions.push(ElementAction::SetValue);
+    }
+
+    let want_text_preview = !(is_password && redact_passwords)
+        && has_text
+        && matches!(role.as_str(), "textfield" | "textarea" | "textfield:secure");
+    let likely_decorative = !want_text_preview
+        && is_decorative_container(
+            depth,
+            &role,
+            name.as_deref(),
+            desc.as_deref(),
+            None,
+            node_states.focused,
+            node_states.selected,
+            &actions,
+        );
+    let want_extents = !likely_decorative && has_component;
+
+    // Fetch text preview and component geometry concurrently when both are needed.
+    let (value, bounds) = tokio::join!(
+        async {
+            if is_password && redact_passwords {
+                Some("<redacted>".to_string())
+            } else if want_text_preview {
+                fetch_text_preview()
+                    .await
+                    .map(|s| sanitize_text(&s, 120))
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        },
+        async {
+            if want_extents {
+                fetch_extents().await
+            } else {
+                None
+            }
+        },
+    );
+    let decorative = is_decorative_container(
+        depth,
+        &role,
+        name.as_deref(),
+        desc.as_deref(),
+        value.as_deref(),
+        node_states.focused,
+        node_states.selected,
+        &actions,
+    );
+    let bounds = if decorative { None } else { bounds };
+
+    let data = AxNodeData {
+        role,
+        subrole: None,
+        title: name,
+        label: desc,
+        value,
+        bounds,
+        enabled: node_states.enabled,
+        focused: node_states.focused,
+        selected: node_states.selected,
+        actions,
+    };
+    AtSpiNodeProps {
+        data,
+        is_password,
+        decorative,
+    }
+}
+
 struct LazyChildrenTail {
     bus: String,
     path: String,
@@ -743,7 +854,7 @@ fn take_atspi_snapshot_inner(
             &app_info,
             window_id,
             |bus, path, depth| async move {
-                // Single non-caching Accessible proxy reused for role, name, description, interfaces, and children.
+                // Single non-caching Accessible proxy reused for role, name, description, interfaces, state, and children.
                 let Ok(acc_proxy) = uncached_proxy_owned(
                     conn_ref,
                     bus.clone(),
@@ -755,110 +866,30 @@ fn take_atspi_snapshot_inner(
                     return None;
                 };
 
-                // Fetch all 4 independent node properties concurrently in a single D-Bus RTT.
-                let (raw_role_res, name_res, desc_res, ifaces_res) = tokio::join!(
+                // Fetch all 5 independent node properties concurrently in a single D-Bus RTT.
+                let (raw_role_res, name_res, desc_res, ifaces_res, states_res) = tokio::join!(
                     acc_proxy.call::<_, _, String>("GetRoleName", &()),
                     acc_proxy.get_property::<String>("Name"),
                     acc_proxy.get_property::<String>("Description"),
                     acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
+                    acc_proxy.call::<_, _, Vec<u32>>("GetState", &()),
                 );
                 let raw_role = raw_role_res.unwrap_or_default();
-                let (role, is_password) = normalize_atspi_role(&raw_role);
-                let name = name_res
-                    .ok()
-                    .map(|s| sanitize_text(&s, 120))
-                    .filter(|s| !s.is_empty());
-                let desc = desc_res
-                    .ok()
-                    .map(|s| sanitize_text(&s, 120))
-                    .filter(|s| !s.is_empty());
-
                 let interfaces = ifaces_res.unwrap_or_default();
-                let has_action = interfaces.iter().any(|i| i == "org.a11y.atspi.Action");
-                let has_editable = interfaces
-                    .iter()
-                    .any(|i| i == "org.a11y.atspi.EditableText");
-                let has_text = interfaces.iter().any(|i| i == "org.a11y.atspi.Text");
-                let has_component = interfaces.iter().any(|i| i == "org.a11y.atspi.Component");
-
-                let mut actions = Vec::new();
-                if has_action {
-                    actions.push(ElementAction::Press);
-                }
-                if has_editable {
-                    actions.push(ElementAction::SetValue);
-                }
-
-                let want_text_preview = !(is_password && redact_passwords)
-                    && has_text
-                    && matches!(role.as_str(), "textfield" | "textarea" | "textfield:secure");
-                let likely_decorative = !want_text_preview
-                    && is_decorative_container(
-                        depth,
-                        &role,
-                        name.as_deref(),
-                        desc.as_deref(),
-                        None,
-                        false,
-                        false,
-                        &actions,
-                    );
-                let want_extents = !likely_decorative && has_component;
-
-                // Fetch text preview and component geometry concurrently when both are needed.
-                let (value, bounds) = tokio::join!(
-                    async {
-                        if is_password && redact_passwords {
-                            Some("<redacted>".to_string())
-                        } else if want_text_preview {
-                            get_text_preview(conn_ref, &bus, &path)
-                                .await
-                                .map(|s| sanitize_text(&s, 120))
-                                .filter(|s| !s.is_empty())
-                        } else {
-                            None
-                        }
-                    },
-                    async {
-                        if want_extents {
-                            get_extents(conn_ref, &bus, &path).await
-                        } else {
-                            None
-                        }
-                    },
-                );
-                let decorative = is_decorative_container(
+                let states = states_res.unwrap_or_default();
+                let props = build_atspi_node_props_with(
                     depth,
-                    &role,
-                    name.as_deref(),
-                    desc.as_deref(),
-                    value.as_deref(),
-                    false,
-                    false,
-                    &actions,
-                );
-                let bounds = if decorative { None } else { bounds };
-
-                let data = AxNodeData {
-                    role,
-                    subrole: None,
-                    title: name,
-                    label: desc,
-                    value,
-                    bounds,
-                    enabled: true,
-                    focused: false,
-                    selected: false,
-                    actions,
-                };
-                Some((
-                    AtSpiNodeProps {
-                        data,
-                        is_password,
-                        decorative,
-                    },
-                    acc_proxy,
-                ))
+                    &raw_role,
+                    name_res.ok().as_deref(),
+                    desc_res.ok().as_deref(),
+                    &interfaces,
+                    &states,
+                    redact_passwords,
+                    || get_text_preview(conn_ref, &bus, &path),
+                    || get_extents(conn_ref, &bus, &path),
+                )
+                .await;
+                Some((props, acc_proxy))
             },
             |acc_proxy| async move { acc_proxy.get_property("ChildCount").await.unwrap_or(0) },
             |acc_proxy, start, end| async move { get_children_range(&acc_proxy, start, end).await },
@@ -1236,8 +1267,11 @@ const LINUX_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
 /// (`org.a11y.atspi.Accessible.GetState` returns a `Vec<u32>` bitmask).
 const ATSPI_STATE_INVALID_BIT: u32 = 0;
 const ATSPI_STATE_ACTIVE_BIT: u32 = 1;
+const ATSPI_STATE_CHECKED_BIT: u32 = 4;
 const ATSPI_STATE_DEFUNCT_BIT: u32 = 6;
 const ATSPI_STATE_ENABLED_BIT: u32 = 8;
+const ATSPI_STATE_FOCUSED_BIT: u32 = 12;
+const ATSPI_STATE_SELECTED_BIT: u32 = 23;
 const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
 
 fn apply_window_local_offset(bounds: Rect, offset: Option<(f64, f64)>) -> Rect {
@@ -1387,6 +1421,29 @@ fn decode_atspi_enabled(states: &[u32]) -> Option<bool> {
         atspi_state_has_bit(states, ATSPI_STATE_ENABLED_BIT)
             && atspi_state_has_bit(states, ATSPI_STATE_SENSITIVE_BIT),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AtSpiNodeStates {
+    enabled: bool,
+    focused: bool,
+    selected: bool,
+}
+
+/// Decode `enabled`, `focused`, and `selected` flags from an AT-SPI2 `Accessible.GetState()`
+/// bitmask.
+///
+/// Defaults `enabled` to `true` when [`decode_atspi_enabled`] returns `None` (empty, all-zero,
+/// or `INVALID`-only bitsets) so toolkits without AT-SPI2 state reporting degrade safely.
+/// `focused` tracks `ATSPI_STATE_FOCUSED` (bit 12), and `selected` tracks either
+/// `ATSPI_STATE_SELECTED` (bit 23) or `ATSPI_STATE_CHECKED` (bit 4).
+fn decode_atspi_node_states(states: &[u32]) -> AtSpiNodeStates {
+    AtSpiNodeStates {
+        enabled: decode_atspi_enabled(states).unwrap_or(true),
+        focused: atspi_state_has_bit(states, ATSPI_STATE_FOCUSED_BIT),
+        selected: atspi_state_has_bit(states, ATSPI_STATE_SELECTED_BIT)
+            || atspi_state_has_bit(states, ATSPI_STATE_CHECKED_BIT),
+    }
 }
 
 /// Fetch raw AT-SPI2 state bitmask (`Accessible.GetState`); callers bound this call with a timeout.
@@ -2723,6 +2780,576 @@ mod tests {
         assert_eq!(decode_atspi_enabled(&[0]), None);
         assert_eq!(decode_atspi_enabled(&[0, 0]), None);
         assert_eq!(decode_atspi_enabled(&[INVALID, 0]), None);
+    }
+
+    #[test]
+    fn decode_atspi_node_states_decodes_enabled_focused_selected_and_fallbacks() {
+        const INVALID: u32 = 1u32 << ATSPI_STATE_INVALID_BIT;
+        const CHECKED: u32 = 1u32 << ATSPI_STATE_CHECKED_BIT;
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const FOCUSED: u32 = 1u32 << ATSPI_STATE_FOCUSED_BIT;
+        const SELECTED: u32 = 1u32 << ATSPI_STATE_SELECTED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        const VISIBLE: u32 = 1u32 << 30;
+
+        // Empty, zero, and INVALID-only bitsets degrade safely to enabled=true, focused=false, selected=false.
+        for empty in [&[][..], &[0][..], &[0, 0][..], &[INVALID, 0][..]] {
+            assert_eq!(
+                decode_atspi_node_states(empty),
+                AtSpiNodeStates {
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                }
+            );
+        }
+
+        // Enabled + sensitive baseline.
+        assert_eq!(
+            decode_atspi_node_states(&[ENABLED | SENSITIVE | VISIBLE, 0]),
+            AtSpiNodeStates {
+                enabled: true,
+                focused: false,
+                selected: false,
+            }
+        );
+
+        // Disabled variants (missing ENABLED, missing SENSITIVE, or non-zero upper word).
+        for disabled in [
+            &[SENSITIVE | VISIBLE, 0][..],
+            &[ENABLED | VISIBLE, 0][..],
+            &[VISIBLE, 0][..],
+            &[0, 1 << 9][..],
+        ] {
+            assert_eq!(
+                decode_atspi_node_states(disabled),
+                AtSpiNodeStates {
+                    enabled: false,
+                    focused: false,
+                    selected: false,
+                }
+            );
+        }
+
+        // Focused control (bit 12).
+        assert_eq!(
+            decode_atspi_node_states(&[ENABLED | SENSITIVE | FOCUSED, 0]),
+            AtSpiNodeStates {
+                enabled: true,
+                focused: true,
+                selected: false,
+            }
+        );
+
+        // Selected item/tab (bit 23).
+        assert_eq!(
+            decode_atspi_node_states(&[ENABLED | SENSITIVE | SELECTED, 0]),
+            AtSpiNodeStates {
+                enabled: true,
+                focused: false,
+                selected: true,
+            }
+        );
+
+        // Checked checkbox/radio (bit 4) maps to selected=true, including when disabled.
+        assert_eq!(
+            decode_atspi_node_states(&[ENABLED | SENSITIVE | CHECKED, 0]),
+            AtSpiNodeStates {
+                enabled: true,
+                focused: false,
+                selected: true,
+            }
+        );
+        assert_eq!(
+            decode_atspi_node_states(&[VISIBLE | CHECKED, 0]),
+            AtSpiNodeStates {
+                enabled: false,
+                focused: false,
+                selected: true,
+            }
+        );
+
+        // Combined focused + selected + checked.
+        assert_eq!(
+            decode_atspi_node_states(&[ENABLED | SENSITIVE | FOCUSED | SELECTED | CHECKED, 0]),
+            AtSpiNodeStates {
+                enabled: true,
+                focused: true,
+                selected: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn build_atspi_node_props_with_preserves_focused_and_selected_containers_and_states() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const CHECKED: u32 = 1u32 << ATSPI_STATE_CHECKED_BIT;
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const FOCUSED: u32 = 1u32 << ATSPI_STATE_FOCUSED_BIT;
+        const SELECTED: u32 = 1u32 << ATSPI_STATE_SELECTED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        const VISIBLE: u32 = 1u32 << 30;
+
+        let comp_ifaces = vec!["org.a11y.atspi.Component".to_string()];
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 32.0,
+        };
+
+        // 1. Plain anonymous panel is decorative and skips Component.GetExtents.
+        let extents_called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&extents_called);
+        let props = build_atspi_node_props_with(
+            1,
+            "panel",
+            None,
+            None,
+            &comp_ifaces,
+            &[ENABLED | SENSITIVE, 0],
+            true,
+            || async { None },
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Some(rect)
+            },
+        )
+        .await;
+        assert!(props.decorative);
+        assert!(!extents_called.load(Ordering::SeqCst));
+        assert_eq!(props.data.bounds, None);
+        assert!(props.data.enabled);
+        assert!(!props.data.focused);
+        assert!(!props.data.selected);
+
+        // 2. Focused anonymous panel is NOT decorative, fetches extents, and preserves bounds.
+        let extents_called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&extents_called);
+        let props = build_atspi_node_props_with(
+            1,
+            "panel",
+            None,
+            None,
+            &comp_ifaces,
+            &[ENABLED | SENSITIVE | FOCUSED, 0],
+            true,
+            || async { None },
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Some(rect)
+            },
+        )
+        .await;
+        assert!(!props.decorative);
+        assert!(extents_called.load(Ordering::SeqCst));
+        assert_eq!(props.data.bounds, Some(rect));
+        assert!(props.data.enabled);
+        assert!(props.data.focused);
+        assert!(!props.data.selected);
+
+        // 3. Selected (or checked) anonymous panel is NOT decorative and fetches extents.
+        for bit in [SELECTED, CHECKED] {
+            let extents_called = Arc::new(AtomicBool::new(false));
+            let called_clone = Arc::clone(&extents_called);
+            let props = build_atspi_node_props_with(
+                1,
+                "panel",
+                None,
+                None,
+                &comp_ifaces,
+                &[ENABLED | SENSITIVE | bit, 0],
+                true,
+                || async { None },
+                || async move {
+                    called_clone.store(true, Ordering::SeqCst);
+                    Some(rect)
+                },
+            )
+            .await;
+            assert!(!props.decorative);
+            assert!(extents_called.load(Ordering::SeqCst));
+            assert_eq!(props.data.bounds, Some(rect));
+            assert!(props.data.enabled);
+            assert!(!props.data.focused);
+            assert!(props.data.selected);
+        }
+
+        // 4. Disabled button reports enabled=false while empty GetState degrades to enabled=true.
+        let disabled = build_atspi_node_props_with(
+            1,
+            "push button",
+            Some("Submit"),
+            None,
+            &[
+                "org.a11y.atspi.Action".to_string(),
+                "org.a11y.atspi.Component".to_string(),
+            ],
+            &[SENSITIVE | VISIBLE, 0],
+            true,
+            || async { None },
+            || async { Some(rect) },
+        )
+        .await;
+        assert!(!disabled.decorative);
+        assert!(!disabled.data.enabled);
+        assert!(!disabled.data.focused);
+        assert!(!disabled.data.selected);
+
+        let fallback = build_atspi_node_props_with(
+            1,
+            "push button",
+            Some("Fallback"),
+            None,
+            &["org.a11y.atspi.Action".to_string()],
+            &[],
+            true,
+            || async { None },
+            || async { Some(rect) },
+        )
+        .await;
+        assert!(fallback.data.enabled);
+        assert!(!fallback.data.focused);
+        assert!(!fallback.data.selected);
+    }
+
+    #[tokio::test]
+    async fn walk_atspi_tree_with_preserves_disabled_focused_selected_and_prioritizes_them() {
+        const CHECKED: u32 = 1u32 << ATSPI_STATE_CHECKED_BIT;
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const FOCUSED: u32 = 1u32 << ATSPI_STATE_FOCUSED_BIT;
+        const SELECTED: u32 = 1u32 << ATSPI_STATE_SELECTED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        const VISIBLE: u32 = 1u32 << 30;
+
+        #[derive(Clone)]
+        struct FakeNode {
+            role: &'static str,
+            name: Option<&'static str>,
+            ifaces: Vec<String>,
+            states: Vec<u32>,
+            bounds: Option<Rect>,
+            children: Vec<&'static str>,
+        }
+
+        let comp = vec!["org.a11y.atspi.Component".to_string()];
+        let btn_ifaces = vec![
+            "org.a11y.atspi.Action".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+        let normal_rect = Some(Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 80.0,
+            height: 24.0,
+        });
+        let sliver_rect = Some(Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let nodes: HashMap<&str, FakeNode> = HashMap::from([
+            (
+                "/root",
+                FakeNode {
+                    role: "frame",
+                    name: Some("Settings"),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE | VISIBLE, 0],
+                    bounds: Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                    }),
+                    children: vec![
+                        "/wrapper",
+                        "/focused_sliver_panel",
+                        "/selected_panel",
+                        "/checked_box",
+                        "/focused_entry",
+                    ],
+                },
+            ),
+            (
+                "/wrapper",
+                FakeNode {
+                    role: "panel",
+                    name: None,
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: normal_rect,
+                    children: vec!["/disabled_btn"],
+                },
+            ),
+            (
+                "/disabled_btn",
+                FakeNode {
+                    role: "push button",
+                    name: Some("Apply"),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![SENSITIVE | VISIBLE, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/focused_sliver_panel",
+                FakeNode {
+                    role: "panel",
+                    name: None,
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE | FOCUSED, 0],
+                    bounds: sliver_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/selected_panel",
+                FakeNode {
+                    role: "panel",
+                    name: None,
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE | SELECTED, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/checked_box",
+                FakeNode {
+                    role: "check box",
+                    name: Some("Enable telemetry"),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE | CHECKED, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/focused_entry",
+                FakeNode {
+                    role: "entry",
+                    name: Some("Search"),
+                    ifaces: vec![
+                        "org.a11y.atspi.EditableText".to_string(),
+                        "org.a11y.atspi.Component".to_string(),
+                    ],
+                    states: vec![ENABLED | SENSITIVE | FOCUSED, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+        ]);
+
+        let app = test_app_info("Settings");
+        let builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(8, 64),
+            Duration::from_secs(1),
+            &app,
+            Some(1),
+            |_bus, path, depth| {
+                let node = nodes.get(path.as_str()).cloned();
+                async move {
+                    let node = node?;
+                    let props = build_atspi_node_props_with(
+                        depth,
+                        node.role,
+                        node.name,
+                        None,
+                        &node.ifaces,
+                        &node.states,
+                        true,
+                        || async { None },
+                        || async { node.bounds },
+                    )
+                    .await;
+                    Some((props, path))
+                }
+            },
+            |path| {
+                let count = nodes
+                    .get(path.as_str())
+                    .map_or(0, |n| n.children.len() as i32);
+                async move { count }
+            },
+            |path, start, end| {
+                let children: Vec<(String, String)> = nodes
+                    .get(path.as_str())
+                    .map(|n| {
+                        n.children[start.min(n.children.len())..end.min(n.children.len())]
+                            .iter()
+                            .map(|c| ("bus".to_string(), (*c).to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                async move { children }
+            },
+            |_bus, _path, _start, _end| async { Some(Vec::new()) },
+        )
+        .await;
+
+        let out = builder.finish_with_seq(test_fallback_root(), |_| 1);
+        assert_eq!(out.root.children.len(), 5);
+
+        // Plain wrapper was flattened, lifting the disabled Apply button directly under root.
+        let apply = &out.root.children[0];
+        assert_eq!(apply.role, "button");
+        assert_eq!(apply.title.as_deref(), Some("Apply"));
+        assert!(!apply.enabled);
+        assert!(!apply.focused);
+        assert!(!apply.selected);
+
+        // Focused anonymous sliver panel was NOT flattened and NOT pruned by is_clipped_sliver.
+        let focused_panel = &out.root.children[1];
+        assert_eq!(focused_panel.role, "group");
+        assert!(focused_panel.enabled);
+        assert!(focused_panel.focused);
+        assert!(!focused_panel.selected);
+        assert_eq!(focused_panel.bounds, sliver_rect);
+        assert!(out.refs.contains_key(&focused_panel.ref_id));
+
+        // Selected anonymous panel was NOT flattened as decorative.
+        let selected_panel = &out.root.children[2];
+        assert_eq!(selected_panel.role, "group");
+        assert!(selected_panel.enabled);
+        assert!(!selected_panel.focused);
+        assert!(selected_panel.selected);
+        assert!(out.refs.contains_key(&selected_panel.ref_id));
+
+        // Checked checkbox reports selected=true.
+        let checkbox = &out.root.children[3];
+        assert_eq!(checkbox.role, "checkbox");
+        assert!(checkbox.enabled);
+        assert!(!checkbox.focused);
+        assert!(checkbox.selected);
+
+        // Focused entry reports focused=true.
+        let entry = &out.root.children[4];
+        assert_eq!(entry.role, "textfield");
+        assert!(entry.enabled);
+        assert!(entry.focused);
+        assert!(!entry.selected);
+
+        // Tight max_nodes budget prioritizes focused/selected labels ahead of plain informative text.
+        let tight_nodes: HashMap<&str, FakeNode> = HashMap::from([
+            (
+                "/root",
+                FakeNode {
+                    role: "frame",
+                    name: Some("List"),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: normal_rect,
+                    children: vec!["/plain_1", "/plain_2", "/focused_lbl", "/selected_lbl"],
+                },
+            ),
+            (
+                "/plain_1",
+                FakeNode {
+                    role: "label",
+                    name: Some("Plain 1"),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/plain_2",
+                FakeNode {
+                    role: "label",
+                    name: Some("Plain 2"),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/focused_lbl",
+                FakeNode {
+                    role: "label",
+                    name: Some("Focused item"),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE | FOCUSED, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+            (
+                "/selected_lbl",
+                FakeNode {
+                    role: "label",
+                    name: Some("Selected item"),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE | SELECTED, 0],
+                    bounds: normal_rect,
+                    children: vec![],
+                },
+            ),
+        ]);
+        let tight_builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(8, 3),
+            Duration::from_secs(1),
+            &app,
+            Some(1),
+            |_bus, path, depth| {
+                let node = tight_nodes.get(path.as_str()).cloned();
+                async move {
+                    let node = node?;
+                    let props = build_atspi_node_props_with(
+                        depth,
+                        node.role,
+                        node.name,
+                        None,
+                        &node.ifaces,
+                        &node.states,
+                        true,
+                        || async { None },
+                        || async { node.bounds },
+                    )
+                    .await;
+                    Some((props, path))
+                }
+            },
+            |path| {
+                let count = tight_nodes
+                    .get(path.as_str())
+                    .map_or(0, |n| n.children.len() as i32);
+                async move { count }
+            },
+            |path, start, end| {
+                let children: Vec<(String, String)> = tight_nodes
+                    .get(path.as_str())
+                    .map(|n| {
+                        n.children[start.min(n.children.len())..end.min(n.children.len())]
+                            .iter()
+                            .map(|c| ("bus".to_string(), (*c).to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                async move { children }
+            },
+            |_bus, _path, _start, _end| async { Some(Vec::new()) },
+        )
+        .await;
+        let tight_out = tight_builder.finish_with_seq(test_fallback_root(), |_| 1);
+        let titles: Vec<Option<&str>> = tight_out
+            .root
+            .children
+            .iter()
+            .map(|c| c.title.as_deref())
+            .collect();
+        assert_eq!(titles, vec![Some("Focused item"), Some("Selected item")]);
+        assert!(tight_out.root.children[0].focused);
+        assert!(tight_out.root.children[1].selected);
     }
 
     #[tokio::test]
