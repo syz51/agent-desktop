@@ -25,8 +25,35 @@ const DEFAULT_MAX_DEPTH: usize = 24;
 const DEFAULT_MAX_NODES: usize = 250;
 const WALK_BUDGET: Duration = Duration::from_millis(250);
 const ATSPI_LIVENESS_TIMEOUT: Duration = Duration::from_millis(150);
+const ATSPI_DIAL_TIMEOUT: Duration = Duration::from_millis(1000);
+const ATSPI_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+const ATSPI_APP_NAME_TIMEOUT: Duration = Duration::from_millis(150);
+const ATSPI_MENU_SEARCH_BUDGET: Duration = Duration::from_millis(1000);
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
 const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+
+fn atspi_timeout_error(op: &str, timeout: Duration, next: impl Into<String>) -> RpcError {
+    RpcError::with_next(
+        ErrorCode::Timeout,
+        format!("AT-SPI2 {op} timed out after {}ms", timeout.as_millis()),
+        next,
+    )
+}
+
+async fn run_with_timeout<T, F>(
+    timeout: Duration,
+    op: &str,
+    next: &str,
+    fut: F,
+) -> Result<T, RpcError>
+where
+    F: std::future::Future<Output = Result<T, RpcError>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(atspi_timeout_error(op, timeout, next)),
+    }
+}
 
 /// Cached AT-SPI2 bus address resolved from `org.a11y.Bus.GetAddress` so reconnects avoid a
 /// redundant session D-Bus round-trip while the accessibility bus stays at the same socket.
@@ -171,6 +198,23 @@ pub(crate) async fn uncached_proxy<'a>(
         .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("D-Bus proxy build: {e}")))
 }
 
+/// Owned-address variant of [`uncached_proxy`] so the returned `Proxy` borrows only `conn`.
+async fn uncached_proxy_owned<'a>(
+    conn: &'a Connection,
+    dest: String,
+    path: String,
+    iface: &'static str,
+) -> Result<Proxy<'a>, RpcError> {
+    ProxyBuilder::new(conn)
+        .destination(dest)
+        .path(path)
+        .interface(iface)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("D-Bus proxy build: {e}")))
+}
+
 /// Probe whether the AT-SPI2 accessibility D-Bus is reachable.
 #[must_use]
 pub fn is_atspi_available() -> bool {
@@ -278,39 +322,53 @@ where
     Ok(fresh)
 }
 
-async fn dial_atspi_bus(env_addr: Option<&str>) -> Result<Connection, RpcError> {
+async fn dial_atspi_bus_with<C, DialFn, DialFut, ResolveFn, ResolveFut>(
+    addr_cache: &Mutex<Option<String>>,
+    env_addr: Option<&str>,
+    timeout: Duration,
+    mut dial: DialFn,
+    resolve_addr: ResolveFn,
+) -> Result<C, RpcError>
+where
+    DialFn: FnMut(String) -> DialFut,
+    DialFut: std::future::Future<Output = Result<C, RpcError>>,
+    ResolveFn: FnOnce() -> ResolveFut,
+    ResolveFut: std::future::Future<Output = Result<String, RpcError>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timeout_err = || {
+        atspi_timeout_error(
+            "bus connection",
+            timeout,
+            "Check that at-spi2-core / dbus-daemon is responsive and retry, or pass AT_SPI_BUS_ADDRESS.",
+        )
+    };
+
     if let Some(addr) = env_addr {
-        return ConnBuilder::address(addr)
-            .build()
+        return tokio::time::timeout_at(deadline, dial(addr.to_string()))
             .await
-            .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("AT-SPI connect: {e}")));
+            .map_err(|_| timeout_err())?;
     }
 
-    let cached = CACHED_ATSPI_ADDR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let cached = addr_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(addr) = cached {
-        if let Ok(conn) = ConnBuilder::address(addr.as_str()).build().await {
-            return Ok(conn);
+        match tokio::time::timeout_at(deadline, dial(addr)).await {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(_)) => {
+                // Clear stale address if the accessibility bus restarted and re-resolve once below.
+                *addr_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Err(_) => {
+                // Clear unresponsive cached address so the next attempt re-resolves fresh.
+                *addr_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(timeout_err());
+            }
         }
-        // Clear stale address if the accessibility bus restarted and re-resolve once below.
-        *CACHED_ATSPI_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    let session = Connection::session().await.map_err(|e| {
-        RpcError::new(
-            ErrorCode::BackendError,
-            format!("session D-Bus unavailable: {e}"),
-        )
-    })?;
-    let proxy = uncached_proxy(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await?;
-    let addr: String = proxy.call("GetAddress", &()).await.map_err(|e| {
-        RpcError::new(
-            ErrorCode::BackendError,
-            format!("org.a11y.Bus.GetAddress failed: {e}"),
-        )
-    })?;
+    let addr = tokio::time::timeout_at(deadline, resolve_addr())
+        .await
+        .map_err(|_| timeout_err())??;
     let trimmed = addr.trim();
     if trimmed.is_empty() {
         return Err(RpcError::new(
@@ -318,12 +376,42 @@ async fn dial_atspi_bus(env_addr: Option<&str>) -> Result<Connection, RpcError> 
             "org.a11y.Bus returned empty accessibility bus address",
         ));
     }
-    let conn = ConnBuilder::address(trimmed)
-        .build()
+    let conn = tokio::time::timeout_at(deadline, dial(trimmed.to_string()))
         .await
-        .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("AT-SPI connect: {e}")))?;
-    *CACHED_ATSPI_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = Some(trimmed.to_string());
+        .map_err(|_| timeout_err())??;
+    *addr_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(trimmed.to_string());
     Ok(conn)
+}
+
+async fn dial_atspi_bus(env_addr: Option<&str>) -> Result<Connection, RpcError> {
+    dial_atspi_bus_with(
+        &CACHED_ATSPI_ADDR,
+        env_addr,
+        ATSPI_DIAL_TIMEOUT,
+        |addr| async move {
+            ConnBuilder::address(addr.as_str())
+                .build()
+                .await
+                .map_err(|e| RpcError::new(ErrorCode::BackendError, format!("AT-SPI connect: {e}")))
+        },
+        || async {
+            let session = Connection::session().await.map_err(|e| {
+                RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("session D-Bus unavailable: {e}"),
+                )
+            })?;
+            let proxy =
+                uncached_proxy(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await?;
+            proxy.call("GetAddress", &()).await.map_err(|e| {
+                RpcError::new(
+                    ErrorCode::BackendError,
+                    format!("org.a11y.Bus.GetAddress failed: {e}"),
+                )
+            })
+        },
+    )
+    .await
 }
 
 async fn connect_atspi_bus() -> Result<Connection, RpcError> {
@@ -372,6 +460,193 @@ pub fn take_atspi_snapshot_ephemeral(
     take_atspi_snapshot_inner(store, params, fallback_window, redact_passwords, false)
 }
 
+struct AtSpiNodeProps {
+    data: AxNodeData,
+    is_password: bool,
+    decorative: bool,
+}
+
+struct LazyChildrenTail {
+    bus: String,
+    path: String,
+    parent_idx: usize,
+    child_depth: usize,
+    next_idx: usize,
+    total: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn walk_atspi_tree_with<
+    H,
+    FNode,
+    NodeFut,
+    FChildCount,
+    ChildCountFut,
+    FChildrenRange,
+    ChildrenRangeFut,
+    FLazyRange,
+    LazyRangeFut,
+>(
+    start: (String, String),
+    budget: WalkBudget,
+    walk_budget: Duration,
+    app_info: &AppInfo,
+    window_id: Option<u32>,
+    mut fetch_node: FNode,
+    mut fetch_child_count: FChildCount,
+    mut fetch_children_range: FChildrenRange,
+    mut fetch_lazy_range: FLazyRange,
+) -> SnapshotWalkBuilder<(String, String), AtSpiRefEntry>
+where
+    H: Clone,
+    FNode: FnMut(String, String, usize) -> NodeFut,
+    NodeFut: std::future::Future<Output = Option<(AtSpiNodeProps, H)>>,
+    FChildCount: FnMut(H) -> ChildCountFut,
+    ChildCountFut: std::future::Future<Output = i32>,
+    FChildrenRange: FnMut(H, usize, usize) -> ChildrenRangeFut,
+    ChildrenRangeFut: std::future::Future<Output = Vec<(String, String)>>,
+    FLazyRange: FnMut(String, String, usize, usize) -> LazyRangeFut,
+    LazyRangeFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
+{
+    let deadline = tokio::time::Instant::now() + walk_budget;
+    let mut builder = SnapshotWalkBuilder::new(start, budget);
+    // Defer D-Bus `GetChildAtIndex` calls past `DEFAULT_PRIMARY_FANOUT` until shallower panes
+    // finish so wide lists do not burn the 250 ms budget fetching tail items up front.
+    let mut lazy_tails: VecDeque<LazyChildrenTail> = VecDeque::new();
+
+    loop {
+        let pending = match builder.next_pending() {
+            Some(p) => p,
+            None => {
+                if builder.is_budget_saturated() {
+                    if !lazy_tails.is_empty() {
+                        builder.mark_truncated();
+                    }
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    if !lazy_tails.is_empty() {
+                        builder.mark_truncated();
+                    }
+                    break;
+                }
+                let Some(mut tail) = lazy_tails.pop_front() else {
+                    break;
+                };
+                let batch_end = (tail.next_idx + DEFAULT_PRIMARY_FANOUT).min(tail.total);
+                let Ok(batch_opt) = tokio::time::timeout_at(
+                    deadline,
+                    fetch_lazy_range(
+                        tail.bus.clone(),
+                        tail.path.clone(),
+                        tail.next_idx,
+                        batch_end,
+                    ),
+                )
+                .await
+                else {
+                    builder.mark_truncated();
+                    break;
+                };
+                if let Some(batch) = batch_opt {
+                    builder.enqueue_children_from(
+                        tail.parent_idx,
+                        tail.child_depth,
+                        tail.next_idx,
+                        batch,
+                    );
+                    tail.next_idx = batch_end;
+                    if tail.next_idx < tail.total {
+                        lazy_tails.push_back(tail);
+                    }
+                }
+                continue;
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            builder.mark_truncated();
+            break;
+        }
+        let ((bus, path), meta) = pending.into_parts();
+        let depth = meta.depth();
+
+        let Ok(fetched) =
+            tokio::time::timeout_at(deadline, fetch_node(bus.clone(), path.clone(), depth)).await
+        else {
+            builder.mark_truncated();
+            break;
+        };
+        let Some((props, handle)) = fetched else {
+            continue;
+        };
+
+        let entry = (!props.decorative).then(|| AtSpiRefEntry {
+            ref_id: String::new(),
+            bus_name: bus.clone(),
+            object_path: path.clone(),
+            app: app_info.clone(),
+            window_id,
+            bounds: props.data.bounds,
+            actions: props.data.actions.clone(),
+            is_password: props.is_password,
+        });
+
+        match builder.record_node(meta, props.data, entry) {
+            RecordOutcome::Expand(node_idx) => {
+                let Ok(raw_count) =
+                    tokio::time::timeout_at(deadline, fetch_child_count(handle.clone())).await
+                else {
+                    builder.mark_truncated();
+                    break;
+                };
+                let total = raw_count.clamp(0, 64) as usize;
+                if raw_count > 64 {
+                    builder.mark_truncated();
+                }
+                let first_end = total.min(DEFAULT_PRIMARY_FANOUT);
+                let first_batch = if first_end > 0 {
+                    let Ok(batch) = tokio::time::timeout_at(
+                        deadline,
+                        fetch_children_range(handle, 0, first_end),
+                    )
+                    .await
+                    else {
+                        builder.mark_truncated();
+                        break;
+                    };
+                    batch
+                } else {
+                    Vec::new()
+                };
+                builder.enqueue_children_from(node_idx, depth + 1, 0, first_batch);
+                if first_end < total {
+                    lazy_tails.push_back(LazyChildrenTail {
+                        bus,
+                        path,
+                        parent_idx: node_idx,
+                        child_depth: depth + 1,
+                        next_idx: first_end,
+                        total,
+                    });
+                }
+            }
+            RecordOutcome::CheckChildrenForTruncation => {
+                let Ok(count) = tokio::time::timeout_at(deadline, fetch_child_count(handle)).await
+                else {
+                    builder.mark_truncated();
+                    break;
+                };
+                if count > 0 {
+                    builder.mark_truncated();
+                }
+            }
+            RecordOutcome::Done => {}
+        }
+    }
+
+    builder
+}
+
 fn take_atspi_snapshot_inner(
     store: &LinuxRefStore,
     params: &SnapshotParams,
@@ -391,8 +666,10 @@ fn take_atspi_snapshot_inner(
     let win_hint = fallback_window.cloned();
 
     let result = block_on_dbus(async move {
-        let Ok(conn) = connect_atspi_bus().await else {
-            return Ok(None);
+        let conn = match connect_atspi_bus().await {
+            Ok(conn) => conn,
+            Err(err) if err.code == ErrorCode::Timeout => return Err(err),
+            Err(_) => return Ok(None),
         };
 
         let (start_bus, start_path, app_info, window_title, window_id) =
@@ -429,216 +706,141 @@ fn take_atspi_snapshot_inner(
             children: Vec::new(),
         };
 
-        struct LazyChildrenTail {
-            bus: String,
-            path: String,
-            parent_idx: usize,
-            child_depth: usize,
-            next_idx: usize,
-            total: usize,
-        }
-
-        let deadline = Instant::now() + WALK_BUDGET;
-        let mut builder = SnapshotWalkBuilder::new(
+        let conn_ref = &conn;
+        let builder = walk_atspi_tree_with(
             (start_bus, start_path),
             WalkBudget::new(max_depth, max_nodes),
-        );
-        // Defer D-Bus `GetChildAtIndex` calls past `DEFAULT_PRIMARY_FANOUT` until shallower panes
-        // finish so wide lists do not burn the 250 ms budget fetching tail items up front.
-        let mut lazy_tails: VecDeque<LazyChildrenTail> = VecDeque::new();
+            WALK_BUDGET,
+            &app_info,
+            window_id,
+            |bus, path, depth| async move {
+                // Single non-caching Accessible proxy reused for role, name, description, interfaces, and children.
+                let Ok(acc_proxy) = uncached_proxy_owned(
+                    conn_ref,
+                    bus.clone(),
+                    path.clone(),
+                    "org.a11y.atspi.Accessible",
+                )
+                .await
+                else {
+                    return None;
+                };
 
-        loop {
-            let pending = match builder.next_pending() {
-                Some(p) => p,
-                None => {
-                    if builder.is_budget_saturated() {
-                        if !lazy_tails.is_empty() {
-                            builder.mark_truncated();
-                        }
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        if !lazy_tails.is_empty() {
-                            builder.mark_truncated();
-                        }
-                        break;
-                    }
-                    let Some(mut tail) = lazy_tails.pop_front() else {
-                        break;
-                    };
-                    if let Ok(p) =
-                        uncached_proxy(&conn, &tail.bus, &tail.path, "org.a11y.atspi.Accessible")
-                            .await
-                    {
-                        let batch_end = (tail.next_idx + DEFAULT_PRIMARY_FANOUT).min(tail.total);
-                        let batch = get_children_range(&p, tail.next_idx, batch_end).await;
-                        builder.enqueue_children_from(
-                            tail.parent_idx,
-                            tail.child_depth,
-                            tail.next_idx,
-                            batch,
-                        );
-                        tail.next_idx = batch_end;
-                        if tail.next_idx < tail.total {
-                            lazy_tails.push_back(tail);
-                        }
-                    }
-                    continue;
+                // Fetch all 4 independent node properties concurrently in a single D-Bus RTT.
+                let (raw_role_res, name_res, desc_res, ifaces_res) = tokio::join!(
+                    acc_proxy.call::<_, _, String>("GetRoleName", &()),
+                    acc_proxy.get_property::<String>("Name"),
+                    acc_proxy.get_property::<String>("Description"),
+                    acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
+                );
+                let raw_role = raw_role_res.unwrap_or_default();
+                let (role, is_password) = normalize_atspi_role(&raw_role);
+                let name = name_res
+                    .ok()
+                    .map(|s| sanitize_text(&s, 120))
+                    .filter(|s| !s.is_empty());
+                let desc = desc_res
+                    .ok()
+                    .map(|s| sanitize_text(&s, 120))
+                    .filter(|s| !s.is_empty());
+
+                let interfaces = ifaces_res.unwrap_or_default();
+                let has_action = interfaces.iter().any(|i| i == "org.a11y.atspi.Action");
+                let has_editable = interfaces
+                    .iter()
+                    .any(|i| i == "org.a11y.atspi.EditableText");
+                let has_text = interfaces.iter().any(|i| i == "org.a11y.atspi.Text");
+                let has_component = interfaces.iter().any(|i| i == "org.a11y.atspi.Component");
+
+                let mut actions = Vec::new();
+                if has_action {
+                    actions.push(ElementAction::Press);
                 }
-            };
-            if Instant::now() >= deadline {
-                builder.mark_truncated();
-                break;
-            }
-            let ((bus, path), meta) = pending.into_parts();
-            let depth = meta.depth();
+                if has_editable {
+                    actions.push(ElementAction::SetValue);
+                }
 
-            // Single non-caching Accessible proxy reused for role, name, description, interfaces, and children.
-            let Ok(acc_proxy) =
-                uncached_proxy(&conn, &bus, &path, "org.a11y.atspi.Accessible").await
-            else {
-                continue;
-            };
+                let want_text_preview = !(is_password && redact_passwords)
+                    && has_text
+                    && matches!(role.as_str(), "textfield" | "textarea" | "textfield:secure");
+                let likely_decorative = !want_text_preview
+                    && is_decorative_container(
+                        depth,
+                        &role,
+                        name.as_deref(),
+                        desc.as_deref(),
+                        None,
+                        false,
+                        false,
+                        &actions,
+                    );
+                let want_extents = !likely_decorative && has_component;
 
-            // Fetch all 4 independent node properties concurrently in a single D-Bus RTT.
-            let (raw_role_res, name_res, desc_res, ifaces_res) = tokio::join!(
-                acc_proxy.call::<_, _, String>("GetRoleName", &()),
-                acc_proxy.get_property::<String>("Name"),
-                acc_proxy.get_property::<String>("Description"),
-                acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
-            );
-            let raw_role = raw_role_res.unwrap_or_default();
-            let (role, is_password) = normalize_atspi_role(&raw_role);
-            let name = name_res
-                .ok()
-                .map(|s| sanitize_text(&s, 120))
-                .filter(|s| !s.is_empty());
-            let desc = desc_res
-                .ok()
-                .map(|s| sanitize_text(&s, 120))
-                .filter(|s| !s.is_empty());
-
-            let interfaces = ifaces_res.unwrap_or_default();
-            let has_action = interfaces.iter().any(|i| i == "org.a11y.atspi.Action");
-            let has_editable = interfaces
-                .iter()
-                .any(|i| i == "org.a11y.atspi.EditableText");
-            let has_text = interfaces.iter().any(|i| i == "org.a11y.atspi.Text");
-            let has_component = interfaces.iter().any(|i| i == "org.a11y.atspi.Component");
-
-            let mut actions = Vec::new();
-            if has_action {
-                actions.push(ElementAction::Press);
-            }
-            if has_editable {
-                actions.push(ElementAction::SetValue);
-            }
-
-            let want_text_preview = !(is_password && redact_passwords)
-                && has_text
-                && matches!(role.as_str(), "textfield" | "textarea" | "textfield:secure");
-            let likely_decorative = !want_text_preview
-                && is_decorative_container(
+                // Fetch text preview and component geometry concurrently when both are needed.
+                let (value, bounds) = tokio::join!(
+                    async {
+                        if is_password && redact_passwords {
+                            Some("<redacted>".to_string())
+                        } else if want_text_preview {
+                            get_text_preview(conn_ref, &bus, &path)
+                                .await
+                                .map(|s| sanitize_text(&s, 120))
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if want_extents {
+                            get_extents(conn_ref, &bus, &path).await
+                        } else {
+                            None
+                        }
+                    },
+                );
+                let decorative = is_decorative_container(
                     depth,
                     &role,
                     name.as_deref(),
                     desc.as_deref(),
-                    None,
+                    value.as_deref(),
                     false,
                     false,
                     &actions,
                 );
-            let want_extents = !likely_decorative && has_component;
+                let bounds = if decorative { None } else { bounds };
 
-            // Fetch text preview and component geometry concurrently when both are needed.
-            let (raw_value, bounds) = tokio::join!(
-                async {
-                    if is_password && redact_passwords {
-                        Some("<redacted>".to_string())
-                    } else if want_text_preview {
-                        get_text_preview(&conn, &bus, &path)
-                            .await
-                            .map(|s| sanitize_text(&s, 120))
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    }
-                },
-                async {
-                    if want_extents {
-                        get_extents(&conn, &bus, &path).await
-                    } else {
-                        None
-                    }
-                },
-            );
-            let value = raw_value;
-            let decorative = is_decorative_container(
-                depth,
-                &role,
-                name.as_deref(),
-                desc.as_deref(),
-                value.as_deref(),
-                false,
-                false,
-                &actions,
-            );
-            let bounds = if decorative { None } else { bounds };
-
-            let entry = (!decorative).then(|| AtSpiRefEntry {
-                ref_id: String::new(),
-                bus_name: bus.clone(),
-                object_path: path.clone(),
-                app: app_info.clone(),
-                window_id,
-                bounds,
-                actions: actions.clone(),
-                is_password,
-            });
-
-            let data = AxNodeData {
-                role,
-                subrole: None,
-                title: name,
-                label: desc,
-                value,
-                bounds,
-                enabled: true,
-                focused: false,
-                selected: false,
-                actions,
-            };
-
-            match builder.record_node(meta, data, entry) {
-                RecordOutcome::Expand(node_idx) => {
-                    let raw_count: i32 = acc_proxy.get_property("ChildCount").await.unwrap_or(0);
-                    let total = raw_count.clamp(0, 64) as usize;
-                    if raw_count > 64 {
-                        builder.mark_truncated();
-                    }
-                    let first_end = total.min(DEFAULT_PRIMARY_FANOUT);
-                    let first_batch = get_children_range(&acc_proxy, 0, first_end).await;
-                    builder.enqueue_children_from(node_idx, depth + 1, 0, first_batch);
-                    if first_end < total {
-                        lazy_tails.push_back(LazyChildrenTail {
-                            bus,
-                            path,
-                            parent_idx: node_idx,
-                            child_depth: depth + 1,
-                            next_idx: first_end,
-                            total,
-                        });
-                    }
-                }
-                RecordOutcome::CheckChildrenForTruncation => {
-                    let count: i32 = acc_proxy.get_property("ChildCount").await.unwrap_or(0);
-                    if count > 0 {
-                        builder.mark_truncated();
-                    }
-                }
-                RecordOutcome::Done => {}
-            }
-        }
+                let data = AxNodeData {
+                    role,
+                    subrole: None,
+                    title: name,
+                    label: desc,
+                    value,
+                    bounds,
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                    actions,
+                };
+                Some((
+                    AtSpiNodeProps {
+                        data,
+                        is_password,
+                        decorative,
+                    },
+                    acc_proxy,
+                ))
+            },
+            |acc_proxy| async move { acc_proxy.get_property("ChildCount").await.unwrap_or(0) },
+            |acc_proxy, start, end| async move { get_children_range(&acc_proxy, start, end).await },
+            |bus, path, start, end| async move {
+                let proxy = uncached_proxy(conn_ref, &bus, &path, "org.a11y.atspi.Accessible")
+                    .await
+                    .ok()?;
+                Some(get_children_range(&proxy, start, end).await)
+            },
+        )
+        .await;
 
         let mut output = if store_refs {
             builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count))
@@ -817,6 +1019,20 @@ fn fallback_window_snapshot_inner(
     }
 }
 
+async fn do_action_with<F, Fut>(timeout: Duration, action: F) -> Result<bool, RpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, RpcError>>,
+{
+    run_with_timeout(
+        timeout,
+        "Action.DoAction",
+        "The target application did not respond to AT-SPI2 DoAction; check if it is hung, or retry with click_mode=\"pointer\".",
+        action(),
+    )
+    .await
+}
+
 /// Perform semantic background click via AT-SPI2 `Action.DoAction(0)`.
 pub fn do_action(entry: &AtSpiRefEntry) -> Result<bool, RpcError> {
     if entry.bus_name.is_empty() || entry.object_path.is_empty() {
@@ -826,14 +1042,30 @@ pub fn do_action(entry: &AtSpiRefEntry) -> Result<bool, RpcError> {
     let path = entry.object_path.clone();
     block_on_dbus(async move {
         let conn = connect_atspi_bus().await?;
-        let proxy =
-            uncached_proxy(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Action").await?;
-        let ok: bool = proxy.call("DoAction", &(0i32,)).await.map_err(|e| {
-            evict_closed_atspi_conn(&conn);
-            RpcError::new(ErrorCode::BackendError, format!("DoAction failed: {e}"))
-        })?;
-        Ok(ok)
+        do_action_with(ATSPI_CALL_TIMEOUT, || async {
+            let proxy =
+                uncached_proxy(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Action").await?;
+            proxy.call("DoAction", &(0i32,)).await.map_err(|e| {
+                evict_closed_atspi_conn(&conn);
+                RpcError::new(ErrorCode::BackendError, format!("DoAction failed: {e}"))
+            })
+        })
+        .await
     })
+}
+
+async fn set_editable_text_with<F, Fut>(timeout: Duration, set_text: F) -> Result<bool, RpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, RpcError>>,
+{
+    run_with_timeout(
+        timeout,
+        "EditableText.SetTextContents",
+        "The target application did not respond to AT-SPI2 SetTextContents; check if it is hung, or retry with method=\"paste\" or method=\"type\".",
+        set_text(),
+    )
+    .await
 }
 
 /// Perform zero-focus background text entry via AT-SPI2 `EditableText.SetTextContents`.
@@ -846,25 +1078,44 @@ pub fn set_editable_text(entry: &AtSpiRefEntry, text: &str) -> Result<bool, RpcE
     let text_owned = text.to_string();
     block_on_dbus(async move {
         let conn = connect_atspi_bus().await?;
-        let proxy = uncached_proxy(
-            &conn,
-            bus.as_str(),
-            path.as_str(),
-            "org.a11y.atspi.EditableText",
-        )
-        .await?;
-        let ok: bool = proxy
-            .call("SetTextContents", &(text_owned,))
-            .await
-            .map_err(|e| {
-                evict_closed_atspi_conn(&conn);
-                RpcError::new(
-                    ErrorCode::BackendError,
-                    format!("SetTextContents failed: {e}"),
-                )
-            })?;
-        Ok(ok)
+        set_editable_text_with(ATSPI_CALL_TIMEOUT, || async {
+            let proxy = uncached_proxy(
+                &conn,
+                bus.as_str(),
+                path.as_str(),
+                "org.a11y.atspi.EditableText",
+            )
+            .await?;
+            proxy
+                .call("SetTextContents", &(text_owned,))
+                .await
+                .map_err(|e| {
+                    evict_closed_atspi_conn(&conn);
+                    RpcError::new(
+                        ErrorCode::BackendError,
+                        format!("SetTextContents failed: {e}"),
+                    )
+                })
+        })
+        .await
     })
+}
+
+async fn read_atspi_text_with<F, Fut>(
+    timeout: Duration,
+    read_text: F,
+) -> Result<ReadTextResult, RpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ReadTextResult, RpcError>>,
+{
+    run_with_timeout(
+        timeout,
+        "Text.GetText",
+        "The target application did not respond to AT-SPI2 text read; check if it is hung, or retry with mode=\"clipboard\".",
+        read_text(),
+    )
+    .await
 }
 
 /// Read text from an AT-SPI2 element (`Text.GetText` or `Text.GetSelection`).
@@ -890,34 +1141,49 @@ pub fn read_atspi_text(
     let path = entry.object_path.clone();
     block_on_dbus(async move {
         let conn = connect_atspi_bus().await?;
-        let proxy =
-            uncached_proxy(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Text").await?;
-        let (raw, source): (String, &str) = match mode {
-            ReadTextMode::Selection => {
-                let (start, end): (i32, i32) =
-                    proxy.call("GetSelection", &(0i32,)).await.unwrap_or((0, 0));
-                let s = if end > start {
-                    proxy
-                        .call("GetText", &(start, end))
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                (s, "atspi:selection")
-            }
-            _ => (
-                proxy
-                    .call("GetText", &(0i32, -1i32))
-                    .await
-                    .unwrap_or_default(),
-                "atspi:text",
-            ),
-        };
-        Ok(ReadTextResult {
-            text: raw,
-            source: source.into(),
+        read_atspi_text_with(ATSPI_CALL_TIMEOUT, || async {
+            let proxy =
+                uncached_proxy(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Text").await?;
+            let (raw, source): (String, &str) = match mode {
+                ReadTextMode::Selection => {
+                    let (start, end): (i32, i32) = match proxy.call("GetSelection", &(0i32,)).await
+                    {
+                        Ok(range) => range,
+                        Err(_) => {
+                            evict_closed_atspi_conn(&conn);
+                            (0, 0)
+                        }
+                    };
+                    let s = if end > start {
+                        match proxy.call("GetText", &(start, end)).await {
+                            Ok(text) => text,
+                            Err(_) => {
+                                evict_closed_atspi_conn(&conn);
+                                String::new()
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
+                    (s, "atspi:selection")
+                }
+                _ => {
+                    let s = match proxy.call("GetText", &(0i32, -1i32)).await {
+                        Ok(text) => text,
+                        Err(_) => {
+                            evict_closed_atspi_conn(&conn);
+                            String::new()
+                        }
+                    };
+                    (s, "atspi:text")
+                }
+            };
+            Ok(ReadTextResult {
+                text: raw,
+                source: source.into(),
+            })
         })
+        .await
     })
 }
 
@@ -962,6 +1228,7 @@ fn decode_atspi_enabled(states: &[u32]) -> Option<bool> {
     )
 }
 
+/// Fetch raw AT-SPI2 state bitmask (`Accessible.GetState`); callers bound this call with a timeout.
 async fn get_states(conn: &Connection, bus: &str, path: &str) -> Option<Vec<u32>> {
     let proxy = uncached_proxy(conn, bus, path, "org.a11y.atspi.Accessible")
         .await
@@ -978,6 +1245,7 @@ async fn get_states(conn: &Connection, bus: &str, path: &str) -> Option<Vec<u32>
 async fn invoke_menu_node_with<FStates, StatesFut, FAction, ActionFut>(
     app_name: &str,
     path: &[String],
+    call_timeout: Duration,
     fetch_states: FStates,
     do_action: FAction,
 ) -> Result<String, RpcError>
@@ -987,12 +1255,24 @@ where
     FAction: FnOnce() -> ActionFut,
     ActionFut: std::future::Future<Output = Result<bool, RpcError>>,
 {
-    let enabled = fetch_states()
+    let states = tokio::time::timeout(call_timeout, fetch_states())
         .await
-        .as_deref()
-        .and_then(decode_atspi_enabled);
+        .map_err(|_| {
+            atspi_timeout_error(
+                &format!("menu GetState for {} in {app_name}", path.join(" > ")),
+                call_timeout,
+                "The target application did not respond while checking menu item state; verify the app is responsive and retry.",
+            )
+        })?;
+    let enabled = states.as_deref().and_then(decode_atspi_enabled);
     ensure_menu_item_enabled(enabled, app_name, path)?;
-    let invoked = do_action().await?;
+    let invoked = run_with_timeout(
+        call_timeout,
+        &format!("menu DoAction for {} in {app_name}", path.join(" > ")),
+        "The target application did not respond to menu DoAction; verify the app is responsive and retry.",
+        do_action(),
+    )
+    .await?;
     if !invoked {
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
@@ -1041,6 +1321,7 @@ pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
         invoke_menu_node_with(
             &app_owned,
             &path_owned,
+            ATSPI_CALL_TIMEOUT,
             || get_states(&conn, &target_bus, &target_path),
             || async {
                 let proxy = uncached_proxy(
@@ -1078,6 +1359,7 @@ async fn find_menu_child(
         segment,
         max_depth,
         MAX_MENU_SEARCH_NODES,
+        ATSPI_MENU_SEARCH_BUDGET,
         |cur_bus, cur_path| async move {
             let Ok(proxy) =
                 uncached_proxy(conn, &cur_bus, &cur_path, "org.a11y.atspi.Accessible").await
@@ -1097,12 +1379,14 @@ async fn find_menu_child(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn find_menu_child_with<FChildren, ChildrenFut, FName, NameFut>(
     app_name: &str,
     root: (String, String),
     segment: &str,
     max_depth: usize,
     max_nodes: usize,
+    search_budget: Duration,
     mut fetch_children: FChildren,
     mut fetch_name: FName,
 ) -> Result<(String, String), RpcError>
@@ -1112,6 +1396,15 @@ where
     FName: FnMut(String, String) -> NameFut,
     NameFut: std::future::Future<Output = Option<String>>,
 {
+    let deadline = tokio::time::Instant::now() + search_budget;
+    let timeout_err = || {
+        atspi_timeout_error(
+            &format!("menu search for {segment:?} in {app_name}"),
+            search_budget,
+            "The target application's accessibility tree did not respond in time; verify the app is responsive and retry.",
+        )
+    };
+
     let mut queue = VecDeque::new();
     queue.push_back((root.0, root.1, 0usize));
     let mut visited = 0usize;
@@ -1121,12 +1414,25 @@ where
         if depth >= max_depth || visited >= max_nodes {
             continue;
         }
-        for (cbus, cpath) in fetch_children(cur_bus, cur_path).await {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_err());
+        }
+        let children = tokio::time::timeout_at(deadline, fetch_children(cur_bus, cur_path))
+            .await
+            .map_err(|_| timeout_err())?;
+        for (cbus, cpath) in children {
             if visited >= max_nodes {
                 break;
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout_err());
+            }
             visited += 1;
-            let Some(name) = fetch_name(cbus.clone(), cpath.clone()).await else {
+            let Some(name) =
+                tokio::time::timeout_at(deadline, fetch_name(cbus.clone(), cpath.clone()))
+                    .await
+                    .map_err(|_| timeout_err())?
+            else {
                 continue;
             };
             if classify_menu_title_match(segment, &name) == Some(MenuTitleMatchRank::Exact) {
@@ -1151,22 +1457,35 @@ where
     Ok((found_bus, found_path))
 }
 
-async fn find_atspi_target(
-    conn: &Connection,
+async fn find_atspi_target_with<FRoot, RootFut, FAppName, AppNameFut, FAppWindow, AppWindowFut>(
     app_filter: Option<&str>,
     win_hint: Option<&WindowInfo>,
-) -> Result<Option<(String, String, AppInfo, Option<String>, Option<u32>)>, RpcError> {
-    let Ok(root_proxy) = uncached_proxy(
-        conn,
-        ATSPI_REGISTRY_DEST,
-        ATSPI_ROOT_PATH,
-        "org.a11y.atspi.Accessible",
-    )
-    .await
+    call_timeout: Duration,
+    app_name_timeout: Duration,
+    fetch_root_apps: FRoot,
+    mut fetch_app_name: FAppName,
+    fetch_app_window: FAppWindow,
+) -> Result<Option<(String, String, AppInfo, Option<String>, Option<u32>)>, RpcError>
+where
+    FRoot: FnOnce() -> RootFut,
+    RootFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
+    FAppName: FnMut(String, String) -> AppNameFut,
+    AppNameFut: std::future::Future<Output = Option<String>>,
+    FAppWindow: FnOnce(String, String) -> AppWindowFut,
+    AppWindowFut: std::future::Future<Output = Option<(String, String, Option<String>)>>,
+{
+    let Some(apps) = tokio::time::timeout(call_timeout, fetch_root_apps())
+        .await
+        .map_err(|_| {
+            atspi_timeout_error(
+                "registry root lookup",
+                call_timeout,
+                "AT-SPI2 registry did not respond in time; retry or ensure at-spi2-registryd is responsive.",
+            )
+        })?
     else {
         return Ok(None);
     };
-    let apps = get_children_via(&root_proxy).await;
     if apps.is_empty() {
         return Ok(None);
     }
@@ -1183,21 +1502,22 @@ async fn find_atspi_target(
 
     // Fetch all registered AT-SPI2 app names concurrently with a tight per-app timeout so a
     // single hung or suspended desktop app cannot stall discovery for zbus's 25 s default timeout.
-    const APP_NAME_TIMEOUT: Duration = Duration::from_millis(150);
-    let named_apps: Vec<Option<(String, String, String)>> =
-        join_all(apps.iter().map(|(bus, path)| async move {
-            tokio::time::timeout(APP_NAME_TIMEOUT, async {
-                let p = uncached_proxy(conn, bus, path, "org.a11y.atspi.Accessible")
+    let name_futs: Vec<_> = apps
+        .iter()
+        .map(|(bus, path)| {
+            let fut = fetch_app_name(bus.clone(), path.clone());
+            let bus = bus.clone();
+            let path = path.clone();
+            async move {
+                tokio::time::timeout(app_name_timeout, fut)
                     .await
-                    .ok()?;
-                let name: String = p.get_property("Name").await.unwrap_or_default();
-                Some((bus.clone(), path.clone(), name))
-            })
-            .await
-            .ok()
-            .flatten()
-        }))
-        .await;
+                    .ok()
+                    .flatten()
+                    .map(|name| (bus, path, name))
+            }
+        })
+        .collect();
+    let named_apps: Vec<Option<(String, String, String)>> = join_all(name_futs).await;
 
     let mut chosen: Option<(AppMatchRank, String, String, String)> = None;
     for (bus, path, name) in named_apps.into_iter().flatten() {
@@ -1271,26 +1591,26 @@ async fn find_atspi_target(
     });
 
     // Prefer first frame/window child of the application so the tree starts at the window.
-    if let Ok(app_proxy) =
-        uncached_proxy(conn, &app_bus, &app_path, "org.a11y.atspi.Accessible").await
-    {
-        let windows = get_children_via(&app_proxy).await;
-        if let Some((wbus, wpath)) = windows.into_iter().next() {
-            let wtitle = if let Ok(wp) =
-                uncached_proxy(conn, &wbus, &wpath, "org.a11y.atspi.Accessible").await
-            {
-                wp.get_property::<String>("Name").await.ok()
-            } else {
-                None
-            };
-            return Ok(Some((
-                wbus,
-                wpath,
-                app_info,
-                wtitle,
-                win_hint.map(|w| w.id),
-            )));
-        }
+    let window = tokio::time::timeout(
+        call_timeout,
+        fetch_app_window(app_bus.clone(), app_path.clone()),
+    )
+    .await
+    .map_err(|_| {
+        atspi_timeout_error(
+            &format!("window lookup for {}", app_info.name),
+            call_timeout,
+            "The target application did not respond while enumerating its windows; verify the app is responsive and retry.",
+        )
+    })?;
+    if let Some((wbus, wpath, wtitle)) = window {
+        return Ok(Some((
+            wbus,
+            wpath,
+            app_info,
+            wtitle,
+            win_hint.map(|w| w.id),
+        )));
     }
 
     Ok(Some((
@@ -1300,6 +1620,52 @@ async fn find_atspi_target(
         None,
         win_hint.map(|w| w.id),
     )))
+}
+
+async fn find_atspi_target(
+    conn: &Connection,
+    app_filter: Option<&str>,
+    win_hint: Option<&WindowInfo>,
+) -> Result<Option<(String, String, AppInfo, Option<String>, Option<u32>)>, RpcError> {
+    find_atspi_target_with(
+        app_filter,
+        win_hint,
+        ATSPI_CALL_TIMEOUT,
+        ATSPI_APP_NAME_TIMEOUT,
+        || async {
+            let root_proxy = uncached_proxy(
+                conn,
+                ATSPI_REGISTRY_DEST,
+                ATSPI_ROOT_PATH,
+                "org.a11y.atspi.Accessible",
+            )
+            .await
+            .ok()?;
+            Some(get_children_via(&root_proxy).await)
+        },
+        |bus, path| async move {
+            let p = uncached_proxy(conn, &bus, &path, "org.a11y.atspi.Accessible")
+                .await
+                .ok()?;
+            Some(p.get_property("Name").await.unwrap_or_default())
+        },
+        |app_bus, app_path| async move {
+            let app_proxy = uncached_proxy(conn, &app_bus, &app_path, "org.a11y.atspi.Accessible")
+                .await
+                .ok()?;
+            let windows = get_children_via(&app_proxy).await;
+            let (wbus, wpath) = windows.into_iter().next()?;
+            let wtitle = if let Ok(wp) =
+                uncached_proxy(conn, &wbus, &wpath, "org.a11y.atspi.Accessible").await
+            {
+                wp.get_property::<String>("Name").await.ok()
+            } else {
+                None
+            };
+            Some((wbus, wpath, wtitle))
+        },
+    )
+    .await
 }
 
 async fn get_children_via(proxy: &Proxy<'_>) -> Vec<(String, String)> {
@@ -1801,6 +2167,7 @@ mod tests {
                     &segment,
                     4,
                     64,
+                    ATSPI_MENU_SEARCH_BUDGET,
                     |_, path| {
                         let children = tree
                             .get(path.as_str())
@@ -1897,6 +2264,7 @@ mod tests {
         let ok = invoke_menu_node_with(
             "Editor",
             &path,
+            ATSPI_CALL_TIMEOUT,
             || async { Some(vec![ENABLED | SENSITIVE | VISIBLE, 0]) },
             || async move {
                 called_clone.store(true, Ordering::SeqCst);
@@ -1914,6 +2282,7 @@ mod tests {
         let err = invoke_menu_node_with(
             "Editor",
             &path,
+            ATSPI_CALL_TIMEOUT,
             || async { Some(vec![SENSITIVE | VISIBLE, 0]) },
             || async move {
                 called_clone.store(true, Ordering::SeqCst);
@@ -1940,6 +2309,7 @@ mod tests {
         let err = invoke_menu_node_with(
             "Editor",
             &path,
+            ATSPI_CALL_TIMEOUT,
             || async { Some(vec![ENABLED | VISIBLE, 0]) },
             || async move {
                 called_clone.store(true, Ordering::SeqCst);
@@ -1963,6 +2333,7 @@ mod tests {
             let res = invoke_menu_node_with(
                 "Editor",
                 &path,
+                ATSPI_CALL_TIMEOUT,
                 || async move { states },
                 || async move {
                     called_clone.store(true, Ordering::SeqCst);
@@ -1980,6 +2351,7 @@ mod tests {
         let err = invoke_menu_node_with(
             "Editor",
             &path,
+            ATSPI_CALL_TIMEOUT,
             || async { Some(vec![ENABLED | SENSITIVE, 0]) },
             || async move {
                 called_clone.store(true, Ordering::SeqCst);
@@ -2001,6 +2373,7 @@ mod tests {
         let err = invoke_menu_node_with(
             "Editor",
             &path,
+            ATSPI_CALL_TIMEOUT,
             || async { Some(vec![ENABLED | SENSITIVE, 0]) },
             || async {
                 Err(RpcError::with_next(
@@ -2014,5 +2387,508 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
         assert!(err.message.contains("bus error"), "msg: {}", err.message);
+    }
+
+    fn test_app_info(name: &str) -> AppInfo {
+        AppInfo {
+            name: name.into(),
+            bundle_id: None,
+            pid: Some(4242),
+            path: None,
+            running: true,
+        }
+    }
+
+    fn test_fallback_root() -> UiNode {
+        UiNode {
+            ref_id: "@e1".into(),
+            role: "window".into(),
+            subrole: None,
+            title: Some("Fallback".into()),
+            label: None,
+            value: None,
+            bounds: None,
+            enabled: true,
+            focused: true,
+            selected: false,
+            actions: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn test_node_props(role: &str, title: &str) -> AtSpiNodeProps {
+        AtSpiNodeProps {
+            data: AxNodeData {
+                role: role.into(),
+                subrole: None,
+                title: Some(title.into()),
+                label: None,
+                value: None,
+                bounds: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                actions: vec![ElementAction::Press],
+            },
+            is_password: false,
+            decorative: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_atspi_bus_with_bounds_env_cached_and_session_resolution() {
+        let short = Duration::from_millis(30);
+
+        // 1. Stalled env_addr dial returns ErrorCode::Timeout promptly with actionable Next hint.
+        let cache = Mutex::new(None);
+        let started = Instant::now();
+        let err = dial_atspi_bus_with(
+            &cache,
+            Some("unix:path=/tmp/stalled-env"),
+            short,
+            |_addr| std::future::pending::<Result<u32, RpcError>>(),
+            || async { Ok("unix:path=/tmp/unused".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Stalled cached address dial returns Timeout promptly and clears the stale cache slot.
+        let cache = Mutex::new(Some("unix:path=/tmp/stalled-cached".to_string()));
+        let started = Instant::now();
+        let err = dial_atspi_bus_with(
+            &cache,
+            None,
+            short,
+            |_addr| std::future::pending::<Result<u32, RpcError>>(),
+            || async { Ok("unix:path=/tmp/unused".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            cache.lock().unwrap().is_none(),
+            "timed-out cached AT-SPI address must be evicted"
+        );
+
+        // 3. Stalled session D-Bus GetAddress returns Timeout promptly.
+        let cache = Mutex::new(None);
+        let started = Instant::now();
+        let err = dial_atspi_bus_with(
+            &cache,
+            None,
+            short,
+            |_addr| async { Ok(7u32) },
+            std::future::pending::<Result<String, RpcError>>,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 4. Stalled dial after resolving address returns Timeout promptly without caching.
+        let cache = Mutex::new(None);
+        let started = Instant::now();
+        let err = dial_atspi_bus_with(
+            &cache,
+            None,
+            short,
+            |_addr| std::future::pending::<Result<u32, RpcError>>(),
+            || async { Ok("unix:path=/tmp/resolved-stalled".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(cache.lock().unwrap().is_none());
+
+        // 5. Fast resolve + dial succeeds and caches the trimmed bus address.
+        let cache = Mutex::new(None);
+        let conn = dial_atspi_bus_with(
+            &cache,
+            None,
+            Duration::from_secs(1),
+            |addr| async move {
+                assert_eq!(addr, "unix:path=/tmp/atspi-ok");
+                Ok(42u32)
+            },
+            || async { Ok("  unix:path=/tmp/atspi-ok \n".to_string()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(conn, 42);
+        assert_eq!(
+            cache.lock().unwrap().as_deref(),
+            Some("unix:path=/tmp/atspi-ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn walk_atspi_tree_with_truncates_promptly_on_stalled_node_and_child_fetches() {
+        let app = test_app_info("FrozenApp");
+        let short = Duration::from_millis(40);
+
+        // 1. Stalled per-node fetch on second child truncates promptly and preserves completed nodes.
+        let started = Instant::now();
+        let builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(8, 64),
+            short,
+            &app,
+            Some(1),
+            |_bus, path, _depth| async move {
+                if path == "/hung" {
+                    std::future::pending::<Option<(AtSpiNodeProps, String)>>().await
+                } else {
+                    Some((test_node_props("button", &path), path))
+                }
+            },
+            |handle| async move { if handle == "/root" { 2 } else { 0 } },
+            |handle, start, end| async move {
+                if handle == "/root" {
+                    let all = [
+                        ("bus".to_string(), "/ok".to_string()),
+                        ("bus".to_string(), "/hung".to_string()),
+                    ];
+                    all[start.min(all.len())..end.min(all.len())].to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
+            |_bus, _path, _start, _end| async { Some(Vec::new()) },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let out = builder.finish_with_seq(test_fallback_root(), |_| 1);
+        assert!(
+            out.truncated,
+            "stalled per-node fetch must mark snapshot truncated"
+        );
+        assert_eq!(out.root.title.as_deref(), Some("/root"));
+        assert_eq!(out.root.children.len(), 1);
+        assert_eq!(out.root.children[0].title.as_deref(), Some("/ok"));
+
+        // 2. Stalled ChildCount during Expand truncates promptly and keeps the root node.
+        let started = Instant::now();
+        let builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(8, 64),
+            short,
+            &app,
+            Some(1),
+            |_bus, path, _depth| async move { Some((test_node_props("window", &path), path)) },
+            |_handle| std::future::pending::<i32>(),
+            |_handle, _start, _end| async { Vec::new() },
+            |_bus, _path, _start, _end| async { Some(Vec::new()) },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let out = builder.finish_with_seq(test_fallback_root(), |_| 1);
+        assert!(
+            out.truncated,
+            "stalled ChildCount must mark snapshot truncated"
+        );
+        assert_eq!(out.root.title.as_deref(), Some("/root"));
+
+        // 3. Stalled get_children_range during primary Expand batch truncates promptly.
+        let started = Instant::now();
+        let builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(8, 64),
+            short,
+            &app,
+            Some(1),
+            |_bus, path, _depth| async move { Some((test_node_props("window", &path), path)) },
+            |_handle| async { 3 },
+            |_handle, _start, _end| std::future::pending::<Vec<(String, String)>>(),
+            |_bus, _path, _start, _end| async { Some(Vec::new()) },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let out = builder.finish_with_seq(test_fallback_root(), |_| 1);
+        assert!(
+            out.truncated,
+            "stalled primary children fetch must mark snapshot truncated"
+        );
+
+        // 4. Stalled lazy-tail child batch truncates promptly.
+        let wide_count = (DEFAULT_PRIMARY_FANOUT + 2) as i32;
+        let started = Instant::now();
+        let builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(8, 64),
+            short,
+            &app,
+            Some(1),
+            |_bus, path, _depth| async move { Some((test_node_props("button", &path), path)) },
+            |handle| async move { if handle == "/root" { wide_count } else { 0 } },
+            |handle, start, end| async move {
+                if handle == "/root" {
+                    (start..end)
+                        .map(|i| ("bus".to_string(), format!("/child/{i}")))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            },
+            |_bus, _path, _start, _end| std::future::pending::<Option<Vec<(String, String)>>>(),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let out = builder.finish_with_seq(test_fallback_root(), |_| 1);
+        assert!(
+            out.truncated,
+            "stalled lazy tail fetch must mark snapshot truncated"
+        );
+        assert_eq!(out.root.children.len(), DEFAULT_PRIMARY_FANOUT);
+
+        // 5. Stalled ChildCount during CheckChildrenForTruncation (max_depth = 0) truncates promptly.
+        let started = Instant::now();
+        let builder = walk_atspi_tree_with(
+            ("bus".into(), "/root".into()),
+            WalkBudget::new(0, 64),
+            short,
+            &app,
+            Some(1),
+            |_bus, path, _depth| async move { Some((test_node_props("window", &path), path)) },
+            |_handle| std::future::pending::<i32>(),
+            |_handle, _start, _end| async { Vec::new() },
+            |_bus, _path, _start, _end| async { Some(Vec::new()) },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let out = builder.finish_with_seq(test_fallback_root(), |_| 1);
+        assert!(
+            out.truncated,
+            "stalled truncation ChildCount probe must mark snapshot truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_atspi_target_with_bounds_root_and_window_lookups() {
+        let short = Duration::from_millis(30);
+
+        // 1. Stalled registry root lookup returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = find_atspi_target_with(
+            Some("Editor"),
+            None,
+            short,
+            short,
+            std::future::pending::<Option<Vec<(String, String)>>>,
+            |_bus, _path| async { Some("Editor".to_string()) },
+            |_bus, _path| async { None },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Stalled window child lookup returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = find_atspi_target_with(
+            Some("Editor"),
+            None,
+            short,
+            Duration::from_millis(200),
+            || async { Some(vec![("bus.ed".to_string(), "/app/ed".to_string())]) },
+            |_bus, _path| async { Some("Editor".to_string()) },
+            |_bus, _path| std::future::pending::<Option<(String, String, Option<String>)>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.message.contains("Editor"), "msg: {}", err.message);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 3. Hung sibling app during app-name fan-out does not block resolving a healthy app.
+        let started = Instant::now();
+        let (wbus, wpath, app, wtitle, _) = find_atspi_target_with(
+            Some("Notes"),
+            None,
+            Duration::from_millis(200),
+            short,
+            || async {
+                Some(vec![
+                    ("bus.hung".to_string(), "/app/hung".to_string()),
+                    ("bus.notes".to_string(), "/app/notes".to_string()),
+                ])
+            },
+            |bus, _path| async move {
+                if bus == "bus.hung" {
+                    std::future::pending::<Option<String>>().await
+                } else {
+                    Some("Notes".to_string())
+                }
+            },
+            |bus, _path| async move { Some((bus, "/win/1".to_string(), Some("Main".to_string()))) },
+        )
+        .await
+        .unwrap()
+        .expect("healthy app should resolve despite hung sibling");
+        assert_eq!(wbus, "bus.notes");
+        assert_eq!(wpath, "/win/1");
+        assert_eq!(app.name, "Notes");
+        assert_eq!(wtitle.as_deref(), Some("Main"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn atspi_semantic_actions_return_timeout_error_on_stalled_futures() {
+        let short = Duration::from_millis(30);
+
+        // do_action_with timeout & success
+        let started = Instant::now();
+        let err = do_action_with(short, std::future::pending::<Result<bool, RpcError>>)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            do_action_with(Duration::from_secs(1), || async { Ok(true) })
+                .await
+                .unwrap()
+        );
+
+        // set_editable_text_with timeout & success
+        let started = Instant::now();
+        let err = set_editable_text_with(short, std::future::pending::<Result<bool, RpcError>>)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            set_editable_text_with(Duration::from_secs(1), || async { Ok(true) })
+                .await
+                .unwrap()
+        );
+
+        // read_atspi_text_with timeout & success
+        let started = Instant::now();
+        let err = read_atspi_text_with(
+            short,
+            std::future::pending::<Result<ReadTextResult, RpcError>>,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let res = read_atspi_text_with(Duration::from_secs(1), || async {
+            Ok(ReadTextResult {
+                text: "hello".into(),
+                source: "atspi:text".into(),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(res.text, "hello");
+    }
+
+    #[tokio::test]
+    async fn find_menu_child_with_returns_timeout_on_stalled_children_or_name() {
+        let short = Duration::from_millis(30);
+
+        // 1. Stalled fetch_children returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = find_menu_child_with(
+            "Editor",
+            ("bus".into(), "/root".into()),
+            "Save",
+            4,
+            64,
+            short,
+            |_bus, _path| std::future::pending::<Vec<(String, String)>>(),
+            |_bus, _path| async { Some("Save".to_string()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Stalled fetch_name returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = find_menu_child_with(
+            "Editor",
+            ("bus".into(), "/root".into()),
+            "Save",
+            4,
+            64,
+            short,
+            |_bus, path| async move {
+                if path == "/root" {
+                    vec![("bus".to_string(), "/item".to_string())]
+                } else {
+                    Vec::new()
+                }
+            },
+            |_bus, _path| std::future::pending::<Option<String>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn invoke_menu_node_with_returns_timeout_on_stalled_states_or_action() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        let path = vec!["File".to_string(), "Save".to_string()];
+        let short = Duration::from_millis(30);
+
+        // 1. Stalled GetState returns ErrorCode::Timeout promptly and never invokes DoAction.
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let started = Instant::now();
+        let err = invoke_menu_node_with(
+            "Editor",
+            &path,
+            short,
+            std::future::pending::<Option<Vec<u32>>>,
+            || async move {
+                called_clone.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "timed-out GetState must not proceed to DoAction"
+        );
+
+        // 2. Stalled DoAction returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = invoke_menu_node_with(
+            "Editor",
+            &path,
+            short,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            std::future::pending::<Result<bool, RpcError>>,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
