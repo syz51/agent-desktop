@@ -13,6 +13,8 @@ desktop-proto.workspace = true
 futures-util.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

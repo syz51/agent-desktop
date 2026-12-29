@@ -1457,6 +1457,40 @@ where
     Ok((found_bus, found_path))
 }
 
+/// Normalize separator variants (`google-chrome` <-> `Google Chrome`, `vs_code` <-> `vs code`)
+/// so Wayland/X11 window classes match AT-SPI2 application names cleanly.
+fn match_atspi_app_name(atspi_name: &str, query: &str) -> Option<AppMatchRank> {
+    let probe = AppInfo {
+        name: atspi_name.to_string(),
+        bundle_id: None,
+        pid: None,
+        path: None,
+        running: true,
+    };
+    if let Some(rank) = probe.match_rank(query) {
+        return Some(rank);
+    }
+    let norm_name: String = atspi_name
+        .chars()
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect();
+    let norm_query: String = query
+        .chars()
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect();
+    if norm_name == atspi_name && norm_query == query {
+        return None;
+    }
+    AppInfo {
+        name: norm_name,
+        bundle_id: None,
+        pid: None,
+        path: None,
+        running: true,
+    }
+    .match_rank(&norm_query)
+}
+
 async fn find_atspi_target_with<FRoot, RootFut, FAppName, AppNameFut, FAppWindow, AppWindowFut>(
     app_filter: Option<&str>,
     win_hint: Option<&WindowInfo>,
@@ -1522,18 +1556,11 @@ where
     let mut chosen: Option<(AppMatchRank, String, String, String)> = None;
     for (bus, path, name) in named_apps.into_iter().flatten() {
         if let Some(explicit) = app_filter {
-            let probe = AppInfo {
-                name: name.clone(),
-                bundle_id: None,
-                pid: None,
-                path: None,
-                running: true,
-            };
-            let rank = probe.match_rank(explicit).or_else(|| {
+            let rank = match_atspi_app_name(&name, explicit).or_else(|| {
                 win_hint
                     .filter(|w| w.app.matches_query(explicit))
                     .map(|w| w.app.name.as_str())
-                    .and_then(|hint_name| probe.match_rank(hint_name))
+                    .and_then(|hint_name| match_atspi_app_name(&name, hint_name))
             });
             if let Some(rank) = rank {
                 let better = chosen
@@ -1547,14 +1574,7 @@ where
                 }
             }
         } else if let Some(hint) = win_hint {
-            let probe = AppInfo {
-                name: name.clone(),
-                bundle_id: None,
-                pid: None,
-                path: None,
-                running: true,
-            };
-            if let Some(rank) = probe.match_rank(&hint.app.name) {
+            if let Some(rank) = match_atspi_app_name(&name, &hint.app.name) {
                 let better = chosen
                     .as_ref()
                     .is_none_or(|(best_rank, _, _, _)| rank > *best_rank);
@@ -2890,5 +2910,22 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Timeout);
         assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn match_atspi_app_name_normalizes_hyphens_underscores_and_spaces() {
+        assert_eq!(
+            match_atspi_app_name("Google Chrome", "google-chrome"),
+            Some(AppMatchRank::Exact)
+        );
+        assert_eq!(
+            match_atspi_app_name("google-chrome", "Google Chrome"),
+            Some(AppMatchRank::Exact)
+        );
+        assert_eq!(
+            match_atspi_app_name("Visual Studio Code", "visual_studio_code"),
+            Some(AppMatchRank::Exact)
+        );
+        assert_eq!(match_atspi_app_name("Firefox", "google-chrome"), None);
     }
 }

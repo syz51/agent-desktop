@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atspi;
+pub mod hyprland;
 pub mod image_encode;
 pub mod session;
 pub(crate) mod subprocess;
@@ -362,15 +363,27 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn screen_state(&self) -> ScreenState {
-        if let Ok(state) = self.with_x11_read(|conn, _| Ok(conn.screen_state())) {
-            return state;
+        match &self.session {
+            SessionKind::HeadlessXvfb { .. } => ScreenState::Unlocked,
+            SessionKind::Wayland { .. } => {
+                if hyprland::is_hyprland() {
+                    hyprland::screen_state()
+                } else {
+                    ScreenState::Unlocked
+                }
+            }
+            SessionKind::X11 { .. } => self
+                .with_x11_read(|conn, _| Ok(conn.screen_state()))
+                .unwrap_or(ScreenState::Unlocked),
         }
-        ScreenState::Unlocked
     }
 
     fn wake_display(&self) -> Result<bool, RpcError> {
         if !self.session.is_wayland() {
             return self.with_x11_read(|conn, _| conn.wake_display());
+        }
+        if hyprland::is_hyprland() {
+            return hyprland::wake_display();
         }
         if let Ok(woke) = self.with_x11_read(|conn, _| conn.wake_display()) {
             return Ok(woke);
@@ -413,6 +426,11 @@ impl PlatformBackend for LinuxBackend {
         if !self.session.is_wayland() {
             return self.with_x11_read(|conn, _| conn.displays());
         }
+        if hyprland::is_hyprland()
+            && let Ok(displays) = hyprland::displays()
+        {
+            return Ok(displays);
+        }
         if let Ok(displays) = self.with_x11_read(|conn, _| conn.displays()) {
             return Ok(displays);
         }
@@ -437,6 +455,9 @@ impl PlatformBackend for LinuxBackend {
         if !self.session.is_wayland() {
             return self.with_x11_read(|conn, _| conn.windows(app_filter));
         }
+        if hyprland::is_hyprland() {
+            return hyprland::windows(app_filter);
+        }
         if let Ok(wins) = self.with_x11_read(|conn, _| conn.windows(app_filter)) {
             return Ok(wins);
         }
@@ -448,6 +469,9 @@ impl PlatformBackend for LinuxBackend {
             return Ok(self
                 .with_x11_read(|conn, _| conn.focused_window())?
                 .map(|w| w.app));
+        }
+        if hyprland::is_hyprland() {
+            return Ok(hyprland::focused_window()?.map(|w| w.app));
         }
         if let Ok(focused) = self.with_x11_read(|conn, _| conn.focused_window()) {
             return Ok(focused.map(|w| w.app));
@@ -609,6 +633,9 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
+        if self.session.is_wayland() && hyprland::is_hyprland() {
+            return hyprland::focus_window(window_id);
+        }
         self.with_x11_action(|conn, _| conn.focus_window(window_id))
     }
 
@@ -619,6 +646,9 @@ impl PlatformBackend for LinuxBackend {
         size: Option<(f64, f64)>,
         focus_mode: FocusMode,
     ) -> Result<(WindowInfo, bool), RpcError> {
+        if self.session.is_wayland() && hyprland::is_hyprland() {
+            return hyprland::move_window(window_id, position, size);
+        }
         self.with_x11_action(|conn, _| conn.move_window(window_id, position, size, focus_mode))
     }
 
@@ -655,7 +685,18 @@ impl PlatformBackend for LinuxBackend {
         max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         if self.session.is_wayland() {
-            return wayland::capture_wayland(target, format, annotate, max_width);
+            let plan = if hyprland::is_hyprland() {
+                Some(hyprland::resolve_grim_capture_plan(target)?)
+            } else {
+                None
+            };
+            return wayland::capture_wayland_with_plan(
+                target,
+                plan.as_ref(),
+                format,
+                annotate,
+                max_width,
+            );
         }
         self.with_x11_read(|conn, _| conn.capture(target, format, annotate, focus_mode, max_width))
     }
@@ -671,7 +712,12 @@ impl PlatformBackend for LinuxBackend {
             return Ok(None);
         }
         if self.session.is_wayland() {
-            return wayland::capture_wayland_raw(target)
+            let plan = if hyprland::is_hyprland() {
+                Some(hyprland::resolve_grim_capture_plan(target)?)
+            } else {
+                None
+            };
+            return wayland::capture_wayland_raw_with_plan(target, plan.as_ref())
                 .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>));
         }
         self.with_x11_read(|conn, _| conn.capture_raw(target, focus_mode))
@@ -729,7 +775,7 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
-        if self.session.is_wayland() && self.session.x11_display().is_none() {
+        if self.session.is_wayland() {
             return wayland::wayland_click_point(point, button, count);
         }
         self.with_x11_action(|conn, _| {
@@ -739,7 +785,7 @@ impl PlatformBackend for LinuxBackend {
 
     fn hover_point(&self, point: Point, focus_mode: FocusMode) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
-        if self.session.is_wayland() && self.session.x11_display().is_none() {
+        if self.session.is_wayland() {
             return wayland::wayland_hover_point(point);
         }
         self.with_x11_action(|conn, _| conn.hover_point(&self.stop_flag, point))
@@ -753,6 +799,9 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
+        if self.session.is_wayland() {
+            return wayland::wayland_drag(&self.stop_flag, from, to);
+        }
         self.with_x11_action(|conn, _| conn.drag(&self.stop_flag, from, to, mods))
     }
 
@@ -764,7 +813,7 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
-        if self.session.is_wayland() && self.session.x11_display().is_none() {
+        if self.session.is_wayland() {
             return wayland::wayland_scroll(point, direction, amount);
         }
         self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, point, direction, amount))
@@ -835,7 +884,7 @@ impl PlatformBackend for LinuxBackend {
             None
         };
 
-        if self.session.is_wayland() && self.session.x11_display().is_none() {
+        if self.session.is_wayland() {
             return run_hid_text_sequence(
                 &self.stop_flag,
                 focus_bounds,
@@ -918,7 +967,7 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
-        if self.session.is_wayland() && self.session.x11_display().is_none() {
+        if self.session.is_wayland() {
             return wayland::wayland_key_combo(combo, repeat);
         }
         self.with_x11_action(|conn, _| conn.press_key_combo(&self.stop_flag, combo, repeat))
@@ -1501,6 +1550,7 @@ mod x11_cache_tests {
         // (BackendError) rather than failing the FocusMode::Background guard (RequiresFocus),
         // while explicit method=ax still rejects when AT-SPI is unavailable or ref_id is None.
         let xvfb_backend = backend_with_session(xvfb);
+        assert_eq!(xvfb_backend.screen_state(), ScreenState::Unlocked);
         assert_eq!(
             xvfb_backend
                 .click_point(

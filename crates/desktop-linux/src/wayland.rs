@@ -13,6 +13,7 @@ use uuid::Uuid;
 use zbus::{Connection, OwnedObjectPath, Variant};
 
 use crate::atspi::{block_on_dbus, uncached_proxy};
+use crate::hyprland::GrimCapturePlan;
 use crate::image_encode::{LinuxRawFrame, decode_to_rgba};
 use crate::session::command_exists;
 use crate::subprocess::{
@@ -70,11 +71,20 @@ pub fn is_screenshot_portal_available() -> bool {
 
 /// Capture an unannotated RGBA8 frame on Wayland via `grim` or XDG Screenshot portal.
 pub fn capture_wayland_raw(target: &ScreenshotTarget) -> Result<LinuxRawFrame, RpcError> {
+    capture_wayland_raw_with_plan(target, None)
+}
+
+/// Capture an unannotated RGBA8 frame on Wayland, honoring an optional compositor-resolved
+/// [`GrimCapturePlan`] (e.g. Hyprland `-o <output>` / logical bounds).
+pub fn capture_wayland_raw_with_plan(
+    target: &ScreenshotTarget,
+    plan: Option<&GrimCapturePlan>,
+) -> Result<LinuxRawFrame, RpcError> {
     capture_wayland_raw_with(
         target,
         || {
             if command_exists("grim") {
-                capture_grim_with(OsStr::new("grim"), target, GRIM_TIMEOUT)
+                capture_grim_with_plan(OsStr::new("grim"), target, plan, GRIM_TIMEOUT)
             } else {
                 Ok(None)
             }
@@ -234,15 +244,42 @@ fn crop_rgba_region(
     })
 }
 
+#[cfg(test)]
 fn capture_grim_with(
     bin: &OsStr,
     target: &ScreenshotTarget,
     timeout: Duration,
 ) -> Result<Option<LinuxRawFrame>, RpcError> {
+    capture_grim_with_plan(bin, target, None, timeout)
+}
+
+fn capture_grim_with_plan(
+    bin: &OsStr,
+    target: &ScreenshotTarget,
+    plan: Option<&GrimCapturePlan>,
+    timeout: Duration,
+) -> Result<Option<LinuxRawFrame>, RpcError> {
     let mut cmd = Command::new(bin);
     cmd.args(["-t", "png"]);
     let mut custom_bounds: Option<Rect> = None;
-    if let ScreenshotTarget::Region {
+    if let Some(p) = plan {
+        if let Some(out) = p.output.as_deref() {
+            cmd.args(["-o", out]);
+        }
+        if let Some(reg) = p.region {
+            cmd.args([
+                "-g",
+                &format!(
+                    "{},{} {}x{}",
+                    reg.x.round() as i32,
+                    reg.y.round() as i32,
+                    reg.width.round().max(1.0) as u32,
+                    reg.height.round().max(1.0) as u32
+                ),
+            ]);
+        }
+        custom_bounds = Some(p.logical_bounds);
+    } else if let ScreenshotTarget::Region {
         x,
         y,
         width,
@@ -333,7 +370,18 @@ pub fn capture_wayland(
     annotate: &[AnnotateBox],
     max_width: Option<u32>,
 ) -> Result<RawScreenshot, RpcError> {
-    let raw = capture_wayland_raw(target)?;
+    capture_wayland_with_plan(target, None, format, annotate, max_width)
+}
+
+/// Capture a screenshot on Wayland using an optional compositor-resolved [`GrimCapturePlan`].
+pub fn capture_wayland_with_plan(
+    target: &ScreenshotTarget,
+    plan: Option<&GrimCapturePlan>,
+    format: ImageFormat,
+    annotate: &[AnnotateBox],
+    max_width: Option<u32>,
+) -> Result<RawScreenshot, RpcError> {
+    let raw = capture_wayland_raw_with_plan(target, plan)?;
     Box::new(raw).finalize(format, annotate, max_width)
 }
 
@@ -656,7 +704,32 @@ fn clear_wayland_clipboard_with(bin: &OsStr, timeout: Duration) -> Result<(), Rp
     Ok(())
 }
 
-/// Click a point on pure Wayland via `ydotool` when XWayland is unavailable.
+/// Position the Wayland pointer at exact logical global coordinates: uses Hyprland's native
+/// `movecursor` dispatcher when available (avoiding `ydotool` ABS scaling/HiDPI drift), falling
+/// back to `ydotool mousemove --absolute`.
+fn position_wayland_cursor(point: Point) -> Result<&'static str, RpcError> {
+    if crate::hyprland::is_hyprland() && crate::hyprland::move_cursor(point).is_ok() {
+        return Ok("hyprctl");
+    }
+    if !command_exists("ydotool") {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "pure Wayland pointer movement requires ydotool (or Hyprland movecursor)",
+            "Install and start ydotoold/ydotool, use AT-SPI2 semantic refs, or run `desktopd --xvfb`.",
+        ));
+    }
+    run_ydotool(&[
+        "mousemove",
+        "--absolute",
+        "-x",
+        &format!("{}", point.x.round() as i32),
+        "-y",
+        &format!("{}", point.y.round() as i32),
+    ])?;
+    Ok("ydotool")
+}
+
+/// Click a point on Wayland via Hyprland cursor placement + `ydotool` button events (or pure `ydotool`).
 pub fn wayland_click_point(
     point: Point,
     button: MouseButton,
@@ -669,14 +742,7 @@ pub fn wayland_click_point(
             "Install and start ydotoold/ydotool, use AT-SPI2 semantic refs, or run `desktopd --xvfb`.",
         ));
     }
-    run_ydotool(&[
-        "mousemove",
-        "--absolute",
-        "-x",
-        &format!("{}", point.x.round() as i32),
-        "-y",
-        &format!("{}", point.y.round() as i32),
-    ])?;
+    let mover = position_wayland_cursor(point)?;
     let code = match button {
         MouseButton::Left => "0xC0",
         MouseButton::Right => "0xC1",
@@ -687,7 +753,7 @@ pub fn wayland_click_point(
     }
     Ok(StepExecInfo {
         detail: format!(
-            "ydotool clicked ({:.0},{:.0}) x{}",
+            "{mover}+ydotool clicked ({:.0},{:.0}) x{}",
             point.x,
             point.y,
             count.max(1)
@@ -697,23 +763,46 @@ pub fn wayland_click_point(
 }
 
 pub fn wayland_hover_point(point: Point) -> Result<StepExecInfo, RpcError> {
+    let mover = position_wayland_cursor(point)?;
+    Ok(StepExecInfo {
+        detail: format!("{mover} hovered ({:.0},{:.0})", point.x, point.y),
+        used_background: false,
+    })
+}
+
+pub fn wayland_drag(stop: &AtomicBool, from: Point, to: Point) -> Result<StepExecInfo, RpcError> {
+    crate::check_stop_flag(stop)?;
     if !command_exists("ydotool") {
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
-            "pure Wayland pointer movement requires ydotool",
-            "Install ydotool/ydotoold or run under X11/Xvfb.",
+            "pure Wayland pointer drag requires ydotool",
+            "Install and start ydotoold/ydotool or run under X11/Xvfb.",
         ));
     }
-    run_ydotool(&[
-        "mousemove",
-        "--absolute",
-        "-x",
-        &format!("{}", point.x.round() as i32),
-        "-y",
-        &format!("{}", point.y.round() as i32),
-    ])?;
+    let mover = position_wayland_cursor(from)?;
+    run_ydotool(&["click", "0x40"])?; // Left button down
+    let drag_res = (|| -> Result<(), RpcError> {
+        let steps = 4u32;
+        for step in 1..=steps {
+            crate::check_stop_flag(stop)?;
+            let frac = f64::from(step) / f64::from(steps);
+            let pt = Point {
+                x: from.x + (to.x - from.x) * frac,
+                y: from.y + (to.y - from.y) * frac,
+            };
+            let _ = position_wayland_cursor(pt)?;
+            sleep_abortable(stop, Duration::from_millis(12))?;
+        }
+        Ok(())
+    })();
+    let release_res = run_ydotool(&["click", "0x80"]); // Always release left button
+    drag_res?;
+    release_res?;
     Ok(StepExecInfo {
-        detail: format!("ydotool hovered ({:.0},{:.0})", point.x, point.y),
+        detail: format!(
+            "{mover}+ydotool dragged ({:.0},{:.0}) -> ({:.0},{:.0})",
+            from.x, from.y, to.x, to.y
+        ),
         used_background: false,
     })
 }
@@ -730,7 +819,7 @@ pub fn wayland_scroll(
             "Install ydotool/ydotoold or run under X11/Xvfb.",
         ));
     }
-    let _ = wayland_hover_point(point)?;
+    let mover = position_wayland_cursor(point)?;
     let amt = amount.clamp(1, 50) as i32;
     let (dx, dy) = match direction {
         ScrollDirection::Up => (0, amt),
@@ -747,7 +836,7 @@ pub fn wayland_scroll(
         &dy.to_string(),
     ])?;
     Ok(StepExecInfo {
-        detail: format!("ydotool scrolled {:?} x{}", direction, amount),
+        detail: format!("{mover}+ydotool scrolled {:?} x{}", direction, amount),
         used_background: false,
     })
 }
@@ -1873,5 +1962,57 @@ mod tests {
                 "expected actionable Next hint for ({x}, {y}, {width}, {height})"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_grim_with_plan_passes_output_flag_and_preserves_logical_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]));
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode png");
+        }
+        let png_path = dir.path().join("frame.png");
+        let args_path = dir.path().join("args.txt");
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+
+        let fake_grim = write_executable_script(
+            dir.path(),
+            "fake-grim",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat '{}'\n",
+                args_path.display(),
+                png_path.display()
+            ),
+        );
+        let plan = GrimCapturePlan {
+            output: Some("HEADLESS-1".into()),
+            region: None,
+            logical_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+        };
+        let frame = capture_grim_with_plan(
+            fake_grim.as_os_str(),
+            &ScreenshotTarget::Display { index: None },
+            Some(&plan),
+            Duration::from_secs(2),
+        )
+        .expect("grim plan")
+        .expect("frame");
+        assert_eq!((frame.width, frame.height), (4, 2));
+        assert_eq!(frame.display_bounds, plan.logical_bounds);
+        let recorded: Vec<String> = std::fs::read_to_string(&args_path)
+            .expect("read args")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(recorded, vec!["-t", "png", "-o", "HEADLESS-1", "-"]);
     }
 }

@@ -672,6 +672,8 @@ dependencies = [
  "futures-util",
  "image",
  "rand",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
