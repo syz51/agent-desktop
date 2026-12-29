@@ -98,6 +98,10 @@ pub struct AtSpiRefEntry {
     pub bounds: Option<Rect>,
     pub actions: Vec<ElementAction>,
     pub is_password: bool,
+    /// Translation applied when this element originated from a Wayland AT-SPI2 client whose
+    /// `GetExtents(ATSPI_COORD_TYPE_SCREEN)` reported `(0, 0)`-based window-local coordinates.
+    /// Preserved so follow-up `snapshot(root_ref = ...)` subtree walks stay aligned.
+    pub window_local_offset: Option<(f64, f64)>,
 }
 
 /// Thread-safe LRU store mapping `@eN` element IDs from the most recent snapshots to AT-SPI2
@@ -445,8 +449,16 @@ pub fn take_atspi_snapshot(
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
     redact_passwords: bool,
+    wayland_session: bool,
 ) -> Result<AtSpiSnapshotResult, RpcError> {
-    take_atspi_snapshot_inner(store, params, fallback_window, redact_passwords, true)
+    take_atspi_snapshot_inner(
+        store,
+        params,
+        fallback_window,
+        redact_passwords,
+        wayland_session,
+        true,
+    )
 }
 
 /// Take an ephemeral AT-SPI2 accessibility snapshot without inserting refs into `store`, so
@@ -456,8 +468,16 @@ pub fn take_atspi_snapshot_ephemeral(
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
     redact_passwords: bool,
+    wayland_session: bool,
 ) -> Result<AtSpiSnapshotResult, RpcError> {
-    take_atspi_snapshot_inner(store, params, fallback_window, redact_passwords, false)
+    take_atspi_snapshot_inner(
+        store,
+        params,
+        fallback_window,
+        redact_passwords,
+        wayland_session,
+        false,
+    )
 }
 
 struct AtSpiNodeProps {
@@ -589,6 +609,7 @@ where
             bounds: props.data.bounds,
             actions: props.data.actions.clone(),
             is_password: props.is_password,
+            window_local_offset: None,
         });
 
         match builder.record_node(meta, props.data, entry) {
@@ -652,6 +673,7 @@ fn take_atspi_snapshot_inner(
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
     redact_passwords: bool,
+    wayland_session: bool,
     store_refs: bool,
 ) -> Result<AtSpiSnapshotResult, RpcError> {
     let started = Instant::now();
@@ -662,6 +684,10 @@ fn take_atspi_snapshot_inner(
     let existing_root = match params.root_ref.as_deref() {
         Some(r) => Some(store.get(r)?),
         None => None,
+    };
+    let (existing_is_subtree, inherited_window_local) = match existing_root.as_ref() {
+        Some(entry) => (true, entry.window_local_offset),
+        None => (false, None),
     };
     let win_hint = fallback_window.cloned();
 
@@ -852,6 +878,16 @@ fn take_atspi_snapshot_inner(
                 entry.ref_id.clone_from(ref_id);
             }
         }
+        if !output.refs.is_empty() {
+            normalize_wayland_atspi_bounds(
+                &mut output.root,
+                &mut output.refs,
+                win_hint.as_ref().map(|w| w.bounds),
+                wayland_session,
+                existing_is_subtree,
+                inherited_window_local,
+            );
+        }
 
         let snapshot = Snapshot {
             snapshot_id: if store_refs {
@@ -937,6 +973,7 @@ fn fallback_window_snapshot_inner(
                 bounds: Some(w.bounds),
                 actions: vec![ElementAction::Press],
                 is_password: false,
+                window_local_offset: None,
             },
         );
         let root = UiNode {
@@ -979,6 +1016,7 @@ fn fallback_window_snapshot_inner(
                 bounds: None,
                 actions: Vec::new(),
                 is_password: false,
+                window_local_offset: None,
             },
         );
         let root = UiNode {
@@ -1459,7 +1497,7 @@ where
 
 /// Normalize separator variants (`google-chrome` <-> `Google Chrome`, `vs_code` <-> `vs code`)
 /// so Wayland/X11 window classes match AT-SPI2 application names cleanly.
-fn match_atspi_app_name(atspi_name: &str, query: &str) -> Option<AppMatchRank> {
+pub(crate) fn match_atspi_app_name(atspi_name: &str, query: &str) -> Option<AppMatchRank> {
     let probe = AppInfo {
         name: atspi_name.to_string(),
         bundle_id: None,
@@ -1709,6 +1747,177 @@ async fn get_children_range(proxy: &Proxy<'_>, start: usize, end: usize) -> Vec<
     }))
     .await;
     results.into_iter().flatten().collect()
+}
+
+/// Maximum distance (in logical points) from `(0, 0)` for an AT-SPI2 root window frame to be
+/// recognized as reporting Wayland window-local coordinates instead of global screen coordinates.
+const WAYLAND_LOCAL_ORIGIN_TOLERANCE: f64 = 4.0;
+
+fn atspi_root_frame_bounds(root: &UiNode) -> Option<Rect> {
+    if let Some(b) = root.bounds.filter(|b| b.is_finite()) {
+        return Some(b);
+    }
+    if root.role == "application" {
+        return root
+            .children
+            .iter()
+            .find(|c| c.role == "window")
+            .and_then(|c| c.bounds)
+            .filter(|b| b.is_finite());
+    }
+    None
+}
+
+fn rect_within_bounds(rect: Rect, container: Rect, tol: f64) -> bool {
+    rect.x >= container.x - tol
+        && rect.y >= container.y - tol
+        && rect.x + rect.width <= container.x + container.width + tol
+        && rect.y + rect.height <= container.y + container.height + tol
+}
+
+fn collect_descendant_fit_stats(
+    node: &UiNode,
+    win: Rect,
+    total: &mut usize,
+    untranslated_inside: &mut usize,
+    translated_inside: &mut usize,
+    min_x: &mut f64,
+    min_y: &mut f64,
+) {
+    for child in &node.children {
+        if let Some(b) = child.bounds.filter(|b| b.is_finite() && !b.is_empty()) {
+            *total += 1;
+            *min_x = min_x.min(b.x);
+            *min_y = min_y.min(b.y);
+            if rect_within_bounds(b, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
+                *untranslated_inside += 1;
+            }
+            let shifted = Rect {
+                x: b.x + win.x,
+                y: b.y + win.y,
+                width: b.width,
+                height: b.height,
+            };
+            if rect_within_bounds(shifted, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
+                *translated_inside += 1;
+            }
+        }
+        collect_descendant_fit_stats(
+            child,
+            win,
+            total,
+            untranslated_inside,
+            translated_inside,
+            min_x,
+            min_y,
+        );
+    }
+}
+
+/// Compute the `(dx, dy)` translation needed to map Wayland window-local AT-SPI2
+/// `GetExtents(ATSPI_COORD_TYPE_SCREEN)` coordinates into global compositor coordinates, or
+/// `None` when the tree already reports global coordinates (e.g. XWayland) or no compositor
+/// window origin is available.
+fn detect_wayland_atspi_offset(
+    root: &UiNode,
+    win_bounds: Option<Rect>,
+    is_subtree: bool,
+    inherited_window_local: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    if let Some(prev_offset) = inherited_window_local {
+        let offset = win_bounds
+            .filter(|b| b.is_finite())
+            .map(|b| (b.x, b.y))
+            .unwrap_or(prev_offset);
+        return (offset.0.is_finite() && offset.1.is_finite()).then_some(offset);
+    }
+
+    if is_subtree && root.role != "window" {
+        return None;
+    }
+
+    let win = win_bounds.filter(|b| b.is_finite())?;
+    if win.x.hypot(win.y) < 0.5 {
+        return None;
+    }
+
+    if let Some(rb) = atspi_root_frame_bounds(root) {
+        let dist_to_zero = rb.x.hypot(rb.y);
+        let dist_to_win = (rb.x - win.x).hypot(rb.y - win.y);
+        if dist_to_zero <= WAYLAND_LOCAL_ORIGIN_TOLERANCE && dist_to_zero < dist_to_win {
+            return Some((win.x, win.y));
+        }
+        return None;
+    }
+
+    let mut total = 0usize;
+    let mut untranslated_inside = 0usize;
+    let mut translated_inside = 0usize;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    collect_descendant_fit_stats(
+        root,
+        win,
+        &mut total,
+        &mut untranslated_inside,
+        &mut translated_inside,
+        &mut min_x,
+        &mut min_y,
+    );
+    if total > 0
+        && translated_inside > untranslated_inside
+        && min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+        && min_y >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+    {
+        return Some((win.x, win.y));
+    }
+
+    None
+}
+
+fn translate_ui_node_bounds(node: &mut UiNode, dx: f64, dy: f64) {
+    if let Some(ref mut rect) = node.bounds
+        && rect.is_finite()
+    {
+        rect.x += dx;
+        rect.y += dy;
+    }
+    for child in &mut node.children {
+        translate_ui_node_bounds(child, dx, dy);
+    }
+}
+
+/// Normalize Wayland window-local AT-SPI2 bounds in-place for both the emitted `UiNode` tree
+/// and the stored `AtSpiRefEntry` table so Set-of-Marks boxes and pointer-fallback clicks align
+/// with compositor window bounds without double-offsetting X11/XWayland coordinates.
+fn normalize_wayland_atspi_bounds(
+    root: &mut UiNode,
+    refs: &mut HashMap<String, AtSpiRefEntry>,
+    win_bounds: Option<Rect>,
+    is_wayland: bool,
+    is_subtree: bool,
+    inherited_window_local: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    if !is_wayland {
+        return None;
+    }
+    let offset = detect_wayland_atspi_offset(root, win_bounds, is_subtree, inherited_window_local)?;
+    let (dx, dy) = offset;
+    if dx != 0.0 || dy != 0.0 {
+        translate_ui_node_bounds(root, dx, dy);
+        for entry in refs.values_mut() {
+            if let Some(ref mut rect) = entry.bounds
+                && rect.is_finite()
+            {
+                rect.x += dx;
+                rect.y += dy;
+            }
+        }
+    }
+    for entry in refs.values_mut() {
+        entry.window_local_offset = Some(offset);
+    }
+    Some(offset)
 }
 
 async fn get_extents(conn: &Connection, bus: &str, path: &str) -> Option<Rect> {
@@ -2927,5 +3136,637 @@ mod tests {
             Some(AppMatchRank::Exact)
         );
         assert_eq!(match_atspi_app_name("Firefox", "google-chrome"), None);
+    }
+
+    fn make_atspi_node_and_ref(
+        ref_id: &str,
+        role: &str,
+        title: &str,
+        bounds: Option<Rect>,
+        actions: Vec<ElementAction>,
+        children: Vec<UiNode>,
+        refs: &mut HashMap<String, AtSpiRefEntry>,
+    ) -> UiNode {
+        refs.insert(
+            ref_id.to_string(),
+            AtSpiRefEntry {
+                ref_id: ref_id.to_string(),
+                bus_name: ":1.42".into(),
+                object_path: format!("/org/a11y/atspi/accessible/{ref_id}"),
+                app: test_app_info("google-chrome"),
+                window_id: Some(77),
+                bounds,
+                actions: actions.clone(),
+                is_password: false,
+                window_local_offset: None,
+            },
+        );
+        UiNode {
+            ref_id: ref_id.to_string(),
+            role: role.to_string(),
+            subrole: None,
+            title: Some(title.to_string()),
+            label: None,
+            value: None,
+            bounds,
+            enabled: true,
+            focused: false,
+            selected: false,
+            actions,
+            children,
+        }
+    }
+
+    #[test]
+    fn wayland_atspi_normalizes_window_local_bounds_and_aligns_som_annotations() {
+        let win_bounds = Rect {
+            x: 12.0,
+            y: 38.0,
+            width: 200.0,
+            height: 140.0,
+        };
+        let mut refs = HashMap::new();
+        let back_btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "Back",
+            Some(Rect {
+                x: 10.0,
+                y: 42.0,
+                width: 30.0,
+                height: 28.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut refs,
+        );
+        let addr_bar = make_atspi_node_and_ref(
+            "@e3",
+            "textfield",
+            "Address and search bar",
+            Some(Rect {
+                x: 50.0,
+                y: 42.0,
+                width: 120.0,
+                height: 28.0,
+            }),
+            vec![ElementAction::SetValue],
+            Vec::new(),
+            &mut refs,
+        );
+        let mut root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Example - Google Chrome",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 140.0,
+            }),
+            Vec::new(),
+            vec![back_btn, addr_bar],
+            &mut refs,
+        );
+
+        let offset = normalize_wayland_atspi_bounds(
+            &mut root,
+            &mut refs,
+            Some(win_bounds),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(offset, Some((12.0, 38.0)));
+        assert_eq!(root.bounds, Some(win_bounds));
+        assert_eq!(
+            root.children[0].bounds,
+            Some(Rect {
+                x: 22.0,
+                y: 80.0,
+                width: 30.0,
+                height: 28.0,
+            })
+        );
+        assert_eq!(
+            root.children[1].bounds,
+            Some(Rect {
+                x: 62.0,
+                y: 80.0,
+                width: 120.0,
+                height: 28.0,
+            })
+        );
+        assert_eq!(refs["@e1"].bounds, Some(win_bounds));
+        assert_eq!(refs["@e2"].bounds, root.children[0].bounds);
+        assert_eq!(refs["@e3"].bounds, root.children[1].bounds);
+        assert_eq!(refs["@e2"].window_local_offset, Some((12.0, 38.0)));
+
+        // Pointer-fallback clicks resolve the translated global center (37, 94) instead of (25, 56).
+        let store = LinuxRefStore::new();
+        store.insert("snap_wayland", refs);
+        let resolved = store.resolve("@e2").unwrap();
+        let center = resolved.bounds.unwrap().center();
+        assert_eq!((center.x, center.y), (37.0, 94.0));
+
+        // Set-of-Marks annotated window screenshot (`display_bounds = win_bounds`) draws the
+        // `@e2` outline tightly at window-local pixel (10, 42) rather than shifted by (-12, -38).
+        let snap = Snapshot {
+            snapshot_id: "snap_wayland".into(),
+            app: test_app_info("google-chrome"),
+            window_id: Some(77),
+            window_title: Some("Example - Google Chrome".into()),
+            window_bounds: Some(win_bounds),
+            truncated: false,
+            total_nodes: 3,
+            emitted_nodes: 3,
+            elapsed_ms: 1,
+            root,
+        };
+        let boxes = desktop_core::tree::collect_annotate_boxes(&snap, 80);
+        assert_eq!(boxes.len(), 2);
+        let img_w = 200usize;
+        let img_h = 140usize;
+        let mut pixels = vec![0u8; img_w * img_h * 4];
+        desktop_core::draw_annotations_rgba(
+            &mut pixels,
+            img_w,
+            img_h,
+            img_w * 4,
+            win_bounds,
+            &boxes,
+        );
+        let back_outline_off = 42 * img_w * 4 + 10 * 4;
+        assert_eq!(
+            &pixels[back_outline_off..back_outline_off + 4],
+            &[255, 68, 58, 255],
+            "SoM outline for @e2 must land at exact window-local pixel (10, 42)"
+        );
+        let shifted_off = 4 * img_w * 4;
+        assert_eq!(
+            &pixels[shifted_off..shifted_off + 4],
+            &[0, 0, 0, 0],
+            "stale un-offset position must not be drawn"
+        );
+
+        // Full-display annotated screenshot (`display_bounds = [0, 0, 300, 200]`) draws `@e2`
+        // at global pixel (22, 80) = (10 + 12, 42 + 38).
+        let disp_w = 300usize;
+        let disp_h = 200usize;
+        let mut disp_pixels = vec![0u8; disp_w * disp_h * 4];
+        desktop_core::draw_annotations_rgba(
+            &mut disp_pixels,
+            disp_w,
+            disp_h,
+            disp_w * 4,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 200.0,
+            },
+            &boxes,
+        );
+        let disp_back_off = 80 * disp_w * 4 + 22 * 4;
+        assert_eq!(
+            &disp_pixels[disp_back_off..disp_back_off + 4],
+            &[255, 68, 58, 255],
+            "full-display SoM outline for @e2 must land at global pixel (22, 80)"
+        );
+    }
+
+    #[test]
+    fn wayland_atspi_does_not_double_offset_global_xwayland_or_x11_coords() {
+        // 1. XWayland client inside a Wayland session reports global (12, 38) already.
+        let win_bounds = Rect {
+            x: 12.0,
+            y: 38.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut refs = HashMap::new();
+        let btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "OK",
+            Some(Rect {
+                x: 22.0,
+                y: 80.0,
+                width: 60.0,
+                height: 28.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut refs,
+        );
+        let mut root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "XWayland App",
+            Some(win_bounds),
+            Vec::new(),
+            vec![btn],
+            &mut refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut root,
+                &mut refs,
+                Some(win_bounds),
+                true,
+                false,
+                None
+            ),
+            None
+        );
+        assert_eq!(root.bounds, Some(win_bounds));
+        assert_eq!(
+            root.children[0].bounds,
+            Some(Rect {
+                x: 22.0,
+                y: 80.0,
+                width: 60.0,
+                height: 28.0,
+            })
+        );
+        assert_eq!(refs["@e2"].window_local_offset, None);
+
+        // 2. XWayland window positioned very close to origin at [2, 2] reporting (2, 2) must not
+        //    be mistaken for a window-local client.
+        let near_origin = Rect {
+            x: 2.0,
+            y: 2.0,
+            width: 500.0,
+            height: 400.0,
+        };
+        let mut refs2 = HashMap::new();
+        let mut root2 = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Near-Origin XWayland",
+            Some(near_origin),
+            Vec::new(),
+            Vec::new(),
+            &mut refs2,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut root2,
+                &mut refs2,
+                Some(near_origin),
+                true,
+                false,
+                None
+            ),
+            None
+        );
+        assert_eq!(root2.bounds, Some(near_origin));
+
+        // 3. XWayland window with 24px server-side titlebar at (12, 62) must not be offset.
+        let mut refs3 = HashMap::new();
+        let mut root3 = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Decorated XWayland",
+            Some(Rect {
+                x: 12.0,
+                y: 62.0,
+                width: 800.0,
+                height: 576.0,
+            }),
+            Vec::new(),
+            Vec::new(),
+            &mut refs3,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut root3,
+                &mut refs3,
+                Some(win_bounds),
+                true,
+                false,
+                None
+            ),
+            None
+        );
+
+        // 4. Non-Wayland (X11 / Xvfb) session never offsets even if root reports (0, 0).
+        let mut refs4 = HashMap::new();
+        let mut root4 = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "X11 App",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            }),
+            Vec::new(),
+            Vec::new(),
+            &mut refs4,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut root4,
+                &mut refs4,
+                Some(win_bounds),
+                false,
+                false,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            root4.bounds,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            })
+        );
+    }
+
+    #[test]
+    fn wayland_atspi_handles_edge_origins_wrappers_descendant_fallback_and_subtrees() {
+        // 1. Left-edge window below Waybar ([0, 38]) and negative-origin left monitor ([-1920, 38]).
+        for win_bounds in [
+            Rect {
+                x: 0.0,
+                y: 38.0,
+                width: 1920.0,
+                height: 1042.0,
+            },
+            Rect {
+                x: -1920.0,
+                y: 38.0,
+                width: 1920.0,
+                height: 1042.0,
+            },
+            Rect {
+                x: 2.0,
+                y: 2.0,
+                width: 600.0,
+                height: 400.0,
+            },
+        ] {
+            let mut refs = HashMap::new();
+            let child = make_atspi_node_and_ref(
+                "@e2",
+                "button",
+                "Reload",
+                Some(Rect {
+                    x: 15.0,
+                    y: 40.0,
+                    width: 24.0,
+                    height: 24.0,
+                }),
+                vec![ElementAction::Press],
+                Vec::new(),
+                &mut refs,
+            );
+            let mut root = make_atspi_node_and_ref(
+                "@e1",
+                "window",
+                "Chrome",
+                Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: win_bounds.width,
+                    height: win_bounds.height,
+                }),
+                Vec::new(),
+                vec![child],
+                &mut refs,
+            );
+            assert_eq!(
+                normalize_wayland_atspi_bounds(
+                    &mut root,
+                    &mut refs,
+                    Some(win_bounds),
+                    true,
+                    false,
+                    None
+                ),
+                Some((win_bounds.x, win_bounds.y))
+            );
+            assert_eq!(
+                root.children[0].bounds,
+                Some(Rect {
+                    x: 15.0 + win_bounds.x,
+                    y: 40.0 + win_bounds.y,
+                    width: 24.0,
+                    height: 24.0,
+                })
+            );
+        }
+
+        // 2. Application root without bounds wrapping a (0, 0) window child.
+        let win_bounds = Rect {
+            x: 12.0,
+            y: 38.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let mut app_refs = HashMap::new();
+        let win_child = make_atspi_node_and_ref(
+            "@e2",
+            "window",
+            "Electron",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1200.0,
+                height: 800.0,
+            }),
+            Vec::new(),
+            Vec::new(),
+            &mut app_refs,
+        );
+        let mut app_root = make_atspi_node_and_ref(
+            "@e1",
+            "application",
+            "Electron",
+            None,
+            Vec::new(),
+            vec![win_child],
+            &mut app_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut app_root,
+                &mut app_refs,
+                Some(win_bounds),
+                true,
+                false,
+                None
+            ),
+            Some((12.0, 38.0))
+        );
+        assert_eq!(app_root.children[0].bounds, Some(win_bounds));
+
+        // 3. Root with bounds=None: Wayland window-local descendants translate, XWayland globals do not.
+        let mut local_refs = HashMap::new();
+        let tab = make_atspi_node_and_ref(
+            "@e2",
+            "tab",
+            "Tab 1",
+            Some(Rect {
+                x: 8.0,
+                y: 4.0,
+                width: 180.0,
+                height: 30.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut local_refs,
+        );
+        let mut local_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Unbounded Frame",
+            None,
+            Vec::new(),
+            vec![tab],
+            &mut local_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut local_root,
+                &mut local_refs,
+                Some(win_bounds),
+                true,
+                false,
+                None
+            ),
+            Some((12.0, 38.0))
+        );
+        assert_eq!(
+            local_root.children[0].bounds,
+            Some(Rect {
+                x: 20.0,
+                y: 42.0,
+                width: 180.0,
+                height: 30.0,
+            })
+        );
+
+        let mut global_refs = HashMap::new();
+        let global_btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "Bottom Action",
+            Some(Rect {
+                x: 1100.0,
+                y: 800.0,
+                width: 100.0,
+                height: 30.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut global_refs,
+        );
+        let mut global_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Unbounded XWayland Frame",
+            None,
+            Vec::new(),
+            vec![global_btn],
+            &mut global_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut global_root,
+                &mut global_refs,
+                Some(win_bounds),
+                true,
+                false,
+                None
+            ),
+            None
+        );
+
+        // 4. Subtree (`root_ref`) inherits window-local mode and picks up moved window origin;
+        //    XWayland subtree (inherited = None) never shifts interior controls.
+        let moved_win = Rect {
+            x: 240.0,
+            y: 48.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let mut sub_refs = HashMap::new();
+        let mut sub_root = make_atspi_node_and_ref(
+            "@e10",
+            "toolbar",
+            "Navigation",
+            Some(Rect {
+                x: 10.0,
+                y: 42.0,
+                width: 800.0,
+                height: 32.0,
+            }),
+            Vec::new(),
+            Vec::new(),
+            &mut sub_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut sub_root,
+                &mut sub_refs,
+                Some(moved_win),
+                true,
+                true,
+                Some((12.0, 38.0)),
+            ),
+            Some((240.0, 48.0))
+        );
+        assert_eq!(
+            sub_root.bounds,
+            Some(Rect {
+                x: 250.0,
+                y: 90.0,
+                width: 800.0,
+                height: 32.0,
+            })
+        );
+        assert_eq!(sub_refs["@e10"].window_local_offset, Some((240.0, 48.0)));
+
+        let mut xw_sub_refs = HashMap::new();
+        let mut xw_sub_root = make_atspi_node_and_ref(
+            "@e10",
+            "toolbar",
+            "XWayland Toolbar",
+            Some(Rect {
+                x: 12.0,
+                y: 80.0,
+                width: 800.0,
+                height: 32.0,
+            }),
+            Vec::new(),
+            Vec::new(),
+            &mut xw_sub_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut xw_sub_root,
+                &mut xw_sub_refs,
+                Some(win_bounds),
+                true,
+                true,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            xw_sub_root.bounds,
+            Some(Rect {
+                x: 12.0,
+                y: 80.0,
+                width: 800.0,
+                height: 32.0,
+            })
+        );
     }
 }
