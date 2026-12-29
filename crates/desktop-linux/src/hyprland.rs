@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use desktop_proto::{
-    AppInfo, DisplayInfo, ErrorCode, Point, Rect, RpcError, ScreenState, ScreenshotTarget,
-    WindowInfo,
+    AppInfo, DisplayInfo, ErrorCode, FocusMode, Point, Rect, RpcError, ScreenState,
+    ScreenshotTarget, WindowInfo,
 };
 use serde::Deserialize;
 
@@ -24,7 +25,7 @@ static HYPR_WINDOW_ADDRESSES: LazyLock<Mutex<HashMap<u32, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Active Hyprland dispatcher dialect (`hyprctl eval 'hl.dispatch(...)'` on 0.57+ Lua configs,
-/// or classic `hyprctl dispatch <name> <args>` on pre-Lua configs).
+/// or classic `hyprctl -- dispatch <name> <args>` on pre-Lua configs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HyprlandDialect {
     Lua,
@@ -148,18 +149,31 @@ impl HyprMonitor {
     }
 }
 
-/// Discover the active Hyprland instance signature from `$HYPRLAND_INSTANCE_SIGNATURE` or
-/// `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock`.
+fn socket_is_listening(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+/// Discover a live Hyprland instance signature from `$HYPRLAND_INSTANCE_SIGNATURE` or
+/// `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock`, verifying that the Unix socket is actively listening
+/// so stale sockets left behind after a crash never trigger false Hyprland detection.
 #[must_use]
 pub fn hyprland_signature() -> Option<String> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
         let trimmed = sig.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            if let Some(ref rt) = runtime_dir {
+                let sock = rt.join("hypr").join(trimmed).join(".socket.sock");
+                if socket_is_listening(&sock) {
+                    return Some(trimmed.to_string());
+                }
+            } else {
+                return Some(trimmed.to_string());
+            }
         }
     }
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
-    discover_signature_in(&runtime_dir)
+    let rt = runtime_dir?;
+    discover_signature_in(&rt)
 }
 
 fn discover_signature_in(runtime_dir: &Path) -> Option<String> {
@@ -172,7 +186,7 @@ fn discover_signature_in(runtime_dir: &Path) -> Option<String> {
             continue;
         }
         let sock = path.join(".socket.sock");
-        if std::fs::symlink_metadata(&sock).is_err() {
+        if !socket_is_listening(&sock) {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
@@ -286,17 +300,19 @@ fn run_hyprctl(args: &[&str]) -> Result<String, RpcError> {
     run_hyprctl_with(OsStr::new("hyprctl"), sig.as_deref(), args, HYPRCTL_TIMEOUT)
 }
 
-/// Returns true when `hyprctl` stdout/stderr indicates an error payload (Hyprland returns exit 0
-/// with `error: ...` or `Invalid dispatcher` on stdout for bad eval/dispatch syntax).
-fn hyprctl_reply_is_error(reply: &str) -> bool {
+/// Hyprland `eval` and `dispatch` commands print `ok` (or empty output) on success, while
+/// errors (including exit-0 replies like `No such window found`, `Invalid dispatcher`,
+/// `Unknown request`, or Lua stack traces) print non-`ok` diagnostic text.
+fn hyprctl_reply_is_ok(reply: &str) -> bool {
     let trimmed = reply.trim();
-    trimmed.starts_with("error:")
-        || trimmed.starts_with("Invalid dispatcher")
-        || trimmed.starts_with("unknown request")
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ok")
 }
 
 /// Execute a Hyprland dispatcher supporting both 0.57+ Lua (`hyprctl eval '<lua>'`) and classic
-/// pre-Lua Hyprland (`hyprctl dispatch <classic_args...>`).
+/// pre-Lua Hyprland (`hyprctl -- dispatch <classic_args...>`).
+///
+/// Propagates [`ErrorCode::Timeout`] immediately without retrying so a wedged compositor never
+/// stalls twice or gets downgraded to `BackendError`.
 fn dispatch_lua_or_classic_with<FRun>(
     lua_code: &str,
     classic_args: &[&str],
@@ -306,13 +322,16 @@ where
     FRun: FnMut(&[&str]) -> Result<String, RpcError>,
 {
     match run(&["eval", lua_code]) {
-        Ok(out) if !hyprctl_reply_is_error(&out) => Ok(HyprlandDialect::Lua),
+        Ok(out) if hyprctl_reply_is_ok(&out) => Ok(HyprlandDialect::Lua),
+        Err(err) if err.code == ErrorCode::Timeout => Err(err),
         lua_res => {
-            let mut full_classic = Vec::with_capacity(classic_args.len() + 1);
+            let mut full_classic = Vec::with_capacity(classic_args.len() + 2);
+            full_classic.push("--");
             full_classic.push("dispatch");
             full_classic.extend_from_slice(classic_args);
             match run(&full_classic) {
-                Ok(out) if !hyprctl_reply_is_error(&out) => Ok(HyprlandDialect::Classic),
+                Ok(out) if hyprctl_reply_is_ok(&out) => Ok(HyprlandDialect::Classic),
+                Err(err) if err.code == ErrorCode::Timeout => Err(err),
                 Ok(classic_err) => {
                     let lua_detail = match lua_res {
                         Ok(s) => s.trim().to_string(),
@@ -470,6 +489,9 @@ pub fn parse_active_window_address(raw: &str) -> Option<String> {
 }
 
 /// Convert Hyprland clients + monitors + active window address into `WindowInfo` list.
+///
+/// Honors `AppInfo::match_rank` strictly for `app_filter` (rejecting empty/whitespace queries and
+/// ranking exact app matches above partial matches, matching `x11::windows` semantics).
 #[must_use]
 pub fn windows_from_clients(
     clients: &[HyprClient],
@@ -484,7 +506,7 @@ pub fn windows_from_clients(
         .collect();
 
     let mut addr_map = HashMap::new();
-    let mut result = Vec::new();
+    let mut ranked = Vec::new();
     for c in clients {
         if !c.mapped || c.size[0] <= 0 || c.size[1] <= 0 {
             continue;
@@ -500,43 +522,49 @@ pub fn windows_from_clients(
             None
         };
         let app: AppInfo = app_info_from_pid(pid, wm_class);
-        if let Some(q) = app_filter
-            && !app.matches_query(q)
-            && !c.title.to_lowercase().contains(&q.trim().to_lowercase())
-        {
-            continue;
-        }
+        let match_rank = if let Some(q) = app_filter {
+            let Some(rank) = app.match_rank(q) else {
+                continue;
+            };
+            Some(rank)
+        } else {
+            None
+        };
         let focused = active_address.is_some_and(|a| a.eq_ignore_ascii_case(&c.address))
             || (active_address.is_none() && c.focus_history_id == 0);
         let (display_index, on_active_ws) = monitor_idx_by_id
             .get(&c.monitor)
             .map(|&(idx, active_ws)| (Some(idx), c.workspace.id == active_ws))
             .unwrap_or((None, !c.hidden));
-        result.push(WindowInfo {
-            id,
-            title: c.title.clone(),
-            app,
-            bounds: Rect {
-                x: f64::from(c.at[0]),
-                y: f64::from(c.at[1]),
-                width: f64::from(c.size[0]),
-                height: f64::from(c.size[1]),
+        ranked.push((
+            match_rank,
+            WindowInfo {
+                id,
+                title: c.title.clone(),
+                app,
+                bounds: Rect {
+                    x: f64::from(c.at[0]),
+                    y: f64::from(c.at[1]),
+                    width: f64::from(c.size[0]),
+                    height: f64::from(c.size[1]),
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused,
+                minimized: c.hidden,
+                on_screen: !c.hidden && on_active_ws,
+                display_index,
             },
-            layer: i32::from(c.floating),
-            alpha: 1.0,
-            focused,
-            minimized: c.hidden,
-            on_screen: !c.hidden && on_active_ws,
-            display_index,
-        });
+        ));
     }
-    // Sort focused window first, then on-screen windows, then by window id for determinism.
-    result.sort_by(|a, b| {
-        b.focused
-            .cmp(&a.focused)
+    // Sort by app match specificity first (when filtered), then focused, on_screen, and id.
+    ranked.sort_by(|(ra, a), (rb, b)| {
+        rb.cmp(ra)
+            .then_with(|| b.focused.cmp(&a.focused))
             .then_with(|| b.on_screen.cmp(&a.on_screen))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let result = ranked.into_iter().map(|(_, w)| w).collect();
     (result, addr_map)
 }
 
@@ -614,7 +642,15 @@ pub fn move_window(
     window_id: u32,
     position: Option<Point>,
     size: Option<(f64, f64)>,
+    focus_mode: FocusMode,
 ) -> Result<(WindowInfo, bool), RpcError> {
+    if focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            "moving or resizing a window on interactive Hyprland requires focusing it",
+            "Use focus_mode=\"auto\" or \"foreground\".",
+        ));
+    }
     let addr = lookup_window_address(window_id)?;
     if !is_valid_hypr_address(&addr) {
         return Err(RpcError::new(
@@ -657,11 +693,15 @@ pub fn move_window(
     Ok((updated, false))
 }
 
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
 /// Build an explicit `grim` capture plan from Hyprland monitors and windows so:
 /// 1. `grim` never stalls waiting on DPMS-off outputs (fails fast with clear diagnostics, or
 ///    targets only awake outputs with `-o <name>`).
 /// 2. Captured frames carry exact logical `display_bounds` even on HiDPI (`scale = 2`) monitors.
-/// 3. Window and app screenshots crop directly to the real Wayland window bounds.
+/// 3. Window and app screenshots require an on-screen window and crop to its real Wayland bounds.
 pub fn plan_grim_capture(
     target: &ScreenshotTarget,
     monitors: &[HyprMonitor],
@@ -724,7 +764,7 @@ pub fn plan_grim_capture(
                     "Call list_windows to inspect open windows.",
                 )
             })?;
-            ensure_window_monitor_awake(win, monitors)?;
+            ensure_window_capturable(win, monitors)?;
             Ok(GrimCapturePlan {
                 output: None,
                 region: Some(win.bounds),
@@ -732,14 +772,21 @@ pub fn plan_grim_capture(
             })
         }
         ScreenshotTarget::App { app } => {
-            let win = desktop_proto::best_matching_window(windows, app).ok_or_else(|| {
-                RpcError::with_next(
-                    ErrorCode::NotFound,
-                    format!("no window found for app {app:?}"),
-                    "Call list_windows to inspect open applications.",
-                )
-            })?;
-            ensure_window_monitor_awake(win, monitors)?;
+            let on_screen: Vec<WindowInfo> = windows
+                .iter()
+                .filter(|w| w.on_screen && !w.minimized)
+                .cloned()
+                .collect();
+            let win = desktop_proto::best_matching_window(&on_screen, app)
+                .or_else(|| desktop_proto::best_matching_window(windows, app))
+                .ok_or_else(|| {
+                    RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("no window found for app {app:?}"),
+                        "Call list_windows to inspect open applications.",
+                    )
+                })?;
+            ensure_window_capturable(win, monitors)?;
             Ok(GrimCapturePlan {
                 output: None,
                 region: Some(win.bounds),
@@ -753,7 +800,15 @@ pub fn plan_grim_capture(
             height,
             display,
         } => {
-            let (ox, oy) = if let Some(idx) = display {
+            // ScreenshotTarget::Region coordinates are already global logical points across
+            // desktop-proto, macOS, and X11; `display` only selects/validates the target display.
+            let rect = Rect {
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+            };
+            if let Some(idx) = display {
                 let mon = monitors.get(*idx as usize).ok_or_else(|| {
                     RpcError::with_next(
                         ErrorCode::NotFound,
@@ -768,17 +823,20 @@ pub fn plan_grim_capture(
                         "Wake the display or capture an awake/headless display instead.",
                     ));
                 }
-                let b = mon.logical_bounds();
-                (b.x, b.y)
-            } else {
-                (0.0, 0.0)
-            };
-            let rect = Rect {
-                x: ox + *x,
-                y: oy + *y,
-                width: *width,
-                height: *height,
-            };
+            }
+            if let Some(asleep) = monitors
+                .iter()
+                .find(|m| !m.dpms_status && rects_overlap(rect, m.logical_bounds()))
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!(
+                        "requested region overlaps DPMS-off display {} (grim would stall)",
+                        asleep.name
+                    ),
+                    "Wake the display or capture a region wholly on an awake/headless output.",
+                ));
+            }
             Ok(GrimCapturePlan {
                 output: None,
                 region: Some(rect),
@@ -788,7 +846,17 @@ pub fn plan_grim_capture(
     }
 }
 
-fn ensure_window_monitor_awake(win: &WindowInfo, monitors: &[HyprMonitor]) -> Result<(), RpcError> {
+fn ensure_window_capturable(win: &WindowInfo, monitors: &[HyprMonitor]) -> Result<(), RpcError> {
+    if win.minimized || !win.on_screen {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!(
+                "window w{} ({}) is not on the active Hyprland workspace (minimized={} on_screen={})",
+                win.id, win.title, win.minimized, win.on_screen
+            ),
+            "Call act(focus_window) first to bring the window onto the active workspace before screenshotting it.",
+        ));
+    }
     if let Some(idx) = win.display_index
         && let Some(mon) = monitors.get(idx as usize)
         && !mon.dpms_status
@@ -817,6 +885,8 @@ pub fn resolve_grim_capture_plan(target: &ScreenshotTarget) -> Result<GrimCaptur
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
     use super::*;
 
     const SAMPLE_MONITORS: &str = r#"[
@@ -863,7 +933,7 @@ mod tests {
         "monitor": 1,
         "class": "foot",
         "initialClass": "foot",
-        "title": "shell",
+        "title": "google-chrome logs",
         "pid": 0,
         "floating": false,
         "focusHistoryID": 1
@@ -884,6 +954,24 @@ mod tests {
         "focusHistoryID": 0
       }
     ]"#;
+
+    #[test]
+    fn discover_signature_ignores_stale_dead_sockets_and_finds_live_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_dir = dir.path().join("hypr").join("stale-sig");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        // A regular file or unbound socket path must NOT be treated as a live Hyprland socket.
+        std::fs::write(stale_dir.join(".socket.sock"), b"").unwrap();
+        assert_eq!(discover_signature_in(dir.path()), None);
+
+        let live_dir = dir.path().join("hypr").join("live-sig");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let _listener = UnixListener::bind(live_dir.join(".socket.sock")).unwrap();
+        assert_eq!(
+            discover_signature_in(dir.path()).as_deref(),
+            Some("live-sig")
+        );
+    }
 
     #[test]
     fn parses_monitors_filters_disabled_and_maps_hidpi_and_rotation() {
@@ -968,12 +1056,11 @@ mod tests {
     }
 
     #[test]
-    fn maps_clients_to_windows_with_active_workspace_and_address_map() {
+    fn maps_clients_to_windows_and_honors_app_filter_strictly() {
         let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
         let clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
         let (wins, map) = windows_from_clients(&clients, &mons, Some("0x55d6df410f00"), None);
         assert_eq!(wins.len(), 2);
-        // Focused Chrome window sorts first and is on active workspace 2.
         assert_eq!(wins[0].app.name, "google-chrome");
         assert_eq!(wins[0].title, "Blacksmith - Google Chrome");
         assert!(wins[0].focused);
@@ -983,14 +1070,27 @@ mod tests {
             map.get(&wins[0].id).map(String::as_str),
             Some("0x55d6df410f00")
         );
-        // Foot on workspace 1 is mapped but off active workspace 2.
         assert_eq!(wins[1].app.name, "foot");
         assert!(!wins[1].focused);
         assert!(!wins[1].on_screen);
+
+        // Filtering for "google-chrome" must NOT match `foot` merely because its title mentions it.
+        let (chrome_only, _) = windows_from_clients(
+            &clients,
+            &mons,
+            Some("0x55d6df3af7e0"),
+            Some("google-chrome"),
+        );
+        assert_eq!(chrome_only.len(), 1);
+        assert_eq!(chrome_only[0].app.name, "google-chrome");
+
+        // Empty/whitespace app filter matches nothing (consistent with x11::windows).
+        let (empty_filter, _) = windows_from_clients(&clients, &mons, None, Some("   "));
+        assert!(empty_filter.is_empty());
     }
 
     #[test]
-    fn grim_capture_plan_selects_awake_output_and_fails_fast_when_locked_or_asleep() {
+    fn grim_capture_plan_handles_awake_offscreen_global_region_and_dpms_overlap() {
         let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
         let clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
         let (wins, _) = windows_from_clients(&clients, &mons, Some("0x55d6df410f00"), None);
@@ -1001,6 +1101,7 @@ mod tests {
         assert_eq!(plan.region, None);
         assert_eq!(plan.logical_bounds.width, 1920.0);
 
+        // On-screen app captures its exact window bounds.
         let win_plan = plan_grim_capture(
             &ScreenshotTarget::App {
                 app: "google-chrome".into(),
@@ -1012,13 +1113,87 @@ mod tests {
         assert_eq!(win_plan.output, None);
         assert_eq!(win_plan.region, Some(wins[0].bounds));
 
-        // DPMS-off monitor fails fast instead of letting grim hang.
-        let mut asleep = mons.clone();
-        asleep[0].dpms_status = false;
-        let err = plan_grim_capture(&ScreenshotTarget::Display { index: None }, &asleep, &wins)
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::BackendError);
-        assert!(err.message.contains("DPMS off"));
+        // Off-screen window on inactive workspace is rejected instead of screenshotting the wrong workspace.
+        let offscreen_err = plan_grim_capture(
+            &ScreenshotTarget::Window {
+                window_id: wins[1].id,
+            },
+            &mons,
+            &wins,
+        )
+        .unwrap_err();
+        assert_eq!(offscreen_err.code, ErrorCode::BackendError);
+        assert!(offscreen_err.message.contains("active Hyprland workspace"));
+
+        // Global Region with display=Some(1) at x=1920 must NOT double-offset coordinates.
+        let multi_mons = vec![
+            HyprMonitor {
+                id: 0,
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                dpms_status: false,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 1,
+                    name: "1".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+            HyprMonitor {
+                id: 1,
+                name: "HEADLESS-1".into(),
+                width: 1920,
+                height: 1080,
+                x: 1920,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 2,
+                    name: "2".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+        ];
+        let reg_plan = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 2000.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+                display: Some(1),
+            },
+            &multi_mons,
+            &wins,
+        )
+        .unwrap();
+        assert_eq!(reg_plan.logical_bounds.x, 2000.0);
+        assert_eq!(reg_plan.logical_bounds.y, 100.0);
+
+        // Region overlapping DPMS-off DP-1 at (0,0) with display=None fails fast.
+        let overlap_err = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 10.0,
+                y: 10.0,
+                width: 400.0,
+                height: 300.0,
+                display: None,
+            },
+            &multi_mons,
+            &wins,
+        )
+        .unwrap_err();
+        assert_eq!(overlap_err.code, ErrorCode::BackendError);
+        assert!(overlap_err.message.contains("DPMS-off"));
 
         // Locked monitor returns ScreenLocked immediately.
         let mut locked = mons.clone();
@@ -1029,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_prefers_lua_and_falls_back_to_classic() {
+    fn dispatcher_prefers_lua_falls_back_with_double_dash_and_propagates_timeout() {
         // 1. Lua mode (Hyprland 0.57+) succeeds directly on `eval`.
         let dialect = dispatch_lua_or_classic_with(
             "hl.dispatch(hl.dsp.dpms({ action = \"enable\" }))",
@@ -1042,15 +1217,15 @@ mod tests {
         .unwrap();
         assert_eq!(dialect, HyprlandDialect::Lua);
 
-        // 2. Classic Hyprland (pre-0.57) rejects `eval` and falls back to `dispatch`.
+        // 2. Classic Hyprland (pre-0.57) rejects `eval` (any non-`ok` reply) and falls back with `--`.
         let mut calls = Vec::new();
         let dialect = dispatch_lua_or_classic_with(
-            "hl.dispatch(hl.dsp.dpms({ action = \"enable\" }))",
-            &["dpms", "on"],
+            "hl.dispatch(hl.dsp.cursor.move({ x = -500, y = 200 }))",
+            &["movecursor", "-500", "200"],
             |args| {
                 calls.push(args.join(" "));
                 if args[0] == "eval" {
-                    Ok("unknown request\n".into())
+                    Ok("Unknown request\n".into())
                 } else {
                     Ok("ok\n".into())
                 }
@@ -1059,7 +1234,42 @@ mod tests {
         .unwrap();
         assert_eq!(dialect, HyprlandDialect::Classic);
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1], "dispatch dpms on");
+        assert_eq!(calls[1], "-- dispatch movecursor -500 200");
+
+        // 3. Exit-0 Lua/classic errors like `No such window found` are NOT treated as success.
+        let err = dispatch_lua_or_classic_with(
+            "hl.dispatch(hl.dsp.focus({ window = \"address:0x1\" }))",
+            &["focuswindow", "address:0x1"],
+            |_| Ok("No such window found\n".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        // 4. Timeout on `eval` propagates immediately without retrying classic fallback.
+        let mut timeout_calls = 0usize;
+        let err = dispatch_lua_or_classic_with(
+            "hl.dispatch(hl.dsp.dpms({ action = \"enable\" }))",
+            &["dpms", "on"],
+            |_| {
+                timeout_calls += 1;
+                Err(RpcError::new(ErrorCode::Timeout, "hyprctl timed out"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(timeout_calls, 1);
+    }
+
+    #[test]
+    fn move_window_rejects_background_focus_mode() {
+        let err = move_window(
+            1,
+            Some(Point { x: 0.0, y: 0.0 }),
+            None,
+            FocusMode::Background,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequiresFocus);
     }
 
     #[test]

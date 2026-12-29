@@ -705,10 +705,12 @@ fn clear_wayland_clipboard_with(bin: &OsStr, timeout: Duration) -> Result<(), Rp
 }
 
 /// Position the Wayland pointer at exact logical global coordinates: uses Hyprland's native
-/// `movecursor` dispatcher when available (avoiding `ydotool` ABS scaling/HiDPI drift), falling
-/// back to `ydotool mousemove --absolute`.
+/// `movecursor` dispatcher when available (propagating real compositor errors instead of silently
+/// drifting through `ydotool --absolute`), falling back to `ydotool mousemove --absolute` on other
+/// Wayland compositors.
 fn position_wayland_cursor(point: Point) -> Result<&'static str, RpcError> {
-    if crate::hyprland::is_hyprland() && crate::hyprland::move_cursor(point).is_ok() {
+    if crate::hyprland::is_hyprland() {
+        crate::hyprland::move_cursor(point)?;
         return Ok("hyprctl");
     }
     if !command_exists("ydotool") {
@@ -729,11 +731,68 @@ fn position_wayland_cursor(point: Point) -> Result<&'static str, RpcError> {
     Ok("ydotool")
 }
 
+/// Linux evdev keycodes for modifier keys pressed around `ydotool` pointer actions.
+fn ydotool_modifier_codes(mods: Modifiers) -> Vec<&'static str> {
+    let mut codes = Vec::new();
+    if mods.ctrl {
+        codes.push("29"); // KEY_LEFTCTRL
+    }
+    if mods.shift {
+        codes.push("42"); // KEY_LEFTSHIFT
+    }
+    if mods.alt {
+        codes.push("56"); // KEY_LEFTALT
+    }
+    if mods.cmd {
+        codes.push("125"); // KEY_LEFTMETA
+    }
+    codes
+}
+
+/// Hold `mods` via `ydotool key` across `action`, always releasing any pressed modifiers afterwards.
+fn with_ydotool_modifiers<T>(
+    mods: Modifiers,
+    action: impl FnOnce() -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let codes = ydotool_modifier_codes(mods);
+    if codes.is_empty() {
+        return action();
+    }
+    let mut pressed = Vec::with_capacity(codes.len());
+    for code in codes {
+        let down = format!("{code}:1");
+        if let Err(err) = run_ydotool(&["key", &down]) {
+            for p in pressed.into_iter().rev() {
+                let up = format!("{p}:0");
+                let _ = run_ydotool(&["key", &up]);
+            }
+            return Err(err);
+        }
+        pressed.push(code);
+    }
+    let res = action();
+    let mut release_err = None;
+    for p in pressed.into_iter().rev() {
+        let up = format!("{p}:0");
+        if let Err(err) = run_ydotool(&["key", &up])
+            && release_err.is_none()
+        {
+            release_err = Some(err);
+        }
+    }
+    let val = res?;
+    if let Some(err) = release_err {
+        return Err(err);
+    }
+    Ok(val)
+}
+
 /// Click a point on Wayland via Hyprland cursor placement + `ydotool` button events (or pure `ydotool`).
 pub fn wayland_click_point(
     point: Point,
     button: MouseButton,
     count: u8,
+    mods: Modifiers,
 ) -> Result<StepExecInfo, RpcError> {
     if !command_exists("ydotool") {
         return Err(RpcError::with_next(
@@ -748,9 +807,12 @@ pub fn wayland_click_point(
         MouseButton::Right => "0xC1",
         MouseButton::Middle => "0xC2",
     };
-    for _ in 0..count.max(1) {
-        run_ydotool(&["click", code])?;
-    }
+    with_ydotool_modifiers(mods, || {
+        for _ in 0..count.max(1) {
+            run_ydotool(&["click", code])?;
+        }
+        Ok(())
+    })?;
     Ok(StepExecInfo {
         detail: format!(
             "{mover}+ydotool clicked ({:.0},{:.0}) x{}",
@@ -770,7 +832,12 @@ pub fn wayland_hover_point(point: Point) -> Result<StepExecInfo, RpcError> {
     })
 }
 
-pub fn wayland_drag(stop: &AtomicBool, from: Point, to: Point) -> Result<StepExecInfo, RpcError> {
+pub fn wayland_drag(
+    stop: &AtomicBool,
+    from: Point,
+    to: Point,
+    mods: Modifiers,
+) -> Result<StepExecInfo, RpcError> {
     crate::check_stop_flag(stop)?;
     if !command_exists("ydotool") {
         return Err(RpcError::with_next(
@@ -780,24 +847,27 @@ pub fn wayland_drag(stop: &AtomicBool, from: Point, to: Point) -> Result<StepExe
         ));
     }
     let mover = position_wayland_cursor(from)?;
-    run_ydotool(&["click", "0x40"])?; // Left button down
-    let drag_res = (|| -> Result<(), RpcError> {
-        let steps = 4u32;
-        for step in 1..=steps {
-            crate::check_stop_flag(stop)?;
-            let frac = f64::from(step) / f64::from(steps);
-            let pt = Point {
-                x: from.x + (to.x - from.x) * frac,
-                y: from.y + (to.y - from.y) * frac,
-            };
-            let _ = position_wayland_cursor(pt)?;
-            sleep_abortable(stop, Duration::from_millis(12))?;
-        }
+    with_ydotool_modifiers(mods, || {
+        run_ydotool(&["click", "0x40"])?; // Left button down
+        let drag_res = (|| -> Result<(), RpcError> {
+            let steps = 4u32;
+            for step in 1..=steps {
+                crate::check_stop_flag(stop)?;
+                let frac = f64::from(step) / f64::from(steps);
+                let pt = Point {
+                    x: from.x + (to.x - from.x) * frac,
+                    y: from.y + (to.y - from.y) * frac,
+                };
+                let _ = position_wayland_cursor(pt)?;
+                sleep_abortable(stop, Duration::from_millis(12))?;
+            }
+            Ok(())
+        })();
+        let release_res = run_ydotool(&["click", "0x80"]); // Always release left button
+        drag_res?;
+        release_res?;
         Ok(())
-    })();
-    let release_res = run_ydotool(&["click", "0x80"]); // Always release left button
-    drag_res?;
-    release_res?;
+    })?;
     Ok(StepExecInfo {
         detail: format!(
             "{mover}+ydotool dragged ({:.0},{:.0}) -> ({:.0},{:.0})",

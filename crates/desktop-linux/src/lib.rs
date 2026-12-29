@@ -483,7 +483,7 @@ impl PlatformBackend for LinuxBackend {
         let wins = self.windows(None)?;
         Ok(wins
             .into_iter()
-            .find(|w| w.bounds.contains(point))
+            .find(|w| w.on_screen && !w.minimized && w.bounds.contains(point))
             .map(|w| w.app))
     }
 
@@ -647,7 +647,7 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<(WindowInfo, bool), RpcError> {
         if self.session.is_wayland() && hyprland::is_hyprland() {
-            return hyprland::move_window(window_id, position, size);
+            return hyprland::move_window(window_id, position, size, focus_mode);
         }
         self.with_x11_action(|conn, _| conn.move_window(window_id, position, size, focus_mode))
     }
@@ -776,7 +776,7 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
         if self.session.is_wayland() {
-            return wayland::wayland_click_point(point, button, count);
+            return wayland::wayland_click_point(point, button, count, mods);
         }
         self.with_x11_action(|conn, _| {
             conn.click_point(&self.stop_flag, point, button, count, mods)
@@ -800,7 +800,7 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<StepExecInfo, RpcError> {
         self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
         if self.session.is_wayland() {
-            return wayland::wayland_drag(&self.stop_flag, from, to);
+            return wayland::wayland_drag(&self.stop_flag, from, to, mods);
         }
         self.with_x11_action(|conn, _| conn.drag(&self.stop_flag, from, to, mods))
     }
@@ -891,7 +891,7 @@ impl PlatformBackend for LinuxBackend {
                 replace,
                 submit,
                 |pt| {
-                    wayland::wayland_click_point(pt, MouseButton::Left, 1)?;
+                    wayland::wayland_click_point(pt, MouseButton::Left, 1, Modifiers::default())?;
                     std::thread::sleep(Duration::from_millis(30));
                     Ok(())
                 },
