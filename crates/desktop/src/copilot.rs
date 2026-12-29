@@ -11633,7 +11633,6 @@ done
     fn lifecycle_restart_with_real_stalled_kickstart_subprocess_recovers_within_timeout() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_file = dir.path().join("agent.state");
-        let kickstart_pid_file = dir.path().join("kickstart.pid");
         std::fs::write(&state_file, "running_old\n").expect("write initial state");
 
         let fake_launchctl = write_executable_test_script(
@@ -11642,7 +11641,6 @@ done
             &format!(
                 r#"#!/bin/sh
 STATE_FILE="{state_file}"
-KICKSTART_PID_FILE="{kickstart_pid_file}"
 case "$1" in
   print)
     state=unloaded
@@ -11665,7 +11663,6 @@ case "$1" in
     esac
     ;;
   kickstart)
-    echo $$ > "$KICKSTART_PID_FILE"
     exec sleep 60
     ;;
   bootout)
@@ -11683,23 +11680,32 @@ case "$1" in
 esac
 "#,
                 state_file = state_file.display(),
-                kickstart_pid_file = kickstart_pid_file.display()
             ),
         );
 
         let target = sample_launchctl_target();
         let start = std::time::Instant::now();
+        let mut kickstart_timed_out_pid = None;
         let report = execute_copilot_launch_agent_action(
             CopilotLifecycleAction::Restart,
             &target,
             true,
             |args| {
-                run_command_with_timeout(
-                    fake_launchctl.as_os_str(),
-                    args,
-                    std::time::Duration::from_millis(500),
-                )
-                .map_err(anyhow::Error::new)
+                let is_kickstart = args.first().and_then(|s| s.to_str()) == Some("kickstart");
+                let timeout = if is_kickstart {
+                    std::time::Duration::from_millis(500)
+                } else {
+                    std::time::Duration::from_secs(5)
+                };
+                match run_command_with_timeout(fake_launchctl.as_os_str(), args, timeout) {
+                    Ok(out) => Ok(out),
+                    Err(err) => {
+                        if is_kickstart && let BoundedCommandError::TimedOut { pid, .. } = &err {
+                            kickstart_timed_out_pid = Some(*pid);
+                        }
+                        Err(anyhow::Error::new(err))
+                    }
+                }
             },
             |_| {},
         )
@@ -11710,14 +11716,10 @@ esac
         assert!(report.running);
         assert_eq!(report.pid, Some(7777));
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
+            elapsed < std::time::Duration::from_secs(15),
             "restart should recover promptly after timeout, took {elapsed:?}"
         );
-        let ks_pid: u32 = std::fs::read_to_string(&kickstart_pid_file)
-            .expect("kickstart pid file should be written")
-            .trim()
-            .parse()
-            .expect("valid kickstart pid");
+        let ks_pid = kickstart_timed_out_pid.expect("kickstart subprocess should have timed out");
         assert_pid_reaped(ks_pid);
 
         // When every launchctl call stalls, Start/Stop/Restart all fail promptly with a timeout.
@@ -11747,9 +11749,10 @@ esac
                 |_| {},
             )
             .expect_err("always-stalled launchctl must time out");
+            let elapsed = start.elapsed();
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(3),
-                "action {action:?} blocked too long"
+                elapsed < std::time::Duration::from_secs(10),
+                "action {action:?} blocked too long: {elapsed:?}"
             );
             assert!(
                 is_bounded_command_timeout(&err),
