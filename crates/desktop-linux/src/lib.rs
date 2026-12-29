@@ -28,7 +28,7 @@ use desktop_proto::{
 use crate::atspi::{AtSpiSnapshotResult, LinuxRefStore};
 use crate::session::{SessionKind, command_exists, detect_session, local_host_name};
 use crate::subprocess::{
-    DEFAULT_MAX_OUTPUT_BYTES, OutputMode, SubprocessError, run_command_with_timeout,
+    ChildReaper, DEFAULT_MAX_OUTPUT_BYTES, OutputMode, SubprocessError, run_command_with_timeout,
     timeout_rpc_error,
 };
 use crate::x11::X11Session;
@@ -68,6 +68,7 @@ pub struct LinuxBackend {
     managed_xvfb: Option<ManagedXvfb>,
     stop_flag: Arc<AtomicBool>,
     refs: LinuxRefStore,
+    reaper: ChildReaper,
 }
 
 impl LinuxBackend {
@@ -105,6 +106,7 @@ impl LinuxBackend {
             managed_xvfb,
             stop_flag: Arc::new(AtomicBool::new(false)),
             refs: LinuxRefStore::new(),
+            reaper: ChildReaper::new(),
         })
     }
 
@@ -175,6 +177,45 @@ impl LinuxBackend {
 
     fn launch_env_display(&self) -> Option<&str> {
         self.session.x11_display()
+    }
+
+    fn spawn_detached(&self, mut cmd: Command) -> std::io::Result<u32> {
+        if let Some(dpy) = self.launch_env_display() {
+            cmd.env("DISPLAY", dpy);
+        }
+        if let Some(auth) = self.xauth_path() {
+            cmd.env("XAUTHORITY", auth);
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        self.reaper.register(child);
+        Ok(pid)
+    }
+
+    fn open_url_with(&self, launcher: &str, url: &str, background: bool) -> Result<(), RpcError> {
+        let trimmed = desktop_proto::validate_open_url(url)?;
+        ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
+        if !command_exists(launcher) {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("{launcher} not found on PATH"),
+                "Install xdg-utils or launch a browser explicitly with open_app.",
+            ));
+        }
+        let mut cmd = Command::new(launcher);
+        cmd.arg(trimmed);
+        self.spawn_detached(cmd).map_err(|e| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("failed to spawn {launcher}: {e}"),
+                "Ensure xdg-open and a default browser are installed.",
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -471,39 +512,14 @@ impl PlatformBackend for LinuxBackend {
             ));
         }
 
-        let mut cmd = if command_exists(trimmed) {
-            Command::new(trimmed)
-        } else if command_exists("gtk-launch") {
-            let mut c = Command::new("gtk-launch");
-            c.arg(trimmed);
-            c
-        } else {
-            return Err(RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("application executable {trimmed:?} not found on PATH"),
-                "Pass a binary name on PATH (e.g. firefox, chromium, xterm) or full path.",
-            ));
-        };
+        let cmd = build_open_app_command(trimmed, command_exists)?;
+        let pid = self.spawn_detached(cmd).map_err(|e| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("failed to launch {trimmed:?}: {e}"),
+            )
+        })?;
 
-        if let Some(dpy) = self.launch_env_display() {
-            cmd.env("DISPLAY", dpy);
-        }
-        if let Some(auth) = self.xauth_path() {
-            cmd.env("XAUTHORITY", auth);
-        }
-        let child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                RpcError::new(
-                    ErrorCode::BackendError,
-                    format!("failed to launch {trimmed:?}: {e}"),
-                )
-            })?;
-
-        let pid = child.id();
         std::thread::sleep(Duration::from_millis(120));
         Ok(AppInfo {
             name: trimmed.to_string(),
@@ -515,35 +531,7 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
-        let trimmed = desktop_proto::validate_open_url(url)?;
-        ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
-        if !command_exists("xdg-open") {
-            return Err(RpcError::with_next(
-                ErrorCode::BackendError,
-                "xdg-open not found on PATH",
-                "Install xdg-utils or launch a browser explicitly with open_app.",
-            ));
-        }
-        let mut cmd = Command::new("xdg-open");
-        cmd.arg(trimmed);
-        if let Some(dpy) = self.launch_env_display() {
-            cmd.env("DISPLAY", dpy);
-        }
-        if let Some(auth) = self.xauth_path() {
-            cmd.env("XAUTHORITY", auth);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                RpcError::with_next(
-                    ErrorCode::BackendError,
-                    format!("failed to spawn xdg-open: {e}"),
-                    "Ensure xdg-open and a default browser are installed.",
-                )
-            })?;
-        Ok(())
+        self.open_url_with("xdg-open", url, background)
     }
 
     fn open_file(
@@ -586,7 +574,7 @@ impl PlatformBackend for LinuxBackend {
         } else {
             resolved
         };
-        let mut cmd = if let Some(explicit_app) = app.map(str::trim).filter(|s| !s.is_empty())
+        let cmd = if let Some(explicit_app) = app.map(str::trim).filter(|s| !s.is_empty())
             && !reveal
         {
             if !command_exists(explicit_app) {
@@ -611,23 +599,13 @@ impl PlatformBackend for LinuxBackend {
             c.arg(&target);
             c
         };
-        if let Some(dpy) = self.launch_env_display() {
-            cmd.env("DISPLAY", dpy);
-        }
-        if let Some(auth) = self.xauth_path() {
-            cmd.env("XAUTHORITY", auth);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                RpcError::with_next(
-                    ErrorCode::BackendError,
-                    format!("failed to launch file opener: {e}"),
-                    "Ensure xdg-open or the requested application is installed.",
-                )
-            })?;
+        self.spawn_detached(cmd).map_err(|e| {
+            RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("failed to launch file opener: {e}"),
+                "Ensure xdg-open or the requested application is installed.",
+            )
+        })?;
         Ok(())
     }
 
@@ -993,6 +971,29 @@ impl PlatformBackend for LinuxBackend {
         } else {
             wayland::write_wayland_clipboard(text)
         }
+    }
+}
+
+fn build_gtk_launch_command(app: &str) -> Command {
+    let mut cmd = Command::new("gtk-launch");
+    cmd.arg("--").arg(app);
+    cmd
+}
+
+fn build_open_app_command(
+    app: &str,
+    mut exists: impl FnMut(&str) -> bool,
+) -> Result<Command, RpcError> {
+    if exists(app) {
+        Ok(Command::new(app))
+    } else if exists("gtk-launch") {
+        Ok(build_gtk_launch_command(app))
+    } else {
+        Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("application executable {app:?} not found on PATH"),
+            "Pass a binary name on PATH (e.g. firefox, chromium, xterm) or full path.",
+        ))
     }
 }
 
@@ -1382,6 +1383,7 @@ mod x11_cache_tests {
             managed_xvfb: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
             refs,
+            reaper: ChildReaper::new(),
         }
     }
 
@@ -2064,6 +2066,150 @@ mod x11_cache_tests {
             !ps.status.success() || stat.trim().is_empty(),
             "wedged zenity pid {pid_str} should be killed and reaped, ps stat={stat:?}"
         );
+    }
+
+    #[test]
+    fn open_app_gtk_launch_args_include_double_dash_for_normal_and_leading_dash_names() {
+        for app in ["org.mozilla.firefox", "--version", "-h", "--foo=bar"] {
+            let cmd = build_open_app_command(app, |bin| bin == "gtk-launch")
+                .expect("gtk-launch fallback should build command");
+            assert_eq!(cmd.get_program(), OsStr::new("gtk-launch"));
+            let args: Vec<&OsStr> = cmd.get_args().collect();
+            assert_eq!(args, vec![OsStr::new("--"), OsStr::new(app)]);
+        }
+
+        let direct = build_open_app_command("firefox", |bin| bin == "firefox")
+            .expect("direct binary should build command");
+        assert_eq!(direct.get_program(), OsStr::new("firefox"));
+        assert!(direct.get_args().next().is_none());
+
+        let missing = build_open_app_command("nonexistent-app", |_| false)
+            .expect_err("missing binary and gtk-launch should return NotFound");
+        assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[cfg(unix)]
+    fn wait_for_reaped(backend: &LinuxBackend, pid: u32, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let pid_str = pid.to_string();
+        loop {
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid_str])
+                .output()
+                .expect("run ps");
+            let stat = String::from_utf8_lossy(&ps.stdout);
+            let gone = !ps.status.success() || stat.trim().is_empty();
+            if backend.reaper.pending_count() == 0 && gone {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child pid {pid_str} should be reaped (pending={}, ps stat={stat:?})",
+                backend.reaper.pending_count()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path)
+                && let Ok(pid) = contents.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pid file {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_app_open_url_and_open_file_reap_exited_children() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = backend_with_session(SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        });
+
+        // 1. open_app: child outlives open_app's 120ms wait, then exits and is reaped in background.
+        let fake_app =
+            write_executable_script(dir.path(), "fake-app", "#!/bin/sh\nsleep 0.2\nexit 0\n");
+        let app_info = backend
+            .open_app(fake_app.to_str().expect("utf8 path"), FocusMode::Auto)
+            .expect("open_app should launch executable");
+        let app_pid = app_info.pid.expect("open_app should return child pid");
+        wait_for_reaped(&backend, app_pid, Duration::from_secs(3));
+
+        // 2. open_url (via open_url_with): child exits shortly after spawn and is reaped.
+        let url_pid_file = dir.path().join("url.pid");
+        let url_args_file = dir.path().join("url.args");
+        let fake_xdg_open = write_executable_script(
+            dir.path(),
+            "fake-xdg-open",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\nprintf '%s\\n' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\nsleep 0.05\nexit 0\n",
+                args = url_args_file.display(),
+                pid = url_pid_file.display(),
+            ),
+        );
+        backend
+            .open_url_with(
+                fake_xdg_open.to_str().expect("utf8 path"),
+                "https://example.com/reaper-test",
+                false,
+            )
+            .expect("open_url_with should launch stub");
+        let url_pid = wait_for_pid_file(&url_pid_file, Duration::from_secs(3));
+        wait_for_reaped(&backend, url_pid, Duration::from_secs(3));
+        assert_eq!(
+            std::fs::read_to_string(&url_args_file)
+                .expect("read url args")
+                .trim(),
+            "https://example.com/reaper-test"
+        );
+
+        // 3. open_file: explicit opener child exits shortly after spawn and is reaped.
+        let target_file = dir.path().join("sample.txt");
+        std::fs::write(&target_file, "hello").expect("write target file");
+        let file_pid_file = dir.path().join("file.pid");
+        let file_args_file = dir.path().join("file.args");
+        let fake_opener = write_executable_script(
+            dir.path(),
+            "fake-opener",
+            &format!(
+                "#!/bin/sh\n: > '{args}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{args}'; done\nprintf '%s\\n' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\nsleep 0.05\nexit 0\n",
+                args = file_args_file.display(),
+                pid = file_pid_file.display(),
+            ),
+        );
+        backend
+            .open_file(
+                target_file.to_str().expect("utf8 path"),
+                Some(fake_opener.to_str().expect("utf8 path")),
+                false,
+                false,
+            )
+            .expect("open_file should launch explicit opener");
+        let file_pid = wait_for_pid_file(&file_pid_file, Duration::from_secs(3));
+        wait_for_reaped(&backend, file_pid, Duration::from_secs(3));
+        let recorded_file_args: Vec<String> = std::fs::read_to_string(&file_args_file)
+            .expect("read file args")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            recorded_file_args,
+            vec!["--".to_string(), target_file.display().to_string()]
+        );
+
+        // Single shared reaper thread across all three launches.
+        assert_eq!(backend.reaper.worker_spawn_count(), 1);
     }
 }
 

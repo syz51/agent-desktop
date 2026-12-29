@@ -5,13 +5,18 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use desktop_proto::{ErrorCode, RpcError};
 
 /// Poll interval while waiting for a child process to exit before its deadline.
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Poll interval for the detached launcher child reaper while any tracked child is still alive.
+const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Default per-stream capture cap (4 MiB) for bounded stdout/stderr draining.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -189,6 +194,182 @@ pub fn run_command_with_timeout(
         stderr,
         stdin_error,
     })
+}
+
+/// Pure-safe reaper for detached launcher child processes (`open_app`, `open_url`, `open_file`).
+///
+/// Reaps exited children promptly using at most one lazily spawned background thread per reaper
+/// instance. While no tracked children are alive, the worker thread parks on a [`Condvar`] with
+/// zero polling; on [`Drop`], it sweeps already-exited children and joins the worker thread
+/// immediately without blocking on still-running detached applications.
+pub struct ChildReaper {
+    inner: Arc<ReaperInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    poll_interval: Duration,
+}
+
+struct ReaperInner {
+    state: Mutex<ReaperState>,
+    cvar: Condvar,
+}
+
+struct ReaperState {
+    children: Vec<Child>,
+    shutdown: bool,
+    worker_started: bool,
+    #[cfg(test)]
+    worker_spawns: usize,
+}
+
+impl Default for ChildReaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChildReaper {
+    /// Create a reaper using the default poll interval ([`REAPER_POLL_INTERVAL`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_poll_interval(REAPER_POLL_INTERVAL)
+    }
+
+    /// Create a reaper with a custom poll interval (clamped to at least 1 ms).
+    #[must_use]
+    pub fn with_poll_interval(poll_interval: Duration) -> Self {
+        Self {
+            inner: Arc::new(ReaperInner {
+                state: Mutex::new(ReaperState {
+                    children: Vec::new(),
+                    shutdown: false,
+                    worker_started: false,
+                    #[cfg(test)]
+                    worker_spawns: 0,
+                }),
+                cvar: Condvar::new(),
+            }),
+            worker: Mutex::new(None),
+            poll_interval: poll_interval.max(Duration::from_millis(1)),
+        }
+    }
+
+    /// Register a spawned detached [`Child`] to be reaped once it exits.
+    ///
+    /// If the child has already exited, it is reaped synchronously without spawning a worker.
+    pub fn register(&self, mut child: Child) {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Err(err) => {
+                tracing::debug!(
+                    pid = child.id(),
+                    %err,
+                    "detached child try_wait failed before registration"
+                );
+                return;
+            }
+            Ok(None) => {}
+        }
+
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_exited(&mut state.children);
+        if state.shutdown {
+            return;
+        }
+        state.children.push(child);
+        let should_spawn = !state.worker_started;
+        if should_spawn {
+            state.worker_started = true;
+        }
+        self.inner.cvar.notify_one();
+        drop(state);
+
+        if should_spawn {
+            let inner = Arc::clone(&self.inner);
+            let poll_interval = self.poll_interval;
+            match std::thread::Builder::new()
+                .name("desktop-linux-reaper".into())
+                .spawn(move || reaper_loop(&inner, poll_interval))
+            {
+                Ok(handle) => {
+                    #[cfg(test)]
+                    {
+                        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.worker_spawns += 1;
+                    }
+                    let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                    *worker = Some(handle);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to spawn detached child reaper thread");
+                    let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.worker_started = false;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .children
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_spawn_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker_spawns
+    }
+}
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            sweep_exited(&mut state.children);
+            state.shutdown = true;
+            self.inner.cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn sweep_exited(children: &mut Vec<Child>) {
+    children.retain_mut(|child| match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(_)) => false,
+        Err(err) => {
+            tracing::debug!(pid = child.id(), %err, "detached child try_wait failed");
+            false
+        }
+    });
+}
+
+fn reaper_loop(inner: &ReaperInner, poll_interval: Duration) {
+    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        sweep_exited(&mut state.children);
+        if state.shutdown {
+            break;
+        }
+        if state.children.is_empty() {
+            state = inner.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        } else {
+            let (guard, _) = inner
+                .cvar
+                .wait_timeout(state, poll_interval)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -371,6 +552,122 @@ done
         assert_eq!(
             std::fs::read_to_string(&clip_file).expect("read clip file"),
             "clipboard-data"
+        );
+    }
+
+    #[cfg(unix)]
+    fn wait_for_reaper_and_pid(reaper: &ChildReaper, pids: &[u32], timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let all_reaped = reaper.pending_count() == 0
+                && pids.iter().all(|&pid| {
+                    let pid_str = pid.to_string();
+                    let ps = Command::new("ps")
+                        .args(["-o", "stat=", "-p", &pid_str])
+                        .output()
+                        .expect("run ps");
+                    !ps.status.success() || String::from_utf8_lossy(&ps.stdout).trim().is_empty()
+                });
+            if all_reaped {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for reaper to reap pids={pids:?} (pending={})",
+                reaper.pending_count()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_reaper_reaps_exited_children_with_single_worker_thread() {
+        let reaper = ChildReaper::with_poll_interval(Duration::from_millis(20));
+
+        // 1. An already-exited child is reaped synchronously without spawning a worker thread.
+        let quick = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn quick child");
+        let quick_pid = quick.id();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", &quick_pid.to_string()])
+                .output()
+                .expect("run ps");
+            let stat = String::from_utf8_lossy(&ps.stdout);
+            if stat.trim().starts_with('Z') {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reaper.register(quick);
+        assert_eq!(reaper.pending_count(), 0);
+        assert_eq!(reaper.worker_spawn_count(), 0);
+        assert_pid_reaped(quick_pid);
+
+        // 2. First wave of live children spawns exactly one background reaper thread.
+        let mut wave1_pids = Vec::new();
+        for _ in 0..4 {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.05; exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn wave1 child");
+            wave1_pids.push(child.id());
+            reaper.register(child);
+        }
+        wait_for_reaper_and_pid(&reaper, &wave1_pids, Duration::from_secs(3));
+        assert_eq!(reaper.worker_spawn_count(), 1);
+
+        // 3. Second wave after worker parks on empty queue reuses the same single worker thread.
+        let mut wave2_pids = Vec::new();
+        for _ in 0..2 {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.05; exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn wave2 child");
+            wave2_pids.push(child.id());
+            reaper.register(child);
+        }
+        wait_for_reaper_and_pid(&reaper, &wave2_pids, Duration::from_secs(3));
+        assert_eq!(reaper.worker_spawn_count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_reaper_drop_does_not_block_on_still_running_child() {
+        let reaper = ChildReaper::with_poll_interval(Duration::from_millis(20));
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn long-lived child");
+        let pid = child.id();
+        reaper.register(child);
+        assert_eq!(reaper.pending_count(), 1);
+
+        let start = Instant::now();
+        drop(reaper);
+        let elapsed = start.elapsed();
+
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "dropping ChildReaper must not block on still-running detached children, took {elapsed:?}"
         );
     }
 }
