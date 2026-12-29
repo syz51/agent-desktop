@@ -721,7 +721,7 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
-        self.refs.resolve(ref_id)
+        atspi::resolve_ref(&self.refs, ref_id)
     }
 
     fn capture(
@@ -1482,6 +1482,30 @@ mod x11_cache_tests {
             refs,
             reaper: ChildReaper::new(),
         }
+    }
+
+    #[test]
+    fn resolve_ref_returns_fallback_entry_and_rejects_unknown_ref() {
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let resolved = backend.resolve_ref("@e1").unwrap();
+        assert_eq!(resolved.ref_id, "@e1");
+        assert_eq!(resolved.app.name, "TestApp");
+        assert_eq!(resolved.window_id, Some(1));
+        assert_eq!(
+            resolved.bounds,
+            Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 30.0,
+            })
+        );
+
+        let err = backend.resolve_ref("@e999").unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
     }
 
     #[test]

@@ -156,6 +156,9 @@ impl LinuxRefStore {
         })
     }
 
+    /// Return the cached [`ResolvedRef`] without issuing AT-SPI2 D-Bus probes.
+    ///
+    /// Live resolution (liveness check + bounds refresh) goes through [`resolve_ref`].
     pub fn resolve(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
         let entry = self.get(ref_id)?;
         Ok(ResolvedRef {
@@ -1233,8 +1236,127 @@ const LINUX_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
 /// (`org.a11y.atspi.Accessible.GetState` returns a `Vec<u32>` bitmask).
 const ATSPI_STATE_INVALID_BIT: u32 = 0;
 const ATSPI_STATE_ACTIVE_BIT: u32 = 1;
+const ATSPI_STATE_DEFUNCT_BIT: u32 = 6;
 const ATSPI_STATE_ENABLED_BIT: u32 = 8;
 const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
+
+fn apply_window_local_offset(bounds: Rect, offset: Option<(f64, f64)>) -> Rect {
+    match offset {
+        Some((dx, dy)) if bounds.is_finite() && dx.is_finite() && dy.is_finite() => Rect {
+            x: bounds.x + dx,
+            y: bounds.y + dy,
+            width: bounds.width,
+            height: bounds.height,
+        },
+        _ => bounds,
+    }
+}
+
+async fn resolve_atspi_entry_with<FStates, StatesFut, FExtents, ExtentsFut>(
+    ref_id: &str,
+    entry: AtSpiRefEntry,
+    call_timeout: Duration,
+    fetch_states: FStates,
+    fetch_extents: FExtents,
+) -> Result<ResolvedRef, RpcError>
+where
+    FStates: FnOnce() -> StatesFut,
+    StatesFut: std::future::Future<Output = Option<Vec<u32>>>,
+    FExtents: FnOnce() -> ExtentsFut,
+    ExtentsFut: std::future::Future<Output = Option<Rect>>,
+{
+    if entry.bus_name.is_empty() || entry.object_path.is_empty() {
+        return Ok(ResolvedRef {
+            ref_id: ref_id.to_string(),
+            app: entry.app,
+            window_id: entry.window_id,
+            bounds: entry.bounds,
+            actions: entry.actions,
+        });
+    }
+
+    let states = tokio::time::timeout(call_timeout, fetch_states())
+        .await
+        .map_err(|_| {
+            atspi_timeout_error(
+                &format!("Accessible.GetState for {ref_id} in {}", entry.app.name),
+                call_timeout,
+                "The target application did not respond while verifying element liveness; check if it is hung and retry.",
+            )
+        })?;
+
+    let Some(states) = states else {
+        return Err(RpcError::with_next(
+            ErrorCode::StaleRef,
+            format!("element {ref_id} is no longer valid in {}", entry.app.name),
+            "Take a fresh snapshot to inspect updated UI elements.",
+        ));
+    };
+
+    if atspi_state_has_bit(&states, ATSPI_STATE_DEFUNCT_BIT) {
+        return Err(RpcError::with_next(
+            ErrorCode::StaleRef,
+            format!("element {ref_id} is defunct in {}", entry.app.name),
+            "Take a fresh snapshot to inspect updated UI elements.",
+        ));
+    }
+
+    let live_bounds = tokio::time::timeout(call_timeout, fetch_extents())
+        .await
+        .map_err(|_| {
+            atspi_timeout_error(
+                &format!("Component.GetExtents for {ref_id} in {}", entry.app.name),
+                call_timeout,
+                "The target application did not respond while refreshing element bounds; check if it is hung and retry.",
+            )
+        })?;
+
+    let bounds = live_bounds
+        .filter(|rect| rect.is_finite() && !rect.is_empty())
+        .map(|rect| apply_window_local_offset(rect, entry.window_local_offset))
+        .or(entry.bounds);
+
+    Ok(ResolvedRef {
+        ref_id: ref_id.to_string(),
+        app: entry.app,
+        window_id: entry.window_id,
+        bounds,
+        actions: entry.actions,
+    })
+}
+
+/// Resolve a stored `@eN` element ref, probing live AT-SPI2 liveness (`Accessible.GetState`)
+/// and refreshing live geometry (`Component.GetExtents(0)`) for AT-SPI2-backed refs while
+/// keeping fallback non-AT-SPI2 window refs working without D-Bus probes.
+pub fn resolve_ref(store: &LinuxRefStore, ref_id: &str) -> Result<ResolvedRef, RpcError> {
+    let entry = store.get(ref_id)?;
+    if entry.bus_name.is_empty() || entry.object_path.is_empty() {
+        return Ok(ResolvedRef {
+            ref_id: ref_id.to_string(),
+            app: entry.app,
+            window_id: entry.window_id,
+            bounds: entry.bounds,
+            actions: entry.actions,
+        });
+    }
+
+    let ref_id_owned = ref_id.to_string();
+    block_on_dbus(async move {
+        let conn = connect_atspi_bus().await?;
+        let bus = entry.bus_name.clone();
+        let path = entry.object_path.clone();
+        let extents_bus = bus.clone();
+        let extents_path = path.clone();
+        resolve_atspi_entry_with(
+            &ref_id_owned,
+            entry,
+            ATSPI_CALL_TIMEOUT,
+            || get_states(&conn, &bus, &path),
+            || get_extents(&conn, &extents_bus, &extents_path),
+        )
+        .await
+    })
+}
 
 fn atspi_state_has_bit(states: &[u32], bit: u32) -> bool {
     let word = (bit / 32) as usize;
@@ -2045,7 +2167,13 @@ async fn get_extents(conn: &Connection, bus: &str, path: &str) -> Option<Rect> {
         .await
         .ok()?;
     // coord_type 0 = ATSPI_COORD_TYPE_SCREEN
-    let (x, y, w, h): (i32, i32, i32, i32) = proxy.call("GetExtents", &(0u32,)).await.ok()?;
+    let (x, y, w, h): (i32, i32, i32, i32) = match proxy.call("GetExtents", &(0u32,)).await {
+        Ok(extents) => extents,
+        Err(_) => {
+            evict_closed_atspi_conn(conn);
+            return None;
+        }
+    };
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -4269,5 +4397,304 @@ mod tests {
                 height: 32.0,
             })
         );
+    }
+
+    fn test_live_ref_entry(
+        bounds: Option<Rect>,
+        window_local_offset: Option<(f64, f64)>,
+    ) -> AtSpiRefEntry {
+        AtSpiRefEntry {
+            ref_id: "@e7".into(),
+            bus_name: ":1.42".into(),
+            object_path: "/org/a11y/atspi/accessible/7".into(),
+            app: test_app_info("Editor"),
+            window_id: Some(77),
+            bounds,
+            actions: vec![ElementAction::Press],
+            is_password: false,
+            window_local_offset,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_atspi_entry_with_refreshes_live_bounds_and_applies_wayland_offset() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+
+        let cached = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 24.0,
+        };
+        let moved = Rect {
+            x: 150.0,
+            y: 260.0,
+            width: 90.0,
+            height: 30.0,
+        };
+
+        // 1. Live non-Wayland node refreshes bounds directly from Component.GetExtents(0).
+        let resolved = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(Some(cached), None),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async { Some(moved) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.ref_id, "@e7");
+        assert_eq!(resolved.app.name, "Editor");
+        assert_eq!(resolved.window_id, Some(77));
+        assert_eq!(resolved.bounds, Some(moved));
+        assert_eq!(resolved.actions, vec![ElementAction::Press]);
+
+        // 2. Wayland window-local ref re-applies entry.window_local_offset to live GetExtents(0).
+        let wayland_cached = Rect {
+            x: 22.0,
+            y: 80.0,
+            width: 30.0,
+            height: 28.0,
+        };
+        let wayland_live_local = Rect {
+            x: 40.0,
+            y: 62.0,
+            width: 36.0,
+            height: 28.0,
+        };
+        let resolved = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(Some(wayland_cached), Some((12.0, 38.0))),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async { Some(wayland_live_local) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.bounds,
+            Some(Rect {
+                x: 52.0,
+                y: 100.0,
+                width: 36.0,
+                height: 28.0,
+            })
+        );
+
+        // 3. Live node without Component extents falls back to cached entry.bounds without
+        //    double-applying window_local_offset (and empty state bitsets still count as alive).
+        let resolved = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(Some(wayland_cached), Some((12.0, 38.0))),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(Vec::new()) },
+            || async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.bounds, Some(wayland_cached));
+
+        // 4. Empty or non-finite live extents also fall back cleanly to cached entry.bounds.
+        let resolved = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(Some(cached), None),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![0, 0]) },
+            || async {
+                Some(Rect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 0.0,
+                    height: 10.0,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.bounds, Some(cached));
+    }
+
+    #[tokio::test]
+    async fn resolve_atspi_entry_with_returns_stale_ref_for_defunct_or_vanished_objects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const DEFUNCT: u32 = 1u32 << ATSPI_STATE_DEFUNCT_BIT;
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        let cached = Some(Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 24.0,
+        });
+
+        // 1. Missing/vanished object on D-Bus (GetState -> None) returns StaleRef with Next hint
+        //    and never queries GetExtents.
+        let extents_called = Arc::new(AtomicBool::new(false));
+        let extents_called_clone = Arc::clone(&extents_called);
+        let err = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(cached, None),
+            ATSPI_CALL_TIMEOUT,
+            || async { None },
+            || async move {
+                extents_called_clone.store(true, Ordering::SeqCst);
+                cached
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+        assert!(err.message.contains("@e7"), "msg: {}", err.message);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(
+            !extents_called.load(Ordering::SeqCst),
+            "vanished object must not invoke GetExtents"
+        );
+
+        // 2. Object carrying ATSPI_STATE_DEFUNCT (bit 6) returns StaleRef with Next hint and
+        //    never queries GetExtents.
+        for states in [vec![DEFUNCT, 0], vec![DEFUNCT | ENABLED, 0]] {
+            let extents_called = Arc::new(AtomicBool::new(false));
+            let extents_called_clone = Arc::clone(&extents_called);
+            let err = resolve_atspi_entry_with(
+                "@e7",
+                test_live_ref_entry(cached, None),
+                ATSPI_CALL_TIMEOUT,
+                || async move { Some(states) },
+                || async move {
+                    extents_called_clone.store(true, Ordering::SeqCst);
+                    cached
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+            assert!(err.message.contains("@e7"), "msg: {}", err.message);
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+            assert!(
+                !extents_called.load(Ordering::SeqCst),
+                "defunct object must not invoke GetExtents"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_atspi_entry_with_propagates_timeout_on_stalled_get_state_or_get_extents() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        let short = Duration::from_millis(30);
+        let cached = Some(Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 24.0,
+        });
+
+        // 1. Stalled GetState returns ErrorCode::Timeout promptly with Next hint and skips GetExtents.
+        let extents_called = Arc::new(AtomicBool::new(false));
+        let extents_called_clone = Arc::clone(&extents_called);
+        let started = Instant::now();
+        let err = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(cached, None),
+            short,
+            std::future::pending::<Option<Vec<u32>>>,
+            || async move {
+                extents_called_clone.store(true, Ordering::SeqCst);
+                cached
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !extents_called.load(Ordering::SeqCst),
+            "timed-out GetState must not invoke GetExtents"
+        );
+
+        // 2. Stalled GetExtents returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(cached, None),
+            short,
+            || async { Some(vec![ENABLED, 0]) },
+            std::future::pending::<Option<Rect>>,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn resolve_ref_skips_atspi_probes_for_fallback_non_atspi_refs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cached = Rect {
+            x: 5.0,
+            y: 15.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let fallback_entry = AtSpiRefEntry {
+            ref_id: "@e1".into(),
+            bus_name: String::new(),
+            object_path: String::new(),
+            app: test_app_info("xterm"),
+            window_id: Some(42),
+            bounds: Some(cached),
+            actions: vec![ElementAction::Press],
+            is_password: false,
+            window_local_offset: None,
+        };
+
+        // 1. Helper short-circuits fallback refs without invoking GetState or GetExtents.
+        let probed = Arc::new(AtomicBool::new(false));
+        let probed_states = Arc::clone(&probed);
+        let probed_extents = Arc::clone(&probed);
+        let resolved = resolve_atspi_entry_with(
+            "@e1",
+            fallback_entry,
+            ATSPI_CALL_TIMEOUT,
+            || async move {
+                probed_states.store(true, Ordering::SeqCst);
+                None
+            },
+            || async move {
+                probed_extents.store(true, Ordering::SeqCst);
+                None
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!probed.load(Ordering::SeqCst));
+        assert_eq!(resolved.ref_id, "@e1");
+        assert_eq!(resolved.app.name, "xterm");
+        assert_eq!(resolved.window_id, Some(42));
+        assert_eq!(resolved.bounds, Some(cached));
+
+        // 2. Public resolve_ref works synchronously on fallback window snapshot refs without a D-Bus bus,
+        //    and returns StaleRef with Next hint for unknown refs.
+        let store = LinuxRefStore::new();
+        let win = make_window(42, "xterm", 1234);
+        let snap = fallback_window_snapshot(&store, &[win], &SnapshotParams::default());
+        let resolved = resolve_ref(&store, &snap.root.ref_id).unwrap();
+        assert_eq!(resolved.ref_id, "@e1");
+        assert_eq!(resolved.app.name, "xterm");
+        assert_eq!(resolved.window_id, Some(42));
+        assert_eq!(resolved.bounds, Some(make_window(42, "xterm", 1234).bounds));
+
+        let err = resolve_ref(&store, "@e999").unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
     }
 }
