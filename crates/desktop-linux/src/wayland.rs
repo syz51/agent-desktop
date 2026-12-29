@@ -731,7 +731,7 @@ fn position_wayland_cursor(point: Point) -> Result<&'static str, RpcError> {
     Ok("ydotool")
 }
 
-/// Linux evdev keycodes for modifier keys pressed around `ydotool` pointer actions.
+/// Linux evdev keycodes for modifier keys pressed around `ydotool` pointer and keyboard actions.
 fn ydotool_modifier_codes(mods: Modifiers) -> Vec<&'static str> {
     let mut codes = Vec::new();
     if mods.ctrl {
@@ -950,23 +950,37 @@ fn sleep_abortable(stop: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
     }
 }
 
-/// Save clipboard, write `text` via `wl-copy`, send `Ctrl+V` via `wtype`, and restore or clear clipboard.
-pub fn wayland_paste_text(stop: &AtomicBool, text: &str) -> Result<StepExecInfo, RpcError> {
-    crate::check_stop_flag(stop)?;
-    if !command_exists("wl-copy") {
+fn check_wayland_paste_tools(
+    has_wl_copy: bool,
+    has_wtype: bool,
+    has_ydotool: bool,
+) -> Result<(), RpcError> {
+    if !has_wl_copy {
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
             "pure Wayland clipboard paste requires wl-copy (wl-clipboard)",
             "Install wl-clipboard (`sudo apt install wl-clipboard`), use method=\"type\", or run `desktopd --xvfb`.",
         ));
     }
-    if !command_exists("wtype") {
+    if !has_wtype && !has_ydotool {
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
-            "pure Wayland clipboard paste requires wtype to send Ctrl+V",
-            "Install wtype, use method=\"type\", or run `desktopd --xvfb`.",
+            "pure Wayland clipboard paste requires wtype or ydotool to send Ctrl+V",
+            "Install wtype or ydotool/ydotoold, use method=\"type\", or run `desktopd --xvfb`.",
         ));
     }
+    Ok(())
+}
+
+/// Save clipboard, write `text` via `wl-copy`, send `Ctrl+V` via `wtype` or `ydotool`, and
+/// restore or clear clipboard.
+pub fn wayland_paste_text(stop: &AtomicBool, text: &str) -> Result<StepExecInfo, RpcError> {
+    crate::check_stop_flag(stop)?;
+    check_wayland_paste_tools(
+        command_exists("wl-copy"),
+        command_exists("wtype"),
+        command_exists("ydotool"),
+    )?;
     wayland_paste_text_with(
         stop,
         text,
@@ -1156,16 +1170,89 @@ pub fn xkb_keysym_name(key: KeyCode) -> &'static str {
     }
 }
 
-pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, RpcError> {
-    if !command_exists("wtype") {
-        return Err(RpcError::with_next(
-            ErrorCode::BackendError,
-            "pure Wayland key combos require wtype (or X11/XWayland/Xvfb)",
-            "Install wtype or run under X11/Xvfb.",
-        ));
+/// Linux evdev keycodes (`linux/input-event-codes.h`) for `ydotool key <code:1|0>`.
+#[must_use]
+pub fn linux_evdev_keycode(key: KeyCode) -> u16 {
+    match key {
+        KeyCode::A => 30,
+        KeyCode::B => 48,
+        KeyCode::C => 46,
+        KeyCode::D => 32,
+        KeyCode::E => 18,
+        KeyCode::F => 33,
+        KeyCode::G => 34,
+        KeyCode::H => 35,
+        KeyCode::I => 23,
+        KeyCode::J => 36,
+        KeyCode::K => 37,
+        KeyCode::L => 38,
+        KeyCode::M => 50,
+        KeyCode::N => 49,
+        KeyCode::O => 24,
+        KeyCode::P => 25,
+        KeyCode::Q => 16,
+        KeyCode::R => 19,
+        KeyCode::S => 31,
+        KeyCode::T => 20,
+        KeyCode::U => 22,
+        KeyCode::V => 47,
+        KeyCode::W => 17,
+        KeyCode::X => 45,
+        KeyCode::Y => 21,
+        KeyCode::Z => 44,
+        KeyCode::Digit0 => 11,
+        KeyCode::Digit1 => 2,
+        KeyCode::Digit2 => 3,
+        KeyCode::Digit3 => 4,
+        KeyCode::Digit4 => 5,
+        KeyCode::Digit5 => 6,
+        KeyCode::Digit6 => 7,
+        KeyCode::Digit7 => 8,
+        KeyCode::Digit8 => 9,
+        KeyCode::Digit9 => 10,
+        KeyCode::Minus => 12,
+        KeyCode::Equal => 13,
+        KeyCode::LeftBracket => 26,
+        KeyCode::RightBracket => 27,
+        KeyCode::Backslash => 43,
+        KeyCode::Semicolon => 39,
+        KeyCode::Quote => 40,
+        KeyCode::Comma => 51,
+        KeyCode::Period => 52,
+        KeyCode::Slash => 53,
+        KeyCode::Grave => 41,
+        KeyCode::Return => 28,
+        KeyCode::Tab => 15,
+        KeyCode::Space => 57,
+        KeyCode::Backspace => 14,
+        KeyCode::Delete => 111,
+        KeyCode::Escape => 1,
+        KeyCode::Home => 102,
+        KeyCode::End => 107,
+        KeyCode::PageUp => 104,
+        KeyCode::PageDown => 109,
+        KeyCode::Left => 105,
+        KeyCode::Right => 106,
+        KeyCode::Up => 103,
+        KeyCode::Down => 108,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
     }
+}
+
+fn build_wtype_key_args(combo: KeyCombo) -> Vec<&'static str> {
     let key_name = xkb_keysym_name(combo.key);
-    let mut args: Vec<&str> = Vec::new();
+    let mut args: Vec<&'static str> = Vec::new();
     if combo.modifiers.ctrl {
         args.extend(["-M", "ctrl"]);
     }
@@ -1191,21 +1278,111 @@ pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, Rp
     if combo.modifiers.ctrl {
         args.extend(["-m", "ctrl"]);
     }
+    args
+}
 
-    let count = repeat.max(1);
+fn build_ydotool_key_args(combo: KeyCombo, repeat: u8) -> Vec<String> {
+    let mod_codes = ydotool_modifier_codes(combo.modifiers);
+    let key_code = linux_evdev_keycode(combo.key);
+    let key_down = format!("{key_code}:1");
+    let key_up = format!("{key_code}:0");
+    let count = usize::from(repeat.max(1));
+
+    let mut args = Vec::with_capacity(1 + mod_codes.len() * 2 + count * 2);
+    args.push("key".to_string());
+    for code in &mod_codes {
+        args.push(format!("{code}:1"));
+    }
     for _ in 0..count {
-        let status = run_wtype_with(OsStr::new("wtype"), &args, WAYLAND_INPUT_TIMEOUT)?;
-        if !status.success() {
-            return Err(RpcError::new(
-                ErrorCode::BackendError,
-                format!("wtype exited with non-zero status for {key_name}"),
-            ));
+        args.push(key_down.clone());
+        args.push(key_up.clone());
+    }
+    for code in mod_codes.into_iter().rev() {
+        args.push(format!("{code}:0"));
+    }
+    args
+}
+
+pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, RpcError> {
+    wayland_key_combo_with(
+        combo,
+        repeat,
+        command_exists("wtype"),
+        command_exists("ydotool"),
+        |args| {
+            run_wtype_with(OsStr::new("wtype"), args, WAYLAND_INPUT_TIMEOUT)
+                .map(|status| status.success())
+        },
+        run_ydotool,
+    )
+}
+
+fn wayland_key_combo_with<FWtype, FYdotool>(
+    combo: KeyCombo,
+    repeat: u8,
+    has_wtype: bool,
+    has_ydotool: bool,
+    mut run_wtype: FWtype,
+    mut run_ydotool_cmd: FYdotool,
+) -> Result<StepExecInfo, RpcError>
+where
+    FWtype: FnMut(&[&str]) -> Result<bool, RpcError>,
+    FYdotool: FnMut(&[&str]) -> Result<(), RpcError>,
+{
+    let key_name = xkb_keysym_name(combo.key);
+    let count = repeat.max(1);
+    let mut wtype_exited_nonzero = false;
+    let mut remaining = count;
+
+    if has_wtype {
+        let args = build_wtype_key_args(combo);
+        for done in 0..count {
+            match run_wtype(&args) {
+                Ok(true) => {}
+                Ok(false) => {
+                    wtype_exited_nonzero = true;
+                    remaining = count - done;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !wtype_exited_nonzero {
+            return Ok(StepExecInfo {
+                detail: format!("wtype pressed {key_name} x{count}"),
+                used_background: false,
+            });
         }
     }
-    Ok(StepExecInfo {
-        detail: format!("wtype pressed {key_name} x{count}"),
-        used_background: false,
-    })
+
+    if has_ydotool {
+        let owned = build_ydotool_key_args(combo, remaining);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        run_ydotool_cmd(&refs)?;
+        let tool = if remaining < count {
+            "wtype+ydotool"
+        } else {
+            "ydotool"
+        };
+        return Ok(StepExecInfo {
+            detail: format!("{tool} pressed {key_name} x{count}"),
+            used_background: false,
+        });
+    }
+
+    if wtype_exited_nonzero {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!("wtype exited with non-zero status for {key_name}"),
+            "Install and start ydotoold/ydotool, check compositor virtual-keyboard support, or run under X11/Xvfb.",
+        ));
+    }
+
+    Err(RpcError::with_next(
+        ErrorCode::BackendError,
+        "pure Wayland key combos require wtype or ydotool (or X11/XWayland/Xvfb)",
+        "Install wtype or ydotool/ydotoold, or run under X11/Xvfb.",
+    ))
 }
 
 fn run_wtype_with(bin: &OsStr, args: &[&str], timeout: Duration) -> Result<ExitStatus, RpcError> {
@@ -2084,5 +2261,412 @@ mod tests {
             .map(ToOwned::to_owned)
             .collect();
         assert_eq!(recorded, vec!["-t", "png", "-o", "HEADLESS-1", "-"]);
+    }
+
+    #[test]
+    fn linux_evdev_keycode_maps_all_keycodes_uniquely_and_accurately() {
+        use std::collections::HashSet;
+
+        let all_keys = [
+            KeyCode::A,
+            KeyCode::B,
+            KeyCode::C,
+            KeyCode::D,
+            KeyCode::E,
+            KeyCode::F,
+            KeyCode::G,
+            KeyCode::H,
+            KeyCode::I,
+            KeyCode::J,
+            KeyCode::K,
+            KeyCode::L,
+            KeyCode::M,
+            KeyCode::N,
+            KeyCode::O,
+            KeyCode::P,
+            KeyCode::Q,
+            KeyCode::R,
+            KeyCode::S,
+            KeyCode::T,
+            KeyCode::U,
+            KeyCode::V,
+            KeyCode::W,
+            KeyCode::X,
+            KeyCode::Y,
+            KeyCode::Z,
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+            KeyCode::Minus,
+            KeyCode::Equal,
+            KeyCode::LeftBracket,
+            KeyCode::RightBracket,
+            KeyCode::Backslash,
+            KeyCode::Semicolon,
+            KeyCode::Quote,
+            KeyCode::Comma,
+            KeyCode::Period,
+            KeyCode::Slash,
+            KeyCode::Grave,
+            KeyCode::Return,
+            KeyCode::Tab,
+            KeyCode::Space,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Escape,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::F1,
+            KeyCode::F2,
+            KeyCode::F3,
+            KeyCode::F4,
+            KeyCode::F5,
+            KeyCode::F6,
+            KeyCode::F7,
+            KeyCode::F8,
+            KeyCode::F9,
+            KeyCode::F10,
+            KeyCode::F11,
+            KeyCode::F12,
+        ];
+
+        // Every KeyCode maps to a unique non-zero Linux evdev code distinct from modifiers.
+        let modifier_codes: HashSet<u16> = [29, 42, 56, 125].into_iter().collect();
+        let mut seen = HashSet::with_capacity(all_keys.len());
+        for key in all_keys {
+            let code = linux_evdev_keycode(key);
+            assert_ne!(code, 0, "evdev code for {key:?} must be non-zero");
+            assert!(
+                !modifier_codes.contains(&code),
+                "evdev code {code} for {key:?} collides with a modifier keycode"
+            );
+            assert!(seen.insert(code), "duplicate evdev code {code} for {key:?}");
+        }
+        assert_eq!(seen.len(), all_keys.len());
+
+        // Spot-check Linux input-event-codes.h values across every key group.
+        let expected = [
+            // Letters
+            (KeyCode::A, 30),
+            (KeyCode::C, 46),
+            (KeyCode::Q, 16),
+            (KeyCode::V, 47),
+            (KeyCode::Z, 44),
+            // Digits
+            (KeyCode::Digit1, 2),
+            (KeyCode::Digit9, 10),
+            (KeyCode::Digit0, 11),
+            // Control & navigation
+            (KeyCode::Escape, 1),
+            (KeyCode::Backspace, 14),
+            (KeyCode::Tab, 15),
+            (KeyCode::Return, 28),
+            (KeyCode::Space, 57),
+            (KeyCode::Home, 102),
+            (KeyCode::Up, 103),
+            (KeyCode::PageUp, 104),
+            (KeyCode::Left, 105),
+            (KeyCode::Right, 106),
+            (KeyCode::End, 107),
+            (KeyCode::Down, 108),
+            (KeyCode::PageDown, 109),
+            (KeyCode::Delete, 111),
+            // F-keys (F1..F10 contiguous 59..68; F11/F12 are 87/88)
+            (KeyCode::F1, 59),
+            (KeyCode::F10, 68),
+            (KeyCode::F11, 87),
+            (KeyCode::F12, 88),
+            // Punctuation
+            (KeyCode::Minus, 12),
+            (KeyCode::Equal, 13),
+            (KeyCode::LeftBracket, 26),
+            (KeyCode::RightBracket, 27),
+            (KeyCode::Semicolon, 39),
+            (KeyCode::Quote, 40),
+            (KeyCode::Grave, 41),
+            (KeyCode::Backslash, 43),
+            (KeyCode::Comma, 51),
+            (KeyCode::Period, 52),
+            (KeyCode::Slash, 53),
+        ];
+        for (key, evdev) in expected {
+            assert_eq!(
+                linux_evdev_keycode(key),
+                evdev,
+                "unexpected evdev code for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_ydotool_key_args_holds_taps_and_releases_modifiers_in_reverse_order() {
+        let plain = build_ydotool_key_args(
+            KeyCombo {
+                key: KeyCode::Return,
+                modifiers: Modifiers::default(),
+            },
+            0, // clamped to 1
+        );
+        assert_eq!(plain, vec!["key", "28:1", "28:0"]);
+
+        let ctrl_v = build_ydotool_key_args(
+            KeyCombo {
+                key: KeyCode::V,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            },
+            1,
+        );
+        assert_eq!(ctrl_v, vec!["key", "29:1", "47:1", "47:0", "29:0"]);
+
+        let all_mods_repeated = build_ydotool_key_args(
+            KeyCombo {
+                key: KeyCode::A,
+                modifiers: Modifiers {
+                    cmd: true,
+                    ctrl: true,
+                    alt: true,
+                    shift: true,
+                    fn_key: false,
+                },
+            },
+            2,
+        );
+        assert_eq!(
+            all_mods_repeated,
+            vec![
+                "key", "29:1", "42:1", "56:1", "125:1", "30:1", "30:0", "30:1", "30:0", "125:0",
+                "56:0", "42:0", "29:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_key_combo_falls_back_to_ydotool_and_propagates_timeout() {
+        let ctrl_a = KeyCombo {
+            key: KeyCode::A,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        };
+
+        // 1. Prefers wtype when available and succeeds without calling ydotool.
+        let mut wtype_calls = Vec::new();
+        let info = wayland_key_combo_with(
+            ctrl_a,
+            2,
+            true,
+            true,
+            |args| {
+                wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(true)
+            },
+            |_| unreachable!("ydotool must not run when wtype succeeds"),
+        )
+        .expect("wtype ok");
+        assert_eq!(info.detail, "wtype pressed a x2");
+        assert_eq!(wtype_calls.len(), 2);
+        assert_eq!(wtype_calls[0], vec!["-M", "ctrl", "-k", "a", "-m", "ctrl"]);
+
+        // 2. Missing wtype falls back cleanly to ydotool key.
+        let mut ydo_calls = Vec::new();
+        let info = wayland_key_combo_with(
+            ctrl_a,
+            1,
+            false,
+            true,
+            |_| unreachable!("wtype is unavailable"),
+            |args| {
+                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .expect("ydotool fallback when wtype absent");
+        assert_eq!(info.detail, "ydotool pressed a x1");
+        assert_eq!(ydo_calls, vec![vec!["key", "29:1", "30:1", "30:0", "29:0"]]);
+
+        // 3. Non-zero wtype exit falls back to ydotool key with full repeat count.
+        let mut ydo_calls = Vec::new();
+        let info = wayland_key_combo_with(
+            ctrl_a,
+            2,
+            true,
+            true,
+            |_| Ok(false),
+            |args| {
+                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .expect("ydotool fallback on wtype non-zero");
+        assert_eq!(info.detail, "ydotool pressed a x2");
+        assert_eq!(
+            ydo_calls,
+            vec![vec!["key", "29:1", "30:1", "30:0", "30:1", "30:0", "29:0"]]
+        );
+
+        // 4. Mid-repeat non-zero wtype exit only sends the remaining taps via ydotool.
+        let mut attempt = 0u8;
+        let mut ydo_calls = Vec::new();
+        let info = wayland_key_combo_with(
+            ctrl_a,
+            3,
+            true,
+            true,
+            |_| {
+                attempt += 1;
+                Ok(attempt == 1)
+            },
+            |args| {
+                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .expect("ydotool finishes remaining repeats");
+        assert_eq!(info.detail, "wtype+ydotool pressed a x3");
+        assert_eq!(
+            ydo_calls,
+            vec![vec!["key", "29:1", "30:1", "30:0", "30:1", "30:0", "29:0"]]
+        );
+
+        // 5. Timeout from wtype propagates immediately without retrying ydotool.
+        let err = wayland_key_combo_with(
+            ctrl_a,
+            1,
+            true,
+            true,
+            |_| Err(RpcError::new(ErrorCode::Timeout, "wtype timed out")),
+            |_| unreachable!("must not fall back to ydotool after wtype Timeout"),
+        )
+        .expect_err("wtype timeout must propagate");
+        assert_eq!(err.code, ErrorCode::Timeout);
+
+        // 6. Non-zero wtype exit with no ydotool returns BackendError with actionable next hint.
+        let err = wayland_key_combo_with(
+            ctrl_a,
+            1,
+            true,
+            false,
+            |_| Ok(false),
+            |_| unreachable!("ydotool is unavailable"),
+        )
+        .expect_err("wtype fail without ydotool");
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.next.is_some());
+
+        // 7. Neither wtype nor ydotool returns BackendError mentioning both tools.
+        let err = wayland_key_combo_with(
+            ctrl_a,
+            1,
+            false,
+            false,
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .expect_err("neither tool available");
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("wtype or ydotool"));
+        assert!(err.next.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wayland_key_combo_subprocess_timeout_does_not_invoke_ydotool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wtype_slow =
+            write_executable_script(dir.path(), "wtype-slow", "#!/bin/sh\nexec sleep 60\n");
+        let combo = KeyCombo {
+            key: KeyCode::Return,
+            modifiers: Modifiers::default(),
+        };
+
+        let err = wayland_key_combo_with(
+            combo,
+            1,
+            true,
+            true,
+            |args| {
+                run_wtype_with(wtype_slow.as_os_str(), args, Duration::from_millis(120))
+                    .map(|status| status.success())
+            },
+            |_| unreachable!("must not fall back to ydotool after wtype subprocess Timeout"),
+        )
+        .expect_err("stalled wtype must time out immediately");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+    }
+
+    #[test]
+    fn wayland_paste_accepts_wl_copy_plus_ydotool_without_wtype() {
+        // Availability check matrix.
+        check_wayland_paste_tools(true, false, true).expect("wl-copy + ydotool allowed");
+        check_wayland_paste_tools(true, true, false).expect("wl-copy + wtype allowed");
+        check_wayland_paste_tools(true, true, true).expect("all tools allowed");
+
+        let missing_clip =
+            check_wayland_paste_tools(false, false, true).expect_err("wl-copy required");
+        assert_eq!(missing_clip.code, ErrorCode::BackendError);
+        assert!(missing_clip.message.contains("wl-copy"));
+
+        let missing_key =
+            check_wayland_paste_tools(true, false, false).expect_err("wtype or ydotool required");
+        assert_eq!(missing_key.code, ErrorCode::BackendError);
+        assert!(missing_key.message.contains("wtype or ydotool"));
+        assert!(missing_key.next.is_some());
+
+        // End-to-end paste using ydotool key fallback when wtype is absent.
+        let stop = AtomicBool::new(false);
+        let ydo_args = std::cell::RefCell::new(Vec::new());
+        let writes = std::cell::RefCell::new(Vec::new());
+        let info = wayland_paste_text_with(
+            &stop,
+            "pasted via ydotool",
+            || Some("before".into()),
+            |s| {
+                writes.borrow_mut().push(s.to_string());
+                Ok(())
+            },
+            || unreachable!("should restore previous clipboard"),
+            |combo| {
+                wayland_key_combo_with(
+                    combo,
+                    1,
+                    false,
+                    true,
+                    |_| unreachable!("wtype is absent"),
+                    |args| {
+                        ydo_args
+                            .borrow_mut()
+                            .push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                        Ok(())
+                    },
+                )
+                .map(|_| ())
+            },
+            |_| Ok(()),
+        )
+        .expect("paste succeeds with wl-copy + ydotool");
+        assert_eq!(info.detail, "wl-clipboard pasted 18 chars");
+        assert_eq!(writes.into_inner(), vec!["pasted via ydotool", "before"]);
+        assert_eq!(
+            ydo_args.into_inner(),
+            vec![vec!["key", "29:1", "47:1", "47:0", "29:0"]]
+        );
     }
 }
