@@ -26,7 +26,7 @@ const DEFAULT_MAX_NODES: usize = 250;
 const WALK_BUDGET: Duration = Duration::from_millis(250);
 const ATSPI_LIVENESS_TIMEOUT: Duration = Duration::from_millis(150);
 const ATSPI_DIAL_TIMEOUT: Duration = Duration::from_millis(1000);
-const ATSPI_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const ATSPI_CALL_TIMEOUT: Duration = Duration::from_millis(500);
 const ATSPI_APP_NAME_TIMEOUT: Duration = Duration::from_millis(150);
 const ATSPI_MENU_SEARCH_BUDGET: Duration = Duration::from_millis(1000);
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
@@ -1268,11 +1268,11 @@ const LINUX_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
 const ATSPI_STATE_INVALID_BIT: u32 = 0;
 const ATSPI_STATE_ACTIVE_BIT: u32 = 1;
 const ATSPI_STATE_CHECKED_BIT: u32 = 4;
-const ATSPI_STATE_DEFUNCT_BIT: u32 = 6;
-const ATSPI_STATE_ENABLED_BIT: u32 = 8;
+pub(crate) const ATSPI_STATE_DEFUNCT_BIT: u32 = 6;
+pub(crate) const ATSPI_STATE_ENABLED_BIT: u32 = 8;
 const ATSPI_STATE_FOCUSED_BIT: u32 = 12;
 const ATSPI_STATE_SELECTED_BIT: u32 = 23;
-const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
+pub(crate) const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
 
 fn apply_window_local_offset(bounds: Rect, offset: Option<(f64, f64)>) -> Rect {
     match offset {
@@ -1286,7 +1286,7 @@ fn apply_window_local_offset(bounds: Rect, offset: Option<(f64, f64)>) -> Rect {
     }
 }
 
-async fn resolve_atspi_entry_with<FStates, StatesFut, FExtents, ExtentsFut>(
+pub(crate) async fn resolve_atspi_entry_with<FStates, StatesFut, FExtents, ExtentsFut>(
     ref_id: &str,
     entry: AtSpiRefEntry,
     call_timeout: Duration,
@@ -1359,11 +1359,11 @@ where
     })
 }
 
-/// Resolve a stored `@eN` element ref, probing live AT-SPI2 liveness (`Accessible.GetState`)
-/// and refreshing live geometry (`Component.GetExtents(0)`) for AT-SPI2-backed refs while
-/// keeping fallback non-AT-SPI2 window refs working without D-Bus probes.
-pub fn resolve_ref(store: &LinuxRefStore, ref_id: &str) -> Result<ResolvedRef, RpcError> {
-    let entry = store.get(ref_id)?;
+/// Probe live AT-SPI2 liveness (`Accessible.GetState`) and refresh live geometry
+/// (`Component.GetExtents(0)`) for an already-fetched [`AtSpiRefEntry`], preserving any
+/// Wayland `window_local_offset` and keeping fallback non-AT-SPI2 entries working without
+/// D-Bus probes.
+pub fn resolve_entry(ref_id: &str, entry: AtSpiRefEntry) -> Result<ResolvedRef, RpcError> {
     if entry.bus_name.is_empty() || entry.object_path.is_empty() {
         return Ok(ResolvedRef {
             ref_id: ref_id.to_string(),
@@ -1390,6 +1390,14 @@ pub fn resolve_ref(store: &LinuxRefStore, ref_id: &str) -> Result<ResolvedRef, R
         )
         .await
     })
+}
+
+/// Resolve a stored `@eN` element ref, probing live AT-SPI2 liveness (`Accessible.GetState`)
+/// and refreshing live geometry (`Component.GetExtents(0)`) for AT-SPI2-backed refs while
+/// keeping fallback non-AT-SPI2 window refs working without D-Bus probes.
+pub fn resolve_ref(store: &LinuxRefStore, ref_id: &str) -> Result<ResolvedRef, RpcError> {
+    let entry = store.get(ref_id)?;
+    resolve_entry(ref_id, entry)
 }
 
 fn atspi_state_has_bit(states: &[u32], bit: u32) -> bool {
@@ -5319,6 +5327,10 @@ mod tests {
         assert_eq!(resolved.app.name, "xterm");
         assert_eq!(resolved.window_id, Some(42));
         assert_eq!(resolved.bounds, Some(make_window(42, "xterm", 1234).bounds));
+
+        let direct = resolve_entry("@e1", store.get("@e1").unwrap()).unwrap();
+        assert_eq!(direct.ref_id, "@e1");
+        assert_eq!(direct.bounds, resolved.bounds);
 
         let err = resolve_ref(&store, "@e999").unwrap_err();
         assert_eq!(err.code, ErrorCode::StaleRef);

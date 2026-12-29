@@ -781,37 +781,18 @@ impl PlatformBackend for LinuxBackend {
         click_mode: ClickMode,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        let entry = self.refs.get(ref_id)?;
-        let try_semantic = click_mode != ClickMode::Pointer
-            && button == MouseButton::Left
-            && count <= 1
-            && mods.is_empty()
-            && focus_mode != FocusMode::Foreground
-            && !entry.bus_name.is_empty();
-
-        if try_semantic && matches!(atspi::do_action(&entry), Ok(true)) {
-            return Ok(StepExecInfo {
-                detail: format!("AT-SPI DoAction on {ref_id}"),
-                used_background: true,
-            });
-        }
-
-        if click_mode == ClickMode::Semantic || focus_mode == FocusMode::Background {
-            return Err(RpcError::with_next(
-                ErrorCode::RequiresFocus,
-                format!("element {ref_id} does not support background AT-SPI Action"),
-                "Use focus_mode=\"auto\" or click_mode=\"pointer\" to click its bounds.",
-            ));
-        }
-
-        let bounds = entry.bounds.ok_or_else(|| {
-            RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("element {ref_id} has no bounding box to click"),
-                "Take a screenshot and click explicit coordinates or pick a bounded element.",
-            )
-        })?;
-        self.click_point(bounds.center(), button, count, mods, focus_mode)
+        click_ref_with(
+            &self.refs,
+            ref_id,
+            button,
+            count,
+            mods,
+            click_mode,
+            focus_mode,
+            atspi::do_action,
+            atspi::resolve_entry,
+            |pt| self.click_point(pt, button, count, mods, focus_mode),
+        )
     }
 
     fn click_point(
@@ -876,136 +857,104 @@ impl PlatformBackend for LinuxBackend {
         method: TextMethod,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        // Tier 1: Background AT-SPI2 EditableText.SetTextContents (zero focus steal!).
-        let mut resolved_entry = None;
-        if let Some(rid) = ref_id
-            && matches!(method, TextMethod::Auto | TextMethod::Ax)
-        {
-            let entry = self.refs.get(rid)?;
-            if !entry.bus_name.is_empty()
-                && !submit
-                && replace
-                && matches!(atspi::set_editable_text(&entry, text), Ok(true))
-            {
-                return Ok(StepExecInfo {
-                    detail: format!(
-                        "AT-SPI SetTextContents on {rid} ({} chars)",
-                        text.chars().count()
-                    ),
-                    used_background: true,
-                });
-            }
-            if method == TextMethod::Ax {
-                return Err(RpcError::with_next(
-                    ErrorCode::RequiresFocus,
-                    format!("background AT-SPI text entry unavailable for {rid}"),
-                    "Use focus_mode=\"auto\" or method=\"auto\" to fall back to clipboard paste / XTest.",
-                ));
-            }
-            resolved_entry = Some(entry);
-        } else if method == TextMethod::Ax {
-            return Err(RpcError::with_next(
-                ErrorCode::InvalidInput,
-                "method=\"ax\" requires a target ref_id on Linux",
-                "Pass ref_id from snapshot or use method=\"auto\", \"type\", or \"paste\".",
-            ));
-        }
-
-        self.ensure_hid_allowed_in_focus_mode("text entry", focus_mode)?;
-
-        // Resolve ref_id for all HID methods (Auto fallback, Type, and Paste) so we focus the
-        // target control rather than typing into whichever widget happens to hold focus.
-        let focus_bounds = if let Some(rid) = ref_id {
-            let entry = match resolved_entry {
-                Some(entry) => entry,
-                None => self.refs.get(rid)?,
-            };
-            let bounds = entry.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
-                RpcError::with_next(
-                    ErrorCode::NotFound,
-                    format!("element {rid} has no visible bounding box to focus for text entry"),
-                    "Take a fresh snapshot, pick a bounded element, or omit ref_id to type into the currently focused control.",
-                )
-            })?;
-            Some(bounds)
-        } else {
-            None
-        };
-
-        if self.session.is_wayland() {
-            return run_hid_text_sequence(
-                &self.stop_flag,
-                focus_bounds,
-                replace,
-                submit,
-                |pt| {
-                    wayland::wayland_click_point(pt, MouseButton::Left, 1, Modifiers::default())?;
-                    std::thread::sleep(Duration::from_millis(30));
-                    Ok(())
-                },
-                |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
-                || wayland::wayland_enter_text(&self.stop_flag, text, method),
-            );
-        }
-
-        let xauth = self.xauth_path();
-        let is_short_ascii = text.len() <= 16 && text.is_ascii();
-        self.with_x11_action(|conn, dpy| {
-            run_hid_text_sequence(
-                &self.stop_flag,
-                focus_bounds,
-                replace,
-                submit,
-                |pt| {
-                    conn.click_point(
+        set_text_with(
+            &self.session,
+            &self.refs,
+            ref_id,
+            text,
+            replace,
+            submit,
+            method,
+            focus_mode,
+            atspi::set_editable_text,
+            atspi::resolve_entry,
+            |focus_bounds| {
+                if self.session.is_wayland() {
+                    return run_hid_text_sequence(
                         &self.stop_flag,
-                        pt,
-                        MouseButton::Left,
-                        1,
-                        Modifiers::default(),
-                    )?;
-                    std::thread::sleep(Duration::from_millis(30));
-                    Ok(())
-                },
-                |combo| {
-                    conn.press_key_combo(&self.stop_flag, combo, 1)?;
-                    if combo.key == KeyCode::A && combo.modifiers.ctrl {
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    Ok(())
-                },
-                || {
-                    let detail = match method {
-                        TextMethod::Type => {
-                            let n = conn.type_text(&self.stop_flag, text)?;
-                            format!("xtest typed {n} chars")
-                        }
-                        TextMethod::Paste => {
-                            conn.paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)?;
-                            format!("clipboard pasted {} chars", text.chars().count())
-                        }
-                        TextMethod::Auto | TextMethod::Ax => {
-                            if is_short_ascii {
-                                let n = conn.type_text(&self.stop_flag, text)?;
-                                format!("xtest typed {n} chars")
-                            } else if conn
-                                .paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)
-                                .is_ok()
-                            {
-                                format!("clipboard pasted {} chars", text.chars().count())
-                            } else {
-                                let n = conn.type_text(&self.stop_flag, text)?;
-                                format!("xtest typed {n} chars")
+                        focus_bounds,
+                        replace,
+                        submit,
+                        |pt| {
+                            wayland::wayland_click_point(
+                                pt,
+                                MouseButton::Left,
+                                1,
+                                Modifiers::default(),
+                            )?;
+                            std::thread::sleep(Duration::from_millis(30));
+                            Ok(())
+                        },
+                        |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                        || wayland::wayland_enter_text(&self.stop_flag, text, method),
+                    );
+                }
+
+                let xauth = self.xauth_path();
+                let is_short_ascii = text.len() <= 16 && text.is_ascii();
+                self.with_x11_action(|conn, dpy| {
+                    run_hid_text_sequence(
+                        &self.stop_flag,
+                        focus_bounds,
+                        replace,
+                        submit,
+                        |pt| {
+                            conn.click_point(
+                                &self.stop_flag,
+                                pt,
+                                MouseButton::Left,
+                                1,
+                                Modifiers::default(),
+                            )?;
+                            std::thread::sleep(Duration::from_millis(30));
+                            Ok(())
+                        },
+                        |combo| {
+                            conn.press_key_combo(&self.stop_flag, combo, 1)?;
+                            if combo.key == KeyCode::A && combo.modifiers.ctrl {
+                                std::thread::sleep(Duration::from_millis(15));
                             }
-                        }
-                    };
-                    Ok(StepExecInfo {
-                        detail,
-                        used_background: false,
-                    })
-                },
-            )
-        })
+                            Ok(())
+                        },
+                        || {
+                            let detail = match method {
+                                TextMethod::Type => {
+                                    let n = conn.type_text(&self.stop_flag, text)?;
+                                    format!("xtest typed {n} chars")
+                                }
+                                TextMethod::Paste => {
+                                    conn.paste_text_via_clipboard(
+                                        &self.stop_flag,
+                                        dpy,
+                                        xauth,
+                                        text,
+                                    )?;
+                                    format!("clipboard pasted {} chars", text.chars().count())
+                                }
+                                TextMethod::Auto | TextMethod::Ax => {
+                                    if is_short_ascii {
+                                        let n = conn.type_text(&self.stop_flag, text)?;
+                                        format!("xtest typed {n} chars")
+                                    } else if conn
+                                        .paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)
+                                        .is_ok()
+                                    {
+                                        format!("clipboard pasted {} chars", text.chars().count())
+                                    } else {
+                                        let n = conn.type_text(&self.stop_flag, text)?;
+                                        format!("xtest typed {n} chars")
+                                    }
+                                }
+                            };
+                            Ok(StepExecInfo {
+                                detail,
+                                used_background: false,
+                            })
+                        },
+                    )
+                })
+            },
+        )
     }
 
     fn key(
@@ -1245,6 +1194,139 @@ pub(crate) fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
         ));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_ref_with<FAction, FResolve, FClick>(
+    refs: &LinuxRefStore,
+    ref_id: &str,
+    button: MouseButton,
+    count: u8,
+    mods: Modifiers,
+    click_mode: ClickMode,
+    focus_mode: FocusMode,
+    do_action: FAction,
+    resolve_entry: FResolve,
+    click_point: FClick,
+) -> Result<StepExecInfo, RpcError>
+where
+    FAction: FnOnce(&atspi::AtSpiRefEntry) -> Result<bool, RpcError>,
+    FResolve: FnOnce(&str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
+    FClick: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+{
+    let entry = refs.get(ref_id)?;
+    let try_semantic = click_mode != ClickMode::Pointer
+        && button == MouseButton::Left
+        && count <= 1
+        && mods.is_empty()
+        && focus_mode != FocusMode::Foreground
+        && !entry.bus_name.is_empty()
+        && !entry.object_path.is_empty();
+
+    if try_semantic && matches!(do_action(&entry), Ok(true)) {
+        return Ok(StepExecInfo {
+            detail: format!("AT-SPI DoAction on {ref_id}"),
+            used_background: true,
+        });
+    }
+
+    if click_mode == ClickMode::Semantic || focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            format!("element {ref_id} does not support background AT-SPI Action"),
+            "Use focus_mode=\"auto\" or click_mode=\"pointer\" to click its bounds.",
+        ));
+    }
+
+    let resolved = resolve_entry(ref_id, entry)?;
+    let bounds = resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("element {ref_id} has no bounding box to click"),
+            "Take a screenshot and click explicit coordinates or pick a bounded element.",
+        )
+    })?;
+    click_point(bounds.center())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_text_with<FEditable, FResolve, FHid>(
+    session: &SessionKind,
+    refs: &LinuxRefStore,
+    ref_id: Option<&str>,
+    text: &str,
+    replace: bool,
+    submit: bool,
+    method: TextMethod,
+    focus_mode: FocusMode,
+    set_editable_text: FEditable,
+    resolve_entry: FResolve,
+    run_hid: FHid,
+) -> Result<StepExecInfo, RpcError>
+where
+    FEditable: FnOnce(&atspi::AtSpiRefEntry, &str) -> Result<bool, RpcError>,
+    FResolve: FnOnce(&str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
+    FHid: FnOnce(Option<Rect>) -> Result<StepExecInfo, RpcError>,
+{
+    // Tier 1: Background AT-SPI2 EditableText.SetTextContents (zero focus steal!).
+    let mut resolved_entry = None;
+    if let Some(rid) = ref_id
+        && matches!(method, TextMethod::Auto | TextMethod::Ax)
+    {
+        let entry = refs.get(rid)?;
+        if !entry.bus_name.is_empty()
+            && !entry.object_path.is_empty()
+            && !submit
+            && replace
+            && matches!(set_editable_text(&entry, text), Ok(true))
+        {
+            return Ok(StepExecInfo {
+                detail: format!(
+                    "AT-SPI SetTextContents on {rid} ({} chars)",
+                    text.chars().count()
+                ),
+                used_background: true,
+            });
+        }
+        if method == TextMethod::Ax {
+            return Err(RpcError::with_next(
+                ErrorCode::RequiresFocus,
+                format!("background AT-SPI text entry unavailable for {rid}"),
+                "Use focus_mode=\"auto\" or method=\"auto\" to fall back to clipboard paste / XTest.",
+            ));
+        }
+        resolved_entry = Some(entry);
+    } else if method == TextMethod::Ax {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "method=\"ax\" requires a target ref_id on Linux",
+            "Pass ref_id from snapshot or use method=\"auto\", \"type\", or \"paste\".",
+        ));
+    }
+
+    ensure_hid_allowed_in_focus_mode(session, "text entry", focus_mode)?;
+
+    // Resolve ref_id for all HID methods (Auto fallback, Type, and Paste) so we focus the
+    // target control rather than typing into whichever widget happens to hold focus.
+    let focus_bounds = if let Some(rid) = ref_id {
+        let entry = match resolved_entry {
+            Some(entry) => entry,
+            None => refs.get(rid)?,
+        };
+        let resolved = resolve_entry(rid, entry)?;
+        let bounds = resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("element {rid} has no visible bounding box to focus for text entry"),
+                "Take a fresh snapshot, pick a bounded element, or omit ref_id to type into the currently focused control.",
+            )
+        })?;
+        Some(bounds)
+    } else {
+        None
+    };
+
+    run_hid(focus_bounds)
 }
 
 fn run_hid_text_sequence<FClick, FKey, FEnter>(
@@ -1942,6 +2024,766 @@ mod x11_cache_tests {
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
+    }
+
+    fn make_test_ref_entry(
+        ref_id: &str,
+        bus_name: &str,
+        object_path: &str,
+        bounds: Option<Rect>,
+        window_local_offset: Option<(f64, f64)>,
+    ) -> atspi::AtSpiRefEntry {
+        atspi::AtSpiRefEntry {
+            ref_id: ref_id.into(),
+            bus_name: bus_name.into(),
+            object_path: object_path.into(),
+            app: AppInfo {
+                name: "TestApp".into(),
+                bundle_id: None,
+                pid: Some(100),
+                path: None,
+                running: true,
+            },
+            window_id: Some(1),
+            bounds,
+            actions: vec![],
+            is_password: false,
+            window_local_offset,
+        }
+    }
+
+    #[test]
+    fn click_ref_refreshes_live_bounds_propagates_stale_and_timeout_and_preserves_fallback_refs() {
+        const ENABLED: u32 = 1u32 << atspi::ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << atspi::ATSPI_STATE_SENSITIVE_BIT;
+        const DEFUNCT: u32 = 1u32 << atspi::ATSPI_STATE_DEFUNCT_BIT;
+
+        let cached = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 30.0,
+        };
+        let moved = Rect {
+            x: 200.0,
+            y: 310.0,
+            width: 100.0,
+            height: 30.0,
+        };
+        let wayland_cached = Rect {
+            x: 22.0,
+            y: 80.0,
+            width: 30.0,
+            height: 28.0,
+        };
+        let wayland_live_local = Rect {
+            x: 40.0,
+            y: 62.0,
+            width: 36.0,
+            height: 28.0,
+        };
+
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "@e1".into(),
+            make_test_ref_entry(
+                "@e1",
+                ":1.42",
+                "/org/a11y/atspi/accessible/1",
+                Some(cached),
+                None,
+            ),
+        );
+        entries.insert(
+            "@e2".into(),
+            make_test_ref_entry(
+                "@e2",
+                ":1.42",
+                "/org/a11y/atspi/accessible/2",
+                Some(wayland_cached),
+                Some((12.0, 38.0)),
+            ),
+        );
+        entries.insert(
+            "@fallback".into(),
+            make_test_ref_entry("@fallback", "", "", Some(cached), None),
+        );
+        refs.insert("s1", entries);
+
+        // 1. AT-SPI2 ref moves after snapshot: both Auto fallback (do_action -> Ok(false)) and
+        //    explicit Pointer mode refresh live GetExtents(0) bounds and click the moved center.
+        for mode in [ClickMode::Auto, ClickMode::Pointer] {
+            let mut action_called = false;
+            let mut clicked_pt = None;
+            let info = click_ref_with(
+                &refs,
+                "@e1",
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                mode,
+                FocusMode::Auto,
+                |_| {
+                    action_called = true;
+                    Ok(false)
+                },
+                |rid, entry| {
+                    atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                        rid,
+                        entry,
+                        atspi::ATSPI_CALL_TIMEOUT,
+                        || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                        || async { Some(moved) },
+                    ))
+                },
+                |pt| {
+                    clicked_pt = Some(pt);
+                    Ok(StepExecInfo {
+                        detail: "clicked".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            assert_eq!(action_called, mode == ClickMode::Auto);
+            assert_eq!(clicked_pt, Some(moved.center()));
+        }
+
+        // 2. Wayland AT-SPI2 ref re-applies window_local_offset to live GetExtents(0), and falls
+        //    back to cached bounds without double-applying offset when live extents are absent.
+        let mut clicked_pt = None;
+        click_ref_with(
+            &refs,
+            "@e2",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    atspi::ATSPI_CALL_TIMEOUT,
+                    || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                    || async { Some(wayland_live_local) },
+                ))
+            },
+            |pt| {
+                clicked_pt = Some(pt);
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(clicked_pt, Some(Point { x: 70.0, y: 114.0 }));
+
+        let mut clicked_pt = None;
+        click_ref_with(
+            &refs,
+            "@e2",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    atspi::ATSPI_CALL_TIMEOUT,
+                    || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                    || async { None },
+                ))
+            },
+            |pt| {
+                clicked_pt = Some(pt);
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(clicked_pt, Some(wayland_cached.center()));
+
+        // 3. Defunct or vanished AT-SPI2 ref propagates StaleRef without clicking stale bounds.
+        for states in [None, Some(vec![DEFUNCT, 0])] {
+            let err = click_ref_with(
+                &refs,
+                "@e1",
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                ClickMode::Auto,
+                FocusMode::Auto,
+                |_| Ok(false),
+                |rid, entry| {
+                    atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                        rid,
+                        entry,
+                        atspi::ATSPI_CALL_TIMEOUT,
+                        || async move { states },
+                        || async { Some(moved) },
+                    ))
+                },
+                |_| unreachable!("stale ref must not invoke click_point"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        }
+
+        // 4. Stalled GetState or GetExtents propagates Timeout without clicking stale bounds.
+        let short = Duration::from_millis(30);
+        let err = click_ref_with(
+            &refs,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    short,
+                    std::future::pending::<Option<Vec<u32>>>,
+                    || async { Some(moved) },
+                ))
+            },
+            |_| unreachable!("timed-out GetState must not invoke click_point"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        let err = click_ref_with(
+            &refs,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    short,
+                    || async { Some(vec![ENABLED, 0]) },
+                    std::future::pending::<Option<Rect>>,
+                ))
+            },
+            |_| unreachable!("timed-out GetExtents must not invoke click_point"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        // 5. Successful background DoAction skips live bounds probing and pointer click.
+        let info = click_ref_with(
+            &refs,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            |_| Ok(true),
+            |_, _| unreachable!("semantic DoAction success must not probe live bounds"),
+            |_| unreachable!("semantic DoAction success must not click pointer"),
+        )
+        .unwrap();
+        assert!(info.used_background);
+
+        // 6. Fallback non-AT-SPI2 ref uses real atspi::resolve_entry without D-Bus probes.
+        let mut fallback_pt = None;
+        click_ref_with(
+            &refs,
+            "@fallback",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            |_| unreachable!("fallback ref has no AT-SPI handle"),
+            atspi::resolve_entry,
+            |pt| {
+                fallback_pt = Some(pt);
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_pt, Some(cached.center()));
+
+        // 7. LinuxBackend::click_ref handles fallback refs, unknown refs, invalid bounds, and
+        //    semantic/background focus guards without requiring an AT-SPI2 bus.
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let mut extra = std::collections::HashMap::new();
+        extra.insert(
+            "@unbounded".into(),
+            make_test_ref_entry("@unbounded", "", "", None, None),
+        );
+        extra.insert(
+            "@empty".into(),
+            make_test_ref_entry(
+                "@empty",
+                "",
+                "",
+                Some(Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 0.0,
+                    height: 30.0,
+                }),
+                None,
+            ),
+        );
+        extra.insert(
+            "@nan".into(),
+            make_test_ref_entry(
+                "@nan",
+                "",
+                "",
+                Some(Rect {
+                    x: f64::NAN,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 30.0,
+                }),
+                None,
+            ),
+        );
+        backend.refs.insert("s2", extra);
+
+        assert_eq!(
+            backend
+                .click_ref(
+                    "@stale",
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    ClickMode::Auto,
+                    FocusMode::Auto,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::StaleRef
+        );
+        for bad_ref in ["@unbounded", "@empty", "@nan"] {
+            assert_eq!(
+                backend
+                    .click_ref(
+                        bad_ref,
+                        MouseButton::Left,
+                        1,
+                        Modifiers::default(),
+                        ClickMode::Auto,
+                        FocusMode::Auto,
+                    )
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotFound,
+                "fallback ref {bad_ref} without valid bounds must fail closed"
+            );
+        }
+        assert_eq!(
+            backend
+                .click_ref(
+                    "@e1",
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    ClickMode::Semantic,
+                    FocusMode::Auto,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        assert_eq!(
+            backend
+                .click_ref(
+                    "@e1",
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    ClickMode::Auto,
+                    FocusMode::Background,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::RequiresFocus
+        );
+        // Bounded fallback ref reaches X11 click_point (BackendError on unreachable display).
+        assert_eq!(
+            backend
+                .click_ref(
+                    "@e1",
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    ClickMode::Auto,
+                    FocusMode::Auto,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BackendError
+        );
+    }
+
+    #[test]
+    fn set_text_refreshes_live_bounds_propagates_stale_and_timeout_and_preserves_fallback_refs() {
+        const ENABLED: u32 = 1u32 << atspi::ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << atspi::ATSPI_STATE_SENSITIVE_BIT;
+        const DEFUNCT: u32 = 1u32 << atspi::ATSPI_STATE_DEFUNCT_BIT;
+
+        let session = SessionKind::X11 {
+            display: ":99998".into(),
+        };
+        let cached = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 30.0,
+        };
+        let moved = Rect {
+            x: 200.0,
+            y: 310.0,
+            width: 100.0,
+            height: 30.0,
+        };
+        let wayland_cached = Rect {
+            x: 22.0,
+            y: 80.0,
+            width: 30.0,
+            height: 28.0,
+        };
+        let wayland_live_local = Rect {
+            x: 40.0,
+            y: 62.0,
+            width: 36.0,
+            height: 28.0,
+        };
+
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "@e1".into(),
+            make_test_ref_entry(
+                "@e1",
+                ":1.42",
+                "/org/a11y/atspi/accessible/1",
+                Some(cached),
+                None,
+            ),
+        );
+        entries.insert(
+            "@e2".into(),
+            make_test_ref_entry(
+                "@e2",
+                ":1.42",
+                "/org/a11y/atspi/accessible/2",
+                Some(wayland_cached),
+                Some((12.0, 38.0)),
+            ),
+        );
+        entries.insert(
+            "@fallback".into(),
+            make_test_ref_entry("@fallback", "", "", Some(cached), None),
+        );
+        refs.insert("s1", entries);
+
+        // 1. AT-SPI2 ref moves after snapshot: Auto fallback (SetTextContents -> Ok(false), or
+        //    replace=false / submit=true), Type, and Paste all refresh live bounds for HID focus.
+        let stop = AtomicBool::new(false);
+        for (method, replace, submit, expect_editable_attempt) in [
+            (TextMethod::Auto, true, false, true),
+            (TextMethod::Auto, false, false, false),
+            (TextMethod::Auto, true, true, false),
+            (TextMethod::Type, true, false, false),
+            (TextMethod::Paste, true, false, false),
+        ] {
+            let mut editable_called = false;
+            let mut focus_click_pt = None;
+            let info = set_text_with(
+                &session,
+                &refs,
+                Some("@e1"),
+                "hello",
+                replace,
+                submit,
+                method,
+                FocusMode::Auto,
+                |_, _| {
+                    editable_called = true;
+                    Ok(false)
+                },
+                |rid, entry| {
+                    atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                        rid,
+                        entry,
+                        atspi::ATSPI_CALL_TIMEOUT,
+                        || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                        || async { Some(moved) },
+                    ))
+                },
+                |focus_bounds| {
+                    run_hid_text_sequence(
+                        &stop,
+                        focus_bounds,
+                        replace,
+                        submit,
+                        |pt| {
+                            focus_click_pt = Some(pt);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                        || {
+                            Ok(StepExecInfo {
+                                detail: "typed".into(),
+                                used_background: false,
+                            })
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            assert_eq!(editable_called, expect_editable_attempt);
+            assert_eq!(
+                focus_click_pt,
+                Some(moved.center()),
+                "method={method:?} replace={replace} submit={submit} must focus moved live center"
+            );
+        }
+
+        // 2. Wayland AT-SPI2 ref re-applies window_local_offset to live GetExtents(0), and falls
+        //    back to cached bounds without double-applying offset when live extents are absent.
+        let mut focused_bounds = None;
+        set_text_with(
+            &session,
+            &refs,
+            Some("@e2"),
+            "hello",
+            true,
+            false,
+            TextMethod::Type,
+            FocusMode::Auto,
+            |_, _| unreachable!("type method skips SetTextContents"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    atspi::ATSPI_CALL_TIMEOUT,
+                    || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                    || async { Some(wayland_live_local) },
+                ))
+            },
+            |focus_bounds| {
+                focused_bounds = focus_bounds;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            focused_bounds.map(|r| r.center()),
+            Some(Point { x: 70.0, y: 114.0 })
+        );
+
+        let mut focused_bounds = None;
+        set_text_with(
+            &session,
+            &refs,
+            Some("@e2"),
+            "hello",
+            true,
+            false,
+            TextMethod::Type,
+            FocusMode::Auto,
+            |_, _| unreachable!("type method skips SetTextContents"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    atspi::ATSPI_CALL_TIMEOUT,
+                    || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                    || async { None },
+                ))
+            },
+            |focus_bounds| {
+                focused_bounds = focus_bounds;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(focused_bounds, Some(wayland_cached));
+
+        // 3. Defunct or vanished AT-SPI2 ref propagates StaleRef without running HID focus/text.
+        for states in [None, Some(vec![DEFUNCT, 0])] {
+            let err = set_text_with(
+                &session,
+                &refs,
+                Some("@e1"),
+                "hello",
+                true,
+                false,
+                TextMethod::Auto,
+                FocusMode::Auto,
+                |_, _| Ok(false),
+                |rid, entry| {
+                    atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                        rid,
+                        entry,
+                        atspi::ATSPI_CALL_TIMEOUT,
+                        || async move { states },
+                        || async { Some(moved) },
+                    ))
+                },
+                |_| unreachable!("stale ref must not invoke HID text entry"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        }
+
+        // 4. Stalled GetState or GetExtents propagates Timeout without running HID focus/text.
+        let short = Duration::from_millis(30);
+        let err = set_text_with(
+            &session,
+            &refs,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Paste,
+            FocusMode::Auto,
+            |_, _| unreachable!("paste method skips SetTextContents"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    short,
+                    std::future::pending::<Option<Vec<u32>>>,
+                    || async { Some(moved) },
+                ))
+            },
+            |_| unreachable!("timed-out GetState must not invoke HID text entry"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        let err = set_text_with(
+            &session,
+            &refs,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Paste,
+            FocusMode::Auto,
+            |_, _| unreachable!("paste method skips SetTextContents"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    short,
+                    || async { Some(vec![ENABLED, 0]) },
+                    std::future::pending::<Option<Rect>>,
+                ))
+            },
+            |_| unreachable!("timed-out GetExtents must not invoke HID text entry"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        // 5. Successful background SetTextContents skips live bounds probing and HID entry.
+        let info = set_text_with(
+            &session,
+            &refs,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _| Ok(true),
+            |_, _| unreachable!("background SetTextContents success must not probe live bounds"),
+            |_| unreachable!("background SetTextContents success must not invoke HID entry"),
+        )
+        .unwrap();
+        assert!(info.used_background);
+
+        // 6. Fallback non-AT-SPI2 ref uses real atspi::resolve_entry without D-Bus probes, and
+        //    ref_id=None skips ref resolution cleanly.
+        let mut fallback_bounds = None;
+        set_text_with(
+            &session,
+            &refs,
+            Some("@fallback"),
+            "hello",
+            true,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _| unreachable!("fallback ref has no AT-SPI handle"),
+            atspi::resolve_entry,
+            |focus_bounds| {
+                fallback_bounds = focus_bounds;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_bounds, Some(cached));
+
+        let mut none_bounds = Some(cached);
+        set_text_with(
+            &session,
+            &refs,
+            None,
+            "hello",
+            false,
+            false,
+            TextMethod::Type,
+            FocusMode::Auto,
+            |_, _| unreachable!("ref-less set_text skips SetTextContents"),
+            |_, _| unreachable!("ref-less set_text must not resolve refs"),
+            |focus_bounds| {
+                none_bounds = focus_bounds;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(none_bounds, None);
     }
 
     #[test]
