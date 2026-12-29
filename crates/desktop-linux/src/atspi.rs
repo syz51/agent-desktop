@@ -1232,6 +1232,7 @@ const LINUX_MENU_NOT_FOUND_FALLBACK_NEXT: &str =
 /// AT-SPI2 `AtspiStateType` bit positions from `at-spi2-core/atspi/atspi-constants.h`
 /// (`org.a11y.atspi.Accessible.GetState` returns a `Vec<u32>` bitmask).
 const ATSPI_STATE_INVALID_BIT: u32 = 0;
+const ATSPI_STATE_ACTIVE_BIT: u32 = 1;
 const ATSPI_STATE_ENABLED_BIT: u32 = 8;
 const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
 
@@ -1529,22 +1530,120 @@ pub(crate) fn match_atspi_app_name(atspi_name: &str, query: &str) -> Option<AppM
     .match_rank(&norm_query)
 }
 
-async fn find_atspi_target_with<FRoot, RootFut, FAppName, AppNameFut, FAppWindow, AppWindowFut>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WindowTitleMatchRank {
+    None,
+    Substring,
+    Prefix,
+    Exact,
+}
+
+fn classify_window_title_match(candidate_title: &str, hint_title: &str) -> WindowTitleMatchRank {
+    let cand = candidate_title.trim().to_lowercase();
+    let hint = hint_title.trim().to_lowercase();
+    if cand.is_empty() || hint.is_empty() {
+        return WindowTitleMatchRank::None;
+    }
+    if cand == hint {
+        WindowTitleMatchRank::Exact
+    } else if cand.starts_with(&hint) || hint.starts_with(&cand) {
+        WindowTitleMatchRank::Prefix
+    } else if cand.contains(&hint) || hint.contains(&cand) {
+        WindowTitleMatchRank::Substring
+    } else {
+        WindowTitleMatchRank::None
+    }
+}
+
+async fn select_atspi_window_with<FWindows, WindowsFut, FProbe, ProbeFut>(
+    win_hint: Option<&WindowInfo>,
+    fetch_windows: FWindows,
+    mut probe_window: FProbe,
+) -> Option<(String, String, Option<String>)>
+where
+    FWindows: FnOnce() -> WindowsFut,
+    WindowsFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
+    FProbe: FnMut(String, String, bool) -> ProbeFut,
+    ProbeFut: std::future::Future<Output = (Option<String>, Option<Vec<u32>>)>,
+{
+    let windows = fetch_windows().await?;
+    if windows.is_empty() {
+        return None;
+    }
+
+    let prefer_active = win_hint.is_none_or(|w| w.focused);
+    let hint_title = win_hint
+        .map(|w| w.title.trim())
+        .filter(|title| !title.is_empty());
+
+    // Fast path: <=1 window child, or an unfocused hint without a title to rank against.
+    // Avoids extra per-window D-Bus calls (including GetState).
+    if windows.len() == 1 || (hint_title.is_none() && !prefer_active) {
+        let (wbus, wpath) = windows.into_iter().next()?;
+        let (wtitle, _) = probe_window(wbus.clone(), wpath.clone(), false).await;
+        return Some((wbus, wpath, wtitle));
+    }
+
+    // Multiple child windows: probe titles (and active states when relevant) concurrently.
+    let probe_futs: Vec<_> = windows
+        .into_iter()
+        .map(|(wbus, wpath)| {
+            let fut = probe_window(wbus.clone(), wpath.clone(), prefer_active);
+            async move {
+                let (wtitle, states) = fut.await;
+                let active = prefer_active
+                    && states
+                        .as_deref()
+                        .is_some_and(|s| atspi_state_has_bit(s, ATSPI_STATE_ACTIVE_BIT));
+                (wbus, wpath, wtitle, active)
+            }
+        })
+        .collect();
+    let candidates = join_all(probe_futs).await;
+
+    let mut best = None;
+    for (wbus, wpath, wtitle, active) in candidates {
+        let title_rank = match (hint_title, wtitle.as_deref()) {
+            (Some(hint), Some(title)) => classify_window_title_match(title, hint),
+            _ => WindowTitleMatchRank::None,
+        };
+        let key = (title_rank, active);
+        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+            best = Some((key, (wbus, wpath, wtitle)));
+        }
+    }
+    best.map(|(_, chosen)| chosen)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn find_atspi_target_with<
+    FRoot,
+    RootFut,
+    FAppName,
+    AppNameFut,
+    FAppWindows,
+    AppWindowsFut,
+    FWindowProbe,
+    WindowProbeFut,
+>(
     app_filter: Option<&str>,
     win_hint: Option<&WindowInfo>,
     call_timeout: Duration,
     app_name_timeout: Duration,
     fetch_root_apps: FRoot,
     mut fetch_app_name: FAppName,
-    fetch_app_window: FAppWindow,
+    fetch_app_windows: FAppWindows,
+    probe_window: FWindowProbe,
 ) -> Result<Option<(String, String, AppInfo, Option<String>, Option<u32>)>, RpcError>
 where
     FRoot: FnOnce() -> RootFut,
     RootFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
     FAppName: FnMut(String, String) -> AppNameFut,
     AppNameFut: std::future::Future<Output = Option<String>>,
-    FAppWindow: FnOnce(String, String) -> AppWindowFut,
-    AppWindowFut: std::future::Future<Output = Option<(String, String, Option<String>)>>,
+    FAppWindows: FnOnce(String, String) -> AppWindowsFut,
+    AppWindowsFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
+    FWindowProbe: FnMut(String, String, bool) -> WindowProbeFut,
+    WindowProbeFut: std::future::Future<Output = (Option<String>, Option<Vec<u32>>)>,
 {
     let Some(apps) = tokio::time::timeout(call_timeout, fetch_root_apps())
         .await
@@ -1648,10 +1747,15 @@ where
         running: true,
     });
 
-    // Prefer first frame/window child of the application so the tree starts at the window.
+    // Prefer the matching or active frame/window child of the application so the tree starts at
+    // the requested window rather than blindly walking window 0.
     let window = tokio::time::timeout(
         call_timeout,
-        fetch_app_window(app_bus.clone(), app_path.clone()),
+        select_atspi_window_with(
+            win_hint,
+            || fetch_app_windows(app_bus.clone(), app_path.clone()),
+            probe_window,
+        ),
     )
     .await
     .map_err(|_| {
@@ -1711,16 +1815,32 @@ async fn find_atspi_target(
             let app_proxy = uncached_proxy(conn, &app_bus, &app_path, "org.a11y.atspi.Accessible")
                 .await
                 .ok()?;
-            let windows = get_children_via(&app_proxy).await;
-            let (wbus, wpath) = windows.into_iter().next()?;
-            let wtitle = if let Ok(wp) =
-                uncached_proxy(conn, &wbus, &wpath, "org.a11y.atspi.Accessible").await
-            {
-                wp.get_property::<String>("Name").await.ok()
-            } else {
-                None
+            Some(get_children_via(&app_proxy).await)
+        },
+        |wbus, wpath, include_state| async move {
+            let Ok(wp) = uncached_proxy(conn, &wbus, &wpath, "org.a11y.atspi.Accessible").await
+            else {
+                return (None, None);
             };
-            Some((wbus, wpath, wtitle))
+            if include_state {
+                let (name_res, state_res) = tokio::join!(
+                    wp.get_property::<String>("Name"),
+                    wp.call::<_, _, Vec<u32>>("GetState", &()),
+                );
+                if name_res.is_err() || state_res.is_err() {
+                    evict_closed_atspi_conn(conn);
+                }
+                (name_res.ok(), state_res.ok())
+            } else {
+                let name = match wp.get_property::<String>("Name").await {
+                    Ok(name) => Some(name),
+                    Err(_) => {
+                        evict_closed_atspi_conn(conn);
+                        None
+                    }
+                };
+                (name, None)
+            }
         },
     )
     .await
@@ -2913,6 +3033,7 @@ mod tests {
             std::future::pending::<Option<Vec<(String, String)>>>,
             |_bus, _path| async { Some("Editor".to_string()) },
             |_bus, _path| async { None },
+            |_bus, _path, _include_state| async { (None, None) },
         )
         .await
         .unwrap_err();
@@ -2920,7 +3041,7 @@ mod tests {
         assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
         assert!(started.elapsed() < Duration::from_secs(1));
 
-        // 2. Stalled window child lookup returns ErrorCode::Timeout promptly with Next hint.
+        // 2. Stalled window child enumeration returns ErrorCode::Timeout promptly with Next hint.
         let started = Instant::now();
         let err = find_atspi_target_with(
             Some("Editor"),
@@ -2929,7 +3050,8 @@ mod tests {
             Duration::from_millis(200),
             || async { Some(vec![("bus.ed".to_string(), "/app/ed".to_string())]) },
             |_bus, _path| async { Some("Editor".to_string()) },
-            |_bus, _path| std::future::pending::<Option<(String, String, Option<String>)>>(),
+            |_bus, _path| std::future::pending::<Option<Vec<(String, String)>>>(),
+            |_bus, _path, _include_state| async { (None, None) },
         )
         .await
         .unwrap_err();
@@ -2938,7 +3060,37 @@ mod tests {
         assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
         assert!(started.elapsed() < Duration::from_secs(1));
 
-        // 3. Hung sibling app during app-name fan-out does not block resolving a healthy app.
+        // 3. Stalled multi-window metadata probe is also bounded by call_timeout.
+        let started = Instant::now();
+        let err = find_atspi_target_with(
+            Some("Editor"),
+            None,
+            short,
+            Duration::from_millis(200),
+            || async { Some(vec![("bus.ed".to_string(), "/app/ed".to_string())]) },
+            |_bus, _path| async { Some("Editor".to_string()) },
+            |bus, _path| async move {
+                Some(vec![
+                    (bus.clone(), "/win/0".to_string()),
+                    (bus, "/win/1".to_string()),
+                ])
+            },
+            |_bus, path, _include_state| async move {
+                if path == "/win/1" {
+                    std::future::pending::<(Option<String>, Option<Vec<u32>>)>().await
+                } else {
+                    (Some("First".to_string()), Some(vec![0, 0]))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.message.contains("Editor"), "msg: {}", err.message);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 4. Hung sibling app during app-name fan-out does not block resolving a healthy app.
         let started = Instant::now();
         let (wbus, wpath, app, wtitle, _) = find_atspi_target_with(
             Some("Notes"),
@@ -2958,7 +3110,14 @@ mod tests {
                     Some("Notes".to_string())
                 }
             },
-            |bus, _path| async move { Some((bus, "/win/1".to_string(), Some("Main".to_string()))) },
+            |bus, _path| async move { Some(vec![(bus, "/win/1".to_string())]) },
+            |_bus, _path, include_state| async move {
+                assert!(
+                    !include_state,
+                    "single-window fast path must not request GetState"
+                );
+                (Some("Main".to_string()), None)
+            },
         )
         .await
         .unwrap()
@@ -2968,6 +3127,348 @@ mod tests {
         assert_eq!(app.name, "Notes");
         assert_eq!(wtitle.as_deref(), Some("Main"));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn find_atspi_target_with_selects_matching_or_active_window_and_fast_paths_single_window()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        const ACTIVE: u32 = 1u32 << ATSPI_STATE_ACTIVE_BIT;
+        const VISIBLE: u32 = 1u32 << 30;
+
+        let make_hint = |id: u32, title: &str, focused: bool| {
+            let mut w = make_window(id, "Google Chrome", 2001);
+            w.title = title.into();
+            w.focused = focused;
+            w
+        };
+
+        // 1. Multi-window exact match (case-insensitive, trimmed) beats windows[0], partial
+        //    matches, and an unrelated ATSPI_STATE_ACTIVE sibling, while probing concurrently.
+        let barrier = Arc::new(Barrier::new(4));
+        let hint_exact = make_hint(22, "  docs - google chrome ", false);
+        let state_calls = Arc::new(AtomicUsize::new(0));
+        let state_calls_clone = Arc::clone(&state_calls);
+        let (_, wpath, _, wtitle, wid) = find_atspi_target_with(
+            Some("Google Chrome"),
+            Some(&hint_exact),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+            |_, _| async { Some("Google Chrome".into()) },
+            |bus, _| async move {
+                Some(vec![
+                    (bus.clone(), "/win/0".into()),
+                    (bus.clone(), "/win/1".into()),
+                    (bus.clone(), "/win/2".into()),
+                    (bus, "/win/3".into()),
+                ])
+            },
+            |_, path, include_state| {
+                let barrier = Arc::clone(&barrier);
+                let state_calls = Arc::clone(&state_calls_clone);
+                async move {
+                    // Barrier only releases if all 4 window probes are polled concurrently.
+                    barrier.wait().await;
+                    if include_state {
+                        state_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match path.as_str() {
+                        "/win/0" => (Some("Inbox - Google Chrome".into()), Some(vec![ACTIVE, 0])),
+                        "/win/1" => (
+                            Some("My Docs - Google Chrome".into()),
+                            Some(vec![VISIBLE, 0]),
+                        ),
+                        "/win/2" => (
+                            Some("Docs - Google Chrome (Beta)".into()),
+                            Some(vec![VISIBLE, 0]),
+                        ),
+                        "/win/3" => (Some("Docs - Google Chrome".into()), Some(vec![VISIBLE, 0])),
+                        _ => (None, None),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .expect("should resolve exact title match");
+        assert_eq!(wpath, "/win/3");
+        assert_eq!(wtitle.as_deref(), Some("Docs - Google Chrome"));
+        assert_eq!(wid, Some(22));
+        assert_eq!(
+            state_calls.load(Ordering::SeqCst),
+            0,
+            "unfocused win_hint should not query GetState"
+        );
+
+        // 2. Prefix match beats substring match, and substring beats windows[0] / ACTIVE sibling.
+        let hint_partial = make_hint(23, "Settings", true);
+        let (_, wpath, _, _, _) = find_atspi_target_with(
+            None,
+            Some(&hint_partial),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+            |_, _| async { Some("Google Chrome".into()) },
+            |bus, _| async move {
+                Some(vec![
+                    (bus.clone(), "/win/0".into()),
+                    (bus.clone(), "/win/1".into()),
+                    (bus, "/win/2".into()),
+                ])
+            },
+            |_, path, _| async move {
+                match path.as_str() {
+                    "/win/0" => (Some("Home".into()), Some(vec![ACTIVE, 0])),
+                    "/win/1" => (
+                        Some("User Settings - Chrome".into()),
+                        Some(vec![VISIBLE, 0]),
+                    ),
+                    "/win/2" => (Some("Settings - Chrome".into()), Some(vec![VISIBLE, 0])),
+                    _ => (None, None),
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .expect("should resolve prefix match over substring and active non-match");
+        assert_eq!(wpath, "/win/2");
+
+        let hint_sub = make_hint(24, "Release Notes", true);
+        let (_, wpath, _, _, _) = find_atspi_target_with(
+            None,
+            Some(&hint_sub),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+            |_, _| async { Some("Google Chrome".into()) },
+            |bus, _| async move {
+                Some(vec![
+                    (bus.clone(), "/win/0".into()),
+                    (bus.clone(), "/win/1".into()),
+                    (bus, "/win/2".into()),
+                ])
+            },
+            |_, path, _| async move {
+                match path.as_str() {
+                    "/win/0" => (Some("   ".into()), Some(vec![ACTIVE, 0])),
+                    "/win/1" => (Some("Home".into()), Some(vec![VISIBLE, 0])),
+                    "/win/2" => (
+                        Some("v2.0 Release Notes - Docs".into()),
+                        Some(vec![VISIBLE, 0]),
+                    ),
+                    _ => (None, None),
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .expect("should resolve substring match over whitespace/non-matching active window");
+        assert_eq!(wpath, "/win/2");
+
+        // Bidirectional prefix: shorter AT-SPI2 title that prefixes win_hint.title beats a
+        // generic suffix substring of win_hint.title.
+        let hint_long = make_hint(240, "README.md - Google Chrome", false);
+        let (_, wpath, _, _, _) =
+            find_atspi_target_with(
+                None,
+                Some(&hint_long),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+                |_, _| async { Some("Google Chrome".into()) },
+                |bus, _| async move {
+                    Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
+                },
+                |_, path, _| async move {
+                    match path.as_str() {
+                        "/win/0" => (Some("Google Chrome".into()), Some(vec![VISIBLE, 0])),
+                        "/win/1" => (Some("README.md".into()), Some(vec![VISIBLE, 0])),
+                        _ => (None, None),
+                    }
+                },
+            )
+            .await
+            .unwrap()
+            .expect("prefix of win_hint.title should beat suffix substring");
+        assert_eq!(wpath, "/win/1");
+
+        // 3. Ambiguous duplicate titles break tie via ATSPI_STATE_ACTIVE when win_hint is focused.
+        let hint_dup = make_hint(25, "New Tab - Google Chrome", true);
+        let (_, wpath, _, _, _) =
+            find_atspi_target_with(
+                None,
+                Some(&hint_dup),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+                |_, _| async { Some("Google Chrome".into()) },
+                |bus, _| async move {
+                    Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
+                },
+                |_, path, include_state| async move {
+                    assert!(
+                        include_state,
+                        "focused multi-window lookup must query GetState"
+                    );
+                    match path.as_str() {
+                        "/win/0" => (
+                            Some("New Tab - Google Chrome".into()),
+                            Some(vec![VISIBLE, 0]),
+                        ),
+                        "/win/1" => (
+                            Some("New Tab - Google Chrome".into()),
+                            Some(vec![ACTIVE | VISIBLE, 0]),
+                        ),
+                        _ => (None, None),
+                    }
+                },
+            )
+            .await
+            .unwrap()
+            .expect("should break ambiguous title tie with ACTIVE");
+        assert_eq!(wpath, "/win/1");
+
+        // 4. ATSPI_STATE_ACTIVE wins when win_hint is absent or has empty/unavailable title.
+        for hint in [None, Some(make_hint(26, "   ", true))] {
+            let (_, wpath, _, wtitle, _) = find_atspi_target_with(
+                Some("Google Chrome"),
+                hint.as_ref(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+                |_, _| async { Some("Google Chrome".into()) },
+                |bus, _| async move {
+                    Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
+                },
+                |_, path, include_state| async move {
+                    assert!(include_state);
+                    match path.as_str() {
+                        "/win/0" => (Some("Background".into()), Some(vec![VISIBLE, 0])),
+                        "/win/1" => (Some("Foreground".into()), Some(vec![ACTIVE, 0])),
+                        _ => (None, None),
+                    }
+                },
+            )
+            .await
+            .unwrap()
+            .expect("should select ACTIVE window");
+            assert_eq!(wpath, "/win/1");
+            assert_eq!(wtitle.as_deref(), Some("Foreground"));
+        }
+
+        // 5. Deterministic fallback to windows[0] when titles do not match and either no window
+        //    is ACTIVE or win_hint explicitly targets an unfocused window.
+        let (_, wpath, _, _, _) =
+            find_atspi_target_with(
+                Some("Google Chrome"),
+                None,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+                |_, _| async { Some("Google Chrome".into()) },
+                |bus, _| async move {
+                    Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
+                },
+                |_, path, _| async move {
+                    match path.as_str() {
+                        "/win/0" => (Some("First".into()), Some(vec![VISIBLE, 0])),
+                        "/win/1" => (Some("Second".into()), Some(vec![VISIBLE, 0])),
+                        _ => (None, None),
+                    }
+                },
+            )
+            .await
+            .unwrap()
+            .expect("should fall back to first window");
+        assert_eq!(wpath, "/win/0");
+
+        let unfocused_no_match = make_hint(27, "Other", false);
+        let (_, wpath, _, _, _) =
+            find_atspi_target_with(
+                None,
+                Some(&unfocused_no_match),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+                |_, _| async { Some("Google Chrome".into()) },
+                |bus, _| async move {
+                    Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
+                },
+                |_, path, include_state| async move {
+                    assert!(!include_state);
+                    match path.as_str() {
+                        "/win/0" => (Some("First".into()), Some(vec![VISIBLE, 0])),
+                        "/win/1" => (Some("Second".into()), Some(vec![ACTIVE, 0])),
+                        _ => (None, None),
+                    }
+                },
+            )
+            .await
+            .unwrap()
+            .expect("unfocused miss should deterministically fall back to windows[0]");
+        assert_eq!(wpath, "/win/0");
+
+        // 6. Single-window and zero-window fast paths avoid extra per-window D-Bus calls.
+        let single_probes = Arc::new(AtomicUsize::new(0));
+        let single_probes_clone = Arc::clone(&single_probes);
+        let hint_single = make_hint(28, "Only Window", true);
+        let (_, wpath, _, wtitle, _) = find_atspi_target_with(
+            None,
+            Some(&hint_single),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+            |_, _| async { Some("Google Chrome".into()) },
+            |bus, _| async move { Some(vec![(bus, "/win/only".into())]) },
+            |_, _, include_state| {
+                let count = Arc::clone(&single_probes_clone);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        !include_state,
+                        "single-window fast path must not request GetState"
+                    );
+                    (Some("Only Window".into()), None)
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .expect("single window fast path");
+        assert_eq!(wpath, "/win/only");
+        assert_eq!(wtitle.as_deref(), Some("Only Window"));
+        assert_eq!(single_probes.load(Ordering::SeqCst), 1);
+
+        let zero_probes = Arc::new(AtomicUsize::new(0));
+        let zero_probes_clone = Arc::clone(&zero_probes);
+        let (bus, path, _, wtitle, wid) = find_atspi_target_with(
+            None,
+            Some(&hint_single),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
+            |_, _| async { Some("Google Chrome".into()) },
+            |_, _| async { Some(Vec::new()) },
+            |_, _, _| {
+                let count = Arc::clone(&zero_probes_clone);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (None, None)
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .expect("zero-window fallback returns app root");
+        assert_eq!(bus, "bus.chrome");
+        assert_eq!(path, "/app/chrome");
+        assert_eq!(wtitle, None);
+        assert_eq!(wid, Some(28));
+        assert_eq!(zero_probes.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
