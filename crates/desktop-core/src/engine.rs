@@ -5501,7 +5501,12 @@ impl DesktopEngine {
             WaitCondition::Gone { ref_id, query, app } => {
                 if let Some(r) = ref_id {
                     match self.backend.resolve_ref(r) {
-                        Err(_) => Ok((Some((format!("{r} is gone"), None)), None)),
+                        Err(err)
+                            if matches!(err.code, ErrorCode::StaleRef | ErrorCode::NotFound) =>
+                        {
+                            Ok((Some((format!("{r} is gone"), None)), None))
+                        }
+                        Err(err) => Err(err),
                         Ok(resolved) => Ok((None, resolved.app.pid)),
                     }
                 } else if let Some(q) = query {
@@ -9917,5 +9922,109 @@ mod tests {
             backend.state.lock().unwrap().secret_prompt_requests.len(),
             2
         );
+    }
+
+    #[test]
+    fn wait_gone_ref_id_matches_stale_ref_and_not_found_and_propagates_other_errors() {
+        use desktop_proto::WaitParams;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let wait_gone = |timeout_ms: u64| {
+            engine.handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::Gone {
+                        ref_id: Some("@e3".into()),
+                        query: None,
+                        app: None,
+                    },
+                    timeout_ms,
+                    after: PostAction::None,
+                }),
+            )
+        };
+
+        // 0. While resolve_ref succeeds, Gone does not match and times out.
+        match wait_gone(15).unwrap() {
+            RpcResult::Wait { matched, .. } => assert!(!matched),
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // 1. StaleRef and NotFound both satisfy WaitCondition::Gone.
+        for (code, msg) in [
+            (ErrorCode::StaleRef, "@e3 is no longer present"),
+            (ErrorCode::NotFound, "element @e3 not found"),
+        ] {
+            backend.state.lock().unwrap().resolve_ref_error = Some(RpcError::new(code, msg));
+            match wait_gone(500).unwrap() {
+                RpcResult::Wait {
+                    matched, detail, ..
+                } => {
+                    assert!(matched, "{code:?} should satisfy WaitCondition::Gone");
+                    assert_eq!(detail, "@e3 is gone");
+                }
+                other => panic!("expected Wait for {code:?}, got {other:?}"),
+            }
+        }
+
+        // 2. Non-gone errors (Timeout, BackendError, PermissionDenied) must propagate.
+        for (code, msg) in [
+            (ErrorCode::Timeout, "AT-SPI resolve_ref timed out"),
+            (ErrorCode::BackendError, "D-Bus connection lost"),
+            (
+                ErrorCode::PermissionDenied,
+                "Accessibility permission revoked",
+            ),
+        ] {
+            backend.state.lock().unwrap().resolve_ref_error = Some(RpcError::new(code, msg));
+            let err = wait_gone(500).unwrap_err();
+            assert_eq!(
+                err.code, code,
+                "{code:?} must propagate from WaitCondition::Gone"
+            );
+            assert_eq!(err.message, msg);
+        }
+
+        // 3. AnyOf wrapping Gone { ref_id } must also propagate Timeout instead of matching.
+        backend.state.lock().unwrap().resolve_ref_error =
+            Some(RpcError::new(ErrorCode::Timeout, "hung app"));
+        let err = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Wait(WaitParams {
+                    condition: WaitCondition::AnyOf {
+                        conditions: vec![
+                            WaitCondition::Gone {
+                                ref_id: Some("@e3".into()),
+                                query: None,
+                                app: None,
+                            },
+                            WaitCondition::Exists {
+                                query: "Save".into(),
+                                role: Some("button".into()),
+                                app: Some("Notes".into()),
+                            },
+                        ],
+                    },
+                    timeout_ms: 500,
+                    after: PostAction::None,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(err.message, "hung app");
     }
 }

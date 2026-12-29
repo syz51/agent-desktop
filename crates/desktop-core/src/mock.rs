@@ -154,6 +154,7 @@ pub struct MockState {
     pub focused: Option<AppInfo>,
     pub ref_requires_focus: bool,
     pub ref_gone: bool,
+    pub resolve_ref_error: Option<RpcError>,
     pub stop_on_drag: bool,
     pub pause_on_drag: bool,
     pub pause_after_click_ref: bool,
@@ -1134,6 +1135,9 @@ impl PlatformBackend for MockBackend {
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
         let mut st = self.state.lock().unwrap();
+        if let Some(err) = st.resolve_ref_error.clone() {
+            return Err(err);
+        }
         if ref_id == "@e3" && st.ref_gone {
             return Err(RpcError::new(
                 ErrorCode::StaleRef,
