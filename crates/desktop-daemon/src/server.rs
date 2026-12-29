@@ -9,12 +9,80 @@ use desktop_core::{DesktopEngine, SecretPromptCancel};
 use desktop_proto::{
     ErrorCode, RpcError, RpcMethod, RpcPayload, RpcRequest, RpcResponse, RpcResult,
 };
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use zeroize::Zeroize as _;
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLineOutcome {
+    Eof,
+    Line(usize),
+    TooLong,
+}
+
+/// Read a single UTF-8 line up to `max_bytes` (including any trailing `\n`).
+///
+/// Stops immediately with [`ReadLineOutcome::TooLong`] as soon as more than
+/// `max_bytes` bytes arrive without a newline so a malformed or runaway client
+/// cannot allocate unbounded memory.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineOutcome> {
+    out.clear();
+    let mut raw = std::mem::take(out).into_bytes();
+
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if raw.is_empty() {
+                return Ok(ReadLineOutcome::Eof);
+            }
+            let n = raw.len();
+            *out = String::from_utf8(raw).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("stream did not contain valid UTF-8: {err}"),
+                )
+            })?;
+            return Ok(ReadLineOutcome::Line(n));
+        }
+
+        let remaining = max_bytes.saturating_sub(raw.len());
+        let check_len = available.len().min(remaining);
+
+        if let Some(pos) = available[..check_len].iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            raw.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let n = raw.len();
+            *out = String::from_utf8(raw).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("stream did not contain valid UTF-8: {err}"),
+                )
+            })?;
+            return Ok(ReadLineOutcome::Line(n));
+        }
+
+        if available.len() > remaining {
+            reader.consume(check_len);
+            return Ok(ReadLineOutcome::TooLong);
+        }
+
+        let len = available.len();
+        raw.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
 
 /// Serve newline-delimited JSON RPC over a `0600` Unix domain socket until `shutdown` fires.
 pub async fn serve_uds(
@@ -93,11 +161,9 @@ async fn handle_connection(
     let mut line = String::new();
 
     loop {
-        line.clear();
-        let read_res = reader.read_line(&mut line).await;
-        match read_res {
-            Ok(0) => break,
-            Ok(n) if n > MAX_LINE_BYTES => {
+        match read_line_bounded(&mut reader, &mut line, MAX_LINE_BYTES).await {
+            Ok(ReadLineOutcome::Eof) => break,
+            Ok(ReadLineOutcome::TooLong) => {
                 let resp = RpcResponse::err(
                     0,
                     RpcError::new(ErrorCode::InvalidInput, "request exceeds 16 MiB limit"),
@@ -105,7 +171,7 @@ async fn handle_connection(
                 let _ = write_response(&mut write_half, resp).await;
                 break;
             }
-            Ok(_) => {}
+            Ok(ReadLineOutcome::Line(_)) => {}
             Err(err) => {
                 tracing::debug!(client_id, %err, "client read error");
                 break;
@@ -162,9 +228,9 @@ async fn handle_connection(
                 }
 
                 // Stream NDJSON `StreamEvent` lines until client disconnects or daemon shuts down.
-                let mut peer_buf = String::new();
+                // Drain peer bytes via `fill_buf` + `consume` so unexpected non-newline writes
+                // never allocate unbounded memory while preserving prompt EOF detection.
                 loop {
-                    peer_buf.clear();
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {
@@ -172,10 +238,13 @@ async fn handle_connection(
                                 break;
                             }
                         }
-                        read = reader.read_line(&mut peer_buf) => {
+                        read = reader.fill_buf() => {
                             match read {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
+                                Ok([]) | Err(_) => break,
+                                Ok(bytes) => {
+                                    let len = bytes.len();
+                                    reader.consume(len);
+                                }
                             }
                         }
                         ev = sub.recv() => {
@@ -910,6 +979,344 @@ mod tests {
 
         drop(c1);
         drop(c2);
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn read_line_bounded_handles_normal_exact_limit_and_eof() {
+        // Normal multi-line input with tiny BufReader chunks (including split multi-byte UTF-8).
+        let input = "hello\n世界\nlast".as_bytes();
+        let mut reader = BufReader::with_capacity(2, std::io::Cursor::new(input));
+        let mut out = String::new();
+
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 16).await.unwrap(),
+            ReadLineOutcome::Line(6)
+        );
+        assert_eq!(out, "hello\n");
+
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 16).await.unwrap(),
+            ReadLineOutcome::Line(7)
+        );
+        assert_eq!(out, "世界\n");
+
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 16).await.unwrap(),
+            ReadLineOutcome::Line(4)
+        );
+        assert_eq!(out, "last");
+
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 16).await.unwrap(),
+            ReadLineOutcome::Eof
+        );
+        assert!(out.is_empty());
+
+        // Exact limit WITH trailing newline followed by another pipelined line.
+        let exact_nl = b"abcd\nxy\n";
+        let mut reader = BufReader::with_capacity(3, std::io::Cursor::new(exact_nl.as_slice()));
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::Line(5)
+        );
+        assert_eq!(out, "abcd\n");
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::Line(3)
+        );
+        assert_eq!(out, "xy\n");
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::Eof
+        );
+
+        // Exact limit WITH trailing newline followed by an oversized pipelined line in the same
+        // buffer: first read must still succeed at exact limit without triggering TooLong early.
+        let exact_then_over = b"abcd\n123456\n";
+        let mut reader =
+            BufReader::with_capacity(16, std::io::Cursor::new(exact_then_over.as_slice()));
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::Line(5)
+        );
+        assert_eq!(out, "abcd\n");
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::TooLong
+        );
+        assert!(out.is_empty());
+
+        // Exact limit WITHOUT trailing newline at EOF.
+        let exact_eof = b"abcde";
+        let mut reader = BufReader::with_capacity(2, std::io::Cursor::new(exact_eof.as_slice()));
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::Line(5)
+        );
+        assert_eq!(out, "abcde");
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::Eof
+        );
+
+        // Invalid UTF-8 within limit returns InvalidData (matching AsyncBufReadExt::read_line).
+        let bad_utf8 = [0xff, 0xfe, b'\n'];
+        let mut reader = BufReader::new(std::io::Cursor::new(bad_utf8.as_slice()));
+        let err = read_line_bounded(&mut reader, &mut out, 16)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn read_line_bounded_rejects_oversized_with_and_without_newline() {
+        // 1. Oversized WITH trailing newline (exact limit + '\n' = max_bytes + 1).
+        let mut reader = BufReader::with_capacity(3, std::io::Cursor::new(b"abcde\n".as_slice()));
+        let mut out = String::new();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 5).await.unwrap(),
+            ReadLineOutcome::TooLong
+        );
+        assert!(out.is_empty());
+
+        // 2. Oversized WITH trailing newline well past limit.
+        let mut long_with_nl = vec![b'a'; 64];
+        long_with_nl.push(b'\n');
+        let mut reader = BufReader::with_capacity(8, std::io::Cursor::new(long_with_nl));
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 16).await.unwrap(),
+            ReadLineOutcome::TooLong
+        );
+        assert!(out.is_empty());
+
+        // 3. Oversized WITHOUT trailing newline while writer stays open (no '\n', no EOF).
+        // Must return TooLong immediately without waiting for '\n' or EOF.
+        let (mut writer, reader_stream) = tokio::io::duplex(64);
+        let mut reader = BufReader::with_capacity(4, reader_stream);
+        writer.write_all(b"12345678").await.unwrap();
+        writer.write_all(b"9").await.unwrap();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_line_bounded(&mut reader, &mut out, 8),
+        )
+        .await
+        .expect("read_line_bounded must not wait for newline or EOF once cap is exceeded")
+        .unwrap();
+        assert_eq!(outcome, ReadLineOutcome::TooLong);
+        assert!(out.is_empty());
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn uds_rejects_oversized_request_without_newline_and_with_newline() {
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("desktopd.sock");
+        let backend = Arc::new(MockBackend::new());
+        let engine = Arc::new(DesktopEngine::new(
+            backend,
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let (tx, rx) = watch::channel(false);
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { serve_uds(server_sock, engine, rx).await });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 1. Send MAX_LINE_BYTES + 1 bytes with NO newline and keep write half open.
+        // Server must immediately respond with InvalidInput and close the connection.
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut remaining = MAX_LINE_BYTES;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            write_half.write_all(&chunk[..n]).await.unwrap();
+            remaining -= n;
+        }
+        write_half.write_all(b"x").await.unwrap();
+        write_half.flush().await.unwrap();
+
+        let mut resp_reader = BufReader::new(read_half);
+        let mut resp_line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resp_reader.read_line(&mut resp_line),
+        )
+        .await
+        .expect("server must reject oversized request without waiting for newline or EOF")
+        .unwrap();
+        assert!(n > 0);
+        let resp: RpcResponse = serde_json::from_str(&resp_line).unwrap();
+        let err = resp.into_result().unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(err.message, "request exceeds 16 MiB limit");
+
+        // Server must close the connection immediately after sending the error response.
+        resp_line.clear();
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resp_reader.read_line(&mut resp_line),
+        )
+        .await
+        .expect("server must close connection after rejecting oversized request")
+        .unwrap();
+        assert_eq!(eof, 0);
+        drop(write_half);
+
+        // 2. Send MAX_LINE_BYTES payload bytes + trailing '\n' (MAX_LINE_BYTES + 1 total).
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut remaining = MAX_LINE_BYTES;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            write_half.write_all(&chunk[..n]).await.unwrap();
+            remaining -= n;
+        }
+        write_half.write_all(b"\n").await.unwrap();
+        write_half.flush().await.unwrap();
+
+        let mut resp_reader = BufReader::new(read_half);
+        resp_line.clear();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resp_reader.read_line(&mut resp_line),
+        )
+        .await
+        .expect("server must reject oversized newline-terminated request")
+        .unwrap();
+        assert!(n > 0);
+        let resp: RpcResponse = serde_json::from_str(&resp_line).unwrap();
+        let err = resp.into_result().unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(err.message, "request exceeds 16 MiB limit");
+
+        resp_line.clear();
+        assert_eq!(resp_reader.read_line(&mut resp_line).await.unwrap(), 0);
+        drop(write_half);
+
+        // 3. Subsequent healthy client still works normally.
+        let mut healthy = UnixStream::connect(&sock).await.unwrap();
+        let status = send_rpc(
+            &mut healthy,
+            &RpcRequest {
+                id: 1,
+                session_id: None,
+                caller: Some("healthy".into()),
+                method: RpcMethod::Status,
+            },
+        )
+        .await;
+        assert!(matches!(
+            status.into_result().unwrap(),
+            RpcResult::Status(_)
+        ));
+
+        drop(healthy);
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn uds_stream_drains_non_newline_peer_writes_and_detects_eof() {
+        use desktop_proto::{StreamEvent, StreamParams};
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("desktopd.sock");
+        let backend = Arc::new(MockBackend::new());
+        backend.state.lock().unwrap().use_push_stream = true;
+        let engine = Arc::new(DesktopEngine::new(
+            backend,
+            Arc::new(SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+        let hub = engine.stream_hub();
+
+        let (tx, rx) = watch::channel(false);
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { serve_uds(server_sock, engine, rx).await });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let req = RpcRequest {
+            id: 1,
+            session_id: None,
+            caller: Some("stream-client".into()),
+            method: RpcMethod::Stream(StreamParams {
+                include_events: true,
+                heartbeat_ms: Some(0),
+                ..StreamParams::default()
+            }),
+        };
+        let mut req_line = serde_json::to_vec(&req).unwrap();
+        req_line.push(b'\n');
+        write_half.write_all(&req_line).await.unwrap();
+        write_half.flush().await.unwrap();
+
+        let mut resp_reader = BufReader::new(read_half);
+        let mut line = String::new();
+        resp_reader.read_line(&mut line).await.unwrap();
+        let started: RpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            started.into_result().unwrap(),
+            RpcResult::StreamStarted { .. }
+        ));
+        assert_eq!(hub.active_subscribers(), 1);
+
+        // Write a large burst of non-newline bytes on the stream connection.
+        // The server must drain them without accumulating unbounded memory or dropping the stream.
+        let noise = vec![b'x'; 256 * 1024];
+        write_half.write_all(&noise).await.unwrap();
+        write_half.flush().await.unwrap();
+
+        // Stream must remain healthy and continue delivering events.
+        hub.emit_lease_changed(chrono::Utc::now(), None, "peer-noise-check");
+        line.clear();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resp_reader.read_line(&mut line),
+        )
+        .await
+        .expect("stream must keep delivering events after draining peer noise")
+        .unwrap();
+        assert!(n > 0);
+        let ev: StreamEvent = serde_json::from_str(&line).unwrap();
+        assert!(matches!(ev, StreamEvent::LeaseChanged { .. }));
+        assert_eq!(hub.active_subscribers(), 1);
+
+        // Dropping the client socket must promptly trigger EOF teardown of the stream subscriber.
+        drop(write_half);
+        drop(resp_reader);
+        let mut torn_down = false;
+        for _ in 0..100 {
+            if hub.active_subscribers() == 0 {
+                torn_down = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            torn_down,
+            "UDS EOF must tear down active stream subscriber promptly"
+        );
+
         let _ = tx.send(true);
         let _ = server_task.await;
     }
