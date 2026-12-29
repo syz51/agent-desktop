@@ -282,6 +282,47 @@ fn run_cached_action<S, T>(
     result
 }
 
+fn select_snapshot_window<'a>(
+    wins: &'a [WindowInfo],
+    params: &SnapshotParams,
+    root_ref_window_id: Option<u32>,
+) -> Option<&'a WindowInfo> {
+    if let Some(wid) = params.window_id {
+        return wins.iter().find(|w| w.id == wid);
+    }
+    if let Some(q) = params.app.as_deref() {
+        return desktop_proto::best_matching_window(wins, q).or_else(|| {
+            let mut best: Option<(desktop_proto::AppMatchRank, bool, &'a WindowInfo)> = None;
+            for w in wins {
+                let rank = atspi::match_atspi_app_name(&w.app.name, q).or_else(|| {
+                    w.app
+                        .bundle_id
+                        .as_deref()
+                        .and_then(|bid| atspi::match_atspi_app_name(bid, q))
+                });
+                let Some(rank) = rank else {
+                    continue;
+                };
+                let is_normal_layer = w.layer == 0;
+                let better = match best {
+                    None => true,
+                    Some((best_rank, best_normal, _)) => {
+                        (rank, is_normal_layer) > (best_rank, best_normal)
+                    }
+                };
+                if better {
+                    best = Some((rank, is_normal_layer, w));
+                }
+            }
+            best.map(|(_, _, w)| w)
+        });
+    }
+    if let Some(wid) = root_ref_window_id {
+        return wins.iter().find(|w| w.id == wid);
+    }
+    wins.iter().find(|w| w.focused).or_else(|| wins.first())
+}
+
 impl LinuxBackend {
     fn snapshot_inner(
         &self,
@@ -290,28 +331,31 @@ impl LinuxBackend {
         store_refs: bool,
     ) -> Result<Snapshot, RpcError> {
         let wins = self.windows(None).unwrap_or_default();
-        let fallback_win = params
-            .window_id
-            .and_then(|wid| wins.iter().find(|w| w.id == wid))
-            .or_else(|| {
-                params
-                    .app
-                    .as_deref()
-                    .and_then(|q| desktop_proto::best_matching_window(&wins, q))
-            })
-            .or_else(|| wins.iter().find(|w| w.focused))
-            .or_else(|| wins.first());
+        let root_ref_window_id = params
+            .root_ref
+            .as_deref()
+            .and_then(|r| self.refs.get(r).ok())
+            .and_then(|e| e.window_id);
+        let fallback_win = select_snapshot_window(&wins, params, root_ref_window_id);
+        let wayland_session = self.session.is_wayland();
 
         // Propagate real caller errors (`StaleRef`, explicit app `NotFound`); only fall back when
         // AT-SPI2 itself is unavailable (e.g. minimal Xvfb container without at-spi2-core).
         let res = if store_refs {
-            atspi::take_atspi_snapshot(&self.refs, params, fallback_win, redact_passwords)?
+            atspi::take_atspi_snapshot(
+                &self.refs,
+                params,
+                fallback_win,
+                redact_passwords,
+                wayland_session,
+            )?
         } else {
             atspi::take_atspi_snapshot_ephemeral(
                 &self.refs,
                 params,
                 fallback_win,
                 redact_passwords,
+                wayland_session,
             )?
         };
         match res {
@@ -1422,6 +1466,7 @@ mod x11_cache_tests {
                 }),
                 actions: vec![],
                 is_password: false,
+                window_local_offset: None,
             },
         );
         refs.insert("s1", entries);
@@ -1646,6 +1691,7 @@ mod x11_cache_tests {
             bounds,
             actions: vec![],
             is_password: false,
+            window_local_offset: None,
         };
 
         // 1. Stale/unknown ref_id must fail with StaleRef, and unbounded/empty/NaN ref_id must
@@ -2253,6 +2299,114 @@ mod x11_cache_tests {
 
         // Single shared reaper thread across all three launches.
         assert_eq!(backend.reaper.worker_spawn_count(), 1);
+    }
+
+    #[test]
+    fn select_snapshot_window_matches_app_separators_root_ref_and_avoids_unrelated_fallback() {
+        let alacritty = WindowInfo {
+            id: 1,
+            title: "Terminal".into(),
+            app: AppInfo {
+                name: "Alacritty".into(),
+                bundle_id: Some("Alacritty".into()),
+                pid: Some(100),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 12.0,
+                y: 38.0,
+                width: 900.0,
+                height: 1000.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: true,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let chrome = WindowInfo {
+            id: 2,
+            title: "Example - Google Chrome".into(),
+            app: AppInfo {
+                name: "google-chrome".into(),
+                bundle_id: Some("google-chrome".into()),
+                pid: Some(200),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 924.0,
+                y: 38.0,
+                width: 984.0,
+                height: 1000.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let wins = [alacritty, chrome];
+
+        // Exact and separator-normalized app queries resolve Chrome rather than focused Alacritty.
+        let by_class = select_snapshot_window(
+            &wins,
+            &SnapshotParams {
+                app: Some("google-chrome".into()),
+                ..SnapshotParams::default()
+            },
+            None,
+        );
+        assert_eq!(by_class.map(|w| w.id), Some(2));
+
+        let by_spaced = select_snapshot_window(
+            &wins,
+            &SnapshotParams {
+                app: Some("Google Chrome".into()),
+                ..SnapshotParams::default()
+            },
+            None,
+        );
+        assert_eq!(by_spaced.map(|w| w.id), Some(2));
+
+        // Explicit missing app or window_id must not fall back to an unrelated focused window.
+        let missing_app = select_snapshot_window(
+            &wins,
+            &SnapshotParams {
+                app: Some("Firefox".into()),
+                ..SnapshotParams::default()
+            },
+            None,
+        );
+        assert!(missing_app.is_none());
+
+        let missing_wid = select_snapshot_window(
+            &wins,
+            &SnapshotParams {
+                window_id: Some(999),
+                ..SnapshotParams::default()
+            },
+            None,
+        );
+        assert!(missing_wid.is_none());
+
+        // Subtree snapshot (`root_ref`) resolves its stored window_id even when another window is focused.
+        let by_root_ref = select_snapshot_window(
+            &wins,
+            &SnapshotParams {
+                root_ref: Some("@e5".into()),
+                ..SnapshotParams::default()
+            },
+            Some(2),
+        );
+        assert_eq!(by_root_ref.map(|w| w.id), Some(2));
+
+        // Untargeted snapshot selects the focused window.
+        let untargeted = select_snapshot_window(&wins, &SnapshotParams::default(), None);
+        assert_eq!(untargeted.map(|w| w.id), Some(1));
     }
 }
 
