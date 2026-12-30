@@ -455,21 +455,21 @@ mod tests {
 en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 \tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
 utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
-\tinet 100.101.202.5 --> 100.101.202.5 netmask 0xffffffff
+\tinet 100.64.0.5 --> 100.64.0.5 netmask 0xffffffff
 ";
         assert_eq!(
             parse_ifconfig_tailscale_ipv4(mac_sample),
-            Some(IpAddr::V4(Ipv4Addr::new(100, 101, 202, 5)))
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)))
         );
 
         let linux_sample = "\
 1: lo    inet 127.0.0.1/8 scope host lo
 2: eth0  inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0
-3: tailscale0 inet 100.64.12.34/32 scope global tailscale0
+3: tailscale0 inet 100.64.0.34/32 scope global tailscale0
 ";
         assert_eq!(
             parse_ip_addr_tailscale_ipv4(linux_sample),
-            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 12, 34)))
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 34)))
         );
     }
 
@@ -561,11 +561,11 @@ done
         let ok_bin = write_executable_script(
             dir.path(),
             "fake-tailscale-ok",
-            "#!/bin/sh\necho '100.101.102.103'\n",
+            "#!/bin/sh\necho '100.64.0.103'\n",
         );
         let ip = detect_tailscale_ipv4_from_cli(&ok_bin, Duration::from_secs(2))
             .expect("valid tailscale ip");
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(100, 101, 102, 103)));
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(100, 64, 0, 103)));
 
         let slow_bin = write_executable_script(
             dir.path(),
@@ -586,10 +586,10 @@ done
     #[test]
     fn verify_peer_enforces_user_mismatch_and_falls_back_on_timeout() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let peer_mismatch = IpAddr::V4(Ipv4Addr::new(100, 64, 10, 2));
-        let peer_match = IpAddr::V4(Ipv4Addr::new(100, 64, 10, 3));
-        let peer_whois_timeout = IpAddr::V4(Ipv4Addr::new(100, 64, 10, 4));
-        let peer_status_timeout = IpAddr::V4(Ipv4Addr::new(100, 64, 10, 5));
+        let peer_mismatch = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2));
+        let peer_match = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 3));
+        let peer_whois_timeout = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 4));
+        let peer_status_timeout = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5));
 
         let working_bin = write_executable_script(
             dir.path(),
@@ -597,7 +597,7 @@ done
             r#"#!/bin/sh
 case "$1" in
   whois)
-    if [ "$3" = "100.64.10.2" ]; then
+    if [ "$3" = "100.64.0.2" ]; then
       echo '{"UserProfile":{"ID":2002}}'
     else
       echo '{"UserProfile":{"ID":1001}}'
