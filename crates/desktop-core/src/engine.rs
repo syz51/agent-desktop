@@ -769,7 +769,7 @@ impl DesktopEngine {
                         self.run_act_dry_run(params, &policy, caller, existing_sid.as_deref())?;
                     return Ok(RpcResult::Act(Box::new(result)));
                 }
-                self.ensure_display_ready(true)?;
+                self.ensure_display_ready(act_requires_screen_recording(&params))?;
                 let active_sid = self.ensure_active_session(
                     client_id,
                     session_id,
@@ -5865,6 +5865,16 @@ fn condition_requires_screen_recording(condition: &WaitCondition) -> bool {
     }
 }
 
+fn act_requires_screen_recording(params: &ActParams) -> bool {
+    matches!(params.after, PostAction::Screenshot | PostAction::Annotated)
+        || params.steps.iter().any(|step| {
+            matches!(
+                step,
+                ActionStep::Wait { until, .. } if condition_requires_screen_recording(until)
+            )
+        })
+}
+
 fn rects_approx_eq(a: Rect, b: Rect) -> bool {
     (a.x - b.x).abs() <= 0.5
         && (a.y - b.y).abs() <= 0.5
@@ -7932,6 +7942,283 @@ mod tests {
             !engine.state.lock().unwrap().phase.is_active(),
             "failing wait before display ready must not leave a lease behind"
         );
+    }
+
+    #[test]
+    fn act_ax_only_succeeds_without_screen_recording_and_preserves_display_checks() {
+        use desktop_proto::PermissionsStatus;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().permissions = Some(PermissionsStatus {
+            accessibility: true,
+            screen_recording: false,
+        });
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let click_and_set_text = || {
+            vec![
+                ActionStep::Click {
+                    target: Target::Ref {
+                        ref_id: "@e3".into(),
+                    },
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                    mode: desktop_proto::ClickMode::Auto,
+                    confirm: false,
+                },
+                ActionStep::SetText {
+                    ref_id: Some("@e2".into()),
+                    query: None,
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    timeout_ms: None,
+                    text: "hello".into(),
+                    replace: true,
+                    submit: false,
+                    method: desktop_proto::TextMethod::Auto,
+                    confirm: false,
+                },
+                ActionStep::Wait {
+                    until: WaitCondition::AnyOf {
+                        conditions: vec![
+                            WaitCondition::FocusedApp {
+                                app: "Notes".into(),
+                            },
+                            WaitCondition::Exists {
+                                query: "New Note".into(),
+                                role: Some("button".into()),
+                                app: None,
+                            },
+                        ],
+                    },
+                    timeout_ms: 200,
+                    confirm: false,
+                },
+            ]
+        };
+
+        // 1. AX-only act with after = None succeeds when screen_recording = false.
+        let res_none = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: click_and_set_text(),
+                    after: PostAction::None,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(res_none.completed, 3);
+        assert!(res_none.error.is_none());
+
+        // 2. AX-only act with after = Snapshot succeeds and captures snapshot.
+        let res_snap = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: click_and_set_text(),
+                    after: PostAction::Snapshot,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(res_snap.completed, 3);
+        assert!(res_snap.error.is_none());
+        assert!(res_snap.snapshot.is_some());
+
+        // 3. AX-only act with after = Diff succeeds and produces a diff.
+        let res_diff = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: click_and_set_text(),
+                    after: PostAction::Diff,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(res_diff.completed, 3);
+        assert!(res_diff.error.is_none());
+        assert!(res_diff.diff.is_some());
+
+        // Release lease before verifying ScreenLocked / DisplayAsleep behavior on Act.
+        engine.on_client_disconnect(1);
+        assert!(!engine.state.lock().unwrap().phase.is_active());
+
+        // 4. ScreenLocked still fails fast without acquiring a lease even for AX-only Act.
+        backend.state.lock().unwrap().screen_state = Some(ScreenState::ScreenLocked);
+        let locked_err = engine
+            .handle(
+                Some(2),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: click_and_set_text(),
+                    after: PostAction::None,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(locked_err.code, ErrorCode::ScreenLocked);
+        assert!(!engine.state.lock().unwrap().phase.is_active());
+
+        // 5. DisplayAsleep still wakes the display and succeeds for AX-only Act.
+        backend.state.lock().unwrap().screen_state = Some(ScreenState::DisplayAsleep);
+        let wake_res = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: click_and_set_text(),
+                    after: PostAction::None,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(wake_res.completed, 3);
+        assert!(wake_res.error.is_none());
+        assert_eq!(backend.state.lock().unwrap().woke_count, 1);
+    }
+
+    #[test]
+    fn act_pixel_capturing_fails_fast_without_lease_when_screen_recording_missing() {
+        use desktop_proto::PermissionsStatus;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().permissions = Some(PermissionsStatus {
+            accessibility: true,
+            screen_recording: false,
+        });
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let click_step = ActionStep::Click {
+            target: Target::Ref {
+                ref_id: "@e3".into(),
+            },
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+            mode: desktop_proto::ClickMode::Auto,
+            confirm: false,
+        };
+
+        let cases = [
+            (
+                "after=screenshot",
+                ActParams {
+                    steps: vec![click_step.clone()],
+                    after: PostAction::Screenshot,
+                    ..ActParams::default()
+                },
+            ),
+            (
+                "after=annotated",
+                ActParams {
+                    steps: vec![click_step.clone()],
+                    after: PostAction::Annotated,
+                    ..ActParams::default()
+                },
+            ),
+            (
+                "step=wait(visual_change)",
+                ActParams {
+                    steps: vec![
+                        click_step.clone(),
+                        ActionStep::Wait {
+                            until: WaitCondition::VisualChange {
+                                target: ScreenshotTarget::default(),
+                            },
+                            timeout_ms: 200,
+                            confirm: false,
+                        },
+                    ],
+                    after: PostAction::None,
+                    ..ActParams::default()
+                },
+            ),
+            (
+                "step=wait(any_of(visual_change))",
+                ActParams {
+                    steps: vec![
+                        click_step,
+                        ActionStep::Wait {
+                            until: WaitCondition::AnyOf {
+                                conditions: vec![
+                                    WaitCondition::FocusedApp {
+                                        app: "Notes".into(),
+                                    },
+                                    WaitCondition::VisualChange {
+                                        target: ScreenshotTarget::default(),
+                                    },
+                                ],
+                            },
+                            timeout_ms: 200,
+                            confirm: false,
+                        },
+                    ],
+                    after: PostAction::None,
+                    ..ActParams::default()
+                },
+            ),
+        ];
+
+        for (label, params) in cases {
+            let err = engine
+                .handle(Some(1), None, Some("agent"), RpcMethod::Act(params))
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::PermissionDenied,
+                "case {label} should fail fast with PermissionDenied"
+            );
+            assert!(
+                !engine.state.lock().unwrap().phase.is_active(),
+                "case {label} must not acquire a lease on PermissionDenied"
+            );
+            assert!(
+                backend.state.lock().unwrap().actions_log.is_empty(),
+                "case {label} must fail before executing any steps"
+            );
+        }
     }
 
     #[test]
