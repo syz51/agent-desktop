@@ -32,6 +32,14 @@ jobs:
           rustup default stable
       - run: cargo fmt --all -- --check
       - run: shellcheck packaging/macos/*.sh packaging/linux/*.sh
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.5
+          enable-cache: false
+      - name: Public repository structural hygiene
+        run: |
+          uv run --no-project python -B -m unittest scripts/test_check_public_hygiene.py
+          uv run --no-project python -B scripts/check_public_hygiene.py
 
   linux:
     runs-on: ubuntu-24.04
