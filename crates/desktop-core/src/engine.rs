@@ -16,8 +16,8 @@ use desktop_proto::{
     RequestSecretPromptParams, RpcError, RpcMethod, RpcResult, ScreenState, ScreenshotParams,
     ScreenshotResult, ScreenshotTarget, ScrollDirection, SecretPromptResult, SessionStartParams,
     Snapshot, SnapshotDiff, SnapshotParams, StepOutcome, StreamParams, Target, WaitCondition,
-    display_local_to_global, parse_key_combo, parse_modifiers, parse_overlay_color,
-    plan_move_window, sanitize_text, screenshot_to_global, truncate_read_text,
+    best_matching_window, display_local_to_global, parse_key_combo, parse_modifiers,
+    parse_overlay_color, plan_move_window, sanitize_text, screenshot_to_global, truncate_read_text,
     validate_open_file_path, validate_open_url,
 };
 use sha2::{Digest, Sha256};
@@ -2129,13 +2129,13 @@ impl DesktopEngine {
         Ok(needs_confirm && policy.mode != PolicyMode::Confirm)
     }
 
-    fn ensure_app_allowed_with_options(
+    fn ensure_app_allowed_returning_confirmed(
         &self,
         app: &AppInfo,
         policy: &PolicyConfig,
         from_focused_input: bool,
         already_confirmed: bool,
-    ) -> Result<(), RpcError> {
+    ) -> Result<bool, RpcError> {
         let needs_step_confirm =
             self.check_app_policy_read_only(app, policy, from_focused_input)?;
         if needs_step_confirm && !already_confirmed {
@@ -2150,8 +2150,25 @@ impl DesktopEngine {
                     format!("user denied control of {}", app.name),
                 ));
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(already_confirmed)
+    }
+
+    fn ensure_app_allowed_with_options(
+        &self,
+        app: &AppInfo,
+        policy: &PolicyConfig,
+        from_focused_input: bool,
+        already_confirmed: bool,
+    ) -> Result<(), RpcError> {
+        self.ensure_app_allowed_returning_confirmed(
+            app,
+            policy,
+            from_focused_input,
+            already_confirmed,
+        )
+        .map(|_| ())
     }
 
     fn ensure_app_allowed_by_query_with_options(
@@ -2364,13 +2381,93 @@ impl DesktopEngine {
         params: &SnapshotParams,
         policy: &PolicyConfig,
     ) -> Result<Snapshot, RpcError> {
+        self.capture_snapshot_with_options(params, policy, false)
+    }
+
+    fn capture_snapshot_with_options(
+        &self,
+        params: &SnapshotParams,
+        policy: &PolicyConfig,
+        already_confirmed: bool,
+    ) -> Result<Snapshot, RpcError> {
         let mut snap = self.backend.snapshot(params, policy.redact_passwords)?;
         sanitize_snapshot_bounds(&mut snap);
-        self.ensure_app_allowed(&snap.app, policy)?;
+        self.ensure_app_allowed_with_options(&snap.app, policy, false, already_confirmed)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_snapshot_id = Some(snap.snapshot_id.clone());
         st.last_snapshot = Some(snap.clone());
         Ok(snap)
+    }
+
+    fn has_lease_owner_app_policy(&self, policy: &PolicyConfig) -> bool {
+        if !policy.deny_apps.is_empty()
+            || (!policy.confirm_apps.is_empty() && policy.mode != PolicyMode::Confirm)
+        {
+            return true;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phase
+            .active_lease()
+            .and_then(|l| l.scoped_apps.as_ref())
+            .is_some()
+    }
+
+    fn resolve_screenshot_target_app(
+        &self,
+        target: &ScreenshotTarget,
+    ) -> Result<Option<AppInfo>, RpcError> {
+        match target {
+            ScreenshotTarget::App { app } => {
+                let wins = self.backend.windows(Some(app))?;
+                let info =
+                    if let Some(win) = best_matching_window(&wins, app).or_else(|| wins.first()) {
+                        win.app.clone()
+                    } else if let Some(found) = self.backend.find_app(app)? {
+                        found
+                    } else {
+                        Self::synthetic_app_for_query(app)
+                    };
+                Ok(Some(info))
+            }
+            ScreenshotTarget::Window { window_id } => Ok(self
+                .backend
+                .windows(None)?
+                .into_iter()
+                .find(|w| w.id == *window_id)
+                .map(|w| w.app)),
+            ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => Ok(None),
+        }
+    }
+
+    /// Enforce opt-in `deny_apps`, `confirm_apps`, and active session `scoped_apps` on explicit
+    /// `App` or `Window` screenshot targets for the active lease owner before any frame cache
+    /// lookup, overlapped raw frame grab, or backend capture.
+    /// Returns `Ok((target_checked, confirmed))` where `target_checked` is `true` when an explicit
+    /// target app was resolved and checked, and `confirmed` is `true` when `confirm_apps`
+    /// confirmation was already granted (either previously or by this check).
+    fn ensure_lease_owner_screenshot_target_policy(
+        &self,
+        target: &ScreenshotTarget,
+        policy: &PolicyConfig,
+        already_confirmed: bool,
+    ) -> Result<(bool, bool), RpcError> {
+        if !matches!(
+            target,
+            ScreenshotTarget::App { .. } | ScreenshotTarget::Window { .. }
+        ) {
+            return Ok((false, already_confirmed));
+        }
+        if !self.has_lease_owner_app_policy(policy) {
+            return Ok((false, already_confirmed));
+        }
+        let Some(app) = self.resolve_screenshot_target_app(target)? else {
+            return Ok((false, already_confirmed));
+        };
+        let confirmed =
+            self.ensure_app_allowed_returning_confirmed(&app, policy, false, already_confirmed)?;
+        Ok((true, confirmed))
     }
 
     /// Enforce opt-in `deny_apps` / `confirm_apps` on explicit `Window` or `App` screenshot
@@ -2384,16 +2481,7 @@ impl DesktopEngine {
         if policy.deny_apps.is_empty() && policy.confirm_apps.is_empty() {
             return Ok(false);
         }
-        let target_app = match target {
-            ScreenshotTarget::App { app } => self.backend.find_app(app)?,
-            ScreenshotTarget::Window { window_id } => self
-                .backend
-                .windows(None)?
-                .into_iter()
-                .find(|w| w.id == *window_id)
-                .map(|w| w.app),
-            ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => None,
-        };
+        let target_app = self.resolve_screenshot_target_app(target)?;
         if let Some(app) = target_app
             && check_app_policy(policy, &app)?
             && policy.mode != PolicyMode::Confirm
@@ -2542,25 +2630,39 @@ impl DesktopEngine {
         is_lease_owner: bool,
         target_confirmed: bool,
     ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
+        let (owner_target_checked, target_confirmed) = if is_lease_owner {
+            self.ensure_lease_owner_screenshot_target_policy(
+                &params.target,
+                policy,
+                target_confirmed,
+            )?
+        } else {
+            (false, target_confirmed)
+        };
         let effective_focus_mode = if is_lease_owner {
             params.focus_mode
         } else {
             FocusMode::Background
         };
-        let shared_needs_pre_capture_policy = !is_lease_owner
-            && !target_confirmed
-            && (!policy.deny_apps.is_empty() || !policy.confirm_apps.is_empty());
+        let needs_pre_capture_policy = if is_lease_owner {
+            matches!(params.target, ScreenshotTarget::Window { .. })
+                && !owner_target_checked
+                && self.has_lease_owner_app_policy(policy)
+        } else {
+            !target_confirmed && (!policy.deny_apps.is_empty() || !policy.confirm_apps.is_empty())
+        };
         let (annotate_boxes, snapshot_id, overlapped_frame) = if params.annotate
             && effective_focus_mode != FocusMode::Foreground
-            && !shared_needs_pre_capture_policy
+            && !needs_pre_capture_policy
         {
             let snap_params = snapshot_params_for_target(&params.target, effective_focus_mode);
             // Overlap AX tree traversal and raw frame grab (e.g. cold ScreenCaptureKit / X11)
             // safely on non-foreground annotated screenshots. Keep `capture_snapshot` on the
             // calling thread so Tokio `spawn_blocking` callers (such as Linux AT-SPI2 D-Bus
             // connection caching) retain their ambient runtime handle, and run the raw frame
-            // grab on the scoped worker thread. Foreground mode and unconfirmed shared policy
-            // checks stay sequential so focus activation or confirmation completes before capture.
+            // grab on the scoped worker thread. Foreground mode and unconfirmed pre-capture
+            // policy checks stay sequential so focus activation or confirmation completes before
+            // capture.
             let (snap_res, raw_res) = std::thread::scope(|s| {
                 let frame_handle = s.spawn(|| {
                     self.backend.capture_raw_frame(
@@ -2571,7 +2673,7 @@ impl DesktopEngine {
                     )
                 });
                 let snap_res = if is_lease_owner {
-                    self.capture_snapshot(&snap_params, policy)
+                    self.capture_snapshot_with_options(&snap_params, policy, target_confirmed)
                 } else {
                     self.capture_snapshot_ephemeral_shared(&snap_params, policy, target_confirmed)
                 };
@@ -2593,7 +2695,7 @@ impl DesktopEngine {
         } else if params.annotate {
             let snap_params = snapshot_params_for_target(&params.target, effective_focus_mode);
             let snap_res = if is_lease_owner {
-                self.capture_snapshot(&snap_params, policy)
+                self.capture_snapshot_with_options(&snap_params, policy, target_confirmed)
             } else {
                 self.capture_snapshot_ephemeral_shared(&snap_params, policy, target_confirmed)
             };
@@ -11312,6 +11414,937 @@ mod tests {
                 2,
                 "{label}: distinct ref_app and app_at_point must both be checked"
             );
+        }
+    }
+
+    #[test]
+    fn lease_owner_screenshot_enforces_deny_apps_and_scoped_apps_before_capture_and_frame_ring() {
+        let one_password_app = AppInfo {
+            name: "1Password".into(),
+            bundle_id: Some("com.1password.1password".into()),
+            pid: Some(2020),
+            path: Some("/Applications/1Password.app".into()),
+            running: true,
+        };
+        let one_password_window = desktop_proto::WindowInfo {
+            id: 202,
+            title: "Vault".into(),
+            app: one_password_app,
+            bounds: Rect {
+                x: 200.0,
+                y: 120.0,
+                width: 640.0,
+                height: 480.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_windows
+            .push(one_password_window);
+
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let sid1 = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+
+        let targets = [
+            ("window", ScreenshotTarget::Window { window_id: 202 }),
+            (
+                "app",
+                ScreenshotTarget::App {
+                    app: "1Password".into(),
+                },
+            ),
+        ];
+
+        // 1. Warm frame_ring for both Window(202) and App("1Password") under open policy.
+        for (label, target) in &targets {
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid1),
+                    Some("agent"),
+                    RpcMethod::Screenshot(ScreenshotParams {
+                        target: target.clone(),
+                        ..ScreenshotParams::default()
+                    }),
+                )
+                .unwrap();
+            let count_after_first = backend.state.lock().unwrap().capture_calls.len();
+            // Sanity check: immediate repeat hits frame_ring without a new backend capture.
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid1),
+                    Some("agent"),
+                    RpcMethod::Screenshot(ScreenshotParams {
+                        target: target.clone(),
+                        ..ScreenshotParams::default()
+                    }),
+                )
+                .unwrap();
+            assert_eq!(
+                backend.state.lock().unwrap().capture_calls.len(),
+                count_after_first,
+                "{label}: open-policy immediate repeat should warm-hit frame_ring"
+            );
+        }
+
+        // 2. Add 1Password (and an uninstalled app) to deny_apps without advancing clock (0 ms):
+        //    both standalone RPC and binary screenshot must fail with PolicyDenied across
+        //    annotate=false (frame_ring non-bypass), annotate=true Background (capture_raw_frame
+        //    non-bypass), and annotate=true with fail_snapshot=true.
+        engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["1Password".into(), "MissingSecretApp".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+
+        let captures_before = backend.state.lock().unwrap().capture_calls.len();
+        let raw_before = backend.state.lock().unwrap().capture_raw_calls;
+        let snaps_before = backend.state.lock().unwrap().snapshot_calls.len();
+
+        for (label, target) in &targets {
+            for (annotate, fail_snapshot) in [(false, false), (true, false), (true, true)] {
+                backend.state.lock().unwrap().fail_snapshot = fail_snapshot;
+                let params = ScreenshotParams {
+                    target: target.clone(),
+                    annotate,
+                    focus_mode: FocusMode::Background,
+                    ..ScreenshotParams::default()
+                };
+                let rpc_err = engine
+                    .handle(
+                        Some(1),
+                        Some(&sid1),
+                        Some("agent"),
+                        RpcMethod::Screenshot(params.clone()),
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    rpc_err.code,
+                    ErrorCode::PolicyDenied,
+                    "deny_apps RPC {label} (annotate={annotate}, fail_snapshot={fail_snapshot})"
+                );
+                let bin_err = engine
+                    .capture_screenshot_binary(Some(1), Some(&sid1), Some("agent"), &params)
+                    .unwrap_err();
+                assert_eq!(
+                    bin_err.code,
+                    ErrorCode::PolicyDenied,
+                    "deny_apps binary {label} (annotate={annotate}, fail_snapshot={fail_snapshot})"
+                );
+            }
+        }
+        backend.state.lock().unwrap().fail_snapshot = false;
+
+        // App without any open window is also denied via find_app / synthetic_app_for_query.
+        let missing_denied = engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::App {
+                        app: "MissingSecretApp".into(),
+                    },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(missing_denied.code, ErrorCode::PolicyDenied);
+
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(
+                st.capture_calls.len(),
+                captures_before,
+                "deny_apps must block before backend.capture and frame_ring"
+            );
+            assert_eq!(
+                st.capture_raw_calls, raw_before,
+                "deny_apps must block before overlapped backend.capture_raw_frame"
+            );
+            assert_eq!(
+                st.snapshot_calls.len(),
+                snaps_before,
+                "deny_apps must block before snapshot"
+            );
+        }
+
+        // Display capture (annotate=false) behavior stays unchanged under deny_apps.
+        engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: None },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap();
+
+        // 3. Reset to open policy, re-warm frame_ring, then start a session scoped to ["Notes"].
+        engine
+            .handle(
+                Some(1),
+                Some(&sid1),
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig::default()),
+            )
+            .unwrap();
+        for (_, target) in &targets {
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid1),
+                    Some("agent"),
+                    RpcMethod::Screenshot(ScreenshotParams {
+                        target: target.clone(),
+                        ..ScreenshotParams::default()
+                    }),
+                )
+                .unwrap();
+        }
+        engine
+            .handle(Some(1), Some(&sid1), Some("agent"), RpcMethod::SessionEnd)
+            .unwrap();
+
+        let scoped_sid = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    apps: Some(vec!["Notes".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+
+        let captures_before_scope = backend.state.lock().unwrap().capture_calls.len();
+        let raw_before_scope = backend.state.lock().unwrap().capture_raw_calls;
+        let snaps_before_scope = backend.state.lock().unwrap().snapshot_calls.len();
+
+        for (label, target) in &targets {
+            for (annotate, fail_snapshot) in [(false, false), (true, false), (true, true)] {
+                backend.state.lock().unwrap().fail_snapshot = fail_snapshot;
+                let params = ScreenshotParams {
+                    target: target.clone(),
+                    annotate,
+                    focus_mode: FocusMode::Background,
+                    ..ScreenshotParams::default()
+                };
+                let rpc_err = engine
+                    .handle(
+                        Some(1),
+                        Some(&scoped_sid),
+                        Some("agent"),
+                        RpcMethod::Screenshot(params.clone()),
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    rpc_err.code,
+                    ErrorCode::PolicyDenied,
+                    "scoped_apps RPC {label} (annotate={annotate}, fail_snapshot={fail_snapshot})"
+                );
+                let bin_err = engine
+                    .capture_screenshot_binary(Some(1), Some(&scoped_sid), Some("agent"), &params)
+                    .unwrap_err();
+                assert_eq!(
+                    bin_err.code,
+                    ErrorCode::PolicyDenied,
+                    "scoped_apps binary {label} (annotate={annotate}, fail_snapshot={fail_snapshot})"
+                );
+            }
+        }
+        backend.state.lock().unwrap().fail_snapshot = false;
+
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(
+                st.capture_calls.len(),
+                captures_before_scope,
+                "scoped_apps must block before backend.capture and frame_ring"
+            );
+            assert_eq!(
+                st.capture_raw_calls, raw_before_scope,
+                "scoped_apps must block before overlapped backend.capture_raw_frame"
+            );
+            assert_eq!(
+                st.snapshot_calls.len(),
+                snaps_before_scope,
+                "scoped_apps must block before snapshot"
+            );
+        }
+
+        // Positive check: in-scope Notes targets still succeed.
+        for in_scope_target in [
+            ScreenshotTarget::Window { window_id: 101 },
+            ScreenshotTarget::App {
+                app: "Notes".into(),
+            },
+        ] {
+            let shot = engine
+                .handle(
+                    Some(1),
+                    Some(&scoped_sid),
+                    Some("agent"),
+                    RpcMethod::Screenshot(ScreenshotParams {
+                        target: in_scope_target,
+                        annotate: true,
+                        focus_mode: FocusMode::Background,
+                        ..ScreenshotParams::default()
+                    }),
+                )
+                .unwrap();
+            assert!(matches!(shot, RpcResult::Screenshot(_)));
+        }
+    }
+
+    #[test]
+    fn lease_owner_screenshot_confirm_apps_prompts_once_and_blocks_when_declined() {
+        let one_password_window = desktop_proto::WindowInfo {
+            id: 202,
+            title: "Vault".into(),
+            app: AppInfo {
+                name: "1Password".into(),
+                bundle_id: Some("com.1password.1password".into()),
+                pid: Some(2020),
+                path: Some("/Applications/1Password.app".into()),
+                running: true,
+            },
+            bounds: Rect {
+                x: 200.0,
+                y: 120.0,
+                width: 640.0,
+                height: 480.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_windows
+            .push(one_password_window);
+
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let sid = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+
+        let targets = [
+            ("window", ScreenshotTarget::Window { window_id: 202 }),
+            (
+                "app",
+                ScreenshotTarget::App {
+                    app: "1Password".into(),
+                },
+            ),
+        ];
+
+        // Prime frame_ring while open policy is active.
+        for (_, target) in &targets {
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::Screenshot(ScreenshotParams {
+                        target: target.clone(),
+                        ..ScreenshotParams::default()
+                    }),
+                )
+                .unwrap();
+        }
+
+        // Enable confirm_apps for 1Password.
+        engine
+            .handle(
+                Some(1),
+                Some(&sid),
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    confirm_apps: vec!["1Password".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+
+        // 1. Declining confirmation rejects both annotate=false (no frame_ring bypass) and
+        //    annotate=true (no overlapped capture_raw_frame bypass), prompting once per call.
+        backend.state.lock().unwrap().confirm_result = false;
+        let captures_before_deny = backend.state.lock().unwrap().capture_calls.len();
+        let raw_before_deny = backend.state.lock().unwrap().capture_raw_calls;
+        for (label, target) in &targets {
+            for annotate in [false, true] {
+                backend.state.lock().unwrap().confirm_dialog_calls = 0;
+                let params = ScreenshotParams {
+                    target: target.clone(),
+                    annotate,
+                    focus_mode: FocusMode::Background,
+                    ..ScreenshotParams::default()
+                };
+                let rpc_err = engine
+                    .handle(
+                        Some(1),
+                        Some(&sid),
+                        Some("agent"),
+                        RpcMethod::Screenshot(params.clone()),
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    rpc_err.code,
+                    ErrorCode::PolicyDenied,
+                    "declined confirm_apps RPC {label} (annotate={annotate})"
+                );
+                assert_eq!(backend.state.lock().unwrap().confirm_dialog_calls, 1);
+
+                backend.state.lock().unwrap().confirm_dialog_calls = 0;
+                let bin_err = engine
+                    .capture_screenshot_binary(Some(1), Some(&sid), Some("agent"), &params)
+                    .unwrap_err();
+                assert_eq!(
+                    bin_err.code,
+                    ErrorCode::PolicyDenied,
+                    "declined confirm_apps binary {label} (annotate={annotate})"
+                );
+                assert_eq!(backend.state.lock().unwrap().confirm_dialog_calls, 1);
+            }
+        }
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.capture_calls.len(), captures_before_deny);
+            assert_eq!(st.capture_raw_calls, raw_before_deny);
+        }
+
+        // 2. Allowing confirmation succeeds and prompts EXACTLY ONCE even when annotate=true
+        //    (both overlapped Background and sequential Foreground paths, RPC and binary).
+        backend.state.lock().unwrap().confirm_result = true;
+        for (label, target) in &targets {
+            for (annotate, focus_mode) in [
+                (false, FocusMode::Background),
+                (true, FocusMode::Background),
+                (true, FocusMode::Foreground),
+            ] {
+                backend.state.lock().unwrap().confirm_dialog_calls = 0;
+                let params = ScreenshotParams {
+                    target: target.clone(),
+                    annotate,
+                    focus_mode,
+                    ..ScreenshotParams::default()
+                };
+                let rpc_res = engine
+                    .handle(
+                        Some(1),
+                        Some(&sid),
+                        Some("agent"),
+                        RpcMethod::Screenshot(params.clone()),
+                    )
+                    .unwrap();
+                let RpcResult::Screenshot(shot) = rpc_res else {
+                    panic!("expected Screenshot result");
+                };
+                if annotate {
+                    assert!(!shot.annotated_refs.is_empty());
+                }
+                assert_eq!(
+                    backend.state.lock().unwrap().confirm_dialog_calls,
+                    1,
+                    "allowed confirm_apps RPC {label} (annotate={annotate}, focus={focus_mode:?}) must prompt once"
+                );
+
+                backend.state.lock().unwrap().confirm_dialog_calls = 0;
+                let (bin_meta, bin_bytes) = engine
+                    .capture_screenshot_binary(Some(1), Some(&sid), Some("agent"), &params)
+                    .unwrap();
+                assert!(bin_bytes.is_some());
+                if annotate {
+                    assert!(!bin_meta.annotated_refs.is_empty());
+                }
+                assert_eq!(
+                    backend.state.lock().unwrap().confirm_dialog_calls,
+                    1,
+                    "allowed confirm_apps binary {label} (annotate={annotate}, focus={focus_mode:?}) must prompt once"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lease_owner_post_action_and_post_wait_screenshots_enforce_app_policy() {
+        let one_password_app = AppInfo {
+            name: "1Password".into(),
+            bundle_id: Some("com.1password.1password".into()),
+            pid: Some(2020),
+            path: Some("/Applications/1Password.app".into()),
+            running: true,
+        };
+        let one_password_window = desktop_proto::WindowInfo {
+            id: 202,
+            title: "Vault".into(),
+            app: one_password_app.clone(),
+            bounds: Rect {
+                x: 200.0,
+                y: 120.0,
+                width: 640.0,
+                height: 480.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_windows
+            .push(one_password_window);
+
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let sid = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => lease.session_id,
+            other => panic!("expected Session, got {other:?}"),
+        };
+
+        // 1. act(after=screenshot|annotated) with sticky Window(202) and App("1Password") under deny_apps.
+        for (label, target) in [
+            ("window", ScreenshotTarget::Window { window_id: 202 }),
+            (
+                "app",
+                ScreenshotTarget::App {
+                    app: "1Password".into(),
+                },
+            ),
+        ] {
+            // Set open policy and take a targeted screenshot to set sticky_screenshot_target
+            // and warm frame_ring.
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::PolicySet(PolicyConfig::default()),
+                )
+                .unwrap();
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::Screenshot(ScreenshotParams {
+                        target: target.clone(),
+                        ..ScreenshotParams::default()
+                    }),
+                )
+                .unwrap();
+
+            // Deny 1Password; subsequent act after=screenshot|annotated must omit screenshot
+            // without falling back to Display or capturing pixels.
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::PolicySet(PolicyConfig {
+                        deny_apps: vec!["1Password".into()],
+                        ..PolicyConfig::default()
+                    }),
+                )
+                .unwrap();
+            let captures_before = backend.state.lock().unwrap().capture_calls.len();
+            let raw_before = backend.state.lock().unwrap().capture_raw_calls;
+            for after in [PostAction::Screenshot, PostAction::Annotated] {
+                let res = match engine
+                    .handle(
+                        Some(1),
+                        Some(&sid),
+                        Some("agent"),
+                        RpcMethod::Act(ActParams {
+                            steps: vec![ActionStep::Sleep {
+                                ms: 1,
+                                confirm: false,
+                            }],
+                            after,
+                            focus_mode: FocusMode::Background,
+                            ..ActParams::default()
+                        }),
+                    )
+                    .unwrap()
+                {
+                    RpcResult::Act(r) => *r,
+                    other => panic!("expected Act, got {other:?}"),
+                };
+                assert!(res.error.is_none());
+                assert!(
+                    res.screenshot.is_none(),
+                    "act after={after:?} on denied sticky {label} must omit screenshot"
+                );
+            }
+            {
+                let st = backend.state.lock().unwrap();
+                assert_eq!(st.capture_calls.len(), captures_before);
+                assert_eq!(st.capture_raw_calls, raw_before);
+            }
+
+            // confirm_apps on act after=annotated: allow prompts once; decline omits screenshot.
+            engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::PolicySet(PolicyConfig {
+                        confirm_apps: vec!["1Password".into()],
+                        ..PolicyConfig::default()
+                    }),
+                )
+                .unwrap();
+
+            backend.state.lock().unwrap().confirm_result = true;
+            backend.state.lock().unwrap().confirm_dialog_calls = 0;
+            let allowed = match engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::Sleep {
+                            ms: 1,
+                            confirm: false,
+                        }],
+                        after: PostAction::Annotated,
+                        focus_mode: FocusMode::Background,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert!(allowed.screenshot.is_some());
+            assert_eq!(
+                backend.state.lock().unwrap().confirm_dialog_calls,
+                1,
+                "act after=annotated confirm_apps ({label}) must prompt once"
+            );
+
+            backend.state.lock().unwrap().confirm_result = false;
+            backend.state.lock().unwrap().confirm_dialog_calls = 0;
+            let captures_before_decline = backend.state.lock().unwrap().capture_calls.len();
+            let raw_before_decline = backend.state.lock().unwrap().capture_raw_calls;
+            let declined = match engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::Sleep {
+                            ms: 1,
+                            confirm: false,
+                        }],
+                        after: PostAction::Annotated,
+                        focus_mode: FocusMode::Background,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert!(declined.screenshot.is_none());
+            assert_eq!(backend.state.lock().unwrap().confirm_dialog_calls, 1);
+            assert_eq!(
+                backend.state.lock().unwrap().capture_calls.len(),
+                captures_before_decline
+            );
+            assert_eq!(
+                backend.state.lock().unwrap().capture_raw_calls,
+                raw_before_decline
+            );
+        }
+
+        // 2. wait(after=screenshot|annotated) targeting denied/out-of-scope Window & App
+        //    (WindowTitleContains, FocusedApp, and VisualChange) omits screenshot without capture.
+        let win_bounds = Rect {
+            x: 200.0,
+            y: 120.0,
+            width: 640.0,
+            height: 480.0,
+        };
+        backend.state.lock().unwrap().focused = Some(one_password_app);
+
+        for (mode_label, scoped_apps, deny_apps) in [
+            ("deny_apps", None, vec!["1Password".to_string()]),
+            ("scoped_apps", Some(vec!["Notes".to_string()]), vec![]),
+        ] {
+            engine
+                .handle(Some(1), Some(&sid), Some("agent"), RpcMethod::SessionEnd)
+                .ok();
+            let active_sid = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::SessionStart(SessionStartParams {
+                        apps: scoped_apps,
+                        ..SessionStartParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Session { lease, .. } => lease.session_id,
+                other => panic!("expected Session, got {other:?}"),
+            };
+            engine
+                .handle(
+                    Some(1),
+                    Some(&active_sid),
+                    Some("agent"),
+                    RpcMethod::PolicySet(PolicyConfig {
+                        deny_apps,
+                        ..PolicyConfig::default()
+                    }),
+                )
+                .unwrap();
+
+            let captures_before = backend.state.lock().unwrap().capture_calls.len();
+            let raw_before = backend.state.lock().unwrap().capture_raw_calls;
+
+            let conditions = [
+                (
+                    "window_title_contains",
+                    WaitCondition::WindowTitleContains {
+                        text: "Vault".into(),
+                        app: Some("1Password".into()),
+                    },
+                ),
+                (
+                    "focused_app",
+                    WaitCondition::FocusedApp {
+                        app: "1Password".into(),
+                    },
+                ),
+                (
+                    "visual_change_window",
+                    WaitCondition::VisualChange {
+                        target: ScreenshotTarget::Window { window_id: 202 },
+                    },
+                ),
+                (
+                    "visual_change_app",
+                    WaitCondition::VisualChange {
+                        target: ScreenshotTarget::App {
+                            app: "1Password".into(),
+                        },
+                    },
+                ),
+            ];
+
+            for (cond_label, condition) in conditions {
+                for after in [PostAction::Screenshot, PostAction::Annotated] {
+                    if matches!(condition, WaitCondition::VisualChange { .. }) {
+                        let mut st = backend.state.lock().unwrap();
+                        st.scripted_visual_samples.clear();
+                        st.scripted_visual_samples.push_back(crate::VisualSample {
+                            sha: None,
+                            visual_sig: Some([10u8; 64]),
+                            source: crate::VisualSource::Stream,
+                            bounds: Some(win_bounds),
+                        });
+                        st.scripted_visual_samples.push_back(crate::VisualSample {
+                            sha: None,
+                            visual_sig: Some([200u8; 64]),
+                            source: crate::VisualSource::Stream,
+                            bounds: Some(win_bounds),
+                        });
+                    }
+                    let (matched, screenshot) = match engine
+                        .handle(
+                            Some(1),
+                            Some(&active_sid),
+                            Some("agent"),
+                            RpcMethod::Wait(desktop_proto::WaitParams {
+                                condition: condition.clone(),
+                                timeout_ms: 500,
+                                after,
+                            }),
+                        )
+                        .unwrap()
+                    {
+                        RpcResult::Wait {
+                            matched,
+                            screenshot,
+                            ..
+                        } => (matched, screenshot),
+                        other => panic!("expected Wait, got {other:?}"),
+                    };
+                    assert!(
+                        matched,
+                        "{mode_label}/{cond_label} after={after:?} should match"
+                    );
+                    assert!(
+                        screenshot.is_none(),
+                        "{mode_label}/{cond_label} after={after:?} must omit screenshot on PolicyDenied"
+                    );
+                }
+            }
+
+            // Also verify `act` with an in-batch Wait step targeting the denied/out-of-scope
+            // Window or App omits `after=screenshot|annotated` without capturing pixels.
+            for (step_label, condition) in [
+                (
+                    "act_wait_window",
+                    WaitCondition::WindowTitleContains {
+                        text: "Vault".into(),
+                        app: Some("1Password".into()),
+                    },
+                ),
+                (
+                    "act_wait_app",
+                    WaitCondition::FocusedApp {
+                        app: "1Password".into(),
+                    },
+                ),
+            ] {
+                for after in [PostAction::Screenshot, PostAction::Annotated] {
+                    let act_res = match engine
+                        .handle(
+                            Some(1),
+                            Some(&active_sid),
+                            Some("agent"),
+                            RpcMethod::Act(ActParams {
+                                steps: vec![ActionStep::Wait {
+                                    until: condition.clone(),
+                                    timeout_ms: 500,
+                                    confirm: false,
+                                }],
+                                after,
+                                focus_mode: FocusMode::Background,
+                                ..ActParams::default()
+                            }),
+                        )
+                        .unwrap()
+                    {
+                        RpcResult::Act(r) => *r,
+                        other => panic!("expected Act, got {other:?}"),
+                    };
+                    assert!(
+                        act_res.error.is_none(),
+                        "{mode_label}/{step_label} after={after:?} should complete wait step"
+                    );
+                    assert!(
+                        act_res.screenshot.is_none(),
+                        "{mode_label}/{step_label} after={after:?} must omit post-action screenshot on PolicyDenied"
+                    );
+                }
+            }
+
+            {
+                let st = backend.state.lock().unwrap();
+                assert_eq!(
+                    st.capture_calls.len(),
+                    captures_before,
+                    "{mode_label}: post-wait/post-act denied screenshot must not call backend.capture"
+                );
+                assert_eq!(
+                    st.capture_raw_calls, raw_before,
+                    "{mode_label}: post-wait/post-act denied screenshot must not call backend.capture_raw_frame"
+                );
+            }
+            engine
+                .handle(
+                    Some(1),
+                    Some(&active_sid),
+                    Some("agent"),
+                    RpcMethod::SessionEnd,
+                )
+                .unwrap();
         }
     }
 }
