@@ -294,6 +294,7 @@ pub fn sample_act_result() -> ActResult {
                 preview_bounds: None,
                 preview_point: None,
                 confirmed: None,
+                warnings: Vec::new(),
             },
             StepOutcome {
                 index: 1,
@@ -306,6 +307,7 @@ pub fn sample_act_result() -> ActResult {
                 preview_bounds: None,
                 preview_point: None,
                 confirmed: None,
+                warnings: Vec::new(),
             },
             StepOutcome {
                 index: 2,
@@ -318,6 +320,7 @@ pub fn sample_act_result() -> ActResult {
                 preview_bounds: None,
                 preview_point: None,
                 confirmed: None,
+                warnings: Vec::new(),
             },
             StepOutcome {
                 index: 3,
@@ -330,6 +333,7 @@ pub fn sample_act_result() -> ActResult {
                 preview_bounds: None,
                 preview_point: None,
                 confirmed: None,
+                warnings: Vec::new(),
             },
             StepOutcome {
                 index: 4,
@@ -342,6 +346,7 @@ pub fn sample_act_result() -> ActResult {
                 preview_bounds: None,
                 preview_point: None,
                 confirmed: None,
+                warnings: Vec::new(),
             },
             StepOutcome {
                 index: 5,
@@ -354,6 +359,7 @@ pub fn sample_act_result() -> ActResult {
                 preview_bounds: None,
                 preview_point: None,
                 confirmed: None,
+                warnings: Vec::new(),
             },
         ],
         snapshot: None,

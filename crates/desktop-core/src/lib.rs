@@ -20,9 +20,9 @@ pub mod tree;
 pub use annotate::{draw_annotations_bgra, draw_annotations_rgba};
 pub use audit::AuditLog;
 pub use backend::{
-    ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
-    ResolvedOverlayGeometry, ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo,
-    Timestamp, VisualSample, VisualSource,
+    ActionBatchGuard, AnnotateBox, FastFindResult, OccludingOverlay, PlatformBackend, RawFrame,
+    RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem, ResolvedRef, SecretPromptCancel,
+    StepExecInfo, Timestamp, VisualSample, VisualSource,
 };
 pub use browser::BrowserFastLaneBackend;
 pub use clock::{Clock, SystemClock};

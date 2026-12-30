@@ -126,6 +126,20 @@ pub struct ResolvedRef {
     pub actions: Vec<ElementAction>,
 }
 
+/// An on-screen `layer > 0` system or floating overlay window (such as a macOS Notification
+/// Center banner or `UserNotificationCenter` alert) that is omitted by single-window captures
+/// and can silently intercept physical pointer clicks aimed at windows underneath.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OccludingOverlay {
+    pub app: AppInfo,
+    pub layer: i32,
+    pub bounds: Rect,
+    /// `true` when the OS window server only exposes a full-display container rect (e.g., macOS
+    /// `com.apple.notificationcenterui` reporting `[0,0 1920x1080]` while the visible banner
+    /// occupies a smaller sub-region such as the top-right corner).
+    pub container_bounds: bool,
+}
+
 /// RAII guard returned by [`PlatformBackend::begin_action_batch`] to scope `FocusMode::Auto`
 /// focus/cursor borrow-and-restore across a multi-step `act` batch.
 pub trait ActionBatchGuard: Send {
@@ -373,6 +387,41 @@ pub trait PlatformBackend: Send + Sync {
     fn windows(&self, app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError>;
     fn focused_app(&self) -> Result<Option<AppInfo>, RpcError>;
     fn app_at_point(&self, point: Point) -> Result<Option<AppInfo>, RpcError>;
+    /// Inspect on-screen `layer > 0` system/floating overlay windows intersecting `rect` that are
+    /// omitted from single-window captures and may occlude physical pointer clicks.
+    ///
+    /// Implementations skip daemon/companion windows, non-interactive click-through backdrops
+    /// (such as macOS Dock, WindowManager, Wallpaper, OSDUIHelper), and windows belonging to
+    /// `exclude_pid` when known.
+    fn occluding_overlays_in_rect(
+        &self,
+        _rect: Rect,
+        _exclude_pid: Option<u32>,
+    ) -> Vec<OccludingOverlay> {
+        Vec::new()
+    }
+    /// Inspect on-screen `layer > 0` system/floating overlay windows whose bounds contain `point`.
+    fn occluding_overlays_at_point(
+        &self,
+        point: Point,
+        exclude_pid: Option<u32>,
+    ) -> Vec<OccludingOverlay> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Vec::new();
+        }
+        self.occluding_overlays_in_rect(
+            Rect {
+                x: point.x,
+                y: point.y,
+                width: 1.0,
+                height: 1.0,
+            },
+            exclude_pid,
+        )
+        .into_iter()
+        .filter(|o| o.bounds.contains(point))
+        .collect()
+    }
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError>;
     fn open_app(&self, app: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError>;
     /// Resolve the OS default application that handles `url`, if discoverable, for policy checks.

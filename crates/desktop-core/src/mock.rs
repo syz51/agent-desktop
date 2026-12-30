@@ -11,9 +11,9 @@ use desktop_proto::{
 };
 
 use crate::backend::{
-    ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
-    ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo, Timestamp, VisualSample,
-    VisualSource,
+    ActionBatchGuard, AnnotateBox, FastFindResult, OccludingOverlay, PlatformBackend, RawFrame,
+    RawScreenshot, ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo, Timestamp,
+    VisualSample, VisualSource,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
@@ -149,6 +149,7 @@ pub struct MockState {
     pub resolved_ref_app: Option<AppInfo>,
     pub resolved_ref_window_id: Option<u32>,
     pub app_at_point_override: Option<Option<AppInfo>>,
+    pub occluding_overlays: Vec<OccludingOverlay>,
     pub find_app_returns_none: bool,
     pub screenshot_bytes: Vec<u8>,
     pub visual_sig: Option<[u8; 64]>,
@@ -927,6 +928,40 @@ impl PlatformBackend for MockBackend {
             return Ok(override_app);
         }
         Ok(Some(sample_app()))
+    }
+
+    fn occluding_overlays_in_rect(
+        &self,
+        rect: Rect,
+        exclude_pid: Option<u32>,
+    ) -> Vec<OccludingOverlay> {
+        self.state
+            .lock()
+            .unwrap()
+            .occluding_overlays
+            .iter()
+            .filter(|o| {
+                o.bounds.intersects(rect) && exclude_pid.is_none_or(|pid| o.app.pid != Some(pid))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn occluding_overlays_at_point(
+        &self,
+        point: Point,
+        exclude_pid: Option<u32>,
+    ) -> Vec<OccludingOverlay> {
+        self.state
+            .lock()
+            .unwrap()
+            .occluding_overlays
+            .iter()
+            .filter(|o| {
+                o.bounds.contains(point) && exclude_pid.is_none_or(|pid| o.app.pid != Some(pid))
+            })
+            .cloned()
+            .collect()
     }
 
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {

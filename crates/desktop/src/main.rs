@@ -1523,6 +1523,9 @@ async fn run_cli_command(
                         bytes.len(),
                         shot.hash
                     );
+                    for warning in &shot.warnings {
+                        eprintln!("warning: {warning}");
+                    }
                 } else if json_out {
                     println!("{}", serde_json::to_string_pretty(&shot)?);
                 } else {
@@ -1534,6 +1537,9 @@ async fn run_cli_command(
                         shot.hash,
                         shot.annotated_refs.len()
                     );
+                    for warning in &shot.warnings {
+                        println!("warning: {warning}");
+                    }
                 }
             }
         }

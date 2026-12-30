@@ -536,6 +536,20 @@ impl PlatformBackend for BrowserFastLaneBackend {
     fn app_at_point(&self, point: Point) -> Result<Option<AppInfo>, RpcError> {
         self.inner.app_at_point(point)
     }
+    fn occluding_overlays_in_rect(
+        &self,
+        rect: desktop_proto::Rect,
+        exclude_pid: Option<u32>,
+    ) -> Vec<crate::backend::OccludingOverlay> {
+        self.inner.occluding_overlays_in_rect(rect, exclude_pid)
+    }
+    fn occluding_overlays_at_point(
+        &self,
+        point: Point,
+        exclude_pid: Option<u32>,
+    ) -> Vec<crate::backend::OccludingOverlay> {
+        self.inner.occluding_overlays_at_point(point, exclude_pid)
+    }
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {
         self.inner.find_app(query)
     }
