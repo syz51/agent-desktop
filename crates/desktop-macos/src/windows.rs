@@ -5,6 +5,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use desktop_core::OccludingOverlay;
 use desktop_proto::{
     AppInfo, AppMatchRank, DisplayInfo, ErrorCode, FocusMode, Point, Rect, RpcError, WindowInfo,
     filter_windows_by_app,
@@ -826,6 +827,295 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
     Ok(hit.or_else(frontmost_app))
 }
 
+/// Bundle ID for macOS Notification Center (`layer=23` banners often reported as a full-display
+/// container in `CGWindowListCopyWindowInfo`).
+const NOTIFICATION_CENTER_BUNDLE_ID: &str = "com.apple.notificationcenterui";
+
+/// macOS system daemons whose `layer > 0` windows are permanently click-through backdrops, HUDs,
+/// or recording indicators rather than interactive overlays that intercept pointer clicks.
+/// Unlike [`SYSTEM_OVERLAY_BUNDLES`] (used by `app_at_point` policy checks), this list
+/// intentionally does NOT skip `com.apple.notificationcenterui` so active Notification Center
+/// banners are detected and warned on.
+const NON_OCCLUDING_OVERLAY_BUNDLES: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.WindowManager",
+    "com.apple.wallpaper.agent",
+    "com.apple.screencaptureui",
+    "com.apple.OSDUIHelper",
+    "com.apple.TextInputUI.xpc.CursorUIViewService",
+    "com.apple.universalcontrol",
+];
+
+/// macOS `kCGStatusWindowLevel` (menu-bar status items and status popovers).
+const STATUS_WINDOW_LAYER: i32 = 25;
+/// Maximum height (display points) of top-edge menu-bar status-item slivers skipped at
+/// [`STATUS_WINDOW_LAYER`] so fullscreen windows do not trigger false occlusion warnings.
+const MAX_MENUBAR_SLIVER_HEIGHT: f64 = 44.0;
+
+#[derive(Debug, Clone)]
+struct OverlayWindowEntry {
+    window_id: u32,
+    rect: Rect,
+    layer: i32,
+    alpha: f64,
+    pid: i32,
+    on_screen: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OverlayQuery {
+    Rect(Rect),
+    Point(Point),
+}
+
+impl OverlayQuery {
+    fn matches(self, candidate: Rect) -> bool {
+        match self {
+            Self::Rect(r) => candidate.intersects(r),
+            Self::Point(p) => candidate.contains(p),
+        }
+    }
+}
+
+fn is_menubar_status_sliver(layer: i32, rect: Rect, displays: &[DisplayInfo]) -> bool {
+    if layer != STATUS_WINDOW_LAYER || rect.height > MAX_MENUBAR_SLIVER_HEIGHT {
+        return false;
+    }
+    displays.iter().any(|d| {
+        !d.bounds.is_empty()
+            && rect.x < d.bounds.x + d.bounds.width
+            && rect.x + rect.width > d.bounds.x
+            && rect.y >= d.bounds.y - 2.0
+            && rect.y + rect.height <= d.bounds.y + MAX_MENUBAR_SLIVER_HEIGHT
+    })
+}
+
+fn is_full_display_container(rect: Rect, displays: &[DisplayInfo]) -> bool {
+    displays.iter().any(|d| {
+        !d.bounds.is_empty()
+            && rect.intersects(d.bounds)
+            && rect.width >= d.bounds.width * 0.9
+            && rect.height >= d.bounds.height * 0.9
+    })
+}
+
+fn merge_occluding_overlay(out: &mut Vec<OccludingOverlay>, candidate: OccludingOverlay) {
+    let key = candidate.app.canonical_key();
+    for existing in out.iter_mut() {
+        if existing.layer == candidate.layer
+            && existing.container_bounds == candidate.container_bounds
+            && existing.app.canonical_key() == key
+            && existing.bounds.intersects(candidate.bounds)
+        {
+            let x1 = existing.bounds.x.min(candidate.bounds.x);
+            let y1 = existing.bounds.y.min(candidate.bounds.y);
+            let x2 = (existing.bounds.x + existing.bounds.width)
+                .max(candidate.bounds.x + candidate.bounds.width);
+            let y2 = (existing.bounds.y + existing.bounds.height)
+                .max(candidate.bounds.y + candidate.bounds.height);
+            existing.bounds = Rect {
+                x: x1,
+                y: y1,
+                width: x2 - x1,
+                height: y2 - y1,
+            };
+            return;
+        }
+    }
+    out.push(candidate);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_occluding_overlays<F, R>(
+    entries: impl IntoIterator<Item = OverlayWindowEntry>,
+    query: OverlayQuery,
+    displays: &[DisplayInfo],
+    own_pid: i32,
+    excluded_window_ids: &[u32],
+    exclude_pid: Option<u32>,
+    mut resolve_app: F,
+    mut refine_nc_rects: R,
+) -> Vec<OccludingOverlay>
+where
+    F: FnMut(i32) -> Option<AppInfo>,
+    R: FnMut(i32, Rect) -> Vec<Rect>,
+{
+    let mut out = Vec::new();
+    for entry in entries {
+        if !entry.on_screen
+            || !entry.alpha.is_finite()
+            || entry.alpha <= MIN_HIT_TEST_ALPHA
+            || entry.pid <= 0
+            || entry.pid == own_pid
+            || exclude_pid.is_some_and(|p| p == entry.pid as u32)
+            || entry.layer <= 0
+            || entry.layer > MAX_INTERACTIVE_WINDOW_LAYER
+            || !entry.rect.is_finite()
+            || entry.rect.width <= MIN_HIT_TEST_DIM
+            || entry.rect.height <= MIN_HIT_TEST_DIM
+            || excluded_window_ids.binary_search(&entry.window_id).is_ok()
+            || is_menubar_status_sliver(entry.layer, entry.rect, displays)
+            || !query.matches(entry.rect)
+        {
+            continue;
+        }
+        let Some(app) = resolve_app(entry.pid) else {
+            continue;
+        };
+        if app
+            .bundle_id
+            .as_deref()
+            .is_some_and(|bid| NON_OCCLUDING_OVERLAY_BUNDLES.contains(&bid))
+        {
+            continue;
+        }
+        let full_display = is_full_display_container(entry.rect, displays);
+        if app.bundle_id.as_deref() == Some(NOTIFICATION_CENTER_BUNDLE_ID) && full_display {
+            let refined = refine_nc_rects(entry.pid, entry.rect);
+            if !refined.is_empty() {
+                for banner_rect in refined {
+                    if query.matches(banner_rect) {
+                        merge_occluding_overlay(
+                            &mut out,
+                            OccludingOverlay {
+                                app: app.clone(),
+                                layer: entry.layer,
+                                bounds: banner_rect,
+                                container_bounds: false,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+        merge_occluding_overlay(
+            &mut out,
+            OccludingOverlay {
+                app,
+                layer: entry.layer,
+                bounds: entry.rect,
+                container_bounds: full_display,
+            },
+        );
+    }
+    out
+}
+
+fn query_occluding_overlays(
+    query: OverlayQuery,
+    exclude_pid: Option<u32>,
+) -> Vec<OccludingOverlay> {
+    // SAFETY: CoreGraphics returns an owned CFArray of on-screen windows front-to-back.
+    let list_raw = unsafe {
+        ffi::CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            K_CG_NULL_WINDOW_ID,
+        )
+    };
+    let Some(list) = (unsafe { CfOwned::from_owned(list_raw) }) else {
+        return Vec::new();
+    };
+    let own_pid = std::process::id() as i32;
+    let excluded_window_ids = crate::overlay::daemon_owned_window_ids();
+    let displays = displays().unwrap_or_default();
+    // SAFETY: `list` is a valid CFArrayRef owned by `CfOwned`.
+    let count = unsafe { ffi::CFArrayGetCount(list.as_ptr()) };
+    let list_ptr = list.as_ptr();
+    let entries = (0..count).filter_map(|i| {
+        // SAFETY: `i < count` is within bounds of `list`.
+        let dict = unsafe { ffi::CFArrayGetValueAtIndex(list_ptr, i) };
+        if dict.is_null() {
+            return None;
+        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let on_screen =
+            unsafe { cf_to_bool(cf_dict_get(dict, "kCGWindowIsOnscreen")) }.unwrap_or(false);
+        if !on_screen {
+            return None;
+        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let layer = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowLayer")) }.unwrap_or(0) as i32;
+        if !(1..=MAX_INTERACTIVE_WINDOW_LAYER).contains(&layer) {
+            return None;
+        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let alpha = unsafe { cf_to_f64(cf_dict_get(dict, "kCGWindowAlpha")) }.unwrap_or(1.0);
+        if !alpha.is_finite() || alpha <= MIN_HIT_TEST_ALPHA {
+            return None;
+        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let pid = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowOwnerPID")) }.unwrap_or(-1) as i32;
+        if pid <= 0 || pid == own_pid || exclude_pid.is_some_and(|p| p == pid as u32) {
+            return None;
+        }
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let window_id =
+            unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowNumber")) }.unwrap_or(0) as u32;
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let bounds_dict = unsafe { cf_dict_get(dict, "kCGWindowBounds") };
+        let mut cg_rect = CGRect::default();
+        // SAFETY: `bounds_dict` is checked non-null before passing to CoreGraphics.
+        if bounds_dict.is_null()
+            || !unsafe { ffi::CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
+        {
+            return None;
+        }
+        Some(OverlayWindowEntry {
+            window_id,
+            rect: Rect {
+                x: cg_rect.origin.x,
+                y: cg_rect.origin.y,
+                width: cg_rect.size.width,
+                height: cg_rect.size.height,
+            },
+            layer,
+            alpha,
+            pid,
+            on_screen,
+        })
+    });
+    let mut pid_apps: HashMap<i32, Option<AppInfo>> = HashMap::new();
+    let mut nc_rects_cache: HashMap<i32, Vec<Rect>> = HashMap::new();
+    select_occluding_overlays(
+        entries,
+        query,
+        &displays,
+        own_pid,
+        &excluded_window_ids,
+        exclude_pid,
+        |pid| {
+            pid_apps
+                .entry(pid)
+                .or_insert_with(|| running_app_for_pid(pid))
+                .clone()
+        },
+        |pid, container_rect| {
+            nc_rects_cache
+                .entry(pid)
+                .or_insert_with(|| crate::ax::notification_center_banner_rects(pid, container_rect))
+                .clone()
+        },
+    )
+}
+
+pub fn occluding_overlays_in_rect(rect: Rect, exclude_pid: Option<u32>) -> Vec<OccludingOverlay> {
+    if rect.is_empty() {
+        return Vec::new();
+    }
+    query_occluding_overlays(OverlayQuery::Rect(rect), exclude_pid)
+}
+
+pub fn occluding_overlays_at_point(
+    point: Point,
+    exclude_pid: Option<u32>,
+) -> Vec<OccludingOverlay> {
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return Vec::new();
+    }
+    query_occluding_overlays(OverlayQuery::Point(point), exclude_pid)
+}
+
 pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
     let all = windows(None)?;
     let win = all.into_iter().find(|w| w.id == window_id).ok_or_else(|| {
@@ -1561,5 +1851,333 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "timed-out open subprocess should return promptly"
         );
+    }
+
+    #[test]
+    fn select_occluding_overlays_detects_notification_center_and_skips_click_through_backdrops() {
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let displays = vec![DisplayInfo {
+            index: 0,
+            id: 1,
+            main: true,
+            bounds: full,
+            pixel_width: 3840,
+            pixel_height: 2160,
+            scale: 2.0,
+        }];
+        let app_window = Rect {
+            x: 100.0,
+            y: 40.0,
+            width: 1720.0,
+            height: 980.0,
+        };
+        let own_pid = 999;
+        let excluded_hud_wid = 777;
+        let target_app_pid = 50;
+        let apps: HashMap<i32, AppInfo> = HashMap::from([
+            (own_pid, mock_app("desktopd", "com.syz.agent-desktop", 999)),
+            (
+                10,
+                mock_app("Notification Center", "com.apple.notificationcenterui", 10),
+            ),
+            (11, mock_app("Dock", "com.apple.dock", 11)),
+            (12, mock_app("WindowManager", "com.apple.WindowManager", 12)),
+            (13, mock_app("Wallpaper", "com.apple.wallpaper.agent", 13)),
+            (14, mock_app("Screenshot", "com.apple.screencaptureui", 14)),
+            (15, mock_app("OSDUIHelper", "com.apple.OSDUIHelper", 15)),
+            (
+                16,
+                mock_app(
+                    "CursorUIViewService",
+                    "com.apple.TextInputUI.xpc.CursorUIViewService",
+                    16,
+                ),
+            ),
+            (
+                17,
+                mock_app("Universal Control", "com.apple.universalcontrol", 17),
+            ),
+            (
+                18,
+                mock_app("Control Center", "com.apple.controlcenter", 18),
+            ),
+            (
+                19,
+                mock_app(
+                    "UserNotificationCenter",
+                    "com.apple.UserNotificationCenter",
+                    19,
+                ),
+            ),
+            (
+                20,
+                mock_app("AgentDesktop HUD", "com.syz.agent-desktop-copilot", 20),
+            ),
+            (
+                target_app_pid,
+                mock_app("TargetApp", "com.example.target", target_app_pid as u32),
+            ),
+        ]);
+
+        let entries = vec![
+            // Own Stop pill and external excluded Copilot HUD must be skipped.
+            OverlayWindowEntry {
+                window_id: 1,
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: own_pid,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: excluded_hud_wid,
+                rect: Rect {
+                    x: 500.0,
+                    y: 200.0,
+                    width: 600.0,
+                    height: 400.0,
+                },
+                layer: 25,
+                alpha: 1.0,
+                pid: 20,
+                on_screen: true,
+            },
+            // Permanently click-through macOS system daemons must be skipped.
+            OverlayWindowEntry {
+                window_id: 2,
+                rect: full,
+                layer: 20,
+                alpha: 1.0,
+                pid: 11,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 3,
+                rect: full,
+                layer: 19,
+                alpha: 1.0,
+                pid: 12,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 4,
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: 13,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 5,
+                rect: full,
+                layer: 24,
+                alpha: 1.0,
+                pid: 14,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 6,
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: 15,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 7,
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: 16,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 8,
+                rect: full,
+                layer: 25,
+                alpha: 1.0,
+                pid: 17,
+                on_screen: true,
+            },
+            // Menu-bar status-item sliver at layer=25 must be skipped even for fullscreen targets.
+            OverlayWindowEntry {
+                window_id: 9,
+                rect: Rect {
+                    x: 1650.0,
+                    y: 0.0,
+                    width: 32.0,
+                    height: 24.0,
+                },
+                layer: 25,
+                alpha: 1.0,
+                pid: 18,
+                on_screen: true,
+            },
+            // Target app's own floating layer=3 window must be excluded via `exclude_pid`.
+            OverlayWindowEntry {
+                window_id: 10,
+                rect: Rect {
+                    x: 300.0,
+                    y: 300.0,
+                    width: 200.0,
+                    height: 150.0,
+                },
+                layer: 3,
+                alpha: 1.0,
+                pid: target_app_pid,
+                on_screen: true,
+            },
+            // Non-interactive/offscreen/layer=0/layer>101/transparent windows must be skipped.
+            OverlayWindowEntry {
+                window_id: 11,
+                rect: full,
+                layer: 0,
+                alpha: 1.0,
+                pid: 19,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 12,
+                rect: full,
+                layer: 200,
+                alpha: 1.0,
+                pid: 19,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 13,
+                rect: full,
+                layer: 23,
+                alpha: 1.0,
+                pid: 19,
+                on_screen: false,
+            },
+            OverlayWindowEntry {
+                window_id: 14,
+                rect: full,
+                layer: 23,
+                alpha: 0.005,
+                pid: 19,
+                on_screen: true,
+            },
+            // Real Notification Center layer=23 full-display overlay container (board-feedback-1870).
+            OverlayWindowEntry {
+                window_id: 15,
+                rect: full,
+                layer: 23,
+                alpha: 1.0,
+                pid: 10,
+                on_screen: true,
+            },
+            // Real UserNotificationCenter layer=8 modal split into two overlapping windows.
+            OverlayWindowEntry {
+                window_id: 16,
+                rect: Rect {
+                    x: 755.0,
+                    y: 113.0,
+                    width: 410.0,
+                    height: 401.0,
+                },
+                layer: 8,
+                alpha: 1.0,
+                pid: 19,
+                on_screen: true,
+            },
+            OverlayWindowEntry {
+                window_id: 17,
+                rect: Rect {
+                    x: 784.0,
+                    y: 142.0,
+                    width: 410.0,
+                    height: 342.0,
+                },
+                layer: 8,
+                alpha: 1.0,
+                pid: 19,
+                on_screen: true,
+            },
+        ];
+
+        // 1. When AX returns no refined sub-rects, NotificationCenter stays reported as a
+        // full-display container alongside the merged UserNotificationCenter modal.
+        let found = select_occluding_overlays(
+            entries.clone(),
+            OverlayQuery::Rect(app_window),
+            &displays,
+            own_pid,
+            &[excluded_hud_wid],
+            Some(target_app_pid as u32),
+            |pid| apps.get(&pid).cloned(),
+            |_pid, _rect| Vec::new(),
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[0].app.bundle_id.as_deref(),
+            Some("com.apple.notificationcenterui")
+        );
+        assert_eq!(found[0].layer, 23);
+        assert!(found[0].container_bounds);
+        assert_eq!(found[0].bounds, full);
+        assert_eq!(
+            found[1].app.bundle_id.as_deref(),
+            Some("com.apple.UserNotificationCenter")
+        );
+        assert_eq!(found[1].layer, 8);
+        assert!(!found[1].container_bounds);
+        assert_eq!(
+            found[1].bounds,
+            Rect {
+                x: 755.0,
+                y: 113.0,
+                width: 439.0,
+                height: 401.0,
+            }
+        );
+
+        // 2. When AX refines NotificationCenter to the exact top-right banner rect, clicks outside
+        // the banner do not report NotificationCenter while clicks inside the banner do!
+        let banner = Rect {
+            x: 1560.0,
+            y: 40.0,
+            width: 345.0,
+            height: 80.0,
+        };
+        let outside_click = select_occluding_overlays(
+            entries.clone(),
+            OverlayQuery::Point(Point { x: 300.0, y: 500.0 }),
+            &displays,
+            own_pid,
+            &[excluded_hud_wid],
+            Some(target_app_pid as u32),
+            |pid| apps.get(&pid).cloned(),
+            |_pid, _rect| vec![banner],
+        );
+        assert!(
+            outside_click.is_empty(),
+            "click far from refined banner and modal must produce no occlusion warnings, got {outside_click:?}"
+        );
+
+        let inside_banner_click = select_occluding_overlays(
+            entries,
+            OverlayQuery::Point(Point { x: 1700.0, y: 80.0 }),
+            &displays,
+            own_pid,
+            &[excluded_hud_wid],
+            Some(target_app_pid as u32),
+            |pid| apps.get(&pid).cloned(),
+            |_pid, _rect| vec![banner],
+        );
+        assert_eq!(inside_banner_click.len(), 1);
+        assert_eq!(
+            inside_banner_click[0].app.bundle_id.as_deref(),
+            Some("com.apple.notificationcenterui")
+        );
+        assert!(!inside_banner_click[0].container_bounds);
+        assert_eq!(inside_banner_click[0].bounds, banner);
     }
 }

@@ -315,6 +315,9 @@ pub fn render_result_with_options(
                     step.duration_ms,
                     detail
                 );
+                for warning in &step.warnings {
+                    let _ = write!(summary, "\n    warning: {warning}");
+                }
             }
             if let Some(diff) = &act.diff {
                 summary.push_str("\n\n");
@@ -549,6 +552,9 @@ fn render_screenshot(shot: &desktop_proto::ScreenshotResult) -> Vec<ContentBlock
             " · snapshot_id={sid} · annotated={} refs",
             shot.annotated_refs.len()
         );
+    }
+    for warning in &shot.warnings {
+        let _ = write!(meta, "\nwarning: {warning}");
     }
     blocks.push(ContentBlock::text(meta));
     blocks
@@ -1570,5 +1576,70 @@ mod tests {
             }],
         );
         assert!(find_input.contains("@e4 textfield \"Search\" value=\"Search\""));
+    }
+
+    #[test]
+    fn render_result_surfaces_screenshot_and_step_overlay_warnings() {
+        let shot_blocks = render_result(RpcResult::Screenshot(Box::new(
+            desktop_proto::ScreenshotResult {
+                snapshot_id: None,
+                width: 1280,
+                height: 720,
+                display_bounds: desktop_proto::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 720.0,
+                },
+                mime_type: "image/jpeg".into(),
+                hash: "deadbeef".into(),
+                unchanged: false,
+                data_base64: None,
+                annotated_refs: vec![],
+                warnings: vec![
+                    "layer=23 overlay \"Notification Center\" (com.apple.notificationcenterui) covers [0,0 1920x1080]".into(),
+                ],
+            },
+        )));
+        let shot_text = match &shot_blocks[0] {
+            ContentBlock::Text(text) => text.text.as_str(),
+            other => panic!("expected text block, got {other:?}"),
+        };
+        assert!(shot_text.contains("\nwarning: layer=23 overlay \"Notification Center\""));
+
+        let act_blocks = render_result(RpcResult::Act(Box::new(desktop_proto::ActResult {
+            completed: 1,
+            total: 1,
+            stopped_early: false,
+            paused_early: false,
+            paused_step: None,
+            dry_run: false,
+            error: None,
+            duration_ms: 25,
+            steps: vec![desktop_proto::StepOutcome {
+                index: 0,
+                op: "click".into(),
+                ok: true,
+                detail: "clicked (1700, 80)".into(),
+                used_background: false,
+                duration_ms: 25,
+                text: None,
+                preview_bounds: None,
+                preview_point: None,
+                confirmed: None,
+                warnings: vec![
+                    "click at (1700, 80) may hit layer=23 overlay \"Notification Center\"".into(),
+                ],
+            }],
+            snapshot: None,
+            diff: None,
+            screenshot: None,
+            released: false,
+        })));
+        let act_text = match &act_blocks[0] {
+            ContentBlock::Text(text) => text.text.as_str(),
+            other => panic!("expected text block, got {other:?}"),
+        };
+        assert!(act_text.contains("\n    warning: click at (1700, 80) may hit layer=23 overlay"));
     }
 }

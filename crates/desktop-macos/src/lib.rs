@@ -35,13 +35,13 @@ mod macos_backend {
 
     use desktop_core::{
         ActionBatchGuard, AnnotateBox, EscKillSwitch, FastFindResult, LiveFrameSink,
-        LiveStreamHandle, PauseReason, PlatformBackend, RawFrame, RawScreenshot,
+        LiveStreamHandle, OccludingOverlay, PauseReason, PlatformBackend, RawFrame, RawScreenshot,
         ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo, Timestamp,
         VisualSample, VisualSource, YieldPause,
     };
     use desktop_proto::{
         AppInfo, ClickMode, DisplayInfo, ErrorCode, FindParams, FocusMode, ImageFormat, KeyCombo,
-        Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult,
+        Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect,
         RequestSecretPromptParams, RpcError, ScreenState, ScreenshotTarget, ScrollDirection,
         SecretPromptResult, Snapshot, SnapshotParams, TextMethod, WindowInfo,
     };
@@ -302,6 +302,22 @@ mod macos_backend {
 
         fn app_at_point(&self, point: Point) -> Result<Option<AppInfo>, RpcError> {
             windows::app_at_point(point)
+        }
+
+        fn occluding_overlays_in_rect(
+            &self,
+            rect: Rect,
+            exclude_pid: Option<u32>,
+        ) -> Vec<OccludingOverlay> {
+            windows::occluding_overlays_in_rect(rect, exclude_pid)
+        }
+
+        fn occluding_overlays_at_point(
+            &self,
+            point: Point,
+            exclude_pid: Option<u32>,
+        ) -> Vec<OccludingOverlay> {
+            windows::occluding_overlays_at_point(point, exclude_pid)
         }
 
         fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {

@@ -2245,6 +2245,7 @@ mod tests {
             unchanged: false,
             data_base64: None,
             annotated_refs: vec![],
+            warnings: vec![],
         };
         let meta_json = serde_json::to_string(&meta).unwrap();
         let partial = format!(
@@ -2410,6 +2411,7 @@ mod tests {
                     unchanged: true,
                     data_base64: None,
                     annotated_refs: vec![],
+                    warnings: vec![],
                 }))
             }
             RpcMethod::ReadText(_) => RpcResult::ReadText(desktop_proto::ReadTextResult {

@@ -3227,6 +3227,130 @@ fn select_window_read_target_with<N: Clone>(
     first_text_candidate.unwrap_or(ax_win)
 }
 
+const NC_BANNER_AX_TIMEOUT_SECS: f32 = 0.15;
+const NC_BANNER_MAX_DEPTH: usize = 6;
+const NC_BANNER_MAX_NODES: usize = 64;
+const NC_BANNER_DEADLINE: Duration = Duration::from_millis(80);
+
+/// Best-effort bounded Accessibility walk over `com.apple.notificationcenterui` to narrow a
+/// full-display `CGWindowListCopyWindowInfo` container rect down to exact visible banner/alert
+/// rects (e.g. `[1560, 40, 345x80]`). Returns an empty `Vec` if Accessibility is unavailable,
+/// the walk times out, or macOS does not expose concrete sub-rects — callers then fall back to
+/// warning on the full-display container rect.
+pub fn notification_center_banner_rects(pid: i32, container_rect: Rect) -> Vec<Rect> {
+    if pid <= 0 || container_rect.is_empty() || !crate::power::permissions().accessibility {
+        return Vec::new();
+    }
+    let app = AxElement::application(pid);
+    app.set_timeout(NC_BANNER_AX_TIMEOUT_SECS);
+    let roots = app.element_array_attr("AXWindows");
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + NC_BANNER_DEADLINE;
+    collect_notification_banner_rects_with(
+        roots,
+        container_rect,
+        NC_BANNER_MAX_DEPTH,
+        NC_BANNER_MAX_NODES,
+        || Instant::now() >= deadline,
+        |el| {
+            el.set_timeout(NC_BANNER_AX_TIMEOUT_SECS);
+            el.string_attr("AXSubrole")
+        },
+        |el| el.bounds_once(),
+        |el| el.element_array_attr("AXChildren"),
+    )
+}
+
+fn is_concrete_banner_rect(bounds: Rect, container: Rect) -> bool {
+    if bounds.is_empty() || container.is_empty() {
+        return false;
+    }
+    if bounds.width < 40.0 || bounds.height < 20.0 || !bounds.intersects(container) {
+        return false;
+    }
+    let area = bounds.width * bounds.height;
+    let container_area = container.width * container.height;
+    area.is_finite() && container_area.is_finite() && area < container_area * 0.75
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_notification_banner_rects_with<N, D, S, B, C>(
+    roots: Vec<N>,
+    container_rect: Rect,
+    max_depth: usize,
+    max_nodes: usize,
+    mut is_past_deadline: D,
+    mut subrole_of: S,
+    mut bounds_of: B,
+    mut children_of: C,
+) -> Vec<Rect>
+where
+    D: FnMut() -> bool,
+    S: FnMut(&N) -> Option<String>,
+    B: FnMut(&N) -> Option<Rect>,
+    C: FnMut(&N) -> Vec<N>,
+{
+    let mut queue: VecDeque<(N, usize)> = roots.into_iter().map(|r| (r, 0)).collect();
+    let mut visited = 0usize;
+    let mut rects: Vec<Rect> = Vec::new();
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if visited >= max_nodes || is_past_deadline() {
+            break;
+        }
+        visited += 1;
+
+        let subrole = subrole_of(&node);
+        let is_banner_subrole = matches!(
+            subrole.as_deref(),
+            Some("AXNotificationCenterBanner" | "AXNotificationCenterAlert")
+        );
+        if is_banner_subrole {
+            if let Some(bounds) = bounds_of(&node)
+                && is_concrete_banner_rect(bounds, container_rect)
+            {
+                push_merged_rect(&mut rects, bounds);
+                continue;
+            }
+        } else if depth == 0
+            && let Some(bounds) = bounds_of(&node)
+            && is_concrete_banner_rect(bounds, container_rect)
+        {
+            push_merged_rect(&mut rects, bounds);
+            continue;
+        }
+
+        if depth < max_depth {
+            for child in children_of(&node) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+
+    rects
+}
+
+fn push_merged_rect(rects: &mut Vec<Rect>, incoming: Rect) {
+    for existing in rects.iter_mut() {
+        if existing.intersects(incoming) {
+            let x1 = existing.x.min(incoming.x);
+            let y1 = existing.y.min(incoming.y);
+            let x2 = (existing.x + existing.width).max(incoming.x + incoming.width);
+            let y2 = (existing.y + existing.height).max(incoming.y + incoming.height);
+            *existing = Rect {
+                x: x1,
+                y: y1,
+                width: x2 - x1,
+                height: y2 - y1,
+            };
+            return;
+        }
+    }
+    rects.push(incoming);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5371,5 +5495,113 @@ mod tests {
         // SAFETY: `placeholder` is a valid retained `CFStringRef`.
         assert!(unsafe { unpack_ax_children(placeholder.as_ptr()) }.is_empty());
         assert!(recorder.take().is_empty());
+    }
+
+    #[test]
+    fn collect_notification_banner_rects_extracts_exact_banners_and_falls_back_on_empty() {
+        #[derive(Clone)]
+        struct FakeNode {
+            subrole: Option<&'static str>,
+            bounds: Option<Rect>,
+            children: Vec<FakeNode>,
+        }
+
+        let container = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let banner_a = Rect {
+            x: 1560.0,
+            y: 40.0,
+            width: 345.0,
+            height: 80.0,
+        };
+        let banner_b = Rect {
+            x: 1560.0,
+            y: 130.0,
+            width: 345.0,
+            height: 80.0,
+        };
+
+        // 1. Full-screen AXWindow wrapping two distinct Notification Center banners.
+        let tree = vec![FakeNode {
+            subrole: None,
+            bounds: Some(container),
+            children: vec![FakeNode {
+                subrole: None,
+                bounds: Some(container),
+                children: vec![
+                    FakeNode {
+                        subrole: Some("AXNotificationCenterBanner"),
+                        bounds: Some(banner_a),
+                        children: vec![],
+                    },
+                    FakeNode {
+                        subrole: Some("AXNotificationCenterAlert"),
+                        bounds: Some(banner_b),
+                        children: vec![],
+                    },
+                ],
+            }],
+        }];
+        let found = collect_notification_banner_rects_with(
+            tree,
+            container,
+            6,
+            64,
+            || false,
+            |n| n.subrole.map(str::to_string),
+            |n| n.bounds,
+            |n| n.children.clone(),
+        );
+        assert_eq!(found, vec![banner_a, banner_b]);
+
+        // 2. Full-screen container with no concrete sub-rects -> returns empty so caller keeps
+        // the conservative full-display container warning.
+        let opaque = vec![FakeNode {
+            subrole: None,
+            bounds: Some(container),
+            children: vec![FakeNode {
+                subrole: None,
+                bounds: Some(Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 10.0,
+                    height: 10.0,
+                }),
+                children: vec![],
+            }],
+        }];
+        let empty = collect_notification_banner_rects_with(
+            opaque,
+            container,
+            6,
+            64,
+            || false,
+            |n| n.subrole.map(str::to_string),
+            |n| n.bounds,
+            |n| n.children.clone(),
+        );
+        assert!(empty.is_empty());
+
+        // 3. Compact top-level AXWindow without explicit banner subrole is also captured directly.
+        let compact = vec![FakeNode {
+            subrole: None,
+            bounds: Some(banner_a),
+            children: vec![],
+        }];
+        let compact_found = collect_notification_banner_rects_with(
+            compact,
+            container,
+            6,
+            64,
+            || false,
+            |n| n.subrole.map(str::to_string),
+            |n| n.bounds,
+            |n| n.children.clone(),
+        );
+        assert_eq!(compact_found, vec![banner_a]);
     }
 }

@@ -381,6 +381,16 @@ impl Rect {
     }
 
     #[must_use]
+    pub fn intersects(&self, other: Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x < other.x + other.width
+            && self.x + self.width > other.x
+            && self.y < other.y + other.height
+            && self.y + self.height > other.y
+    }
+
+    #[must_use]
     pub fn center(&self) -> Point {
         Point {
             x: self.x + self.width * 0.5,
@@ -1462,6 +1472,10 @@ pub struct ScreenshotResult {
     pub data_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotated_refs: Vec<String>,
+    /// Non-fatal warnings surfaced to callers (for example, macOS `layer > 0` overlays such as
+    /// Notification Center banners omitted from app/window captures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1982,6 +1996,10 @@ pub struct StepOutcome {
     /// Outcome of non-blocking per-step confirmation (`Some(true)` = allowed, `Some(false)` = cancelled/stopped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<bool>,
+    /// Non-fatal warnings attached to this step (for example, a macOS `layer > 0` overlay that
+    /// may have occluded a physical pointer click).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -3068,5 +3086,96 @@ mod tests {
             .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn rect_intersects_handles_overlap_touching_empty_and_non_finite() {
+        let a = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        assert!(a.intersects(Rect {
+            x: 250.0,
+            y: 120.0,
+            width: 100.0,
+            height: 80.0,
+        }));
+        assert!(a.intersects(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        }));
+        // Touching edge only (zero area overlap) does not intersect.
+        assert!(!a.intersects(Rect {
+            x: 300.0,
+            y: 50.0,
+            width: 100.0,
+            height: 100.0,
+        }));
+        assert!(!a.intersects(Rect {
+            x: 100.0,
+            y: 150.0,
+            width: 200.0,
+            height: 100.0,
+        }));
+        // Empty or non-finite rects never intersect.
+        assert!(!a.intersects(Rect {
+            x: 150.0,
+            y: 80.0,
+            width: 0.0,
+            height: 20.0,
+        }));
+        assert!(!a.intersects(Rect {
+            x: f64::NAN,
+            y: 80.0,
+            width: 50.0,
+            height: 20.0,
+        }));
+    }
+
+    #[test]
+    fn screenshot_and_step_outcome_warnings_are_backward_compatible() {
+        let legacy_shot_json = r#"{
+            "width": 1280,
+            "height": 720,
+            "display_bounds": {"x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0},
+            "mime_type": "image/jpeg",
+            "hash": "abc123",
+            "unchanged": false
+        }"#;
+        let shot: ScreenshotResult = serde_json::from_str(legacy_shot_json).unwrap();
+        assert!(shot.warnings.is_empty());
+        let encoded_empty = serde_json::to_string(&shot).unwrap();
+        assert!(!encoded_empty.contains("warnings"));
+
+        let mut warned_shot = shot;
+        warned_shot
+            .warnings
+            .push("layer=23 overlay detected".into());
+        let encoded_warned = serde_json::to_string(&warned_shot).unwrap();
+        let decoded_warned: ScreenshotResult = serde_json::from_str(&encoded_warned).unwrap();
+        assert_eq!(decoded_warned.warnings, vec!["layer=23 overlay detected"]);
+
+        let legacy_step_json = r#"{
+            "index": 0,
+            "op": "click",
+            "ok": true,
+            "detail": "clicked (100, 100)",
+            "used_background": false,
+            "duration_ms": 12
+        }"#;
+        let step: StepOutcome = serde_json::from_str(legacy_step_json).unwrap();
+        assert!(step.warnings.is_empty());
+        let step_empty_json = serde_json::to_string(&step).unwrap();
+        assert!(!step_empty_json.contains("warnings"));
+
+        let mut warned_step = step;
+        warned_step.warnings.push("click may be occluded".into());
+        let step_warned_json = serde_json::to_string(&warned_step).unwrap();
+        let decoded_step: StepOutcome = serde_json::from_str(&step_warned_json).unwrap();
+        assert_eq!(decoded_step.warnings, vec!["click may be occluded"]);
     }
 }

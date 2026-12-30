@@ -7,9 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use desktop_proto::{
-    ActParams, ActResult, ActionStep, AppInfo, CancelSecretPromptParams,
+    ActParams, ActResult, ActionStep, AppInfo, CancelSecretPromptParams, ClickMode,
     DEFAULT_DRY_RUN_OVERLAY_TTL_MS, DEFAULT_OVERLAY_TTL_MS, DEFAULT_QUERY_TARGET_TIMEOUT_MS,
-    ErrorCode, ExcludeWindowsParams, FindParams, FocusMode, HostStatus, LeaseInfo,
+    ElementAction, ErrorCode, ExcludeWindowsParams, FindParams, FocusMode, HostStatus, LeaseInfo,
     ListWindowsParams, MAX_OVERLAY_ITEMS, MAX_OVERLAY_LABEL_CHARS, MAX_READ_TEXT_CHARS,
     MAX_SECRET_PROMPT_TTL_SECS, MouseButton, OverlayColor, OverlayParams, OverlayStyle,
     OverlayTarget, Point, PolicyConfig, PolicyMode, PostAction, ReadTextMode, Rect,
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::audit::{AuditEvent, AuditLog};
 use crate::backend::{
-    PlatformBackend, RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem,
+    OccludingOverlay, PlatformBackend, RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem,
     SecretPromptCancel,
 };
 use crate::clock::{Clock, default_lease_ttl};
@@ -167,11 +167,20 @@ impl SessionPhase {
     }
 }
 
+/// Maximum number of overlay-occlusion warnings attached to a single screenshot or click outcome
+/// so RPC payloads and HTTP `x-desktop-meta` headers stay compact.
+const MAX_OVERLAY_WARNINGS: usize = 3;
+
 #[derive(Debug, Clone)]
 struct CachedShot {
     width: u32,
     height: u32,
     display_bounds: Rect,
+    /// `true` when captured via `ScreenshotTarget::App` or `ScreenshotTarget::Window`, which
+    /// omits `layer > 0` overlays on macOS single-window ScreenCaptureKit captures.
+    window_scoped: bool,
+    target_app_query: Option<String>,
+    target_window_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -2795,6 +2804,26 @@ impl DesktopEngine {
             .as_deref()
             .is_some_and(|prev| prev == hash);
 
+        let (window_scoped, target_app_query, target_window_id) = match &params.target {
+            ScreenshotTarget::App { app } => (true, Some(app.clone()), None),
+            ScreenshotTarget::Window { window_id } => (true, None, Some(*window_id)),
+            ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => {
+                (false, None, None)
+            }
+        };
+
+        let warnings = if window_scoped {
+            let overlays = self.filter_overlays_for_target(
+                self.backend
+                    .occluding_overlays_in_rect(raw.display_bounds, None),
+                target_app_query.as_deref(),
+                target_window_id,
+            );
+            format_screenshot_overlay_warnings(&overlays)
+        } else {
+            Vec::new()
+        };
+
         if is_lease_owner {
             let display_shot_idx = match &params.target {
                 ScreenshotTarget::Display { index: Some(idx) } => Some(*idx),
@@ -2828,6 +2857,9 @@ impl DesktopEngine {
                 width: raw.width,
                 height: raw.height,
                 display_bounds: raw.display_bounds,
+                window_scoped,
+                target_app_query,
+                target_window_id,
             };
             if let Some(display_idx) = display_shot_idx {
                 st.shots_by_display.insert(display_idx, cached_shot.clone());
@@ -2852,6 +2884,7 @@ impl DesktopEngine {
             unchanged,
             data_base64: None,
             annotated_refs,
+            warnings,
         };
         Ok((meta, bytes_opt))
     }
@@ -3491,6 +3524,7 @@ impl DesktopEngine {
                         preview_bounds: None,
                         preview_point: None,
                         confirmed: confirmed_outcome,
+                        warnings: Vec::new(),
                     });
                     if is_stop {
                         stopped_early = true;
@@ -3574,6 +3608,7 @@ impl DesktopEngine {
                         preview_bounds: None,
                         preview_point: None,
                         confirmed: step_confirm_result,
+                        warnings: exec.warnings,
                     });
                 }
                 Err(err) => {
@@ -3590,6 +3625,7 @@ impl DesktopEngine {
                         preview_bounds: None,
                         preview_point: None,
                         confirmed: step_confirm_result,
+                        warnings: Vec::new(),
                     });
                     if is_stop {
                         stopped_early = true;
@@ -3778,6 +3814,11 @@ impl DesktopEngine {
                         });
                     }
 
+                    let warnings = self.dry_run_click_overlay_warnings(
+                        step,
+                        plan.preview_point,
+                        params.focus_mode,
+                    );
                     outcomes.push(StepOutcome {
                         index,
                         op: op_name,
@@ -3789,6 +3830,7 @@ impl DesktopEngine {
                         preview_bounds: plan.preview_bounds,
                         preview_point: plan.preview_point,
                         confirmed: None,
+                        warnings,
                     });
                 }
                 Err(err) => {
@@ -3803,6 +3845,7 @@ impl DesktopEngine {
                         preview_bounds: None,
                         preview_point: None,
                         confirmed: None,
+                        warnings: Vec::new(),
                     });
                     failed_error = Some(err);
                     break;
@@ -4980,11 +5023,33 @@ impl DesktopEngine {
                             already_confirmed,
                         )?;
                         let post_target = post_target_from_resolved(&resolved);
+                        // Sample layer>0 overlays BEFORE dispatching the click so clicking a
+                        // transient banner (which may dismiss it immediately) is still detected.
+                        let pre_click_overlays = if focus_mode != FocusMode::Background
+                            && let Some(bounds) = resolved.bounds.filter(|b| !b.is_empty())
+                        {
+                            let center = bounds.center();
+                            Some((
+                                center,
+                                self.backend
+                                    .occluding_overlays_at_point(center, resolved.app.pid),
+                            ))
+                        } else {
+                            None
+                        };
                         let info = self
                             .backend
                             .click_ref(&ref_id, button, count, mods, mode, focus_mode)?;
+                        let warnings = if !info.used_background
+                            && let Some((center, overlays)) = pre_click_overlays
+                        {
+                            format_click_overlay_warnings(center, &overlays, true)
+                        } else {
+                            Vec::new()
+                        };
                         Ok(StepRun::mutating(info.detail, info.used_background)
-                            .with_optional_target(post_target))
+                            .with_optional_target(post_target)
+                            .with_warnings(warnings))
                     }
                     point_target @ Target::Point { display, .. } => {
                         let p = self.resolve_target_point(&point_target, policy)?.point;
@@ -4996,10 +5061,12 @@ impl DesktopEngine {
                                 already_confirmed,
                             )?;
                         }
+                        let warnings = self.point_click_overlay_warnings(p, display);
                         let info = self
                             .backend
                             .click_point(p, button, count, mods, focus_mode)?;
-                        let mut run = StepRun::mutating(info.detail, info.used_background);
+                        let mut run = StepRun::mutating(info.detail, info.used_background)
+                            .with_warnings(warnings);
                         if display.is_some() {
                             run.post_target = PostTargetUpdate::Clear;
                         }
@@ -5455,6 +5522,7 @@ impl DesktopEngine {
                     released_session: false,
                     mutated_screen: false,
                     post_target: PostTargetUpdate::Keep,
+                    warnings: Vec::new(),
                 })
             }
             ActionStep::SetClipboard { text, .. } => {
@@ -5467,6 +5535,7 @@ impl DesktopEngine {
                     released_session: false,
                     mutated_screen: false,
                     post_target: PostTargetUpdate::Keep,
+                    warnings: Vec::new(),
                 })
             }
             ActionStep::Wait {
@@ -5510,6 +5579,7 @@ impl DesktopEngine {
                     released_session: false,
                     mutated_screen: false,
                     post_target: PostTargetUpdate::Keep,
+                    warnings: Vec::new(),
                 })
             }
             ActionStep::SessionEnd { .. } => Ok(StepRun {
@@ -5519,7 +5589,122 @@ impl DesktopEngine {
                 released_session: true,
                 mutated_screen: false,
                 post_target: PostTargetUpdate::Keep,
+                warnings: Vec::new(),
             }),
+        }
+    }
+
+    fn filter_overlays_for_target(
+        &self,
+        mut overlays: Vec<OccludingOverlay>,
+        target_app_query: Option<&str>,
+        target_window_id: Option<u32>,
+    ) -> Vec<OccludingOverlay> {
+        if overlays.is_empty() {
+            return overlays;
+        }
+        if let Some(wid) = target_window_id
+            && let Ok(wins) = self.backend.windows(None)
+            && let Some(win) = wins.into_iter().find(|w| w.id == wid)
+        {
+            overlays.retain(|o| {
+                if let (Some(opid), Some(wpid)) = (o.app.pid, win.app.pid) {
+                    opid != wpid
+                } else {
+                    !same_policy_app(&o.app, &win.app)
+                }
+            });
+        }
+        if let Some(query) = target_app_query {
+            overlays.retain(|o| !o.app.matches_query(query));
+        }
+        overlays
+    }
+
+    fn point_click_overlay_warnings(&self, point: Point, display: Option<u32>) -> Vec<String> {
+        let overlays = self.backend.occluding_overlays_at_point(point, None);
+        if overlays.is_empty() {
+            return Vec::new();
+        }
+        let (window_scoped, target_app_query, target_window_id) = if display.is_none() {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_shot.as_ref().map_or((false, None, None), |s| {
+                (
+                    s.window_scoped,
+                    s.target_app_query.clone(),
+                    s.target_window_id,
+                )
+            })
+        } else {
+            (false, None, None)
+        };
+        let filtered = if window_scoped {
+            self.filter_overlays_for_target(overlays, target_app_query.as_deref(), target_window_id)
+        } else {
+            overlays
+        };
+        format_click_overlay_warnings(point, &filtered, window_scoped)
+    }
+
+    fn dry_run_click_overlay_warnings(
+        &self,
+        step: &ActionStep,
+        preview_point: Option<Point>,
+        focus_mode: FocusMode,
+    ) -> Vec<String> {
+        let ActionStep::Click {
+            target,
+            button,
+            count,
+            modifiers,
+            mode,
+            ..
+        } = step
+        else {
+            return Vec::new();
+        };
+        let Some(pt) = preview_point else {
+            return Vec::new();
+        };
+        match target {
+            Target::Point { display, .. } => self.point_click_overlay_warnings(pt, *display),
+            Target::Ref { ref_id } => {
+                if focus_mode == FocusMode::Background {
+                    return Vec::new();
+                }
+                let overlays = self.backend.occluding_overlays_at_point(pt, None);
+                if overlays.is_empty() {
+                    return Vec::new();
+                }
+                let Ok(resolved) = self.backend.resolve_ref(ref_id) else {
+                    return Vec::new();
+                };
+                let expects_pointer = *mode == ClickMode::Pointer
+                    || *button != MouseButton::Left
+                    || *count > 1
+                    || !modifiers.is_empty()
+                    || !resolved.actions.contains(&ElementAction::Press);
+                if !expects_pointer {
+                    return Vec::new();
+                }
+                let filtered: Vec<OccludingOverlay> = overlays
+                    .into_iter()
+                    .filter(|o| resolved.app.pid.is_none_or(|pid| o.app.pid != Some(pid)))
+                    .collect();
+                format_click_overlay_warnings(pt, &filtered, true)
+            }
+            Target::Query { app, window_id, .. } => {
+                if focus_mode == FocusMode::Background {
+                    return Vec::new();
+                }
+                let overlays = self.backend.occluding_overlays_at_point(pt, None);
+                if overlays.is_empty() {
+                    return Vec::new();
+                }
+                let filtered =
+                    self.filter_overlays_for_target(overlays, app.as_deref(), *window_id);
+                format_click_overlay_warnings(pt, &filtered, true)
+            }
         }
     }
 
@@ -6123,6 +6308,7 @@ struct StepRun {
     released_session: bool,
     mutated_screen: bool,
     post_target: PostTargetUpdate,
+    warnings: Vec<String>,
 }
 
 impl StepRun {
@@ -6134,7 +6320,13 @@ impl StepRun {
             released_session: false,
             mutated_screen: true,
             post_target: PostTargetUpdate::Keep,
+            warnings: Vec::new(),
         }
+    }
+
+    fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
     }
 
     fn with_target(mut self, target: ActPostTarget) -> Self {
@@ -6172,6 +6364,81 @@ struct ResolvedTargetPoint {
 
 fn same_policy_app(a: &AppInfo, b: &AppInfo) -> bool {
     a.name == b.name && a.bundle_id == b.bundle_id && a.path == b.path
+}
+
+fn format_overlay_identity(overlay: &OccludingOverlay) -> String {
+    let name = sanitize_text(&overlay.app.name, 64);
+    let label = if name.is_empty() {
+        "system overlay".to_string()
+    } else {
+        format!("{name:?}")
+    };
+    let bid_part = overlay
+        .app
+        .bundle_id
+        .as_deref()
+        .map(|b| sanitize_text(b, 80))
+        .filter(|b| !b.is_empty())
+        .map(|b| format!(" ({b})"))
+        .unwrap_or_default();
+    format!("layer={} overlay {label}{bid_part}", overlay.layer)
+}
+
+fn format_overlay_bounds(b: Rect) -> String {
+    format!("[{:.0},{:.0} {:.0}x{:.0}]", b.x, b.y, b.width, b.height)
+}
+
+fn format_screenshot_overlay_warnings(overlays: &[OccludingOverlay]) -> Vec<String> {
+    overlays
+        .iter()
+        .take(MAX_OVERLAY_WARNINGS)
+        .map(|o| {
+            let ident = format_overlay_identity(o);
+            let bounds = format_overlay_bounds(o.bounds);
+            if o.container_bounds {
+                format!(
+                    "{ident} covers {bounds} (full-display container; banner may occlude a sub-region) and is omitted from app/window screenshots; use a display/region screenshot or dismiss the overlay before clicking"
+                )
+            } else {
+                format!(
+                    "{ident} at {bounds} overlaps this window and is omitted from app/window screenshots; use a display/region screenshot or dismiss the overlay before clicking"
+                )
+            }
+        })
+        .collect()
+}
+
+fn format_click_overlay_warnings(
+    point: Point,
+    overlays: &[OccludingOverlay],
+    mapped_from_window_shot: bool,
+) -> Vec<String> {
+    overlays
+        .iter()
+        .take(MAX_OVERLAY_WARNINGS)
+        .map(|o| {
+            let ident = format_overlay_identity(o);
+            let bounds = format_overlay_bounds(o.bounds);
+            match (mapped_from_window_shot, o.container_bounds) {
+                (true, true) => format!(
+                    "click at ({:.0}, {:.0}) may hit {ident} covering {bounds} (full-display container omitted from app/window screenshots; banner may occlude a sub-region); verify with a display/region screenshot or dismiss the overlay",
+                    point.x, point.y
+                ),
+                (true, false) => format!(
+                    "click at ({:.0}, {:.0}) is occluded by {ident} at {bounds} (omitted from app/window screenshots); verify with a display/region screenshot or dismiss the overlay",
+                    point.x, point.y
+                ),
+                (false, true) => format!(
+                    "click at ({:.0}, {:.0}) may be intercepted by {ident} covering {bounds} (full-display container; banner may occlude a sub-region); verify with a display/region screenshot or dismiss the overlay",
+                    point.x, point.y
+                ),
+                (false, false) => format!(
+                    "click at ({:.0}, {:.0}) lands inside {ident} at {bounds}; dismiss the overlay if targeting an app underneath",
+                    point.x, point.y
+                ),
+            }
+        })
+        .collect()
 }
 
 struct StepPlan {
@@ -13004,5 +13271,260 @@ mod tests {
         assert!(st.confirm_step_calls.is_empty());
         assert!(st.open_app_calls.is_empty());
         assert!(st.actions_log.is_empty());
+    }
+
+    #[test]
+    fn layer_gt_zero_overlay_warns_on_app_screenshots_and_physical_clicks() {
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            Arc::new(crate::clock::SystemClock),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let nc_overlay = OccludingOverlay {
+            app: AppInfo {
+                name: "Notification Center".into(),
+                bundle_id: Some("com.apple.notificationcenterui".into()),
+                pid: Some(777),
+                path: None,
+                running: true,
+            },
+            layer: 23,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+            container_bounds: true,
+        };
+        let notes_own_overlay = OccludingOverlay {
+            app: AppInfo {
+                name: "Notes".into(),
+                bundle_id: Some("com.apple.Notes".into()),
+                pid: Some(1234),
+                path: None,
+                running: true,
+            },
+            layer: 3,
+            bounds: Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            container_bounds: false,
+        };
+        backend.state.lock().unwrap().occluding_overlays =
+            vec![nc_overlay.clone(), notes_own_overlay];
+
+        // 1. App-targeted screenshot warns about Notification Center (and filters out Notes's own
+        // layer=3 floating window).
+        let RpcResult::Screenshot(app_shot) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::App {
+                        app: "Notes".into(),
+                    },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Screenshot");
+        };
+        assert_eq!(app_shot.warnings.len(), 1);
+        assert!(app_shot.warnings[0].contains("layer=23"));
+        assert!(app_shot.warnings[0].contains("com.apple.notificationcenterui"));
+        assert!(app_shot.warnings[0].contains("omitted from app/window screenshots"));
+
+        // 2. Coordinate click mapped from the app screenshot warns before clicking.
+        let RpcResult::Act(point_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Point {
+                            x: 100.0,
+                            y: 80.0,
+                            display: None,
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(point_act.completed, 1);
+        assert_eq!(point_act.steps[0].warnings.len(), 1);
+        assert!(point_act.steps[0].warnings[0].contains("layer=23"));
+        assert!(point_act.steps[0].warnings[0].contains("com.apple.notificationcenterui"));
+        assert!(point_act.steps[0].warnings[0].contains("app/window screenshots"));
+
+        // 3. Display screenshot does NOT emit the "omitted from app/window screenshots" warning.
+        let RpcResult::Screenshot(display_shot) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Display { index: Some(0) },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Screenshot");
+        };
+        assert!(
+            display_shot.warnings.is_empty(),
+            "display screenshot includes overlays visually and should not emit window-omission warning"
+        );
+
+        // 4. Semantic background AXPress on @eN ref does NOT warn (overlay cannot intercept AXPress),
+        // while physical pointer click on @eN ref DOES warn.
+        let _ = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap();
+        let RpcResult::Act(semantic_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: "@e2".into(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert!(semantic_act.steps[0].used_background);
+        assert!(
+            semantic_act.steps[0].warnings.is_empty(),
+            "background AXPress should not warn on visual overlay"
+        );
+
+        backend.state.lock().unwrap().ref_requires_focus = true;
+        let RpcResult::Act(pointer_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: "@e2".into(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Pointer,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert!(!pointer_act.steps[0].used_background);
+        assert_eq!(pointer_act.steps[0].warnings.len(), 1);
+        assert!(pointer_act.steps[0].warnings[0].contains("layer=23"));
+
+        // 5. dry_run also surfaces overlay warnings for pointer-click steps.
+        let RpcResult::Act(dry_act) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref {
+                            ref_id: "@e2".into(),
+                        },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Pointer,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act");
+        };
+        assert_eq!(dry_act.steps[0].warnings.len(), 1);
+        assert!(dry_act.steps[0].warnings[0].contains("com.apple.notificationcenterui"));
+
+        // 6. Warning list is capped at MAX_OVERLAY_WARNINGS.
+        backend.state.lock().unwrap().occluding_overlays = (0..6)
+            .map(|i| OccludingOverlay {
+                app: AppInfo {
+                    name: format!("Overlay{i}"),
+                    bundle_id: Some(format!("com.example.overlay{i}")),
+                    pid: Some(800 + i),
+                    path: None,
+                    running: true,
+                },
+                layer: 20 + i as i32,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                container_bounds: false,
+            })
+            .collect();
+        let RpcResult::Screenshot(capped_shot) = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Screenshot(ScreenshotParams {
+                    target: ScreenshotTarget::Window { window_id: 101 },
+                    ..ScreenshotParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Screenshot");
+        };
+        assert_eq!(capped_shot.warnings.len(), MAX_OVERLAY_WARNINGS);
     }
 }
