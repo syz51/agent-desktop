@@ -148,6 +148,7 @@ pub struct MockState {
     pub vanish_window_on_focus: Option<u32>,
     pub resolved_ref_app: Option<AppInfo>,
     pub resolved_ref_window_id: Option<u32>,
+    pub app_at_point_override: Option<Option<AppInfo>>,
     pub screenshot_bytes: Vec<u8>,
     pub visual_sig: Option<[u8; 64]>,
     pub snapshot_seq: u64,
@@ -921,6 +922,9 @@ impl PlatformBackend for MockBackend {
     }
 
     fn app_at_point(&self, _point: Point) -> Result<Option<AppInfo>, RpcError> {
+        if let Some(override_app) = self.state.lock().unwrap().app_at_point_override.clone() {
+            return Ok(override_app);
+        }
         Ok(Some(sample_app()))
     }
 
