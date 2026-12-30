@@ -24,6 +24,12 @@ use crate::subprocess::{
 const GRIM_TIMEOUT: Duration = Duration::from_secs(5);
 const WAYLAND_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
 const WAYLAND_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
+const WAYLAND_TYPE_MAX_TIMEOUT: Duration = Duration::from_secs(60);
+const WAYLAND_PASTE_SETTLE: Duration = Duration::from_millis(150);
+const WTYPE_MODIFIER_SETTLE_MS: &str = "20";
+const WTYPE_KEY_DELAY_MS: &str = "12";
+const YDOTOOL_TYPE_KEY_DELAY_MS: &str = "8";
+const YDOTOOL_MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Diagnostics summary of available Wayland helper capabilities on this host.
 #[derive(Debug, Clone)]
@@ -749,6 +755,36 @@ fn ydotool_modifier_codes(mods: Modifiers) -> Vec<&'static str> {
     codes
 }
 
+/// Best-effort evdev key-up for `mods` in reverse order so a failed or timed-out `ydotool`
+/// invocation never leaves Ctrl/Shift/Alt/Meta stuck down in the compositor.
+fn release_ydotool_modifiers(mods: Modifiers) {
+    release_ydotool_modifiers_with(mods, |args| {
+        run_ydotool_with_stdin(
+            OsStr::new("ydotool"),
+            args,
+            None,
+            YDOTOOL_MODIFIER_RELEASE_TIMEOUT,
+        )
+    });
+}
+
+fn release_ydotool_modifiers_with(
+    mods: Modifiers,
+    mut run_cmd: impl FnMut(&[&str]) -> Result<(), RpcError>,
+) {
+    let codes = ydotool_modifier_codes(mods);
+    if codes.is_empty() {
+        return;
+    }
+    let mut owned = Vec::with_capacity(1 + codes.len());
+    owned.push("key".to_string());
+    for code in codes.into_iter().rev() {
+        owned.push(format!("{code}:0"));
+    }
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let _ = run_cmd(&refs);
+}
+
 /// Hold `mods` via `ydotool key` across `action`, always releasing any pressed modifiers afterwards.
 fn with_ydotool_modifiers<T>(
     mods: Modifiers,
@@ -762,6 +798,15 @@ fn with_ydotool_modifiers<T>(
     for code in codes {
         let down = format!("{code}:1");
         if let Err(err) = run_ydotool(&["key", &down]) {
+            if err.code == ErrorCode::Timeout {
+                let up = format!("{code}:0");
+                let _ = run_ydotool_with_stdin(
+                    OsStr::new("ydotool"),
+                    &["key", &up],
+                    None,
+                    YDOTOOL_MODIFIER_RELEASE_TIMEOUT,
+                );
+            }
             for p in pressed.into_iter().rev() {
                 let up = format!("{p}:0");
                 let _ = run_ydotool(&["key", &up]);
@@ -911,31 +956,127 @@ pub fn wayland_scroll(
     })
 }
 
+/// Returns `true` when every byte of `text` is printable US-ASCII or standard whitespace
+/// (`\t`, `\n`, `\r`) that `ydotool type --file -` can emit faithfully via evdev keycodes.
+fn is_ydotool_typeable_ascii(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
+}
+
+fn wayland_type_timeout(text: &str) -> Duration {
+    let chars = text.chars().count() as u64;
+    WAYLAND_INPUT_TIMEOUT
+        .max(Duration::from_millis(
+            chars.saturating_mul(60).saturating_add(3000),
+        ))
+        .min(WAYLAND_TYPE_MAX_TIMEOUT)
+}
+
 pub fn wayland_type_text(text: &str) -> Result<StepExecInfo, RpcError> {
-    if command_exists("wtype") {
-        let status = run_wtype_with(OsStr::new("wtype"), &["--", text], WAYLAND_INPUT_TIMEOUT)?;
-        if status.success() {
+    let timeout = wayland_type_timeout(text);
+    wayland_type_text_with(
+        text,
+        command_exists("ydotool"),
+        command_exists("wtype"),
+        |args, stdin_bytes| {
+            run_ydotool_with_stdin(OsStr::new("ydotool"), args, Some(stdin_bytes), timeout)
+        },
+        |args| run_wtype_with(OsStr::new("wtype"), args, timeout).map(|status| status.success()),
+    )
+}
+
+fn wayland_type_text_with<FYdotool, FWtype>(
+    text: &str,
+    has_ydotool: bool,
+    has_wtype: bool,
+    mut run_ydotool_type: FYdotool,
+    mut run_wtype: FWtype,
+) -> Result<StepExecInfo, RpcError>
+where
+    FYdotool: FnMut(&[&str], &[u8]) -> Result<(), RpcError>,
+    FWtype: FnMut(&[&str]) -> Result<bool, RpcError>,
+{
+    if text.is_empty() {
+        return Ok(StepExecInfo {
+            detail: "entered 0 chars".into(),
+            used_background: false,
+        });
+    }
+
+    let ascii_typeable = is_ydotool_typeable_ascii(text);
+    let mut ydotool_err: Option<RpcError> = None;
+
+    // Prefer `ydotool type --file -` for ASCII text: kernel evdev injection avoids
+    // `zwp_virtual_keyboard_v1` conflicts with fcitx5 / Chrome Wayland, disables backslash
+    // escape interpretation, and keeps typed text out of `/proc/<pid>/cmdline`.
+    if ascii_typeable && has_ydotool {
+        match run_ydotool_type(
+            &[
+                "type",
+                "--key-delay",
+                YDOTOOL_TYPE_KEY_DELAY_MS,
+                "--file",
+                "-",
+            ],
+            text.as_bytes(),
+        ) {
+            Ok(()) => {
+                return Ok(StepExecInfo {
+                    detail: format!("ydotool typed {} chars", text.chars().count()),
+                    used_background: false,
+                });
+            }
+            Err(err) if err.code == ErrorCode::Timeout => return Err(err),
+            Err(err) => {
+                if !has_wtype {
+                    return Err(err);
+                }
+                ydotool_err = Some(err);
+            }
+        }
+    }
+
+    if has_wtype {
+        let ok = run_wtype(&["-d", WTYPE_KEY_DELAY_MS, "--", text])?;
+        if ok {
             return Ok(StepExecInfo {
                 detail: format!("wtype entered {} chars", text.chars().count()),
                 used_background: false,
             });
         }
+        if let Some(yerr) = ydotool_err {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!(
+                    "ydotool type failed ({}) and wtype fallback exited with non-zero status",
+                    yerr.message
+                ),
+                "Ensure ydotoold is running with /dev/uinput access, or use method=\"paste\" with wl-clipboard.",
+            ));
+        }
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "wtype exited with non-zero status while typing text",
+            "Install and start ydotoold/ydotool for ASCII typing, or use method=\"paste\" / method=\"auto\" with wl-clipboard.",
+        ));
     }
-    if command_exists("ydotool") {
-        run_ydotool(&["type", "--", text])?;
-        return Ok(StepExecInfo {
-            detail: format!("ydotool typed {} chars", text.chars().count()),
-            used_background: false,
-        });
+
+    if !ascii_typeable && has_ydotool {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "ydotool type only supports ASCII characters and wtype is not installed",
+            "Use method=\"paste\" or method=\"auto\" (with wl-clipboard) for Unicode text, or install wtype.",
+        ));
     }
+
     Err(RpcError::with_next(
         ErrorCode::BackendError,
-        "pure Wayland text typing requires wtype or ydotool (or AT-SPI2 EditableText)",
-        "Install wtype or ydotool, pass a ref with EditableText support, or run `desktopd --xvfb`.",
+        "pure Wayland text typing requires ydotool or wtype (or AT-SPI2 EditableText)",
+        "Install and start ydotoold/ydotool (or wtype), pass a ref with EditableText support, or run `desktopd --xvfb`.",
     ))
 }
 
-fn sleep_abortable(stop: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
+pub(crate) fn sleep_abortable(stop: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
     let deadline = Instant::now() + dur;
     loop {
         crate::check_stop_flag(stop)?;
@@ -1026,7 +1167,7 @@ where
                 ..Modifiers::default()
             },
         })?;
-        settle(Duration::from_millis(45))?;
+        settle(WAYLAND_PASTE_SETTLE)?;
         Ok(())
     })();
     if let Some(old) = prev {
@@ -1252,6 +1393,7 @@ pub fn linux_evdev_keycode(key: KeyCode) -> u16 {
 
 fn build_wtype_key_args(combo: KeyCombo) -> Vec<&'static str> {
     let key_name = xkb_keysym_name(combo.key);
+    let has_mods = !combo.modifiers.is_empty();
     let mut args: Vec<&'static str> = Vec::new();
     if combo.modifiers.ctrl {
         args.extend(["-M", "ctrl"]);
@@ -1265,7 +1407,13 @@ fn build_wtype_key_args(combo: KeyCombo) -> Vec<&'static str> {
     if combo.modifiers.cmd {
         args.extend(["-M", "logo"]);
     }
+    if has_mods {
+        args.extend(["-s", WTYPE_MODIFIER_SETTLE_MS]);
+    }
     args.extend(["-k", key_name]);
+    if has_mods {
+        args.extend(["-s", WTYPE_MODIFIER_SETTLE_MS]);
+    }
     if combo.modifiers.cmd {
         args.extend(["-m", "logo"]);
     }
@@ -1277,6 +1425,11 @@ fn build_wtype_key_args(combo: KeyCombo) -> Vec<&'static str> {
     }
     if combo.modifiers.ctrl {
         args.extend(["-m", "ctrl"]);
+    }
+    if has_mods {
+        // Give the compositor/IME time to process modifier release before wtype tears down its
+        // virtual keyboard object on exit.
+        args.extend(["-s", WTYPE_MODIFIER_SETTLE_MS]);
     }
     args
 }
@@ -1314,74 +1467,87 @@ pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, Rp
                 .map(|status| status.success())
         },
         run_ydotool,
+        release_ydotool_modifiers,
     )
 }
 
-fn wayland_key_combo_with<FWtype, FYdotool>(
+fn wayland_key_combo_with<FWtype, FYdotool, FRelease>(
     combo: KeyCombo,
     repeat: u8,
     has_wtype: bool,
     has_ydotool: bool,
     mut run_wtype: FWtype,
     mut run_ydotool_cmd: FYdotool,
+    mut release_mods: FRelease,
 ) -> Result<StepExecInfo, RpcError>
 where
     FWtype: FnMut(&[&str]) -> Result<bool, RpcError>,
     FYdotool: FnMut(&[&str]) -> Result<(), RpcError>,
+    FRelease: FnMut(Modifiers),
 {
     let key_name = xkb_keysym_name(combo.key);
     let count = repeat.max(1);
-    let mut wtype_exited_nonzero = false;
-    let mut remaining = count;
+    let mut ydotool_err: Option<RpcError> = None;
+
+    // Prefer `ydotool key` over `wtype`: real kernel evdev events via ydotoold do not collide
+    // with fcitx5 (`zwp_input_method_v2`) or Chrome Wayland's virtual-keyboard modifier handling,
+    // preventing dropped Ctrl+V / Ctrl+A combos and stuck seat modifiers.
+    if has_ydotool {
+        let owned = build_ydotool_key_args(combo, count);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        match run_ydotool_cmd(&refs) {
+            Ok(()) => {
+                return Ok(StepExecInfo {
+                    detail: format!("ydotool pressed {key_name} x{count}"),
+                    used_background: false,
+                });
+            }
+            Err(err) if err.code == ErrorCode::Timeout => {
+                if !combo.modifiers.is_empty() {
+                    release_mods(combo.modifiers);
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                if !has_wtype {
+                    return Err(err);
+                }
+                ydotool_err = Some(err);
+            }
+        }
+    }
 
     if has_wtype {
         let args = build_wtype_key_args(combo);
-        for done in 0..count {
-            match run_wtype(&args) {
-                Ok(true) => {}
-                Ok(false) => {
-                    wtype_exited_nonzero = true;
-                    remaining = count - done;
-                    break;
+        for _ in 0..count {
+            if !run_wtype(&args)? {
+                if let Some(yerr) = ydotool_err {
+                    return Err(RpcError::with_next(
+                        ErrorCode::BackendError,
+                        format!(
+                            "ydotool key failed ({}) and wtype fallback exited with non-zero status for {key_name}",
+                            yerr.message
+                        ),
+                        "Ensure ydotoold is running with /dev/uinput access, or verify compositor virtual-keyboard support.",
+                    ));
                 }
-                Err(err) => return Err(err),
+                return Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!("wtype exited with non-zero status for {key_name}"),
+                    "Install and start ydotoold/ydotool, check compositor virtual-keyboard support, or run under X11/Xvfb.",
+                ));
             }
         }
-        if !wtype_exited_nonzero {
-            return Ok(StepExecInfo {
-                detail: format!("wtype pressed {key_name} x{count}"),
-                used_background: false,
-            });
-        }
-    }
-
-    if has_ydotool {
-        let owned = build_ydotool_key_args(combo, remaining);
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        run_ydotool_cmd(&refs)?;
-        let tool = if remaining < count {
-            "wtype+ydotool"
-        } else {
-            "ydotool"
-        };
         return Ok(StepExecInfo {
-            detail: format!("{tool} pressed {key_name} x{count}"),
+            detail: format!("wtype pressed {key_name} x{count}"),
             used_background: false,
         });
-    }
-
-    if wtype_exited_nonzero {
-        return Err(RpcError::with_next(
-            ErrorCode::BackendError,
-            format!("wtype exited with non-zero status for {key_name}"),
-            "Install and start ydotoold/ydotool, check compositor virtual-keyboard support, or run under X11/Xvfb.",
-        ));
     }
 
     Err(RpcError::with_next(
         ErrorCode::BackendError,
         "pure Wayland key combos require wtype or ydotool (or X11/XWayland/Xvfb)",
-        "Install wtype or ydotool/ydotoold, or run under X11/Xvfb.",
+        "Install and start ydotoold/ydotool (or wtype), or run under X11/Xvfb.",
     ))
 }
 
@@ -1424,15 +1590,25 @@ fn run_wtype_with(bin: &OsStr, args: &[&str], timeout: Duration) -> Result<ExitS
 }
 
 fn run_ydotool(args: &[&str]) -> Result<(), RpcError> {
-    run_ydotool_with(OsStr::new("ydotool"), args, WAYLAND_INPUT_TIMEOUT)
+    run_ydotool_with_stdin(OsStr::new("ydotool"), args, None, WAYLAND_INPUT_TIMEOUT)
 }
 
+#[cfg(test)]
 fn run_ydotool_with(bin: &OsStr, args: &[&str], timeout: Duration) -> Result<(), RpcError> {
+    run_ydotool_with_stdin(bin, args, None, timeout)
+}
+
+fn run_ydotool_with_stdin(
+    bin: &OsStr,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(), RpcError> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     let out = match run_command_with_timeout(
         cmd,
-        None,
+        stdin_bytes,
         OutputMode::Capture {
             max_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         },
@@ -1474,6 +1650,12 @@ fn run_ydotool_with(bin: &OsStr, args: &[&str], timeout: Duration) -> Result<(),
             ErrorCode::BackendError,
             msg,
             "Ensure ydotoold is running and your user has access to /dev/uinput.",
+        ));
+    }
+    if let Some(err) = out.stdin_error {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            format!("ydotool stdin write failed: {err}"),
         ));
     }
     Ok(())
@@ -1563,7 +1745,7 @@ mod tests {
                 "write(hello café)",
                 "sleep(20ms)",
                 "ctrl+v",
-                "sleep(45ms)",
+                "sleep(150ms)",
                 "write(previous)",
             ]
         );
@@ -2457,7 +2639,46 @@ mod tests {
     }
 
     #[test]
-    fn wayland_key_combo_falls_back_to_ydotool_and_propagates_timeout() {
+    fn build_wtype_key_args_paces_modifiers_and_keeps_plain_keys_compact() {
+        let plain = build_wtype_key_args(KeyCombo {
+            key: KeyCode::Return,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(plain, vec!["-k", "Return"]);
+
+        let ctrl_v = build_wtype_key_args(KeyCombo {
+            key: KeyCode::V,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        });
+        assert_eq!(
+            ctrl_v,
+            vec![
+                "-M", "ctrl", "-s", "20", "-k", "v", "-s", "20", "-m", "ctrl", "-s", "20"
+            ]
+        );
+
+        let multi_mod = build_wtype_key_args(KeyCombo {
+            key: KeyCode::A,
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        });
+        assert_eq!(
+            multi_mod,
+            vec![
+                "-M", "ctrl", "-M", "shift", "-s", "20", "-k", "a", "-s", "20", "-m", "shift",
+                "-m", "ctrl", "-s", "20"
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_key_combo_prefers_ydotool_releases_mods_on_timeout_and_falls_back_to_wtype() {
         let ctrl_a = KeyCombo {
             key: KeyCode::A,
             modifiers: Modifiers {
@@ -2466,7 +2687,29 @@ mod tests {
             },
         };
 
-        // 1. Prefers wtype when available and succeeds without calling ydotool.
+        // 1. Prefers ydotool when both ydotool and wtype are installed (avoids fcitx5/Chrome
+        //    virtual-keyboard drops and stuck modifiers).
+        let mut ydo_calls = Vec::new();
+        let info = wayland_key_combo_with(
+            ctrl_a,
+            2,
+            true,
+            true,
+            |_| unreachable!("wtype must not run when ydotool succeeds"),
+            |args| {
+                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+            |_| unreachable!("no modifier release needed on success"),
+        )
+        .expect("ydotool ok");
+        assert_eq!(info.detail, "ydotool pressed a x2");
+        assert_eq!(
+            ydo_calls,
+            vec![vec!["key", "29:1", "30:1", "30:0", "30:1", "30:0", "29:0"]]
+        );
+
+        // 2. Non-timeout ydotool failure (e.g. ydotoold not running) falls back cleanly to paced wtype.
         let mut wtype_calls = Vec::new();
         let info = wayland_key_combo_with(
             ctrl_a,
@@ -2477,87 +2720,92 @@ mod tests {
                 wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
                 Ok(true)
             },
-            |_| unreachable!("ydotool must not run when wtype succeeds"),
+            |_| {
+                Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "ydotoold unavailable",
+                ))
+            },
+            |_| unreachable!("non-timeout socket failure should not run release"),
         )
-        .expect("wtype ok");
+        .expect("wtype fallback when ydotoold unavailable");
         assert_eq!(info.detail, "wtype pressed a x2");
         assert_eq!(wtype_calls.len(), 2);
-        assert_eq!(wtype_calls[0], vec!["-M", "ctrl", "-k", "a", "-m", "ctrl"]);
+        assert_eq!(
+            wtype_calls[0],
+            vec![
+                "-M", "ctrl", "-s", "20", "-k", "a", "-s", "20", "-m", "ctrl", "-s", "20"
+            ]
+        );
 
-        // 2. Missing wtype falls back cleanly to ydotool key.
-        let mut ydo_calls = Vec::new();
+        // 3. Missing ydotool uses paced wtype directly.
+        let mut wtype_calls = Vec::new();
         let info = wayland_key_combo_with(
             ctrl_a,
             1,
+            true,
             false,
-            true,
-            |_| unreachable!("wtype is unavailable"),
             |args| {
-                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                Ok(())
+                wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(true)
             },
+            |_| unreachable!("ydotool is absent"),
+            |_| unreachable!(),
         )
-        .expect("ydotool fallback when wtype absent");
-        assert_eq!(info.detail, "ydotool pressed a x1");
-        assert_eq!(ydo_calls, vec![vec!["key", "29:1", "30:1", "30:0", "29:0"]]);
+        .expect("wtype when ydotool absent");
+        assert_eq!(info.detail, "wtype pressed a x1");
+        assert_eq!(wtype_calls.len(), 1);
 
-        // 3. Non-zero wtype exit falls back to ydotool key with full repeat count.
-        let mut ydo_calls = Vec::new();
-        let info = wayland_key_combo_with(
-            ctrl_a,
-            2,
-            true,
-            true,
-            |_| Ok(false),
-            |args| {
-                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                Ok(())
-            },
-        )
-        .expect("ydotool fallback on wtype non-zero");
-        assert_eq!(info.detail, "ydotool pressed a x2");
-        assert_eq!(
-            ydo_calls,
-            vec![vec!["key", "29:1", "30:1", "30:0", "30:1", "30:0", "29:0"]]
-        );
-
-        // 4. Mid-repeat non-zero wtype exit only sends the remaining taps via ydotool.
-        let mut attempt = 0u8;
-        let mut ydo_calls = Vec::new();
-        let info = wayland_key_combo_with(
-            ctrl_a,
-            3,
-            true,
-            true,
-            |_| {
-                attempt += 1;
-                Ok(attempt == 1)
-            },
-            |args| {
-                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                Ok(())
-            },
-        )
-        .expect("ydotool finishes remaining repeats");
-        assert_eq!(info.detail, "wtype+ydotool pressed a x3");
-        assert_eq!(
-            ydo_calls,
-            vec![vec!["key", "29:1", "30:1", "30:0", "30:1", "30:0", "29:0"]]
-        );
-
-        // 5. Timeout from wtype propagates immediately without retrying ydotool.
+        // 4. Timeout from ydotool releases pressed modifiers and propagates immediately without
+        //    falling back to wtype.
+        let mut released = Vec::new();
         let err = wayland_key_combo_with(
             ctrl_a,
             1,
             true,
             true,
+            |_| unreachable!("must not fall back to wtype after ydotool Timeout"),
+            |_| Err(RpcError::new(ErrorCode::Timeout, "ydotool timed out")),
+            |mods| released.push(mods),
+        )
+        .expect_err("ydotool timeout must propagate");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(released, vec![ctrl_a.modifiers]);
+
+        // 5. Timeout from wtype (when ydotool absent) propagates immediately.
+        let err = wayland_key_combo_with(
+            ctrl_a,
+            1,
+            true,
+            false,
             |_| Err(RpcError::new(ErrorCode::Timeout, "wtype timed out")),
-            |_| unreachable!("must not fall back to ydotool after wtype Timeout"),
+            |_| unreachable!(),
+            |_| unreachable!(),
         )
         .expect_err("wtype timeout must propagate");
         assert_eq!(err.code, ErrorCode::Timeout);
 
-        // 6. Non-zero wtype exit with no ydotool returns BackendError with actionable next hint.
+        // 6. Both ydotool and wtype failing returns BackendError mentioning both with next hint.
+        let err = wayland_key_combo_with(
+            ctrl_a,
+            1,
+            true,
+            true,
+            |_| Ok(false),
+            |_| {
+                Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "ydotoold unavailable",
+                ))
+            },
+            |_| {},
+        )
+        .expect_err("both tools failed");
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("ydotool") && err.message.contains("wtype"));
+        assert!(err.next.is_some());
+
+        // 7. Non-zero wtype exit with no ydotool returns BackendError with actionable next hint.
         let err = wayland_key_combo_with(
             ctrl_a,
             1,
@@ -2565,17 +2813,19 @@ mod tests {
             false,
             |_| Ok(false),
             |_| unreachable!("ydotool is unavailable"),
+            |_| unreachable!(),
         )
         .expect_err("wtype fail without ydotool");
         assert_eq!(err.code, ErrorCode::BackendError);
         assert!(err.next.is_some());
 
-        // 7. Neither wtype nor ydotool returns BackendError mentioning both tools.
+        // 8. Neither wtype nor ydotool returns BackendError mentioning both tools.
         let err = wayland_key_combo_with(
             ctrl_a,
             1,
             false,
             false,
+            |_| unreachable!(),
             |_| unreachable!(),
             |_| unreachable!(),
         )
@@ -2585,31 +2835,197 @@ mod tests {
         assert!(err.next.is_some());
     }
 
+    #[test]
+    fn release_ydotool_modifiers_with_emits_reverse_key_up_codes() {
+        let mut calls = Vec::new();
+        release_ydotool_modifiers_with(
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: true,
+                cmd: true,
+                fn_key: false,
+            },
+            |args| {
+                calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        );
+        assert_eq!(calls, vec![vec!["key", "125:0", "56:0", "42:0", "29:0"]]);
+    }
+
+    #[test]
+    fn wayland_type_text_prefers_ydotool_stdin_for_ascii_and_wtype_for_unicode() {
+        // 0. Empty text succeeds without spawning any tool.
+        let info = wayland_type_text_with(
+            "",
+            true,
+            true,
+            |_, _| unreachable!("empty text should not run ydotool"),
+            |_| unreachable!("empty text should not run wtype"),
+        )
+        .expect("empty ok");
+        assert_eq!(info.detail, "entered 0 chars");
+
+        // 1. ASCII text (including backslashes and leading dash) prefers ydotool --file - stdin.
+        let sample = "-flag C:\\path\\to\\file\n";
+        let mut ydo_args = Vec::new();
+        let mut ydo_stdin = Vec::new();
+        let info = wayland_type_text_with(
+            sample,
+            true,
+            true,
+            |args, stdin| {
+                ydo_args = args.iter().map(|s| (*s).to_string()).collect();
+                ydo_stdin = stdin.to_vec();
+                Ok(())
+            },
+            |_| unreachable!("wtype must not run when ydotool types ASCII"),
+        )
+        .expect("ydotool typed ascii");
+        assert_eq!(info.detail, format!("ydotool typed {} chars", sample.len()));
+        assert_eq!(ydo_args, vec!["type", "--key-delay", "8", "--file", "-"]);
+        assert_eq!(ydo_stdin, sample.as_bytes());
+
+        // 2. Non-timeout ydotool failure falls back cleanly to paced wtype for ASCII.
+        let mut wtype_args = Vec::new();
+        let info = wayland_type_text_with(
+            "hello",
+            true,
+            true,
+            |_, _| {
+                Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "ydotoold unavailable",
+                ))
+            },
+            |args| {
+                wtype_args = args.iter().map(|s| (*s).to_string()).collect();
+                Ok(true)
+            },
+        )
+        .expect("wtype fallback ok");
+        assert_eq!(info.detail, "wtype entered 5 chars");
+        assert_eq!(wtype_args, vec!["-d", "12", "--", "hello"]);
+
+        // 3. Timeout from ydotool type propagates immediately without double-typing via wtype.
+        let err = wayland_type_text_with(
+            "hello",
+            true,
+            true,
+            |_, _| Err(RpcError::new(ErrorCode::Timeout, "ydotool timed out")),
+            |_| unreachable!("must not double-type via wtype after ydotool timeout"),
+        )
+        .expect_err("ydotool timeout propagates");
+        assert_eq!(err.code, ErrorCode::Timeout);
+
+        // 4. Non-ASCII Unicode text uses wtype directly (ydotool type cannot emit Unicode).
+        let mut wtype_args = Vec::new();
+        let info = wayland_type_text_with(
+            "café 日本語",
+            true,
+            true,
+            |_, _| unreachable!("ydotool type must not be called for non-ASCII Unicode"),
+            |args| {
+                wtype_args = args.iter().map(|s| (*s).to_string()).collect();
+                Ok(true)
+            },
+        )
+        .expect("wtype unicode ok");
+        assert_eq!(info.detail, "wtype entered 8 chars");
+        assert_eq!(wtype_args, vec!["-d", "12", "--", "café 日本語"]);
+
+        // 5. Non-ASCII Unicode without wtype returns actionable error instead of silently
+        //    dropping characters through ydotool type.
+        let err = wayland_type_text_with(
+            "café",
+            true,
+            false,
+            |_, _| unreachable!("ydotool type must not drop non-ASCII"),
+            |_| unreachable!("wtype is absent"),
+        )
+        .expect_err("unicode without wtype errors cleanly");
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.next.as_deref().unwrap_or("").contains("paste"));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn wayland_key_combo_subprocess_timeout_does_not_invoke_ydotool() {
+    fn wayland_key_combo_subprocess_timeout_releases_mods_and_does_not_invoke_wtype() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wtype_slow =
-            write_executable_script(dir.path(), "wtype-slow", "#!/bin/sh\nexec sleep 60\n");
+        let ydo_slow =
+            write_executable_script(dir.path(), "ydotool-slow", "#!/bin/sh\nexec sleep 60\n");
         let combo = KeyCombo {
-            key: KeyCode::Return,
-            modifiers: Modifiers::default(),
+            key: KeyCode::V,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
         };
 
+        let mut released_args = Vec::new();
         let err = wayland_key_combo_with(
             combo,
             1,
             true,
             true,
+            |_| unreachable!("must not fall back to wtype after ydotool subprocess Timeout"),
             |args| {
-                run_wtype_with(wtype_slow.as_os_str(), args, Duration::from_millis(120))
-                    .map(|status| status.success())
+                run_ydotool_with_stdin(ydo_slow.as_os_str(), args, None, Duration::from_millis(120))
             },
-            |_| unreachable!("must not fall back to ydotool after wtype subprocess Timeout"),
+            |mods| {
+                release_ydotool_modifiers_with(mods, |args| {
+                    released_args.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                    Ok(())
+                });
+            },
         )
-        .expect_err("stalled wtype must time out immediately");
+        .expect_err("stalled ydotool must time out immediately");
         assert_eq!(err.code, ErrorCode::Timeout);
         assert!(err.next.is_some());
+        assert_eq!(released_args, vec![vec!["key", "29:0"]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wayland_type_text_delivers_stdin_bytes_to_ydotool_subprocess() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stdin_out = dir.path().join("typed.txt");
+        let args_out = dir.path().join("args.txt");
+        let fake_ydo = write_executable_script(
+            dir.path(),
+            "fake-ydotool",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                args_out.display(),
+                stdin_out.display()
+            ),
+        );
+
+        let text = "hello\\nworld --not-a-flag";
+        let info = wayland_type_text_with(
+            text,
+            true,
+            true,
+            |args, stdin_bytes| {
+                run_ydotool_with_stdin(
+                    fake_ydo.as_os_str(),
+                    args,
+                    Some(stdin_bytes),
+                    Duration::from_secs(2),
+                )
+            },
+            |_| unreachable!("wtype should not run when ydotool succeeds"),
+        )
+        .expect("fake ydotool ok");
+        assert_eq!(info.detail, format!("ydotool typed {} chars", text.len()));
+        assert_eq!(std::fs::read_to_string(&stdin_out).unwrap(), text);
+        let args: Vec<String> = std::fs::read_to_string(&args_out)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(args, vec!["type", "--key-delay", "8", "--file", "-"]);
     }
 
     #[test]
@@ -2630,7 +3046,7 @@ mod tests {
         assert!(missing_key.message.contains("wtype or ydotool"));
         assert!(missing_key.next.is_some());
 
-        // End-to-end paste using ydotool key fallback when wtype is absent.
+        // End-to-end paste using ydotool key (preferred even when wtype is present).
         let stop = AtomicBool::new(false);
         let ydo_args = std::cell::RefCell::new(Vec::new());
         let writes = std::cell::RefCell::new(Vec::new());
@@ -2647,15 +3063,16 @@ mod tests {
                 wayland_key_combo_with(
                     combo,
                     1,
-                    false,
                     true,
-                    |_| unreachable!("wtype is absent"),
+                    true,
+                    |_| unreachable!("ydotool should be preferred over wtype for Ctrl+V"),
                     |args| {
                         ydo_args
                             .borrow_mut()
                             .push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
                         Ok(())
                     },
+                    |_| {},
                 )
                 .map(|_| ())
             },

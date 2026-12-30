@@ -87,6 +87,54 @@ pub enum AtSpiSnapshotResult {
     Unavailable,
 }
 
+/// Coordinate normalization transform mapping raw AT-SPI2 `GetExtents(ATSPI_COORD_TYPE_SCREEN)`
+/// rectangles into compositor global logical coordinates:
+/// `logical = (raw / scale) + offset`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaylandAtSpiTransform {
+    /// Divisor converting raw physical AT-SPI2 pixels to logical compositor points (`1.0` = unscaled).
+    pub scale: f64,
+    /// Translation added after dividing by `scale` to reach global compositor coordinates.
+    pub offset: (f64, f64),
+    /// Whether raw AT-SPI2 coordinates originate in window-local space so follow-up
+    /// `snapshot(root_ref = ...)` subtree walks adopt a moved window's compositor origin.
+    pub window_local: bool,
+}
+
+impl WaylandAtSpiTransform {
+    #[must_use]
+    pub fn window_local(dx: f64, dy: f64) -> Self {
+        Self {
+            scale: 1.0,
+            offset: (dx, dy),
+            window_local: true,
+        }
+    }
+
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        (self.scale - 1.0).abs() <= 1e-6 && self.offset.0 == 0.0 && self.offset.1 == 0.0
+    }
+
+    #[must_use]
+    pub fn apply(self, bounds: Rect) -> Rect {
+        if !bounds.is_finite()
+            || !self.scale.is_finite()
+            || self.scale <= 0.0
+            || !self.offset.0.is_finite()
+            || !self.offset.1.is_finite()
+        {
+            return bounds;
+        }
+        Rect {
+            x: bounds.x / self.scale + self.offset.0,
+            y: bounds.y / self.scale + self.offset.1,
+            width: bounds.width / self.scale,
+            height: bounds.height / self.scale,
+        }
+    }
+}
+
 /// Stored AT-SPI2 reference handle mapped to an `@eN` ID.
 #[derive(Debug, Clone)]
 pub struct AtSpiRefEntry {
@@ -98,10 +146,11 @@ pub struct AtSpiRefEntry {
     pub bounds: Option<Rect>,
     pub actions: Vec<ElementAction>,
     pub is_password: bool,
-    /// Translation applied when this element originated from a Wayland AT-SPI2 client whose
-    /// `GetExtents(ATSPI_COORD_TYPE_SCREEN)` reported `(0, 0)`-based window-local coordinates.
-    /// Preserved so follow-up `snapshot(root_ref = ...)` subtree walks stay aligned.
-    pub window_local_offset: Option<(f64, f64)>,
+    /// Coordinate transform applied when this element originated from a Wayland AT-SPI2 client
+    /// reporting physical HiDPI pixels and/or `(0, 0)`-based window-local extents.
+    /// Preserved so live `resolve_ref` refreshes and follow-up `snapshot(root_ref = ...)` subtree
+    /// walks stay aligned with compositor logical coordinates.
+    pub wayland_transform: Option<WaylandAtSpiTransform>,
 }
 
 /// Thread-safe LRU store mapping `@eN` element IDs from the most recent snapshots to AT-SPI2
@@ -451,6 +500,7 @@ pub fn take_atspi_snapshot(
     store: &LinuxRefStore,
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
+    monitor_scale: Option<f64>,
     redact_passwords: bool,
     wayland_session: bool,
 ) -> Result<AtSpiSnapshotResult, RpcError> {
@@ -458,6 +508,7 @@ pub fn take_atspi_snapshot(
         store,
         params,
         fallback_window,
+        monitor_scale,
         redact_passwords,
         wayland_session,
         true,
@@ -470,6 +521,7 @@ pub fn take_atspi_snapshot_ephemeral(
     store: &LinuxRefStore,
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
+    monitor_scale: Option<f64>,
     redact_passwords: bool,
     wayland_session: bool,
 ) -> Result<AtSpiSnapshotResult, RpcError> {
@@ -477,6 +529,7 @@ pub fn take_atspi_snapshot_ephemeral(
         store,
         params,
         fallback_window,
+        monitor_scale,
         redact_passwords,
         wayland_session,
         false,
@@ -723,7 +776,7 @@ where
             bounds: props.data.bounds,
             actions: props.data.actions.clone(),
             is_password: props.is_password,
-            window_local_offset: None,
+            wayland_transform: None,
         });
 
         match builder.record_node(meta, props.data, entry) {
@@ -786,6 +839,7 @@ fn take_atspi_snapshot_inner(
     store: &LinuxRefStore,
     params: &SnapshotParams,
     fallback_window: Option<&WindowInfo>,
+    monitor_scale: Option<f64>,
     redact_passwords: bool,
     wayland_session: bool,
     store_refs: bool,
@@ -799,8 +853,8 @@ fn take_atspi_snapshot_inner(
         Some(r) => Some(store.get(r)?),
         None => None,
     };
-    let (existing_is_subtree, inherited_window_local) = match existing_root.as_ref() {
-        Some(entry) => (true, entry.window_local_offset),
+    let (existing_is_subtree, inherited_transform) = match existing_root.as_ref() {
+        Some(entry) => (true, entry.wayland_transform),
         None => (false, None),
     };
     let win_hint = fallback_window.cloned();
@@ -917,9 +971,10 @@ fn take_atspi_snapshot_inner(
                 &mut output.root,
                 &mut output.refs,
                 win_hint.as_ref().map(|w| w.bounds),
+                monitor_scale,
                 wayland_session,
                 existing_is_subtree,
-                inherited_window_local,
+                inherited_transform,
             );
         }
 
@@ -1007,7 +1062,7 @@ fn fallback_window_snapshot_inner(
                 bounds: Some(w.bounds),
                 actions: vec![ElementAction::Press],
                 is_password: false,
-                window_local_offset: None,
+                wayland_transform: None,
             },
         );
         let root = UiNode {
@@ -1050,7 +1105,7 @@ fn fallback_window_snapshot_inner(
                 bounds: None,
                 actions: Vec::new(),
                 is_password: false,
-                window_local_offset: None,
+                wayland_transform: None,
             },
         );
         let root = UiNode {
@@ -1274,15 +1329,10 @@ const ATSPI_STATE_FOCUSED_BIT: u32 = 12;
 const ATSPI_STATE_SELECTED_BIT: u32 = 23;
 pub(crate) const ATSPI_STATE_SENSITIVE_BIT: u32 = 24;
 
-fn apply_window_local_offset(bounds: Rect, offset: Option<(f64, f64)>) -> Rect {
-    match offset {
-        Some((dx, dy)) if bounds.is_finite() && dx.is_finite() && dy.is_finite() => Rect {
-            x: bounds.x + dx,
-            y: bounds.y + dy,
-            width: bounds.width,
-            height: bounds.height,
-        },
-        _ => bounds,
+fn apply_wayland_atspi_transform(bounds: Rect, transform: Option<WaylandAtSpiTransform>) -> Rect {
+    match transform {
+        Some(t) => t.apply(bounds),
+        None => bounds,
     }
 }
 
@@ -1347,7 +1397,7 @@ where
 
     let bounds = live_bounds
         .filter(|rect| rect.is_finite() && !rect.is_empty())
-        .map(|rect| apply_window_local_offset(rect, entry.window_local_offset))
+        .map(|rect| apply_wayland_atspi_transform(rect, entry.wayland_transform))
         .or(entry.bounds);
 
     Ok(ResolvedRef {
@@ -1361,8 +1411,8 @@ where
 
 /// Probe live AT-SPI2 liveness (`Accessible.GetState`) and refresh live geometry
 /// (`Component.GetExtents(0)`) for an already-fetched [`AtSpiRefEntry`], preserving any
-/// Wayland `window_local_offset` and keeping fallback non-AT-SPI2 entries working without
-/// D-Bus probes.
+/// Wayland [`WaylandAtSpiTransform`] (HiDPI scale and/or window-local offset) and keeping
+/// fallback non-AT-SPI2 entries working without D-Bus probes.
 pub fn resolve_entry(ref_id: &str, entry: AtSpiRefEntry) -> Result<ResolvedRef, RpcError> {
     if entry.bus_name.is_empty() || entry.object_path.is_empty() {
         return Ok(ResolvedRef {
@@ -2082,22 +2132,85 @@ fn rect_within_bounds(rect: Rect, container: Rect, tol: f64) -> bool {
         && rect.y + rect.height <= container.y + container.height + tol
 }
 
-fn collect_descendant_fit_stats(
+/// Minimum monitor scale above `1.0` considered HiDPI for AT-SPI2 physical-vs-logical detection.
+const HIDPI_SCALE_THRESHOLD: f64 = 1.01;
+
+fn root_bounds_match_scale(rb: Rect, win: Rect, scale: f64) -> bool {
+    if !scale.is_finite() || scale <= HIDPI_SCALE_THRESHOLD {
+        return false;
+    }
+    if !rb.is_finite() || !win.is_finite() || rb.is_empty() || win.is_empty() {
+        return false;
+    }
+    let rw = rb.width / win.width;
+    let rh = rb.height / win.height;
+    let w_closer_to_scale = (rw - scale).abs() < (rw - 1.0).abs();
+    let h_closer_to_scale = (rh - scale).abs() < (rh - 1.0).abs();
+    let avg_rel_err = ((rw - scale).abs() + (rh - scale).abs()) / (2.0 * scale);
+    let max_rel_err = ((rw - scale).abs() / scale).max((rh - scale).abs() / scale);
+    w_closer_to_scale && h_closer_to_scale && avg_rel_err <= 0.15 && max_rel_err <= 0.25
+}
+
+#[derive(Debug, Default)]
+struct DescendantFitStats {
+    total: usize,
+    untranslated_inside: usize,
+    translated_inside: usize,
+    min_x: f64,
+    min_y: f64,
+    horizontal_overflow: bool,
+}
+
+impl DescendantFitStats {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            untranslated_inside: 0,
+            translated_inside: 0,
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            horizontal_overflow: false,
+        }
+    }
+
+    fn best_inside(&self, has_origin_offset: bool) -> usize {
+        let local_valid = has_origin_offset
+            && self.min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+            && self.min_y >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE;
+        if local_valid {
+            self.untranslated_inside.max(self.translated_inside)
+        } else {
+            self.untranslated_inside
+        }
+    }
+}
+
+fn collect_descendant_fit_stats_at_scale(
     node: &UiNode,
     win: Rect,
-    total: &mut usize,
-    untranslated_inside: &mut usize,
-    translated_inside: &mut usize,
-    min_x: &mut f64,
-    min_y: &mut f64,
+    scale: f64,
+    stats: &mut DescendantFitStats,
 ) {
     for child in &node.children {
-        if let Some(b) = child.bounds.filter(|b| b.is_finite() && !b.is_empty()) {
-            *total += 1;
-            *min_x = min_x.min(b.x);
-            *min_y = min_y.min(b.y);
+        if let Some(raw) = child.bounds.filter(|b| b.is_finite() && !b.is_empty()) {
+            let b = Rect {
+                x: raw.x / scale,
+                y: raw.y / scale,
+                width: raw.width / scale,
+                height: raw.height / scale,
+            };
+            stats.total += 1;
+            stats.min_x = stats.min_x.min(b.x);
+            stats.min_y = stats.min_y.min(b.y);
+            let fits_x_global = b.x >= win.x - WAYLAND_LOCAL_ORIGIN_TOLERANCE
+                && b.x + b.width <= win.x + win.width + WAYLAND_LOCAL_ORIGIN_TOLERANCE;
+            let fits_x_local = b.x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+                && b.x + b.width <= win.width + WAYLAND_LOCAL_ORIGIN_TOLERANCE;
+            if !fits_x_global && !fits_x_local {
+                stats.horizontal_overflow = true;
+            }
             if rect_within_bounds(b, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
-                *untranslated_inside += 1;
+                stats.untranslated_inside += 1;
             }
             let shifted = Rect {
                 x: b.x + win.x,
@@ -2106,37 +2219,49 @@ fn collect_descendant_fit_stats(
                 height: b.height,
             };
             if rect_within_bounds(shifted, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
-                *translated_inside += 1;
+                stats.translated_inside += 1;
             }
         }
-        collect_descendant_fit_stats(
-            child,
-            win,
-            total,
-            untranslated_inside,
-            translated_inside,
-            min_x,
-            min_y,
-        );
+        collect_descendant_fit_stats_at_scale(child, win, scale, stats);
     }
 }
 
-/// Compute the `(dx, dy)` translation needed to map Wayland window-local AT-SPI2
-/// `GetExtents(ATSPI_COORD_TYPE_SCREEN)` coordinates into global compositor coordinates, or
-/// `None` when the tree already reports global coordinates (e.g. XWayland) or no compositor
-/// window origin is available.
-fn detect_wayland_atspi_offset(
+/// Compute the [`WaylandAtSpiTransform`] needed to map raw Wayland AT-SPI2
+/// `GetExtents(ATSPI_COORD_TYPE_SCREEN)` coordinates (which may be physical HiDPI pixels and/or
+/// window-local `(0, 0)`-based coordinates) into global compositor logical coordinates, or `None`
+/// when the tree already reports global logical coordinates.
+fn detect_wayland_atspi_transform(
     root: &UiNode,
     win_bounds: Option<Rect>,
+    monitor_scale: Option<f64>,
     is_subtree: bool,
-    inherited_window_local: Option<(f64, f64)>,
-) -> Option<(f64, f64)> {
-    if let Some(prev_offset) = inherited_window_local {
-        let offset = win_bounds
-            .filter(|b| b.is_finite())
-            .map(|b| (b.x, b.y))
-            .unwrap_or(prev_offset);
-        return (offset.0.is_finite() && offset.1.is_finite()).then_some(offset);
+    inherited_transform: Option<WaylandAtSpiTransform>,
+) -> Option<WaylandAtSpiTransform> {
+    if let Some(prev) = inherited_transform {
+        let scale = if prev.scale > HIDPI_SCALE_THRESHOLD {
+            monitor_scale
+                .filter(|&s| s.is_finite() && s > 0.0)
+                .unwrap_or(prev.scale)
+        } else {
+            1.0
+        };
+        let offset = if prev.window_local {
+            win_bounds
+                .filter(|b| b.is_finite())
+                .map(|b| (b.x, b.y))
+                .unwrap_or(prev.offset)
+        } else {
+            prev.offset
+        };
+        if !scale.is_finite() || scale <= 0.0 || !offset.0.is_finite() || !offset.1.is_finite() {
+            return None;
+        }
+        let next = WaylandAtSpiTransform {
+            scale,
+            offset,
+            window_local: prev.window_local,
+        };
+        return (!next.is_identity() || next.window_local).then_some(next);
     }
 
     if is_subtree && root.role != "window" {
@@ -2144,87 +2269,125 @@ fn detect_wayland_atspi_offset(
     }
 
     let win = win_bounds.filter(|b| b.is_finite())?;
-    if win.x.hypot(win.y) < 0.5 {
-        return None;
-    }
+    let has_origin_offset = win.x.hypot(win.y) >= 0.5;
+    let candidate_scale = monitor_scale.filter(|&s| s.is_finite() && s > HIDPI_SCALE_THRESHOLD);
 
     if let Some(rb) = atspi_root_frame_bounds(root) {
-        let dist_to_zero = rb.x.hypot(rb.y);
-        let dist_to_win = (rb.x - win.x).hypot(rb.y - win.y);
-        if dist_to_zero <= WAYLAND_LOCAL_ORIGIN_TOLERANCE && dist_to_zero < dist_to_win {
-            return Some((win.x, win.y));
-        }
+        let scale = match candidate_scale {
+            Some(s) if root_bounds_match_scale(rb, win, s) => s,
+            _ => 1.0,
+        };
+        let rb_scaled = Rect {
+            x: rb.x / scale,
+            y: rb.y / scale,
+            width: rb.width / scale,
+            height: rb.height / scale,
+        };
+        let (window_local, offset) = if has_origin_offset {
+            let dist_to_zero = rb_scaled.x.hypot(rb_scaled.y);
+            let dist_to_win = (rb_scaled.x - win.x).hypot(rb_scaled.y - win.y);
+            if dist_to_zero <= WAYLAND_LOCAL_ORIGIN_TOLERANCE && dist_to_zero < dist_to_win {
+                (true, (win.x, win.y))
+            } else {
+                (false, (0.0, 0.0))
+            }
+        } else {
+            (false, (0.0, 0.0))
+        };
+        let transform = WaylandAtSpiTransform {
+            scale,
+            offset,
+            window_local,
+        };
+        return (!transform.is_identity()).then_some(transform);
+    }
+
+    let mut stats_1x = DescendantFitStats::new();
+    collect_descendant_fit_stats_at_scale(root, win, 1.0, &mut stats_1x);
+    if stats_1x.total == 0 {
         return None;
     }
 
-    let mut total = 0usize;
-    let mut untranslated_inside = 0usize;
-    let mut translated_inside = 0usize;
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    collect_descendant_fit_stats(
-        root,
-        win,
-        &mut total,
-        &mut untranslated_inside,
-        &mut translated_inside,
-        &mut min_x,
-        &mut min_y,
-    );
-    if total > 0
-        && translated_inside > untranslated_inside
-        && min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
-        && min_y >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+    let (scale, chosen_stats) = if let Some(s) = candidate_scale
+        && stats_1x.horizontal_overflow
     {
-        return Some((win.x, win.y));
-    }
+        let mut stats_sx = DescendantFitStats::new();
+        collect_descendant_fit_stats_at_scale(root, win, s, &mut stats_sx);
+        if stats_sx.best_inside(has_origin_offset) > stats_1x.best_inside(has_origin_offset) {
+            (s, stats_sx)
+        } else {
+            (1.0, stats_1x)
+        }
+    } else {
+        (1.0, stats_1x)
+    };
 
-    None
+    let (window_local, offset) = if has_origin_offset
+        && chosen_stats.translated_inside > chosen_stats.untranslated_inside
+        && chosen_stats.min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+        && chosen_stats.min_y >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+    {
+        (true, (win.x, win.y))
+    } else {
+        (false, (0.0, 0.0))
+    };
+
+    let transform = WaylandAtSpiTransform {
+        scale,
+        offset,
+        window_local,
+    };
+    (!transform.is_identity()).then_some(transform)
 }
 
-fn translate_ui_node_bounds(node: &mut UiNode, dx: f64, dy: f64) {
+fn transform_ui_node_bounds(node: &mut UiNode, transform: WaylandAtSpiTransform) {
     if let Some(ref mut rect) = node.bounds
         && rect.is_finite()
     {
-        rect.x += dx;
-        rect.y += dy;
+        *rect = transform.apply(*rect);
     }
     for child in &mut node.children {
-        translate_ui_node_bounds(child, dx, dy);
+        transform_ui_node_bounds(child, transform);
     }
 }
 
-/// Normalize Wayland window-local AT-SPI2 bounds in-place for both the emitted `UiNode` tree
-/// and the stored `AtSpiRefEntry` table so Set-of-Marks boxes and pointer-fallback clicks align
-/// with compositor window bounds without double-offsetting X11/XWayland coordinates.
+/// Normalize Wayland AT-SPI2 bounds (HiDPI physical scale and/or window-local origin) in-place
+/// for both the emitted `UiNode` tree and the stored `AtSpiRefEntry` table so Set-of-Marks boxes
+/// and pointer-fallback clicks align with compositor logical coordinates without double-offsetting
+/// or mis-scaling X11/XWayland or logical-coordinate clients.
 fn normalize_wayland_atspi_bounds(
     root: &mut UiNode,
     refs: &mut HashMap<String, AtSpiRefEntry>,
     win_bounds: Option<Rect>,
+    monitor_scale: Option<f64>,
     is_wayland: bool,
     is_subtree: bool,
-    inherited_window_local: Option<(f64, f64)>,
-) -> Option<(f64, f64)> {
+    inherited_transform: Option<WaylandAtSpiTransform>,
+) -> Option<WaylandAtSpiTransform> {
     if !is_wayland {
         return None;
     }
-    let offset = detect_wayland_atspi_offset(root, win_bounds, is_subtree, inherited_window_local)?;
-    let (dx, dy) = offset;
-    if dx != 0.0 || dy != 0.0 {
-        translate_ui_node_bounds(root, dx, dy);
+    let transform = detect_wayland_atspi_transform(
+        root,
+        win_bounds,
+        monitor_scale,
+        is_subtree,
+        inherited_transform,
+    )?;
+    if !transform.is_identity() {
+        transform_ui_node_bounds(root, transform);
         for entry in refs.values_mut() {
             if let Some(ref mut rect) = entry.bounds
                 && rect.is_finite()
             {
-                rect.x += dx;
-                rect.y += dy;
+                *rect = transform.apply(*rect);
             }
         }
     }
     for entry in refs.values_mut() {
-        entry.window_local_offset = Some(offset);
+        entry.wayland_transform = Some(transform);
     }
-    Some(offset)
+    Some(transform)
 }
 
 async fn get_extents(conn: &Connection, bus: &str, path: &str) -> Option<Rect> {
@@ -4422,7 +4585,7 @@ mod tests {
                 bounds,
                 actions: actions.clone(),
                 is_password: false,
-                window_local_offset: None,
+                wayland_transform: None,
             },
         );
         UiNode {
@@ -4493,15 +4656,19 @@ mod tests {
             &mut refs,
         );
 
-        let offset = normalize_wayland_atspi_bounds(
+        let transform = normalize_wayland_atspi_bounds(
             &mut root,
             &mut refs,
             Some(win_bounds),
+            Some(1.0),
             true,
             false,
             None,
         );
-        assert_eq!(offset, Some((12.0, 38.0)));
+        assert_eq!(
+            transform,
+            Some(WaylandAtSpiTransform::window_local(12.0, 38.0))
+        );
         assert_eq!(root.bounds, Some(win_bounds));
         assert_eq!(
             root.children[0].bounds,
@@ -4524,7 +4691,10 @@ mod tests {
         assert_eq!(refs["@e1"].bounds, Some(win_bounds));
         assert_eq!(refs["@e2"].bounds, root.children[0].bounds);
         assert_eq!(refs["@e3"].bounds, root.children[1].bounds);
-        assert_eq!(refs["@e2"].window_local_offset, Some((12.0, 38.0)));
+        assert_eq!(
+            refs["@e2"].wayland_transform,
+            Some(WaylandAtSpiTransform::window_local(12.0, 38.0))
+        );
 
         // Pointer-fallback clicks resolve the translated global center (37, 94) instead of (25, 56).
         let store = LinuxRefStore::new();
@@ -4637,6 +4807,7 @@ mod tests {
                 &mut root,
                 &mut refs,
                 Some(win_bounds),
+                Some(1.0),
                 true,
                 false,
                 None
@@ -4653,7 +4824,7 @@ mod tests {
                 height: 28.0,
             })
         );
-        assert_eq!(refs["@e2"].window_local_offset, None);
+        assert_eq!(refs["@e2"].wayland_transform, None);
 
         // 2. XWayland window positioned very close to origin at [2, 2] reporting (2, 2) must not
         //    be mistaken for a window-local client.
@@ -4678,6 +4849,7 @@ mod tests {
                 &mut root2,
                 &mut refs2,
                 Some(near_origin),
+                Some(1.0),
                 true,
                 false,
                 None
@@ -4707,6 +4879,7 @@ mod tests {
                 &mut root3,
                 &mut refs3,
                 Some(win_bounds),
+                Some(1.0),
                 true,
                 false,
                 None
@@ -4735,6 +4908,7 @@ mod tests {
                 &mut root4,
                 &mut refs4,
                 Some(win_bounds),
+                Some(2.0),
                 false,
                 false,
                 None
@@ -4809,11 +4983,15 @@ mod tests {
                     &mut root,
                     &mut refs,
                     Some(win_bounds),
+                    Some(1.0),
                     true,
                     false,
                     None
                 ),
-                Some((win_bounds.x, win_bounds.y))
+                Some(WaylandAtSpiTransform::window_local(
+                    win_bounds.x,
+                    win_bounds.y
+                ))
             );
             assert_eq!(
                 root.children[0].bounds,
@@ -4862,11 +5040,12 @@ mod tests {
                 &mut app_root,
                 &mut app_refs,
                 Some(win_bounds),
+                Some(1.0),
                 true,
                 false,
                 None
             ),
-            Some((12.0, 38.0))
+            Some(WaylandAtSpiTransform::window_local(12.0, 38.0))
         );
         assert_eq!(app_root.children[0].bounds, Some(win_bounds));
 
@@ -4900,11 +5079,12 @@ mod tests {
                 &mut local_root,
                 &mut local_refs,
                 Some(win_bounds),
+                Some(1.0),
                 true,
                 false,
                 None
             ),
-            Some((12.0, 38.0))
+            Some(WaylandAtSpiTransform::window_local(12.0, 38.0))
         );
         assert_eq!(
             local_root.children[0].bounds,
@@ -4945,6 +5125,7 @@ mod tests {
                 &mut global_root,
                 &mut global_refs,
                 Some(win_bounds),
+                Some(1.0),
                 true,
                 false,
                 None
@@ -4980,11 +5161,12 @@ mod tests {
                 &mut sub_root,
                 &mut sub_refs,
                 Some(moved_win),
+                Some(1.0),
                 true,
                 true,
-                Some((12.0, 38.0)),
+                Some(WaylandAtSpiTransform::window_local(12.0, 38.0)),
             ),
-            Some((240.0, 48.0))
+            Some(WaylandAtSpiTransform::window_local(240.0, 48.0))
         );
         assert_eq!(
             sub_root.bounds,
@@ -4995,7 +5177,10 @@ mod tests {
                 height: 32.0,
             })
         );
-        assert_eq!(sub_refs["@e10"].window_local_offset, Some((240.0, 48.0)));
+        assert_eq!(
+            sub_refs["@e10"].wayland_transform,
+            Some(WaylandAtSpiTransform::window_local(240.0, 48.0))
+        );
 
         let mut xw_sub_refs = HashMap::new();
         let mut xw_sub_root = make_atspi_node_and_ref(
@@ -5017,6 +5202,7 @@ mod tests {
                 &mut xw_sub_root,
                 &mut xw_sub_refs,
                 Some(win_bounds),
+                Some(1.0),
                 true,
                 true,
                 None,
@@ -5034,9 +5220,490 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wayland_atspi_scales_hidpi_physical_bounds_to_logical_and_preserves_logical_clients() {
+        // 1. 2x HiDPI Wayland Chrome window at logical (12, 38, 1416, 850) reporting raw physical
+        //    AT-SPI2 extents (0, 0, 2832, 1700): divides by 2.0 then adds logical origin (12, 38).
+        let win_bounds = Rect {
+            x: 12.0,
+            y: 38.0,
+            width: 1416.0,
+            height: 850.0,
+        };
+        let mut refs = HashMap::new();
+        let btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "Submit",
+            Some(Rect {
+                x: 200.0,
+                y: 100.0,
+                width: 160.0,
+                height: 60.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut refs,
+        );
+        let mut root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Chrome",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2832.0,
+                height: 1700.0,
+            }),
+            Vec::new(),
+            vec![btn],
+            &mut refs,
+        );
+
+        let expected_transform = WaylandAtSpiTransform {
+            scale: 2.0,
+            offset: (12.0, 38.0),
+            window_local: true,
+        };
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut root,
+                &mut refs,
+                Some(win_bounds),
+                Some(2.0),
+                true,
+                false,
+                None,
+            ),
+            Some(expected_transform)
+        );
+        assert_eq!(root.bounds, Some(win_bounds));
+        assert_eq!(
+            root.children[0].bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+        assert_eq!(refs["@e2"].bounds, root.children[0].bounds);
+        assert_eq!(refs["@e2"].wayland_transform, Some(expected_transform));
+
+        // 2. Fullscreen 2x HiDPI Chrome at logical (0, 0, 1440, 900) still scales even when
+        //    window origin is (0, 0).
+        let fs_win = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let mut fs_refs = HashMap::new();
+        let fs_btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "OK",
+            Some(Rect {
+                x: 600.0,
+                y: 400.0,
+                width: 200.0,
+                height: 80.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut fs_refs,
+        );
+        let mut fs_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Fullscreen Chrome",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2880.0,
+                height: 1800.0,
+            }),
+            Vec::new(),
+            vec![fs_btn],
+            &mut fs_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut fs_root,
+                &mut fs_refs,
+                Some(fs_win),
+                Some(2.0),
+                true,
+                false,
+                None,
+            ),
+            Some(WaylandAtSpiTransform {
+                scale: 2.0,
+                offset: (0.0, 0.0),
+                window_local: false,
+            })
+        );
+        assert_eq!(
+            fs_root.children[0].bounds,
+            Some(Rect {
+                x: 300.0,
+                y: 200.0,
+                width: 100.0,
+                height: 40.0,
+            })
+        );
+
+        // 3. Fractional HiDPI (1.5x) scales physical bounds cleanly.
+        let frac_win = Rect {
+            x: 0.0,
+            y: 30.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+        let mut frac_refs = HashMap::new();
+        let frac_btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "Go",
+            Some(Rect {
+                x: 150.0,
+                y: 90.0,
+                width: 120.0,
+                height: 45.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut frac_refs,
+        );
+        let mut frac_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Chrome 1.5x",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+            Vec::new(),
+            vec![frac_btn],
+            &mut frac_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut frac_root,
+                &mut frac_refs,
+                Some(frac_win),
+                Some(1.5),
+                true,
+                false,
+                None,
+            ),
+            Some(WaylandAtSpiTransform {
+                scale: 1.5,
+                offset: (0.0, 30.0),
+                window_local: true,
+            })
+        );
+        assert_eq!(
+            frac_root.children[0].bounds,
+            Some(Rect {
+                x: 100.0,
+                y: 90.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 4. Native Wayland client already reporting 1x logical bounds on a 2x monitor (e.g. GTK4/
+        //    Firefox) must NOT be halved — only translated by window origin.
+        let mut logical_refs = HashMap::new();
+        let logical_btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "Preferences",
+            Some(Rect {
+                x: 100.0,
+                y: 50.0,
+                width: 80.0,
+                height: 30.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut logical_refs,
+        );
+        let mut logical_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "GTK4 App",
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1416.0,
+                height: 850.0,
+            }),
+            Vec::new(),
+            vec![logical_btn],
+            &mut logical_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut logical_root,
+                &mut logical_refs,
+                Some(win_bounds),
+                Some(2.0),
+                true,
+                false,
+                None,
+            ),
+            Some(WaylandAtSpiTransform::window_local(12.0, 38.0))
+        );
+        assert_eq!(
+            logical_root.children[0].bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 5. Global physical bounds (24, 76, 2832, 1700) scale by 2.0 without double-offsetting.
+        let mut gphys_refs = HashMap::new();
+        let gphys_btn = make_atspi_node_and_ref(
+            "@e2",
+            "button",
+            "Save",
+            Some(Rect {
+                x: 224.0,
+                y: 176.0,
+                width: 160.0,
+                height: 60.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut gphys_refs,
+        );
+        let mut gphys_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Global Physical App",
+            Some(Rect {
+                x: 24.0,
+                y: 76.0,
+                width: 2832.0,
+                height: 1700.0,
+            }),
+            Vec::new(),
+            vec![gphys_btn],
+            &mut gphys_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut gphys_root,
+                &mut gphys_refs,
+                Some(win_bounds),
+                Some(2.0),
+                true,
+                false,
+                None,
+            ),
+            Some(WaylandAtSpiTransform {
+                scale: 2.0,
+                offset: (0.0, 0.0),
+                window_local: false,
+            })
+        );
+        assert_eq!(gphys_root.bounds, Some(win_bounds));
+        assert_eq!(
+            gphys_root.children[0].bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 6. Unbounded root on 2x HiDPI: physical descendants overflowing horizontally scale by 2x,
+        //    while a vertically scrolled 1x logical document does NOT falsely scale by 2x.
+        let mut unb_phys_refs = HashMap::new();
+        let top_tab = make_atspi_node_and_ref(
+            "@e2",
+            "tab",
+            "Tab 1",
+            Some(Rect {
+                x: 16.0,
+                y: 8.0,
+                width: 360.0,
+                height: 60.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut unb_phys_refs,
+        );
+        let wide_bar = make_atspi_node_and_ref(
+            "@e3",
+            "textfield",
+            "Address",
+            Some(Rect {
+                x: 100.0,
+                y: 84.0,
+                width: 2400.0,
+                height: 56.0,
+            }),
+            vec![ElementAction::SetValue],
+            Vec::new(),
+            &mut unb_phys_refs,
+        );
+        let mut unb_phys_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Unbounded Physical",
+            None,
+            Vec::new(),
+            vec![top_tab, wide_bar],
+            &mut unb_phys_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut unb_phys_root,
+                &mut unb_phys_refs,
+                Some(win_bounds),
+                Some(2.0),
+                true,
+                false,
+                None,
+            ),
+            Some(WaylandAtSpiTransform {
+                scale: 2.0,
+                offset: (12.0, 38.0),
+                window_local: true,
+            })
+        );
+        assert_eq!(
+            unb_phys_root.children[0].bounds,
+            Some(Rect {
+                x: 20.0,
+                y: 42.0,
+                width: 180.0,
+                height: 30.0,
+            })
+        );
+        assert_eq!(
+            unb_phys_root.children[1].bounds,
+            Some(Rect {
+                x: 62.0,
+                y: 80.0,
+                width: 1200.0,
+                height: 28.0,
+            })
+        );
+
+        let mut scrolled_refs = HashMap::new();
+        let top_item = make_atspi_node_and_ref(
+            "@e2",
+            "link",
+            "Top",
+            Some(Rect {
+                x: 20.0,
+                y: 100.0,
+                width: 400.0,
+                height: 24.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut scrolled_refs,
+        );
+        let below_fold = make_atspi_node_and_ref(
+            "@e3",
+            "link",
+            "Footer",
+            Some(Rect {
+                x: 20.0,
+                y: 1400.0,
+                width: 400.0,
+                height: 24.0,
+            }),
+            vec![ElementAction::Press],
+            Vec::new(),
+            &mut scrolled_refs,
+        );
+        let mut scrolled_root = make_atspi_node_and_ref(
+            "@e1",
+            "window",
+            "Scrolled 1x Page",
+            None,
+            Vec::new(),
+            vec![top_item, below_fold],
+            &mut scrolled_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut scrolled_root,
+                &mut scrolled_refs,
+                Some(win_bounds),
+                Some(2.0),
+                true,
+                false,
+                None,
+            ),
+            None
+        );
+
+        // 7. Subtree (`root_ref`) inherits 2x HiDPI transform, updates moved origin, and adapts
+        //    if the window moves to a 1x monitor.
+        let moved_win = Rect {
+            x: 200.0,
+            y: 44.0,
+            width: 1416.0,
+            height: 850.0,
+        };
+        let mut sub_refs = HashMap::new();
+        let mut sub_root = make_atspi_node_and_ref(
+            "@e10",
+            "toolbar",
+            "Navigation",
+            Some(Rect {
+                x: 200.0,
+                y: 100.0,
+                width: 160.0,
+                height: 60.0,
+            }),
+            Vec::new(),
+            Vec::new(),
+            &mut sub_refs,
+        );
+        assert_eq!(
+            normalize_wayland_atspi_bounds(
+                &mut sub_root,
+                &mut sub_refs,
+                Some(moved_win),
+                Some(2.0),
+                true,
+                true,
+                Some(expected_transform),
+            ),
+            Some(WaylandAtSpiTransform {
+                scale: 2.0,
+                offset: (200.0, 44.0),
+                window_local: true,
+            })
+        );
+        assert_eq!(
+            sub_root.bounds,
+            Some(Rect {
+                x: 300.0,
+                y: 94.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+    }
+
     fn test_live_ref_entry(
         bounds: Option<Rect>,
-        window_local_offset: Option<(f64, f64)>,
+        wayland_transform: Option<WaylandAtSpiTransform>,
     ) -> AtSpiRefEntry {
         AtSpiRefEntry {
             ref_id: "@e7".into(),
@@ -5047,7 +5714,7 @@ mod tests {
             bounds,
             actions: vec![ElementAction::Press],
             is_password: false,
-            window_local_offset,
+            wayland_transform,
         }
     }
 
@@ -5085,7 +5752,7 @@ mod tests {
         assert_eq!(resolved.bounds, Some(moved));
         assert_eq!(resolved.actions, vec![ElementAction::Press]);
 
-        // 2. Wayland window-local ref re-applies entry.window_local_offset to live GetExtents(0).
+        // 2. Wayland window-local ref re-applies entry.wayland_transform to live GetExtents(0).
         let wayland_cached = Rect {
             x: 22.0,
             y: 80.0,
@@ -5100,7 +5767,10 @@ mod tests {
         };
         let resolved = resolve_atspi_entry_with(
             "@e7",
-            test_live_ref_entry(Some(wayland_cached), Some((12.0, 38.0))),
+            test_live_ref_entry(
+                Some(wayland_cached),
+                Some(WaylandAtSpiTransform::window_local(12.0, 38.0)),
+            ),
             ATSPI_CALL_TIMEOUT,
             || async { Some(vec![ENABLED | SENSITIVE, 0]) },
             || async { Some(wayland_live_local) },
@@ -5117,11 +5787,42 @@ mod tests {
             })
         );
 
-        // 3. Live node without Component extents falls back to cached entry.bounds without
-        //    double-applying window_local_offset (and empty state bitsets still count as alive).
+        // 2b. 2x HiDPI Wayland ref divides live raw physical GetExtents(0) by 2.0 and adds origin.
+        let hidpi_transform = WaylandAtSpiTransform {
+            scale: 2.0,
+            offset: (12.0, 38.0),
+            window_local: true,
+        };
+        let hidpi_live_raw = Rect {
+            x: 200.0,
+            y: 100.0,
+            width: 160.0,
+            height: 60.0,
+        };
         let resolved = resolve_atspi_entry_with(
             "@e7",
-            test_live_ref_entry(Some(wayland_cached), Some((12.0, 38.0))),
+            test_live_ref_entry(Some(wayland_cached), Some(hidpi_transform)),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async { Some(hidpi_live_raw) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 3. Live node without Component extents falls back to cached entry.bounds without
+        //    double-applying wayland_transform (and empty state bitsets still count as alive).
+        let resolved = resolve_atspi_entry_with(
+            "@e7",
+            test_live_ref_entry(Some(wayland_cached), Some(hidpi_transform)),
             ATSPI_CALL_TIMEOUT,
             || async { Some(Vec::new()) },
             || async { None },
@@ -5289,7 +5990,7 @@ mod tests {
             bounds: Some(cached),
             actions: vec![ElementAction::Press],
             is_password: false,
-            window_local_offset: None,
+            wayland_transform: None,
         };
 
         // 1. Helper short-circuits fallback refs without invoking GetState or GetExtents.

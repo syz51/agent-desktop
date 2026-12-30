@@ -330,6 +330,25 @@ fn select_snapshot_window<'a>(
     wins.iter().find(|w| w.focused).or_else(|| wins.first())
 }
 
+fn display_scale_for_window(displays: &[DisplayInfo], win: Option<&WindowInfo>) -> Option<f64> {
+    let win = win?;
+    let display = win
+        .display_index
+        .and_then(|idx| {
+            displays
+                .iter()
+                .find(|d| d.index == idx)
+                .or_else(|| displays.get(idx as usize))
+        })
+        .or_else(|| {
+            let center = win.bounds.center();
+            displays.iter().find(|d| d.bounds.contains(center))
+        })
+        .or_else(|| displays.iter().find(|d| d.main))
+        .or_else(|| displays.first())?;
+    (display.scale.is_finite() && display.scale > 0.0).then_some(display.scale)
+}
+
 impl LinuxBackend {
     fn snapshot_inner(
         &self,
@@ -337,14 +356,29 @@ impl LinuxBackend {
         redact_passwords: bool,
         store_refs: bool,
     ) -> Result<Snapshot, RpcError> {
-        let wins = self.windows(None).unwrap_or_default();
+        let wayland_session = self.session.is_wayland();
+        let (wins, displays) = if wayland_session && hyprland::is_hyprland() {
+            hyprland::windows_and_displays(None).unwrap_or_default()
+        } else {
+            let wins = self.windows(None).unwrap_or_default();
+            let displays = if wayland_session {
+                self.displays().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (wins, displays)
+        };
         let root_ref_window_id = params
             .root_ref
             .as_deref()
             .and_then(|r| self.refs.get(r).ok())
             .and_then(|e| e.window_id);
         let fallback_win = select_snapshot_window(&wins, params, root_ref_window_id);
-        let wayland_session = self.session.is_wayland();
+        let monitor_scale = if wayland_session {
+            display_scale_for_window(&displays, fallback_win)
+        } else {
+            None
+        };
 
         // Propagate real caller errors (`StaleRef`, explicit app `NotFound`); only fall back when
         // AT-SPI2 itself is unavailable (e.g. minimal Xvfb container without at-spi2-core).
@@ -353,6 +387,7 @@ impl LinuxBackend {
                 &self.refs,
                 params,
                 fallback_win,
+                monitor_scale,
                 redact_passwords,
                 wayland_session,
             )?
@@ -361,6 +396,7 @@ impl LinuxBackend {
                 &self.refs,
                 params,
                 fallback_win,
+                monitor_scale,
                 redact_passwords,
                 wayland_session,
             )?
@@ -885,7 +921,16 @@ impl PlatformBackend for LinuxBackend {
                             std::thread::sleep(Duration::from_millis(30));
                             Ok(())
                         },
-                        |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                        |combo| {
+                            wayland::wayland_key_combo(combo, 1)?;
+                            if combo.key == KeyCode::A && combo.modifiers.ctrl {
+                                wayland::sleep_abortable(
+                                    &self.stop_flag,
+                                    Duration::from_millis(15),
+                                )?;
+                            }
+                            Ok(())
+                        },
                         || wayland::wayland_enter_text(&self.stop_flag, text, method),
                     );
                 }
@@ -1552,7 +1597,7 @@ mod x11_cache_tests {
                 }),
                 actions: vec![],
                 is_password: false,
-                window_local_offset: None,
+                wayland_transform: None,
             },
         );
         refs.insert("s1", entries);
@@ -1801,7 +1846,7 @@ mod x11_cache_tests {
             bounds,
             actions: vec![],
             is_password: false,
-            window_local_offset: None,
+            wayland_transform: None,
         };
 
         // 1. Stale/unknown ref_id must fail with StaleRef, and unbounded/empty/NaN ref_id must
@@ -2031,7 +2076,7 @@ mod x11_cache_tests {
         bus_name: &str,
         object_path: &str,
         bounds: Option<Rect>,
-        window_local_offset: Option<(f64, f64)>,
+        wayland_transform: Option<atspi::WaylandAtSpiTransform>,
     ) -> atspi::AtSpiRefEntry {
         atspi::AtSpiRefEntry {
             ref_id: ref_id.into(),
@@ -2048,7 +2093,7 @@ mod x11_cache_tests {
             bounds,
             actions: vec![],
             is_password: false,
-            window_local_offset,
+            wayland_transform,
         }
     }
 
@@ -2102,7 +2147,7 @@ mod x11_cache_tests {
                 ":1.42",
                 "/org/a11y/atspi/accessible/2",
                 Some(wayland_cached),
-                Some((12.0, 38.0)),
+                Some(atspi::WaylandAtSpiTransform::window_local(12.0, 38.0)),
             ),
         );
         entries.insert(
@@ -2182,6 +2227,69 @@ mod x11_cache_tests {
         )
         .unwrap();
         assert_eq!(clicked_pt, Some(Point { x: 70.0, y: 114.0 }));
+
+        // 2b. 2x HiDPI Wayland AT-SPI2 ref divides live raw physical GetExtents(0) by monitor
+        //     scale (2.0) and adds logical window origin before dispatching pointer clicks.
+        let hidpi_refs = LinuxRefStore::new();
+        let mut hidpi_entries = std::collections::HashMap::new();
+        hidpi_entries.insert(
+            "@e9".into(),
+            make_test_ref_entry(
+                "@e9",
+                ":1.42",
+                "/org/a11y/atspi/accessible/9",
+                Some(Rect {
+                    x: 112.0,
+                    y: 88.0,
+                    width: 80.0,
+                    height: 30.0,
+                }),
+                Some(atspi::WaylandAtSpiTransform {
+                    scale: 2.0,
+                    offset: (12.0, 38.0),
+                    window_local: true,
+                }),
+            ),
+        );
+        hidpi_refs.insert("s_hidpi", hidpi_entries);
+        let mut hidpi_clicked_pt = None;
+        click_ref_with(
+            &hidpi_refs,
+            "@e9",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            |rid, entry| {
+                atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
+                    rid,
+                    entry,
+                    atspi::ATSPI_CALL_TIMEOUT,
+                    || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+                    || async {
+                        // Raw 2x physical bounds for logical (100, 50, 80, 30) inside window at (12, 38).
+                        Some(Rect {
+                            x: 200.0,
+                            y: 100.0,
+                            width: 160.0,
+                            height: 60.0,
+                        })
+                    },
+                ))
+            },
+            |pt| {
+                hidpi_clicked_pt = Some(pt);
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        // Logical rect = (112, 88, 80, 30) => center = (152, 103) (NOT raw 2x (280, 130)).
+        assert_eq!(hidpi_clicked_pt, Some(Point { x: 152.0, y: 103.0 }));
 
         let mut clicked_pt = None;
         click_ref_with(
@@ -2500,7 +2608,7 @@ mod x11_cache_tests {
                 ":1.42",
                 "/org/a11y/atspi/accessible/2",
                 Some(wayland_cached),
-                Some((12.0, 38.0)),
+                Some(atspi::WaylandAtSpiTransform::window_local(12.0, 38.0)),
             ),
         );
         entries.insert(
@@ -3484,5 +3592,91 @@ mod linux_live_tests {
             .unwrap();
         assert_eq!(shot.width, 800);
         assert_eq!(shot.height, 600);
+    }
+
+    #[test]
+    fn display_scale_for_window_resolves_by_index_center_and_main_fallback() {
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                id: 0,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                pixel_width: 2880,
+                pixel_height: 1800,
+                scale: 2.0,
+                main: true,
+            },
+            DisplayInfo {
+                index: 1,
+                id: 1,
+                bounds: Rect {
+                    x: 1440.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale: 1.0,
+                main: false,
+            },
+        ];
+
+        let mk_win = |display_index, x, y| WindowInfo {
+            id: 1,
+            title: "Chrome".into(),
+            app: AppInfo {
+                name: "google-chrome".into(),
+                bundle_id: Some("google-chrome".into()),
+                pid: Some(42),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x,
+                y,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: true,
+            minimized: false,
+            on_screen: true,
+            display_index,
+        };
+
+        assert_eq!(
+            display_scale_for_window(&displays, Some(&mk_win(Some(0), 12.0, 38.0))),
+            Some(2.0)
+        );
+        assert_eq!(
+            display_scale_for_window(&displays, Some(&mk_win(Some(1), 1500.0, 40.0))),
+            Some(1.0)
+        );
+        // Falls back to display containing window center when display_index is absent.
+        assert_eq!(
+            display_scale_for_window(&displays, Some(&mk_win(None, 1500.0, 40.0))),
+            Some(1.0)
+        );
+        assert_eq!(
+            display_scale_for_window(&displays, Some(&mk_win(None, 100.0, 50.0))),
+            Some(2.0)
+        );
+        // Falls back to main display when window center lies outside known display rects.
+        assert_eq!(
+            display_scale_for_window(&displays, Some(&mk_win(None, -5000.0, -5000.0))),
+            Some(2.0)
+        );
+        assert_eq!(display_scale_for_window(&displays, None), None);
+        assert_eq!(
+            display_scale_for_window(&[], Some(&mk_win(Some(0), 0.0, 0.0))),
+            None
+        );
     }
 }
