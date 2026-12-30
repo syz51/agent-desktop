@@ -145,6 +145,7 @@ pub struct MockState {
     pub move_window_calls: Vec<RecordedMoveWindow>,
     pub extra_displays: Vec<DisplayInfo>,
     pub extra_windows: Vec<WindowInfo>,
+    pub vanish_window_on_focus: Option<u32>,
     pub resolved_ref_app: Option<AppInfo>,
     pub resolved_ref_window_id: Option<u32>,
     pub screenshot_bytes: Vec<u8>,
@@ -1005,6 +1006,11 @@ impl PlatformBackend for MockBackend {
             .actions_log
             .push(format!("focus:{window_id}"));
         if let Some(win) = self.all_windows().into_iter().find(|w| w.id == window_id) {
+            let mut st = self.state.lock().unwrap();
+            if st.vanish_window_on_focus == Some(window_id) {
+                st.vanish_window_on_focus = None;
+                st.extra_windows.retain(|w| w.id != window_id);
+            }
             return Ok(win);
         }
         Ok(WindowInfo {
@@ -3018,6 +3024,27 @@ mod tests {
         assert_eq!(ref_snap.window_id, Some(202));
 
         // 6. FocusWindow on a window ID that disappears before post-action snapshot falls back gracefully.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.extra_windows.push(WindowInfo {
+                id: 999,
+                title: "Ephemeral".into(),
+                app: sample_app(),
+                bounds: Rect {
+                    x: 100.0,
+                    y: 80.0,
+                    width: 600.0,
+                    height: 400.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: false,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            });
+            st.vanish_window_on_focus = Some(999);
+        }
         let act_vanished = match engine
             .handle(
                 Some(1),
