@@ -710,6 +710,14 @@ pub fn focused_window() -> Result<Option<WindowInfo>, RpcError> {
     Ok(wins.into_iter().find(|w| w.focused))
 }
 
+/// Return the currently focused Hyprland window ID via a single `hyprctl activewindow -j` query.
+#[must_use]
+pub fn focused_window_id() -> Option<u32> {
+    let raw = run_hyprctl(&["activewindow", "-j"]).ok()?;
+    let addr = parse_active_window_address(&raw)?;
+    Some(window_id_from_address(&addr))
+}
+
 fn lookup_window_address(window_id: u32) -> Result<String, RpcError> {
     if let Some(addr) = HYPR_WINDOW_ADDRESSES
         .lock()
