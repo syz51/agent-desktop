@@ -7,6 +7,7 @@ pub mod session;
 pub(crate) mod subprocess;
 pub mod wayland;
 pub mod x11;
+pub mod xdg;
 pub mod xvfb;
 
 use std::ffi::OsStr;
@@ -637,8 +638,16 @@ impl PlatformBackend for LinuxBackend {
         })
     }
 
+    fn default_url_app(&self, url: &str) -> Result<Option<AppInfo>, RpcError> {
+        Ok(xdg::default_url_app(url))
+    }
+
     fn open_url(&self, url: &str, background: bool) -> Result<(), RpcError> {
         self.open_url_with("xdg-open", url, background)
+    }
+
+    fn default_file_app(&self, path: &str) -> Result<Option<AppInfo>, RpcError> {
+        Ok(xdg::default_file_app(path))
     }
 
     fn open_file(
@@ -648,24 +657,8 @@ impl PlatformBackend for LinuxBackend {
         reveal: bool,
         background: bool,
     ) -> Result<(), RpcError> {
-        let trimmed = desktop_proto::validate_open_file_path(path)?;
+        let resolved = xdg::expand_open_file_path(path)?;
         ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
-        let resolved = if trimmed == "~" || trimmed.starts_with("~/") {
-            let home = std::env::var_os("HOME").ok_or_else(|| {
-                RpcError::with_next(
-                    ErrorCode::InvalidInput,
-                    "cannot expand '~' because HOME is not set",
-                    "Pass an explicit absolute path starting with '/'.",
-                )
-            })?;
-            let mut p = std::path::PathBuf::from(home);
-            if let Some(rest) = trimmed.strip_prefix("~/") {
-                p.push(rest);
-            }
-            p
-        } else {
-            std::path::PathBuf::from(trimmed)
-        };
         if !resolved.exists() {
             return Err(RpcError::with_next(
                 ErrorCode::NotFound,
