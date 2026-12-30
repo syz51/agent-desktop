@@ -609,8 +609,11 @@ pub fn windows_from_clients(
     (result, addr_map)
 }
 
-/// List all mapped Hyprland windows (both native Wayland and XWayland) and refresh address cache.
-pub fn windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
+/// List all mapped Hyprland windows (both native Wayland and XWayland) together with active
+/// displays from the same `hyprctl monitors -j` snapshot, refreshing the address cache.
+pub fn windows_and_displays(
+    app_filter: Option<&str>,
+) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError> {
     let clients_raw = run_hyprctl(&["clients", "-j"])?;
     let clients = parse_clients_json(&clients_raw)?;
     let mons = monitors().unwrap_or_default();
@@ -625,7 +628,13 @@ pub fn windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
             .unwrap_or_else(|e| e.into_inner());
         guard.extend(addr_map);
     }
-    Ok(wins)
+    let displays = displays_from_monitors(&mons);
+    Ok((wins, displays))
+}
+
+/// List all mapped Hyprland windows (both native Wayland and XWayland) and refresh address cache.
+pub fn windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
+    windows_and_displays(app_filter).map(|(wins, _)| wins)
 }
 
 pub fn focused_window() -> Result<Option<WindowInfo>, RpcError> {
