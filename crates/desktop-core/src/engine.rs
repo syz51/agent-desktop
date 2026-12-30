@@ -3392,34 +3392,32 @@ impl DesktopEngine {
                 }
             };
             let already_confirmed = step_confirm_result == Some(true);
-            // Coordinate batch-level focus restore with steps that explicitly change or wait on
-            // the frontmost app:
-            // - `Wait(FocusedApp)` flushes any borrowed focus first so waiting for the prior app
-            //   to be frontmost does not stall until the end of the batch.
-            // - Explicit focus-changing steps (`FocusWindow`, foreground `OpenApp`, non-background
-            //   `OpenUrl`/`OpenFile`) discard any pending restore so dropping the guard at batch
-            //   end never yanks focus away from the newly focused target.
-            if let Some(guard) = batch_focus_guard.as_mut() {
-                match &step {
-                    ActionStep::Wait {
-                        until: WaitCondition::FocusedApp { .. },
-                        ..
-                    } => guard.flush_restore(),
-                    ActionStep::FocusWindow { .. } => guard.discard_restore(),
-                    ActionStep::MoveWindow { .. } if params.focus_mode == FocusMode::Foreground => {
-                        guard.discard_restore();
-                    }
-                    ActionStep::OpenApp { .. } if params.focus_mode == FocusMode::Foreground => {
-                        guard.discard_restore();
-                    }
-                    ActionStep::OpenUrl { .. } | ActionStep::OpenFile { .. }
-                        if params.focus_mode != FocusMode::Background =>
-                    {
-                        guard.discard_restore();
-                    }
-                    _ => {}
+            // Flush any borrowed focus before `Wait(FocusedApp)` so waiting for the prior app to
+            // be frontmost does not stall until the end of the batch.
+            if matches!(
+                step,
+                ActionStep::Wait {
+                    until: WaitCondition::FocusedApp { .. },
+                    ..
                 }
+            ) && let Some(guard) = batch_focus_guard.as_mut()
+            {
+                guard.flush_restore();
             }
+            // Explicit focus-changing steps (`FocusWindow`, foreground `MoveWindow`/`OpenApp`,
+            // non-background `OpenUrl`/`OpenFile`) discard any pending batch restore only after
+            // the step succeeds, so a failed or policy-denied step never cancels restoring
+            // focus/cursor borrowed by earlier Auto-mode steps.
+            let discards_batch_restore = match &step {
+                ActionStep::FocusWindow { .. } => true,
+                ActionStep::MoveWindow { .. } | ActionStep::OpenApp { .. } => {
+                    params.focus_mode == FocusMode::Foreground
+                }
+                ActionStep::OpenUrl { .. } | ActionStep::OpenFile { .. } => {
+                    params.focus_mode != FocusMode::Background
+                }
+                _ => false,
+            };
             match self.execute_step(
                 step,
                 params.focus_mode,
@@ -3429,6 +3427,9 @@ impl DesktopEngine {
                 post_target.as_ref(),
             ) {
                 Ok(exec) => {
+                    if discards_batch_restore && let Some(guard) = batch_focus_guard.as_mut() {
+                        guard.discard_restore();
+                    }
                     // Invalidate warm frame caches after steps that may change screen contents
                     // so post-step or post-wait screenshots never return a pre-step cached frame.
                     if exec.mutated_screen {
@@ -5251,8 +5252,25 @@ impl DesktopEngine {
                 Ok(run)
             }
             ActionStep::FocusWindow { window_id, .. } => {
+                let target = self
+                    .backend
+                    .windows(None)?
+                    .into_iter()
+                    .find(|w| w.id == window_id)
+                    .ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("window w{window_id} not found"),
+                            "Call list_windows to inspect currently open window IDs.",
+                        )
+                    })?;
+                self.ensure_app_allowed_with_options(
+                    &target.app,
+                    policy,
+                    false,
+                    already_confirmed,
+                )?;
                 let win = self.backend.focus_window(window_id)?;
-                self.ensure_app_allowed_with_options(&win.app, policy, false, already_confirmed)?;
                 Ok(StepRun::mutating(
                     format!("focused window w{} ({})", win.id, win.app.name),
                     false,
@@ -10079,6 +10097,306 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
         assert_eq!(err.message, "hung app");
+    }
+
+    #[test]
+    fn focus_window_enforces_policy_before_focus_and_discards_guard_only_on_success() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        let tmp = TempDir::new().unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        );
+
+        let denied_window = desktop_proto::WindowInfo {
+            id: 202,
+            title: "Vault".into(),
+            app: AppInfo {
+                name: "1Password".into(),
+                bundle_id: Some("com.1password.1password".into()),
+                pid: Some(2020),
+                path: Some("/Applications/1Password.app".into()),
+                running: true,
+            },
+            bounds: Rect {
+                x: 200.0,
+                y: 120.0,
+                width: 700.0,
+                height: 500.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let other_allowed_window = desktop_proto::WindowInfo {
+            id: 203,
+            title: "Calculator".into(),
+            app: AppInfo {
+                name: "Calculator".into(),
+                bundle_id: Some("com.apple.calculator".into()),
+                pid: Some(2030),
+                path: Some("/System/Applications/Calculator.app".into()),
+                running: true,
+            },
+            bounds: Rect {
+                x: 240.0,
+                y: 140.0,
+                width: 400.0,
+                height: 480.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .extra_windows
+            .extend([denied_window, other_allowed_window]);
+
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["1Password".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+
+        let click_ref_step = || ActionStep::Click {
+            target: Target::Ref {
+                ref_id: "@e3".into(),
+            },
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+            mode: desktop_proto::ClickMode::Auto,
+            confirm: false,
+        };
+
+        // Start a session scoped to Notes only (covers both deny_apps and out-of-scope checks).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    reason: Some("focus policy test".into()),
+                    apps: Some(vec!["Notes".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap();
+
+        // 1. Denied FocusWindow returns PolicyDenied with zero focus_window backend calls and
+        //    does NOT discard batch focus restore from the preceding Auto-mode step.
+        let denied_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        click_ref_step(),
+                        ActionStep::FocusWindow {
+                            window_id: 202,
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(denied_res.completed, 1);
+        assert_eq!(
+            denied_res.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::PolicyDenied)
+        );
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                !st.actions_log
+                    .iter()
+                    .any(|entry| entry.starts_with("focus:")),
+                "denied FocusWindow must not invoke backend.focus_window: {:?}",
+                st.actions_log
+            );
+            assert_eq!(st.batch_discard_count, 0);
+            assert_eq!(st.batch_drop_count, 1);
+        }
+
+        // 2. Out-of-scope FocusWindow (Calculator outside session_start(apps=["Notes"])) returns
+        //    PolicyDenied with zero focus_window backend calls and preserves batch restore.
+        let oos_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        click_ref_step(),
+                        ActionStep::FocusWindow {
+                            window_id: 203,
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(oos_res.completed, 1);
+        assert_eq!(
+            oos_res.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::PolicyDenied)
+        );
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                !st.actions_log
+                    .iter()
+                    .any(|entry| entry.starts_with("focus:")),
+                "out-of-scope FocusWindow must not invoke backend.focus_window: {:?}",
+                st.actions_log
+            );
+            assert_eq!(st.batch_discard_count, 0);
+            assert_eq!(st.batch_drop_count, 2);
+        }
+
+        // 3. Missing FocusWindow returns NotFound with zero focus_window backend calls and
+        //    preserves batch restore.
+        let missing_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        click_ref_step(),
+                        ActionStep::FocusWindow {
+                            window_id: 9999,
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(missing_res.completed, 1);
+        assert_eq!(
+            missing_res.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::NotFound)
+        );
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                !st.actions_log
+                    .iter()
+                    .any(|entry| entry.starts_with("focus:")),
+                "missing FocusWindow must not invoke backend.focus_window: {:?}",
+                st.actions_log
+            );
+            assert_eq!(st.batch_discard_count, 0);
+            assert_eq!(st.batch_drop_count, 3);
+        }
+
+        // 4. Failed foreground OpenApp (denied) also preserves batch restore.
+        let denied_open_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        click_ref_step(),
+                        ActionStep::OpenApp {
+                            app: "1Password".into(),
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Foreground,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(denied_open_res.completed, 1);
+        assert_eq!(
+            denied_open_res.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::PolicyDenied)
+        );
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.batch_discard_count, 0);
+            assert_eq!(st.batch_drop_count, 4);
+        }
+
+        // 5. Successful FocusWindow on an allowed, in-scope window invokes backend.focus_window
+        //    and discards pending batch restore so dropping the guard does not yank focus back.
+        let ok_res = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        click_ref_step(),
+                        ActionStep::FocusWindow {
+                            window_id: 101,
+                            confirm: false,
+                        },
+                    ],
+                    focus_mode: FocusMode::Auto,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(act) => act,
+            other => panic!("expected Act result, got {other:?}"),
+        };
+        assert_eq!(ok_res.completed, 2);
+        assert!(ok_res.error.is_none());
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                st.actions_log.iter().any(|entry| entry == "focus:101"),
+                "allowed FocusWindow should invoke backend.focus_window: {:?}",
+                st.actions_log
+            );
+            assert_eq!(st.batch_discard_count, 1);
+            assert_eq!(st.batch_drop_count, 5);
+        }
     }
 
     #[test]
