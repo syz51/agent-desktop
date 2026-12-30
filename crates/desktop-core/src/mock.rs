@@ -130,6 +130,10 @@ pub struct MockState {
     pub default_url_app: Option<AppInfo>,
     pub open_file_calls: Vec<(String, Option<String>, bool, bool)>,
     pub default_file_app: Option<AppInfo>,
+    pub default_file_apps_by_path: std::collections::HashMap<String, AppInfo>,
+    pub default_file_app_calls: Vec<String>,
+    pub find_app_calls: Vec<String>,
+    pub non_macos: bool,
     pub clipboard_writes: Vec<String>,
     pub snapshot_calls: Vec<SnapshotParams>,
     pub capture_calls: Vec<(ScreenshotTarget, bool)>,
@@ -704,11 +708,15 @@ impl MockBackend {
 
 impl PlatformBackend for MockBackend {
     fn os_name(&self) -> &'static str {
-        "macos"
+        if self.state.lock().unwrap().non_macos {
+            "linux"
+        } else {
+            "macos"
+        }
     }
 
     fn is_macos(&self) -> bool {
-        true
+        !self.state.lock().unwrap().non_macos
     }
 
     fn host_name(&self) -> String {
@@ -965,8 +973,12 @@ impl PlatformBackend for MockBackend {
     }
 
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {
-        if query.trim().is_empty() || self.state.lock().unwrap().find_app_returns_none {
-            return Ok(None);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.find_app_calls.push(query.to_string());
+            if query.trim().is_empty() || st.find_app_returns_none {
+                return Ok(None);
+            }
         }
         let wins = self.all_windows();
         if let Some(win) = best_matching_window(&wins, query) {
@@ -1008,8 +1020,13 @@ impl PlatformBackend for MockBackend {
         Ok(())
     }
 
-    fn default_file_app(&self, _path: &str) -> Result<Option<AppInfo>, RpcError> {
-        Ok(self.state.lock().unwrap().default_file_app.clone())
+    fn default_file_app(&self, path: &str) -> Result<Option<AppInfo>, RpcError> {
+        let mut st = self.state.lock().unwrap();
+        st.default_file_app_calls.push(path.to_string());
+        if let Some(mapped) = st.default_file_apps_by_path.get(path) {
+            return Ok(Some(mapped.clone()));
+        }
+        Ok(st.default_file_app.clone())
     }
 
     fn open_file(
@@ -6387,6 +6404,489 @@ mod tests {
         assert_eq!(denied_unfound_explicit.completed, 0);
         assert_eq!(
             denied_unfound_explicit.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn open_file_reveal_policy_uses_parent_default_app_on_non_macos_and_finder_on_macos() {
+        let (engine, backend, _clock, _tmp) = make_engine();
+
+        let files_app = AppInfo {
+            name: "Files".into(),
+            bundle_id: Some("org.gnome.Nautilus".into()),
+            pid: None,
+            path: Some("/usr/bin/nautilus".into()),
+            running: false,
+        };
+        let evince_app = AppInfo {
+            name: "Document Viewer".into(),
+            bundle_id: Some("org.gnome.Evince".into()),
+            pid: None,
+            path: Some("/usr/bin/evince".into()),
+            running: false,
+        };
+        let firefox_app = AppInfo {
+            name: "Firefox".into(),
+            bundle_id: Some("org.mozilla.firefox".into()),
+            pid: None,
+            path: Some("/usr/bin/firefox".into()),
+            running: false,
+        };
+
+        // 1. macOS preserves Finder lookup for reveal=true.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["Finder".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let mac_reveal_denied = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(mac_reveal_denied.completed, 0);
+        assert_eq!(
+            mac_reveal_denied.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().find_app_calls,
+            vec!["Finder".to_string()]
+        );
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .default_file_app_calls
+                .is_empty()
+        );
+
+        // 2. Switch to non-macOS backend: reveal=true queries default_file_app on parent dir, never Finder.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.non_macos = true;
+            st.find_app_calls.clear();
+            st.default_file_app_calls.clear();
+            st.default_url_app = Some(firefox_app.clone());
+            st.default_file_apps_by_path
+                .insert("/tmp/docs/report.pdf".into(), evince_app.clone());
+            st.default_file_apps_by_path
+                .insert("/tmp/docs".into(), files_app.clone());
+            st.default_file_apps_by_path
+                .insert("/".into(), files_app.clone());
+            st.default_file_apps_by_path
+                .insert("~".into(), files_app.clone());
+            st.default_file_apps_by_path
+                .insert("~/docs".into(), files_app.clone());
+        }
+
+        // Finder in deny_apps does NOT block Linux reveal=true; parent handler Files is allowed.
+        for path in [
+            "/tmp/docs/report.pdf",
+            "/report.pdf",
+            "/",
+            "~/docs/report.pdf",
+            "~/report.pdf",
+            "~",
+        ] {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::OpenFile {
+                            file_path: path.into(),
+                            app: None,
+                            reveal: true,
+                            confirm: false,
+                        }],
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(res.completed, 1, "expected reveal to succeed for {path}");
+        }
+        assert!(
+            backend.state.lock().unwrap().find_app_calls.is_empty(),
+            "non-macOS reveal=true must not query Finder"
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().default_file_app_calls,
+            vec![
+                "/tmp/docs".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "~/docs".to_string(),
+                "~".to_string(),
+                "~".to_string(),
+            ]
+        );
+
+        // 3. deny_apps blocks non-macOS reveal=true (both dry_run and act) when Linux file manager is denied.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    deny_apps: vec!["org.gnome.Nautilus".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let dry_denied = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(dry_denied.dry_run);
+        assert_eq!(dry_denied.completed, 0);
+        assert_eq!(dry_denied.error.unwrap().code, ErrorCode::PolicyDenied);
+
+        let reveal_denied = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(reveal_denied.completed, 0);
+        assert_eq!(reveal_denied.error.unwrap().code, ErrorCode::PolicyDenied);
+
+        // Opening the file without reveal uses the file's handler (Evince), which is still allowed.
+        let open_non_reveal = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: false,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(open_non_reveal.completed, 1);
+
+        // 4. confirm_apps triggers confirmation on non-macOS reveal=true (dry_run + cancel + approve).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig {
+                    confirm_apps: vec!["nautilus".into()],
+                    ..PolicyConfig::default()
+                }),
+            )
+            .unwrap();
+        let dry_confirm = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    dry_run: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert!(dry_confirm.steps[0].detail.contains("[confirm]"));
+
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_confirm_outcomes
+            .push_back(MockConfirmOutcome::Cancel);
+        let confirm_cancel = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(confirm_cancel.completed, 0);
+        assert_eq!(confirm_cancel.steps[0].confirmed, Some(false));
+        assert_eq!(confirm_cancel.error.unwrap().code, ErrorCode::PolicyDenied);
+
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .scripted_confirm_outcomes
+            .push_back(MockConfirmOutcome::Allow);
+        let confirm_allow = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(confirm_allow.completed, 1);
+        assert_eq!(confirm_allow.steps[0].confirmed, Some(true));
+
+        // 5. Scoped session enforces scoped_apps for non-macOS reveal=true, open_file, and open_url.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::PolicySet(PolicyConfig::default()),
+            )
+            .unwrap();
+        let _ = engine.handle(Some(1), None, Some("agent"), RpcMethod::SessionEnd);
+
+        // Session scoped to Files + Firefox allows reveal=true and open_url, denies Evince open_file.
+        engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-linux"),
+                RpcMethod::SessionStart(desktop_proto::SessionStartParams {
+                    reason: Some("linux scoped test".into()),
+                    apps: Some(vec![
+                        "org.gnome.Nautilus".into(),
+                        "org.mozilla.firefox".into(),
+                    ]),
+                    wait_for_lease_ms: None,
+                }),
+            )
+            .unwrap();
+
+        let scoped_reveal_ok = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-linux"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(scoped_reveal_ok.completed, 1);
+
+        let scoped_url_ok = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-linux"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenUrl {
+                        url: "https://example.com".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(scoped_url_ok.completed, 1);
+
+        let scoped_evince_denied = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-linux"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: false,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(scoped_evince_denied.completed, 0);
+        assert_eq!(
+            scoped_evince_denied.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
+
+        // When default_file_app returns None for parent dir in a scoped session, reveal=true fails closed.
+        let scoped_unknown_reveal_denied = match engine
+            .handle(
+                Some(2),
+                None,
+                Some("scoped-linux"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/unmapped/dir/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(scoped_unknown_reveal_denied.completed, 0);
+        assert_eq!(
+            scoped_unknown_reveal_denied.error.unwrap().code,
+            ErrorCode::PolicyDenied
+        );
+
+        // Out-of-scope file manager also fails in a Firefox-only session.
+        let _ = engine.handle(Some(2), None, Some("scoped-linux"), RpcMethod::SessionEnd);
+        engine
+            .handle(
+                Some(3),
+                None,
+                Some("firefox-only"),
+                RpcMethod::SessionStart(desktop_proto::SessionStartParams {
+                    reason: Some("firefox only".into()),
+                    apps: Some(vec!["Firefox".into()]),
+                    wait_for_lease_ms: None,
+                }),
+            )
+            .unwrap();
+        let out_of_scope_reveal = match engine
+            .handle(
+                Some(3),
+                None,
+                Some("firefox-only"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenFile {
+                        file_path: "/tmp/docs/report.pdf".into(),
+                        app: None,
+                        reveal: true,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(out_of_scope_reveal.completed, 0);
+        assert_eq!(
+            out_of_scope_reveal.error.unwrap().code,
             ErrorCode::PolicyDenied
         );
     }
