@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use desktop::client::DesktopClient;
 use desktop_core::mock::MockBackend;
-use desktop_core::{AuditLog, DesktopEngine, PolicyStore, SystemClock};
+use desktop_core::{AuditLog, DesktopEngine, PolicyStore, SystemClock, VisualSample, VisualSource};
 use desktop_daemon::remote::{bind_http, serve_http_listener};
 use desktop_daemon::server::serve_uds;
 use desktop_proto::{ListenConfig, RpcMethod, RpcResult, SessionStartParams};
@@ -417,11 +417,22 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
     );
 
     // 7. Remote `desktop --host peer wait visual-change --after screenshot` succeeds and attaches screenshot.
-    let rb = Arc::clone(&remote_backend);
-    let mutator = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        rb.state.lock().unwrap().screenshot_bytes = b"mock-jpeg-v2-changed".to_vec();
-    });
+    {
+        let mut st = remote_backend.state.lock().unwrap();
+        st.scripted_visual_samples.push_back(VisualSample {
+            sha: Some("mock-jpeg-v1".into()),
+            visual_sig: None,
+            source: VisualSource::OneShot,
+            bounds: None,
+        });
+        st.scripted_visual_samples.push_back(VisualSample {
+            sha: Some("mock-jpeg-v2-changed".into()),
+            visual_sig: None,
+            source: VisualSource::OneShot,
+            bounds: None,
+        });
+        st.screenshot_bytes = b"mock-jpeg-v2-changed".to_vec();
+    }
     let vis_match = Command::new(bin)
         .args([
             "--socket",
@@ -441,7 +452,6 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         .output()
         .await
         .unwrap();
-    mutator.await.unwrap();
     assert!(
         vis_match.status.success(),
         "remote visual-change match failed: {}",
@@ -453,6 +463,18 @@ async fn cli_wait_and_release_work_on_local_and_remote_hosts() {
         vis_match_val["screenshot"]["hash"].is_string(),
         "remote wait visual-change --after screenshot must return screenshot: {vis_match_val}"
     );
+    {
+        let st = remote_backend.state.lock().unwrap();
+        assert!(
+            st.scripted_visual_samples.is_empty(),
+            "expected both baseline and changed scripted visual samples to be consumed"
+        );
+        assert!(
+            st.visual_sig_calls >= 2,
+            "expected baseline + changed visual signature captures, got {}",
+            st.visual_sig_calls
+        );
+    }
 
     // 8. Local `desktop resume` resumes a yield-paused session without tearing down the lease.
     let paused_holder =
