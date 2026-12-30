@@ -770,7 +770,9 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<RawScreenshot, RpcError> {
         if self.session.is_wayland() {
             let plan = if hyprland::is_hyprland() {
-                Some(hyprland::resolve_grim_capture_plan(target)?)
+                Some(hyprland::resolve_grim_capture_plan_for_mode(
+                    target, focus_mode,
+                )?)
             } else {
                 None
             };
@@ -797,7 +799,9 @@ impl PlatformBackend for LinuxBackend {
         }
         if self.session.is_wayland() {
             let plan = if hyprland::is_hyprland() {
-                Some(hyprland::resolve_grim_capture_plan(target)?)
+                Some(hyprland::resolve_grim_capture_plan_for_mode(
+                    target, focus_mode,
+                )?)
             } else {
                 None
             };
