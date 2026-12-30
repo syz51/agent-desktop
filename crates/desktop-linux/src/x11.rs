@@ -1109,7 +1109,7 @@ impl X11Session {
         ))
     }
 
-    fn active_window_id(&self) -> Option<Window> {
+    pub(crate) fn active_window_id(&self) -> Option<Window> {
         if let Some(wid) = self.read_u32_prop(self.root(), self.atoms.net_active_window)
             && wid != 0
         {

@@ -42,6 +42,10 @@ const ZENITY_CONFIRM_TIMEOUT_SECS: u64 = 120;
 /// code 5 first, while a wedged zenity process is still killed and reaped cleanly.
 const ZENITY_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(ZENITY_CONFIRM_TIMEOUT_SECS + 5);
 
+/// Brief abortable settle delay after raising/focusing an unfocused target window before
+/// refreshing live AT-SPI2 bounds and dispatching pointer/keyboard fallback input.
+const REF_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(40);
+
 /// Configuration for starting [`LinuxBackend`].
 #[derive(Debug, Clone, Default)]
 pub struct LinuxConfig {
@@ -130,6 +134,21 @@ impl LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<(), RpcError> {
         ensure_hid_allowed_in_focus_mode(&self.session, op, focus_mode)
+    }
+
+    fn focused_window_id(&self) -> Option<u32> {
+        if !self.session.is_wayland() {
+            return self
+                .with_x11_read(|conn, _| Ok(conn.active_window_id()))
+                .ok()
+                .flatten();
+        }
+        if hyprland::is_hyprland() {
+            return hyprland::focused_window_id();
+        }
+        self.with_x11_read(|conn, _| Ok(conn.active_window_id()))
+            .ok()
+            .flatten()
     }
 
     fn require_x11_display(&self) -> Result<&str, RpcError> {
@@ -823,6 +842,7 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<StepExecInfo, RpcError> {
         click_ref_with(
             &self.refs,
+            &self.stop_flag,
             ref_id,
             button,
             count,
@@ -830,6 +850,9 @@ impl PlatformBackend for LinuxBackend {
             click_mode,
             focus_mode,
             atspi::do_action,
+            || self.focused_window_id(),
+            |wid| self.focus_window(wid).map(|_| ()),
+            |dur| wayland::sleep_abortable(&self.stop_flag, dur),
             atspi::resolve_entry,
             |pt| self.click_point(pt, button, count, mods, focus_mode),
         )
@@ -900,6 +923,7 @@ impl PlatformBackend for LinuxBackend {
         set_text_with(
             &self.session,
             &self.refs,
+            &self.stop_flag,
             ref_id,
             text,
             replace,
@@ -907,6 +931,9 @@ impl PlatformBackend for LinuxBackend {
             method,
             focus_mode,
             atspi::set_editable_text,
+            || self.focused_window_id(),
+            |wid| self.focus_window(wid).map(|_| ()),
+            |dur| wayland::sleep_abortable(&self.stop_flag, dur),
             atspi::resolve_entry,
             |focus_bounds| {
                 if self.session.is_wayland() {
@@ -1245,9 +1272,47 @@ pub(crate) fn check_stop_flag(stop: &AtomicBool) -> Result<(), RpcError> {
     Ok(())
 }
 
+fn focus_target_window_if_needed<FFocused, FFocus, FSettle>(
+    window_id: Option<u32>,
+    focus_mode: FocusMode,
+    stop: &AtomicBool,
+    focused_window_id: FFocused,
+    focus_window: FFocus,
+    settle: FSettle,
+) -> Result<(), RpcError>
+where
+    FFocused: FnOnce() -> Option<u32>,
+    FFocus: FnOnce(u32) -> Result<(), RpcError>,
+    FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+{
+    if focus_mode == FocusMode::Background {
+        return Ok(());
+    }
+    let Some(wid) = window_id else {
+        return Ok(());
+    };
+    check_stop_flag(stop)?;
+    if focused_window_id() == Some(wid) {
+        return Ok(());
+    }
+    match focus_window(wid) {
+        Ok(()) => settle(REF_FOCUS_SETTLE_DELAY),
+        Err(err) if err.code == ErrorCode::StoppedByUser => Err(err),
+        Err(err) => {
+            tracing::debug!(
+                window_id = wid,
+                error = %err,
+                "best-effort window focus before ref HID fallback failed"
+            );
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn click_ref_with<FAction, FResolve, FClick>(
+fn click_ref_with<FAction, FFocused, FFocus, FSettle, FResolve, FClick>(
     refs: &LinuxRefStore,
+    stop: &AtomicBool,
     ref_id: &str,
     button: MouseButton,
     count: u8,
@@ -1255,11 +1320,17 @@ fn click_ref_with<FAction, FResolve, FClick>(
     click_mode: ClickMode,
     focus_mode: FocusMode,
     do_action: FAction,
+    focused_window_id: FFocused,
+    focus_window: FFocus,
+    settle: FSettle,
     resolve_entry: FResolve,
     click_point: FClick,
 ) -> Result<StepExecInfo, RpcError>
 where
     FAction: FnOnce(&atspi::AtSpiRefEntry) -> Result<bool, RpcError>,
+    FFocused: FnOnce() -> Option<u32>,
+    FFocus: FnOnce(u32) -> Result<(), RpcError>,
+    FSettle: FnOnce(Duration) -> Result<(), RpcError>,
     FResolve: FnOnce(&str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
     FClick: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
 {
@@ -1287,6 +1358,15 @@ where
         ));
     }
 
+    focus_target_window_if_needed(
+        entry.window_id,
+        focus_mode,
+        stop,
+        focused_window_id,
+        focus_window,
+        settle,
+    )?;
+
     let resolved = resolve_entry(ref_id, entry)?;
     let bounds = resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
         RpcError::with_next(
@@ -1299,9 +1379,10 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_text_with<FEditable, FResolve, FHid>(
+fn set_text_with<FEditable, FFocused, FFocus, FSettle, FResolve, FHid>(
     session: &SessionKind,
     refs: &LinuxRefStore,
+    stop: &AtomicBool,
     ref_id: Option<&str>,
     text: &str,
     replace: bool,
@@ -1309,11 +1390,17 @@ fn set_text_with<FEditable, FResolve, FHid>(
     method: TextMethod,
     focus_mode: FocusMode,
     set_editable_text: FEditable,
+    focused_window_id: FFocused,
+    focus_window: FFocus,
+    settle: FSettle,
     resolve_entry: FResolve,
     run_hid: FHid,
 ) -> Result<StepExecInfo, RpcError>
 where
     FEditable: FnOnce(&atspi::AtSpiRefEntry, &str) -> Result<bool, RpcError>,
+    FFocused: FnOnce() -> Option<u32>,
+    FFocus: FnOnce(u32) -> Result<(), RpcError>,
+    FSettle: FnOnce(Duration) -> Result<(), RpcError>,
     FResolve: FnOnce(&str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
     FHid: FnOnce(Option<Rect>) -> Result<StepExecInfo, RpcError>,
 {
@@ -1356,12 +1443,20 @@ where
     ensure_hid_allowed_in_focus_mode(session, "text entry", focus_mode)?;
 
     // Resolve ref_id for all HID methods (Auto fallback, Type, and Paste) so we focus the
-    // target control rather than typing into whichever widget happens to hold focus.
+    // target window and control rather than typing into whichever widget happens to hold focus.
     let focus_bounds = if let Some(rid) = ref_id {
         let entry = match resolved_entry {
             Some(entry) => entry,
             None => refs.get(rid)?,
         };
+        focus_target_window_if_needed(
+            entry.window_id,
+            focus_mode,
+            stop,
+            focused_window_id,
+            focus_window,
+            settle,
+        )?;
         let resolved = resolve_entry(rid, entry)?;
         let bounds = resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
             RpcError::with_next(
@@ -2162,11 +2257,13 @@ mod x11_cache_tests {
 
         // 1. AT-SPI2 ref moves after snapshot: both Auto fallback (do_action -> Ok(false)) and
         //    explicit Pointer mode refresh live GetExtents(0) bounds and click the moved center.
+        let stop = AtomicBool::new(false);
         for mode in [ClickMode::Auto, ClickMode::Pointer] {
             let mut action_called = false;
             let mut clicked_pt = None;
             let info = click_ref_with(
                 &refs,
+                &stop,
                 "@e1",
                 MouseButton::Left,
                 1,
@@ -2177,6 +2274,9 @@ mod x11_cache_tests {
                     action_called = true;
                     Ok(false)
                 },
+                || Some(1),
+                |_| unreachable!("already focused"),
+                |_| unreachable!("already focused"),
                 |rid, entry| {
                     atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                         rid,
@@ -2205,6 +2305,7 @@ mod x11_cache_tests {
         let mut clicked_pt = None;
         click_ref_with(
             &refs,
+            &stop,
             "@e2",
             MouseButton::Left,
             1,
@@ -2212,6 +2313,9 @@ mod x11_cache_tests {
             ClickMode::Pointer,
             FocusMode::Auto,
             |_| unreachable!("pointer mode skips DoAction"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2259,6 +2363,7 @@ mod x11_cache_tests {
         let mut hidpi_clicked_pt = None;
         click_ref_with(
             &hidpi_refs,
+            &stop,
             "@e9",
             MouseButton::Left,
             1,
@@ -2266,6 +2371,9 @@ mod x11_cache_tests {
             ClickMode::Pointer,
             FocusMode::Auto,
             |_| unreachable!("pointer mode skips DoAction"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2298,6 +2406,7 @@ mod x11_cache_tests {
         let mut clicked_pt = None;
         click_ref_with(
             &refs,
+            &stop,
             "@e2",
             MouseButton::Left,
             1,
@@ -2305,6 +2414,9 @@ mod x11_cache_tests {
             ClickMode::Pointer,
             FocusMode::Auto,
             |_| unreachable!("pointer mode skips DoAction"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2329,6 +2441,7 @@ mod x11_cache_tests {
         for states in [None, Some(vec![DEFUNCT, 0])] {
             let err = click_ref_with(
                 &refs,
+                &stop,
                 "@e1",
                 MouseButton::Left,
                 1,
@@ -2336,6 +2449,9 @@ mod x11_cache_tests {
                 ClickMode::Auto,
                 FocusMode::Auto,
                 |_| Ok(false),
+                || Some(1),
+                |_| unreachable!("already focused"),
+                |_| unreachable!("already focused"),
                 |rid, entry| {
                     atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                         rid,
@@ -2356,6 +2472,7 @@ mod x11_cache_tests {
         let short = Duration::from_millis(30);
         let err = click_ref_with(
             &refs,
+            &stop,
             "@e1",
             MouseButton::Left,
             1,
@@ -2363,6 +2480,9 @@ mod x11_cache_tests {
             ClickMode::Pointer,
             FocusMode::Auto,
             |_| unreachable!("pointer mode skips DoAction"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2380,6 +2500,7 @@ mod x11_cache_tests {
 
         let err = click_ref_with(
             &refs,
+            &stop,
             "@e1",
             MouseButton::Left,
             1,
@@ -2387,6 +2508,9 @@ mod x11_cache_tests {
             ClickMode::Pointer,
             FocusMode::Auto,
             |_| unreachable!("pointer mode skips DoAction"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2405,6 +2529,7 @@ mod x11_cache_tests {
         // 5. Successful background DoAction skips live bounds probing and pointer click.
         let info = click_ref_with(
             &refs,
+            &stop,
             "@e1",
             MouseButton::Left,
             1,
@@ -2412,6 +2537,9 @@ mod x11_cache_tests {
             ClickMode::Auto,
             FocusMode::Auto,
             |_| Ok(true),
+            || unreachable!("semantic DoAction success must not query focused window"),
+            |_| unreachable!("semantic DoAction success must not focus window"),
+            |_| unreachable!("semantic DoAction success must not sleep"),
             |_, _| unreachable!("semantic DoAction success must not probe live bounds"),
             |_| unreachable!("semantic DoAction success must not click pointer"),
         )
@@ -2422,6 +2550,7 @@ mod x11_cache_tests {
         let mut fallback_pt = None;
         click_ref_with(
             &refs,
+            &stop,
             "@fallback",
             MouseButton::Left,
             1,
@@ -2429,6 +2558,9 @@ mod x11_cache_tests {
             ClickMode::Auto,
             FocusMode::Auto,
             |_| unreachable!("fallback ref has no AT-SPI handle"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             atspi::resolve_entry,
             |pt| {
                 fallback_pt = Some(pt);
@@ -2636,6 +2768,7 @@ mod x11_cache_tests {
             let info = set_text_with(
                 &session,
                 &refs,
+                &stop,
                 Some("@e1"),
                 "hello",
                 replace,
@@ -2646,6 +2779,9 @@ mod x11_cache_tests {
                     editable_called = true;
                     Ok(false)
                 },
+                || Some(1),
+                |_| unreachable!("already focused"),
+                |_| unreachable!("already focused"),
                 |rid, entry| {
                     atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                         rid,
@@ -2691,6 +2827,7 @@ mod x11_cache_tests {
         set_text_with(
             &session,
             &refs,
+            &stop,
             Some("@e2"),
             "hello",
             true,
@@ -2698,6 +2835,9 @@ mod x11_cache_tests {
             TextMethod::Type,
             FocusMode::Auto,
             |_, _| unreachable!("type method skips SetTextContents"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2725,6 +2865,7 @@ mod x11_cache_tests {
         set_text_with(
             &session,
             &refs,
+            &stop,
             Some("@e2"),
             "hello",
             true,
@@ -2732,6 +2873,9 @@ mod x11_cache_tests {
             TextMethod::Type,
             FocusMode::Auto,
             |_, _| unreachable!("type method skips SetTextContents"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2757,6 +2901,7 @@ mod x11_cache_tests {
             let err = set_text_with(
                 &session,
                 &refs,
+                &stop,
                 Some("@e1"),
                 "hello",
                 true,
@@ -2764,6 +2909,9 @@ mod x11_cache_tests {
                 TextMethod::Auto,
                 FocusMode::Auto,
                 |_, _| Ok(false),
+                || Some(1),
+                |_| unreachable!("already focused"),
+                |_| unreachable!("already focused"),
                 |rid, entry| {
                     atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                         rid,
@@ -2785,6 +2933,7 @@ mod x11_cache_tests {
         let err = set_text_with(
             &session,
             &refs,
+            &stop,
             Some("@e1"),
             "hello",
             true,
@@ -2792,6 +2941,9 @@ mod x11_cache_tests {
             TextMethod::Paste,
             FocusMode::Auto,
             |_, _| unreachable!("paste method skips SetTextContents"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2810,6 +2962,7 @@ mod x11_cache_tests {
         let err = set_text_with(
             &session,
             &refs,
+            &stop,
             Some("@e1"),
             "hello",
             true,
@@ -2817,6 +2970,9 @@ mod x11_cache_tests {
             TextMethod::Paste,
             FocusMode::Auto,
             |_, _| unreachable!("paste method skips SetTextContents"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             |rid, entry| {
                 atspi::block_on_dbus(atspi::resolve_atspi_entry_with(
                     rid,
@@ -2836,6 +2992,7 @@ mod x11_cache_tests {
         let info = set_text_with(
             &session,
             &refs,
+            &stop,
             Some("@e1"),
             "hello",
             true,
@@ -2843,6 +3000,9 @@ mod x11_cache_tests {
             TextMethod::Auto,
             FocusMode::Auto,
             |_, _| Ok(true),
+            || unreachable!("background SetTextContents success must not query focused window"),
+            |_| unreachable!("background SetTextContents success must not focus window"),
+            |_| unreachable!("background SetTextContents success must not sleep"),
             |_, _| unreachable!("background SetTextContents success must not probe live bounds"),
             |_| unreachable!("background SetTextContents success must not invoke HID entry"),
         )
@@ -2855,6 +3015,7 @@ mod x11_cache_tests {
         set_text_with(
             &session,
             &refs,
+            &stop,
             Some("@fallback"),
             "hello",
             true,
@@ -2862,6 +3023,9 @@ mod x11_cache_tests {
             TextMethod::Auto,
             FocusMode::Auto,
             |_, _| unreachable!("fallback ref has no AT-SPI handle"),
+            || Some(1),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
             atspi::resolve_entry,
             |focus_bounds| {
                 fallback_bounds = focus_bounds;
@@ -2878,6 +3042,7 @@ mod x11_cache_tests {
         set_text_with(
             &session,
             &refs,
+            &stop,
             None,
             "hello",
             false,
@@ -2885,6 +3050,9 @@ mod x11_cache_tests {
             TextMethod::Type,
             FocusMode::Auto,
             |_, _| unreachable!("ref-less set_text skips SetTextContents"),
+            || unreachable!("ref-less set_text must not query focused window"),
+            |_| unreachable!("ref-less set_text must not focus window"),
+            |_| unreachable!("ref-less set_text must not sleep"),
             |_, _| unreachable!("ref-less set_text must not resolve refs"),
             |focus_bounds| {
                 none_bounds = focus_bounds;
@@ -2896,6 +3064,634 @@ mod x11_cache_tests {
         )
         .unwrap();
         assert_eq!(none_bounds, None);
+    }
+
+    #[test]
+    fn click_ref_with_focuses_unfocused_window_before_resolve_and_skips_when_not_needed() {
+        let stop = AtomicBool::new(false);
+        let bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        let mut win7 = make_test_ref_entry(
+            "@e1",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(bounds),
+            None,
+        );
+        win7.window_id = Some(7);
+        let mut no_win = make_test_ref_entry(
+            "@nowin",
+            ":1.42",
+            "/org/a11y/atspi/accessible/2",
+            Some(bounds),
+            None,
+        );
+        no_win.window_id = None;
+        entries.insert("@e1".into(), win7);
+        entries.insert("@nowin".into(), no_win);
+        refs.insert("s_focus", entries);
+
+        let resolve_ok = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(bounds),
+                actions: entry.actions,
+            })
+        };
+
+        // 1. Unfocused window_id is focused and settled BEFORE live bounds resolution and pointer
+        //    click under both FocusMode::Auto and FocusMode::Foreground (whether another window or
+        //    no window is currently focused).
+        for (focus_mode, click_mode, current_focused, expect_do_action) in [
+            (FocusMode::Auto, ClickMode::Auto, Some(99), true),
+            (FocusMode::Auto, ClickMode::Pointer, None, false),
+            (FocusMode::Foreground, ClickMode::Auto, Some(99), false),
+            (FocusMode::Foreground, ClickMode::Pointer, None, false),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let info = click_ref_with(
+                &refs,
+                &stop,
+                "@e1",
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                click_mode,
+                focus_mode,
+                |_| {
+                    events.borrow_mut().push("do_action".to_string());
+                    Ok(false)
+                },
+                || {
+                    events.borrow_mut().push("focused_check".to_string());
+                    current_focused
+                },
+                |wid| {
+                    events.borrow_mut().push(format!("focus({wid})"));
+                    Ok(())
+                },
+                |dur| {
+                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                    events.borrow_mut().push("settle".to_string());
+                    Ok(())
+                },
+                |rid, entry| {
+                    events.borrow_mut().push("resolve".to_string());
+                    resolve_ok(rid, entry)
+                },
+                |pt| {
+                    events
+                        .borrow_mut()
+                        .push(format!("click({:.0},{:.0})", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "clicked".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            let mut expected = Vec::new();
+            if expect_do_action {
+                expected.push("do_action".to_string());
+            }
+            expected.extend([
+                "focused_check".to_string(),
+                "focus(7)".to_string(),
+                "settle".to_string(),
+                "resolve".to_string(),
+                "click(140,220)".to_string(),
+            ]);
+            assert_eq!(
+                events.into_inner(),
+                expected,
+                "focus_mode={focus_mode:?} click_mode={click_mode:?} current_focused={current_focused:?}"
+            );
+        }
+
+        // 2. Already-focused window_id skips focus_window and settle sleep completely.
+        let mut clicked = false;
+        click_ref_with(
+            &refs,
+            &stop,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            |_| Ok(false),
+            || Some(7),
+            |_| unreachable!("already-focused window must not call focus_window"),
+            |_| unreachable!("already-focused window must not sleep"),
+            resolve_ok,
+            |_| {
+                clicked = true;
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(clicked);
+
+        // 2b. Ref without window_id skips focused_window_id, focus_window, and settle sleep.
+        let mut clicked_no_win = false;
+        click_ref_with(
+            &refs,
+            &stop,
+            "@nowin",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            || unreachable!("None window_id must not query focused window"),
+            |_| unreachable!("None window_id must not call focus_window"),
+            |_| unreachable!("None window_id must not sleep"),
+            resolve_ok,
+            |_| {
+                clicked_no_win = true;
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(clicked_no_win);
+
+        // 3. Semantic AT-SPI DoAction success skips focus query, focus_window, settle, and click.
+        let info = click_ref_with(
+            &refs,
+            &stop,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            |_| Ok(true),
+            || unreachable!("semantic DoAction must not query focused window"),
+            |_| unreachable!("semantic DoAction must not call focus_window"),
+            |_| unreachable!("semantic DoAction must not sleep"),
+            |_, _| unreachable!("semantic DoAction must not resolve bounds"),
+            |_| unreachable!("semantic DoAction must not click pointer"),
+        )
+        .unwrap();
+        assert!(info.used_background);
+
+        // 4. FocusMode::Background and ClickMode::Semantic reject with RequiresFocus without
+        //    touching focus or settle sleep.
+        for (click_mode, focus_mode) in [
+            (ClickMode::Auto, FocusMode::Background),
+            (ClickMode::Pointer, FocusMode::Background),
+            (ClickMode::Semantic, FocusMode::Auto),
+            (ClickMode::Semantic, FocusMode::Foreground),
+        ] {
+            let err = click_ref_with(
+                &refs,
+                &stop,
+                "@e1",
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                click_mode,
+                focus_mode,
+                |_| Ok(false),
+                || unreachable!("RequiresFocus rejection must not query focused window"),
+                |_| unreachable!("RequiresFocus rejection must not call focus_window"),
+                |_| unreachable!("RequiresFocus rejection must not sleep"),
+                |_, _| unreachable!("RequiresFocus rejection must not resolve bounds"),
+                |_| unreachable!("RequiresFocus rejection must not click pointer"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+        }
+
+        // 5. Latched stop_flag and settle abort return StoppedByUser before resolve/click;
+        //    non-stop focus_window errors fall through without sleeping.
+        let stopped = AtomicBool::new(true);
+        let err = click_ref_with(
+            &refs,
+            &stopped,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            || unreachable!("stop_flag must abort before querying focused window"),
+            |_| unreachable!("stop_flag must abort before focus_window"),
+            |_| unreachable!("stop_flag must abort before settle"),
+            |_, _| unreachable!("stop_flag must abort before resolve"),
+            |_| unreachable!("stop_flag must abort before click"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let err = click_ref_with(
+            &refs,
+            &stop,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            || Some(99),
+            |_| Ok(()),
+            |_| Err(RpcError::new(ErrorCode::StoppedByUser, "aborted")),
+            |_, _| unreachable!("settle abort must stop before resolve"),
+            |_| unreachable!("settle abort must stop before click"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let mut clicked_after_focus_err = false;
+        click_ref_with(
+            &refs,
+            &stop,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| unreachable!("pointer mode skips DoAction"),
+            || None,
+            |_| Err(RpcError::new(ErrorCode::BackendError, "no X11 display")),
+            |_| unreachable!("failed best-effort focus_window must not sleep"),
+            resolve_ok,
+            |_| {
+                clicked_after_focus_err = true;
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(clicked_after_focus_err);
+    }
+
+    #[test]
+    fn set_text_with_focuses_unfocused_window_before_resolve_and_skips_when_not_needed() {
+        let session = SessionKind::X11 {
+            display: ":99998".into(),
+        };
+        let xvfb = SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        };
+        let stop = AtomicBool::new(false);
+        let bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        let mut win7 = make_test_ref_entry(
+            "@e1",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(bounds),
+            None,
+        );
+        win7.window_id = Some(7);
+        let mut no_win = make_test_ref_entry(
+            "@nowin",
+            ":1.42",
+            "/org/a11y/atspi/accessible/2",
+            Some(bounds),
+            None,
+        );
+        no_win.window_id = None;
+        entries.insert("@e1".into(), win7);
+        entries.insert("@nowin".into(), no_win);
+        refs.insert("s_focus_text", entries);
+
+        let resolve_ok = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(bounds),
+                actions: entry.actions,
+            })
+        };
+
+        // 1. Unfocused window_id is focused and settled BEFORE live bounds resolution and HID
+        //    entry under both FocusMode::Auto and FocusMode::Foreground.
+        for (method, focus_mode, current_focused, expect_editable) in [
+            (TextMethod::Auto, FocusMode::Auto, Some(99), true),
+            (TextMethod::Auto, FocusMode::Foreground, None, true),
+            (TextMethod::Type, FocusMode::Auto, Some(99), false),
+            (TextMethod::Paste, FocusMode::Foreground, None, false),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let info = set_text_with(
+                &session,
+                &refs,
+                &stop,
+                Some("@e1"),
+                "hello",
+                true,
+                false,
+                method,
+                focus_mode,
+                |_, _| {
+                    events.borrow_mut().push("set_editable_text".to_string());
+                    Ok(false)
+                },
+                || {
+                    events.borrow_mut().push("focused_check".to_string());
+                    current_focused
+                },
+                |wid| {
+                    events.borrow_mut().push(format!("focus({wid})"));
+                    Ok(())
+                },
+                |dur| {
+                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                    events.borrow_mut().push("settle".to_string());
+                    Ok(())
+                },
+                |rid, entry| {
+                    events.borrow_mut().push("resolve".to_string());
+                    resolve_ok(rid, entry)
+                },
+                |focus_bounds| {
+                    let center = focus_bounds.expect("bounds").center();
+                    events
+                        .borrow_mut()
+                        .push(format!("hid({:.0},{:.0})", center.x, center.y));
+                    Ok(StepExecInfo {
+                        detail: "typed".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            let mut expected = Vec::new();
+            if expect_editable {
+                expected.push("set_editable_text".to_string());
+            }
+            expected.extend([
+                "focused_check".to_string(),
+                "focus(7)".to_string(),
+                "settle".to_string(),
+                "resolve".to_string(),
+                "hid(140,220)".to_string(),
+            ]);
+            assert_eq!(
+                events.into_inner(),
+                expected,
+                "method={method:?} focus_mode={focus_mode:?} current_focused={current_focused:?}"
+            );
+        }
+
+        // 2. Already-focused window_id skips focus_window and settle sleep completely.
+        let mut hid_called = false;
+        set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _| Ok(false),
+            || Some(7),
+            |_| unreachable!("already-focused window must not call focus_window"),
+            |_| unreachable!("already-focused window must not sleep"),
+            resolve_ok,
+            |focus_bounds| {
+                assert_eq!(focus_bounds, Some(bounds));
+                hid_called = true;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(hid_called);
+
+        // 2b. Ref with window_id=None skips focused_window_id, focus_window, and settle sleep.
+        let mut hid_no_win = false;
+        set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@nowin"),
+            "hello",
+            true,
+            false,
+            TextMethod::Type,
+            FocusMode::Auto,
+            |_, _| unreachable!("type skips SetTextContents"),
+            || unreachable!("None window_id must not query focused window"),
+            |_| unreachable!("None window_id must not call focus_window"),
+            |_| unreachable!("None window_id must not sleep"),
+            resolve_ok,
+            |_| {
+                hid_no_win = true;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(hid_no_win);
+
+        // 3. Semantic AT-SPI SetTextContents success skips focus query, focus_window, settle,
+        //    bounds resolve, and HID dispatch.
+        let info = set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _| Ok(true),
+            || unreachable!("semantic SetTextContents must not query focused window"),
+            |_| unreachable!("semantic SetTextContents must not call focus_window"),
+            |_| unreachable!("semantic SetTextContents must not sleep"),
+            |_, _| unreachable!("semantic SetTextContents must not resolve bounds"),
+            |_| unreachable!("semantic SetTextContents must not run HID"),
+        )
+        .unwrap();
+        assert!(info.used_background);
+
+        // 4. FocusMode::Background on interactive X11/Wayland rejects with RequiresFocus without
+        //    touching focus or settle sleep, and TextMethod::Ax also rejects without touching focus.
+        for interactive in [
+            session.clone(),
+            SessionKind::Wayland {
+                wayland_display: "wayland-test-0".into(),
+                xwayland_display: None,
+            },
+        ] {
+            for method in [TextMethod::Auto, TextMethod::Type, TextMethod::Paste] {
+                let err = set_text_with(
+                    &interactive,
+                    &refs,
+                    &stop,
+                    Some("@e1"),
+                    "hello",
+                    true,
+                    false,
+                    method,
+                    FocusMode::Background,
+                    |_, _| Ok(false),
+                    || unreachable!("Background RequiresFocus must not query focused window"),
+                    |_| unreachable!("Background RequiresFocus must not call focus_window"),
+                    |_| unreachable!("Background RequiresFocus must not sleep"),
+                    |_, _| unreachable!("Background RequiresFocus must not resolve bounds"),
+                    |_| unreachable!("Background RequiresFocus must not run HID"),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::RequiresFocus);
+            }
+        }
+        let err = set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Ax,
+            FocusMode::Auto,
+            |_, _| Ok(false),
+            || unreachable!("method=ax failure must not query focused window"),
+            |_| unreachable!("method=ax failure must not call focus_window"),
+            |_| unreachable!("method=ax failure must not sleep"),
+            |_, _| unreachable!("method=ax failure must not resolve bounds"),
+            |_| unreachable!("method=ax failure must not run HID"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequiresFocus);
+
+        // 4b. HeadlessXvfb under FocusMode::Background still avoids extra focus/settle calls.
+        let mut xvfb_hid = false;
+        set_text_with(
+            &xvfb,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Type,
+            FocusMode::Background,
+            |_, _| unreachable!("type skips SetTextContents"),
+            || unreachable!("FocusMode::Background must not query focused window"),
+            |_| unreachable!("FocusMode::Background must not call focus_window"),
+            |_| unreachable!("FocusMode::Background must not sleep"),
+            resolve_ok,
+            |_| {
+                xvfb_hid = true;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(xvfb_hid);
+
+        // 5. Latched stop_flag / settle abort return StoppedByUser before resolve/HID, and
+        //    non-stop focus_window errors skip settle and still proceed to resolve+HID.
+        let stopped = AtomicBool::new(true);
+        let err = set_text_with(
+            &session,
+            &refs,
+            &stopped,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Type,
+            FocusMode::Auto,
+            |_, _| unreachable!("type skips SetTextContents"),
+            || unreachable!("stop_flag must abort before querying focused window"),
+            |_| unreachable!("stop_flag must abort before focus_window"),
+            |_| unreachable!("stop_flag must abort before settle"),
+            |_, _| unreachable!("stop_flag must abort before resolve"),
+            |_| unreachable!("stop_flag must abort before HID"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let err = set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Type,
+            FocusMode::Auto,
+            |_, _| unreachable!("type skips SetTextContents"),
+            || Some(99),
+            |_| Ok(()),
+            |_| Err(RpcError::new(ErrorCode::StoppedByUser, "aborted")),
+            |_, _| unreachable!("settle abort must stop before resolve"),
+            |_| unreachable!("settle abort must stop before HID"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let mut hid_after_focus_err = false;
+        set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            false,
+            TextMethod::Paste,
+            FocusMode::Auto,
+            |_, _| unreachable!("paste skips SetTextContents"),
+            || None,
+            |_| Err(RpcError::new(ErrorCode::BackendError, "no X11 display")),
+            |_| unreachable!("failed best-effort focus_window must not sleep"),
+            resolve_ok,
+            |_| {
+                hid_after_focus_err = true;
+                Ok(StepExecInfo {
+                    detail: "pasted".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(hid_after_focus_err);
     }
 
     #[test]
