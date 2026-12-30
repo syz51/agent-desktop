@@ -340,12 +340,10 @@ impl DesktopEngine {
         let mut target_label = "the screen".to_string();
         match &params.target {
             ScreenshotTarget::App { app } => {
-                target_label = app.clone();
-                if let Some(info) = self.backend.find_app(app)? {
-                    target_label = info.name.clone();
-                    if check_app_policy(&policy, &info)? {
-                        needs_confirm = true;
-                    }
+                let info = self.find_app_or_synthetic(app)?;
+                target_label = info.name.clone();
+                if check_app_policy(&policy, &info)? {
+                    needs_confirm = true;
                 }
             }
             ScreenshotTarget::Window { window_id } => {
@@ -1367,9 +1365,8 @@ impl DesktopEngine {
         let mut needs_confirm = policy.mode == PolicyMode::Confirm;
         if let Some(apps) = &params.apps {
             for query in apps {
-                if let Some(app) = self.backend.find_app(query)?
-                    && check_app_policy(&policy, &app)?
-                {
+                let app = self.find_app_or_synthetic(query)?;
+                if check_app_policy(&policy, &app)? {
                     needs_confirm = true;
                 }
             }
@@ -2171,17 +2168,39 @@ impl DesktopEngine {
         .map(|_| ())
     }
 
+    fn find_app_or_synthetic(&self, query: &str) -> Result<AppInfo, RpcError> {
+        Ok(match self.backend.find_app(query)? {
+            Some(app) => app,
+            None => Self::synthetic_app_for_query(query),
+        })
+    }
+
+    fn check_app_policy_by_query_read_only(
+        &self,
+        query: &str,
+        policy: &PolicyConfig,
+    ) -> Result<bool, RpcError> {
+        let info = self.find_app_or_synthetic(query)?;
+        self.check_app_policy_read_only(&info, policy, false)
+    }
+
     fn ensure_app_allowed_by_query_with_options(
         &self,
         query: &str,
         policy: &PolicyConfig,
         already_confirmed: bool,
     ) -> Result<Option<AppInfo>, RpcError> {
-        if let Some(app) = self.backend.find_app(query)? {
-            self.ensure_app_allowed_with_options(&app, policy, false, already_confirmed)?;
-            return Ok(Some(app));
+        match self.backend.find_app(query)? {
+            Some(app) => {
+                self.ensure_app_allowed_with_options(&app, policy, false, already_confirmed)?;
+                Ok(Some(app))
+            }
+            None => {
+                let synthetic = Self::synthetic_app_for_query(query);
+                self.ensure_app_allowed_with_options(&synthetic, policy, false, already_confirmed)?;
+                Ok(None)
+            }
         }
-        Ok(None)
     }
 
     fn ensure_app_allowed_by_query(
@@ -2266,11 +2285,7 @@ impl DesktopEngine {
                 return self.check_app_policy_read_only(&finder, policy, false);
             }
         } else if let Some(explicit_app) = app {
-            let info = match self.backend.find_app(explicit_app)? {
-                Some(found) => found,
-                None => Self::synthetic_app_for_query(explicit_app),
-            };
-            return self.check_app_policy_read_only(&info, policy, false);
+            return self.check_app_policy_by_query_read_only(explicit_app, policy);
         } else if let Some(info) = self.backend.default_file_app(path)? {
             return self.check_app_policy_read_only(&info, policy, false);
         }
@@ -2308,11 +2323,8 @@ impl DesktopEngine {
                 );
             }
         } else if let Some(explicit_app) = app {
-            let info = match self.backend.find_app(explicit_app)? {
-                Some(found) => found,
-                None => Self::synthetic_app_for_query(explicit_app),
-            };
-            return self.ensure_app_allowed_with_options(&info, policy, false, already_confirmed);
+            self.ensure_app_allowed_by_query_with_options(explicit_app, policy, already_confirmed)?;
+            return Ok(());
         } else if let Some(info) = self.backend.default_file_app(path)? {
             return self.ensure_app_allowed_with_options(&info, policy, false, already_confirmed);
         }
@@ -4158,12 +4170,7 @@ impl DesktopEngine {
                             Err(_) => {}
                         }
                         let policy_confirm = match app.as_deref() {
-                            Some(a) => match self.backend.find_app(a)? {
-                                Some(info) => {
-                                    self.check_app_policy_read_only(&info, policy, false)?
-                                }
-                                None => false,
-                            },
+                            Some(a) => self.check_app_policy_by_query_read_only(a, policy)?,
                             None => false,
                         };
                         let target_label = format!("{short} (dynamic)");
@@ -4239,10 +4246,7 @@ impl DesktopEngine {
                     query, role, app, ..
                 } => {
                     let policy_confirm = match app.as_deref() {
-                        Some(a) => match self.backend.find_app(a)? {
-                            Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
-                            None => false,
-                        },
+                        Some(a) => self.check_app_policy_by_query_read_only(a, policy)?,
                         None => false,
                     };
                     let short = match role.as_deref() {
@@ -4364,12 +4368,7 @@ impl DesktopEngine {
                         query, role, app, ..
                     } => {
                         let policy_confirm = match app.as_deref() {
-                            Some(a) => match self.backend.find_app(a)? {
-                                Some(info) => {
-                                    self.check_app_policy_read_only(&info, policy, false)?
-                                }
-                                None => false,
-                            },
+                            Some(a) => self.check_app_policy_by_query_read_only(a, policy)?,
                             None => false,
                         };
                         let short = match role.as_deref() {
@@ -4425,10 +4424,7 @@ impl DesktopEngine {
                     })
                 } else if let Some(q) = query {
                     let policy_confirm = match app.as_deref() {
-                        Some(a) => match self.backend.find_app(a)? {
-                            Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
-                            None => false,
-                        },
+                        Some(a) => self.check_app_policy_by_query_read_only(a, policy)?,
                         None => false,
                     };
                     let q_desc = match role.as_deref() {
@@ -4490,10 +4486,7 @@ impl DesktopEngine {
                 })
             }
             ActionStep::OpenApp { app, .. } => {
-                let policy_confirm = match self.backend.find_app(app)? {
-                    Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
-                    None => false,
-                };
+                let policy_confirm = self.check_app_policy_by_query_read_only(app, policy)?;
                 let bounds = self.backend.windows(Some(app)).ok().and_then(|wins| {
                     wins.into_iter()
                         .find(|w| w.on_screen && !w.minimized && !w.bounds.is_empty())
@@ -4657,10 +4650,7 @@ impl DesktopEngine {
                 })
             }
             ActionStep::Menu { app, path, .. } => {
-                let policy_confirm = match self.backend.find_app(app)? {
-                    Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
-                    None => false,
-                };
+                let policy_confirm = self.check_app_policy_by_query_read_only(app, policy)?;
                 let bounds = self.backend.windows(Some(app)).ok().and_then(|wins| {
                     wins.into_iter()
                         .find(|w| w.on_screen && !w.minimized && !w.bounds.is_empty())
@@ -4925,10 +4915,7 @@ impl DesktopEngine {
                     Err(_) => {}
                 }
                 let policy_confirm = match app.as_deref() {
-                    Some(a) => match self.backend.find_app(a)? {
-                        Some(info) => self.check_app_policy_read_only(&info, policy, false)?,
-                        None => false,
-                    },
+                    Some(a) => self.check_app_policy_by_query_read_only(a, policy)?,
                     None => false,
                 };
                 let desc = match role.as_deref() {
@@ -12346,5 +12333,676 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn find_app_returns_none_enforces_deny_and_scope_on_open_app_menu_and_session_start() {
+        use desktop_proto::MenuParams;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().find_app_returns_none = true;
+
+        let tmp = TempDir::new().unwrap();
+        let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+        let policy = PolicyConfig {
+            mode: PolicyMode::Open,
+            deny_apps: vec!["1Password".into(), "org.keepassxc.".into()],
+            ..PolicyConfig::default()
+        };
+        policy_store.save(&policy).unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            policy_store,
+            AuditLog::new(tmp.path()),
+        );
+
+        // 1. SessionStart(apps) rejects denied app name and bundle/desktop-ID prefix when find_app == None.
+        for denied in ["1Password", "org.keepassxc.KeePassXC"] {
+            let err = engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::SessionStart(SessionStartParams {
+                        reason: Some("denied start".into()),
+                        apps: Some(vec![denied.into()]),
+                        ..SessionStartParams::default()
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::PolicyDenied,
+                "session_start({denied}) must be denied when find_app returns None"
+            );
+            assert!(
+                matches!(engine.state.lock().unwrap().phase, SessionPhase::Idle),
+                "denied session_start({denied}) must not acquire a lease"
+            );
+        }
+
+        // 2. subscribe_stream and shared screenshot target policy also enforce deny_apps when find_app == None.
+        let stream_err = engine
+            .subscribe_stream(StreamParams {
+                target: ScreenshotTarget::App {
+                    app: "1Password".into(),
+                },
+                ..StreamParams::default()
+            })
+            .err()
+            .expect("denied subscribe_stream must fail");
+        assert_eq!(stream_err.code, ErrorCode::PolicyDenied);
+        let shared_shot_err = engine
+            .ensure_shared_screenshot_target_policy(
+                &ScreenshotTarget::App {
+                    app: "org.keepassxc.KeePassXC".into(),
+                },
+                &policy,
+            )
+            .unwrap_err();
+        assert_eq!(shared_shot_err.code, ErrorCode::PolicyDenied);
+
+        // 3. Start a session scoped to Notes only (still with find_app == None).
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    reason: Some("scoped session".into()),
+                    apps: Some(vec!["Notes".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap();
+
+        // 4. Denied and out-of-scope apps are blocked on ActionStep::OpenApp, ActionStep::Menu,
+        //    and RpcMethod::Menu before invoking backend.open_app or backend.menu.
+        for blocked in ["1Password", "org.keepassxc.KeePassXC", "Calculator"] {
+            let open_res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::OpenApp {
+                            app: blocked.into(),
+                            confirm: false,
+                        }],
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(open_res.completed, 0, "OpenApp({blocked}) must fail");
+            assert_eq!(
+                open_res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PolicyDenied)
+            );
+
+            let menu_step_res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![ActionStep::Menu {
+                            app: blocked.into(),
+                            path: vec!["File".into(), "New".into()],
+                            confirm: false,
+                        }],
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(
+                menu_step_res.completed, 0,
+                "ActionStep::Menu({blocked}) must fail"
+            );
+            assert_eq!(
+                menu_step_res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PolicyDenied)
+            );
+
+            let menu_rpc_err = engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Menu(MenuParams {
+                        app: blocked.into(),
+                        path: vec!["File".into(), "New".into()],
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(
+                menu_rpc_err.code,
+                ErrorCode::PolicyDenied,
+                "RpcMethod::Menu({blocked}) must fail"
+            );
+        }
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                st.open_app_calls.is_empty(),
+                "blocked OpenApp must never invoke backend.open_app: {:?}",
+                st.open_app_calls
+            );
+            assert!(
+                !st.actions_log.iter().any(|e| e.starts_with("menu:")),
+                "blocked Menu must never invoke backend.menu: {:?}",
+                st.actions_log
+            );
+        }
+
+        // 5. Allowed query with find_app == None returns Ok(None) from
+        //    ensure_app_allowed_by_query_with_options and still executes OpenApp / Menu cleanly.
+        assert!(
+            engine
+                .ensure_app_allowed_by_query_with_options("Notes", &policy, false)
+                .unwrap()
+                .is_none(),
+            "allowed query with find_app == None must still return Ok(None)"
+        );
+        let allowed_act = match engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![
+                        ActionStep::OpenApp {
+                            app: "Notes".into(),
+                            confirm: false,
+                        },
+                        ActionStep::Menu {
+                            app: "Notes".into(),
+                            path: vec!["File".into(), "New".into()],
+                            confirm: false,
+                        },
+                    ],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act, got {other:?}"),
+        };
+        assert_eq!(allowed_act.completed, 2);
+        assert!(allowed_act.error.is_none());
+
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Menu(MenuParams {
+                    app: "Notes".into(),
+                    path: vec!["File".into(), "Save".into()],
+                }),
+            )
+            .unwrap();
+        let st = backend.state.lock().unwrap();
+        assert_eq!(st.open_app_calls.len(), 1);
+        assert_eq!(st.open_app_calls[0].0, "Notes");
+        assert!(st.actions_log.iter().any(|e| e == "menu:Notes:File>New"));
+        assert!(st.actions_log.iter().any(|e| e == "menu:Notes:File>Save"));
+    }
+
+    #[test]
+    fn find_app_returns_none_enforces_confirm_apps_on_open_app_menu_and_session_start() {
+        use crate::mock::MockConfirmOutcome;
+        use desktop_proto::MenuParams;
+
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().find_app_returns_none = true;
+
+        let tmp = TempDir::new().unwrap();
+        let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+        let policy = PolicyConfig {
+            mode: PolicyMode::Open,
+            confirm_apps: vec!["1Password".into(), "org.keepassxc.".into()],
+            ..PolicyConfig::default()
+        };
+        policy_store.save(&policy).unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            policy_store,
+            AuditLog::new(tmp.path()),
+        );
+
+        // 1. SessionStart(apps) prompts when an app matches confirm_apps with find_app == None.
+        backend.state.lock().unwrap().confirm_result = false;
+        let denied_start = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    reason: Some("confirm start".into()),
+                    apps: Some(vec!["1Password".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied_start.code, ErrorCode::PolicyDenied);
+        assert_eq!(backend.state.lock().unwrap().confirm_dialog_calls, 1);
+        assert!(matches!(
+            engine.state.lock().unwrap().phase,
+            SessionPhase::Idle
+        ));
+
+        backend.state.lock().unwrap().confirm_result = true;
+        backend.state.lock().unwrap().confirm_dialog_calls = 0;
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    reason: Some("confirm start allow".into()),
+                    apps: Some(vec!["org.keepassxc.KeePassXC".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(backend.state.lock().unwrap().confirm_dialog_calls, 1);
+
+        // Switch to an unrestricted session (no apps filter) to test step-level confirm_apps.
+        engine
+            .handle(Some(1), None, Some("agent"), RpcMethod::SessionEnd)
+            .unwrap();
+        backend.state.lock().unwrap().confirm_dialog_calls = 0;
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    reason: Some("unrestricted".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(backend.state.lock().unwrap().confirm_dialog_calls, 0);
+
+        // 2. ActionStep::OpenApp and ActionStep::Menu prompt once via non-blocking confirm
+        //    (without duplicate confirm_dialog) and block execution on Cancel.
+        for (label, step) in [
+            (
+                "open_app",
+                ActionStep::OpenApp {
+                    app: "1Password".into(),
+                    confirm: false,
+                },
+            ),
+            (
+                "menu_step",
+                ActionStep::Menu {
+                    app: "org.keepassxc.KeePassXC".into(),
+                    path: vec!["Database".into(), "Lock".into()],
+                    confirm: false,
+                },
+            ),
+        ] {
+            {
+                let mut st = backend.state.lock().unwrap();
+                st.confirm_step_calls.clear();
+                st.confirm_dialog_calls = 0;
+                st.open_app_calls.clear();
+                st.actions_log.clear();
+                st.scripted_confirm_outcomes
+                    .push_back(MockConfirmOutcome::Cancel);
+            }
+            let cancelled = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step.clone()],
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(cancelled.completed, 0, "{label} cancel must not execute");
+            assert_eq!(
+                cancelled.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PolicyDenied)
+            );
+            {
+                let st = backend.state.lock().unwrap();
+                assert_eq!(st.confirm_step_calls.len(), 1, "{label} must prompt once");
+                assert_eq!(st.confirm_dialog_calls, 0);
+                assert!(st.open_app_calls.is_empty());
+                assert!(!st.actions_log.iter().any(|e| e.starts_with("menu:")));
+            }
+
+            {
+                let mut st = backend.state.lock().unwrap();
+                st.confirm_step_calls.clear();
+                st.confirm_dialog_calls = 0;
+                st.scripted_confirm_outcomes
+                    .push_back(MockConfirmOutcome::Allow);
+            }
+            let allowed = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step],
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(allowed.completed, 1, "{label} allow must complete");
+            assert_eq!(allowed.steps[0].confirmed, Some(true));
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.confirm_step_calls.len(), 1, "{label} must prompt once");
+            assert_eq!(
+                st.confirm_dialog_calls, 0,
+                "{label} must not trigger duplicate confirm_dialog"
+            );
+        }
+
+        // 3. RpcMethod::Menu prompts via confirm_dialog when find_app == None.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.confirm_dialog_calls = 0;
+            st.confirm_result = false;
+            st.actions_log.clear();
+        }
+        let denied_menu = engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Menu(MenuParams {
+                    app: "1Password".into(),
+                    path: vec!["File".into(), "Lock".into()],
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied_menu.code, ErrorCode::PolicyDenied);
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.confirm_dialog_calls, 1);
+            assert!(!st.actions_log.iter().any(|e| e.starts_with("menu:")));
+        }
+
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.confirm_dialog_calls = 0;
+            st.confirm_result = true;
+        }
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::Menu(MenuParams {
+                    app: "1Password".into(),
+                    path: vec!["File".into(), "Lock".into()],
+                }),
+            )
+            .unwrap();
+        let st = backend.state.lock().unwrap();
+        assert_eq!(st.confirm_dialog_calls, 1);
+        assert!(
+            st.actions_log
+                .iter()
+                .any(|e| e == "menu:1Password:File>Lock")
+        );
+    }
+
+    #[test]
+    fn find_app_returns_none_enforces_policy_on_dry_run_steps() {
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().find_app_returns_none = true;
+
+        let tmp = TempDir::new().unwrap();
+        let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+        let policy = PolicyConfig {
+            mode: PolicyMode::Open,
+            deny_apps: vec!["1Password".into()],
+            confirm_apps: vec!["VaultApp".into()],
+            ..PolicyConfig::default()
+        };
+        policy_store.save(&policy).unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            policy_store,
+            AuditLog::new(tmp.path()),
+        );
+
+        let steps_for_app = |app_name: &str| -> Vec<(&'static str, ActionStep)> {
+            let query_target = || Target::Query {
+                query: "Unlock".into(),
+                role: Some("button".into()),
+                app: Some(app_name.into()),
+                window_id: None,
+                timeout_ms: None,
+            };
+            vec![
+                (
+                    "open_app",
+                    ActionStep::OpenApp {
+                        app: app_name.into(),
+                        confirm: false,
+                    },
+                ),
+                (
+                    "menu",
+                    ActionStep::Menu {
+                        app: app_name.into(),
+                        path: vec!["File".into(), "New".into()],
+                        confirm: false,
+                    },
+                ),
+                (
+                    "click_query",
+                    ActionStep::Click {
+                        target: query_target(),
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: desktop_proto::ClickMode::Auto,
+                        confirm: false,
+                    },
+                ),
+                (
+                    "hover_query",
+                    ActionStep::Hover {
+                        target: query_target(),
+                        confirm: false,
+                    },
+                ),
+                (
+                    "scroll_query",
+                    ActionStep::Scroll {
+                        target: query_target(),
+                        direction: ScrollDirection::Down,
+                        amount: 3,
+                        confirm: false,
+                    },
+                ),
+                (
+                    "set_text_query",
+                    ActionStep::SetText {
+                        ref_id: None,
+                        query: Some("Passphrase".into()),
+                        role: Some("textfield".into()),
+                        app: Some(app_name.into()),
+                        window_id: None,
+                        timeout_ms: None,
+                        text: "hello".into(),
+                        replace: false,
+                        submit: false,
+                        method: desktop_proto::TextMethod::Auto,
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag_query",
+                    ActionStep::Drag {
+                        from: query_target(),
+                        to: Target::Point {
+                            x: 100.0,
+                            y: 100.0,
+                            display: None,
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+            ]
+        };
+
+        // 1. Denied app fails dry_run with PolicyDenied across every query-based step type.
+        for (label, step) in steps_for_app("1Password") {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step],
+                        dry_run: true,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert!(res.dry_run);
+            assert_eq!(res.completed, 0, "denied dry_run {label} must fail");
+            assert_eq!(
+                res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PolicyDenied),
+                "denied dry_run {label} must return PolicyDenied"
+            );
+        }
+
+        // 2. confirm_apps marks dry_run steps with [confirm] without popping dialogs.
+        for (label, step) in steps_for_app("VaultApp") {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step],
+                        dry_run: true,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert!(res.dry_run);
+            assert_eq!(res.completed, 1, "confirm_apps dry_run {label} must plan");
+            assert!(
+                res.steps[0].detail.ends_with(" [confirm]"),
+                "confirm_apps dry_run {label} must carry [confirm] tag, got: {}",
+                res.steps[0].detail
+            );
+        }
+
+        // 3. Allowed app plans cleanly without [confirm].
+        for (label, step) in steps_for_app("AllowedApp") {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step],
+                        dry_run: true,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(res.completed, 1, "allowed dry_run {label} must plan");
+            assert!(
+                !res.steps[0].detail.contains("[confirm]"),
+                "allowed dry_run {label} must not carry [confirm], got: {}",
+                res.steps[0].detail
+            );
+        }
+
+        // 4. Out-of-scope app fails dry_run with PolicyDenied when session_start(apps) is active.
+        engine
+            .handle(
+                Some(1),
+                None,
+                Some("agent"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    reason: Some("scoped dry_run".into()),
+                    apps: Some(vec!["Notes".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap();
+        for (label, step) in steps_for_app("Calculator") {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step],
+                        dry_run: true,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(res.completed, 0, "out-of-scope dry_run {label} must fail");
+            assert_eq!(
+                res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PolicyDenied),
+                "out-of-scope dry_run {label} must return PolicyDenied"
+            );
+        }
+
+        let st = backend.state.lock().unwrap();
+        assert_eq!(st.confirm_dialog_calls, 0);
+        assert!(st.confirm_step_calls.is_empty());
+        assert!(st.open_app_calls.is_empty());
+        assert!(st.actions_log.is_empty());
     }
 }
