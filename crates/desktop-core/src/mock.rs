@@ -149,6 +149,7 @@ pub struct MockState {
     pub resolved_ref_app: Option<AppInfo>,
     pub resolved_ref_window_id: Option<u32>,
     pub app_at_point_override: Option<Option<AppInfo>>,
+    pub find_app_returns_none: bool,
     pub screenshot_bytes: Vec<u8>,
     pub visual_sig: Option<[u8; 64]>,
     pub snapshot_seq: u64,
@@ -929,7 +930,7 @@ impl PlatformBackend for MockBackend {
     }
 
     fn find_app(&self, query: &str) -> Result<Option<AppInfo>, RpcError> {
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || self.state.lock().unwrap().find_app_returns_none {
             return Ok(None);
         }
         let wins = self.all_windows();
