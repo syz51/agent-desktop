@@ -2282,6 +2282,25 @@ impl DesktopEngine {
         }
     }
 
+    fn reveal_target_path(path: &str) -> &str {
+        match std::path::Path::new(path)
+            .parent()
+            .and_then(std::path::Path::to_str)
+        {
+            Some(parent) if !parent.is_empty() => parent,
+            _ => path,
+        }
+    }
+
+    fn resolve_open_file_reveal_app(&self, path: &str) -> Result<Option<AppInfo>, RpcError> {
+        if self.backend.is_macos() {
+            self.backend.find_app("Finder")
+        } else {
+            self.backend
+                .default_file_app(Self::reveal_target_path(path))
+        }
+    }
+
     fn check_open_file_policy_read_only(
         &self,
         path: &str,
@@ -2290,8 +2309,8 @@ impl DesktopEngine {
         policy: &PolicyConfig,
     ) -> Result<bool, RpcError> {
         if reveal {
-            if let Some(finder) = self.backend.find_app("Finder")? {
-                return self.check_app_policy_read_only(&finder, policy, false);
+            if let Some(info) = self.resolve_open_file_reveal_app(path)? {
+                return self.check_app_policy_read_only(&info, policy, false);
             }
         } else if let Some(explicit_app) = app {
             return self.check_app_policy_by_query_read_only(explicit_app, policy);
@@ -2323,9 +2342,9 @@ impl DesktopEngine {
         already_confirmed: bool,
     ) -> Result<(), RpcError> {
         if reveal {
-            if let Some(finder) = self.backend.find_app("Finder")? {
+            if let Some(info) = self.resolve_open_file_reveal_app(path)? {
                 return self.ensure_app_allowed_with_options(
-                    &finder,
+                    &info,
                     policy,
                     false,
                     already_confirmed,
