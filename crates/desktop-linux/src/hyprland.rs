@@ -19,6 +19,7 @@ use crate::subprocess::{
 };
 
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
+const FOREGROUND_FOCUS_SETTLE: Duration = Duration::from_millis(40);
 
 /// Stacking layer for normal tiled Hyprland windows (matches `WindowInfo.layer == 0`).
 pub const LAYER_TILED: i32 = 0;
@@ -747,6 +748,67 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 
+fn ensure_monitors_capturable(monitors: &[HyprMonitor]) -> Result<(), RpcError> {
+    if monitors.iter().any(HyprMonitor::is_session_locked) {
+        return Err(RpcError::with_next(
+            ErrorCode::ScreenLocked,
+            "Hyprland session is locked (ext-session-lock active)",
+            "Unlock the session or disable lid-close/idle locking for headless fleet operation.",
+        ));
+    }
+
+    if monitors.iter().all(|m| !m.dpms_status) {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "all active Hyprland outputs have DPMS off; grim would stall waiting for a compositor frame",
+            "Wake the display or create a headless virtual output (`hyprctl output create headless HEADLESS-1`).",
+        ));
+    }
+
+    Ok(())
+}
+
+fn find_app_window<'a>(windows: &'a [WindowInfo], app: &str) -> Option<&'a WindowInfo> {
+    let on_screen: Vec<WindowInfo> = windows
+        .iter()
+        .filter(|w| w.on_screen && !w.minimized)
+        .cloned()
+        .collect();
+    if let Some(id) = desktop_proto::best_matching_window(&on_screen, app).map(|w| w.id) {
+        return windows.iter().find(|w| w.id == id);
+    }
+    desktop_proto::best_matching_window(windows, app)
+}
+
+fn resolve_target_window<'a>(
+    target: &ScreenshotTarget,
+    windows: &'a [WindowInfo],
+) -> Result<Option<&'a WindowInfo>, RpcError> {
+    match target {
+        ScreenshotTarget::Window { window_id } => {
+            let win = windows.iter().find(|w| w.id == *window_id).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("window w{window_id} not found"),
+                    "Call list_windows to inspect open windows.",
+                )
+            })?;
+            Ok(Some(win))
+        }
+        ScreenshotTarget::App { app } => {
+            let win = find_app_window(windows, app).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("no window found for app {app:?}"),
+                    "Call list_windows to inspect open applications.",
+                )
+            })?;
+            Ok(Some(win))
+        }
+        ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => Ok(None),
+    }
+}
+
 /// Build an explicit `grim` capture plan from Hyprland monitors and windows so:
 /// 1. `grim` never stalls waiting on DPMS-off outputs (fails fast with clear diagnostics, or
 ///    targets only awake outputs with `-o <name>`).
@@ -757,22 +819,8 @@ pub fn plan_grim_capture(
     monitors: &[HyprMonitor],
     windows: &[WindowInfo],
 ) -> Result<GrimCapturePlan, RpcError> {
-    if monitors.iter().any(HyprMonitor::is_session_locked) {
-        return Err(RpcError::with_next(
-            ErrorCode::ScreenLocked,
-            "Hyprland session is locked (ext-session-lock active)",
-            "Unlock the session or disable lid-close/idle locking for headless fleet operation.",
-        ));
-    }
-
+    ensure_monitors_capturable(monitors)?;
     let awake: Vec<&HyprMonitor> = monitors.iter().filter(|m| m.dpms_status).collect();
-    if awake.is_empty() {
-        return Err(RpcError::with_next(
-            ErrorCode::BackendError,
-            "all active Hyprland outputs have DPMS off; grim would stall waiting for a compositor frame",
-            "Wake the display or create a headless virtual output (`hyprctl output create headless HEADLESS-1`).",
-        ));
-    }
 
     match target {
         ScreenshotTarget::Display { index } => {
@@ -806,36 +854,9 @@ pub fn plan_grim_capture(
                 logical_bounds: chosen.logical_bounds(),
             })
         }
-        ScreenshotTarget::Window { window_id } => {
-            let win = windows.iter().find(|w| w.id == *window_id).ok_or_else(|| {
-                RpcError::with_next(
-                    ErrorCode::NotFound,
-                    format!("window w{window_id} not found"),
-                    "Call list_windows to inspect open windows.",
-                )
-            })?;
-            ensure_window_capturable(win, monitors)?;
-            Ok(GrimCapturePlan {
-                output: None,
-                region: Some(win.bounds),
-                logical_bounds: win.bounds,
-            })
-        }
-        ScreenshotTarget::App { app } => {
-            let on_screen: Vec<WindowInfo> = windows
-                .iter()
-                .filter(|w| w.on_screen && !w.minimized)
-                .cloned()
-                .collect();
-            let win = desktop_proto::best_matching_window(&on_screen, app)
-                .or_else(|| desktop_proto::best_matching_window(windows, app))
-                .ok_or_else(|| {
-                    RpcError::with_next(
-                        ErrorCode::NotFound,
-                        format!("no window found for app {app:?}"),
-                        "Call list_windows to inspect open applications.",
-                    )
-                })?;
+        ScreenshotTarget::Window { .. } | ScreenshotTarget::App { .. } => {
+            let win = resolve_target_window(target, windows)?
+                .expect("window/app target always resolves a window");
             ensure_window_capturable(win, monitors)?;
             Ok(GrimCapturePlan {
                 output: None,
@@ -923,13 +944,75 @@ fn ensure_window_capturable(win: &WindowInfo, monitors: &[HyprMonitor]) -> Resul
     Ok(())
 }
 
-/// Resolve a live Hyprland `GrimCapturePlan` for `target`.
+/// Resolve a live Hyprland `GrimCapturePlan` for `target` without changing focus.
 pub fn resolve_grim_capture_plan(target: &ScreenshotTarget) -> Result<GrimCapturePlan, RpcError> {
-    let mons = monitors()?;
-    let wins = match target {
-        ScreenshotTarget::Window { .. } | ScreenshotTarget::App { .. } => windows(None)?,
-        _ => Vec::new(),
+    resolve_grim_capture_plan_for_mode(target, FocusMode::Auto)
+}
+
+/// Resolve a live Hyprland `GrimCapturePlan` for `target`, honoring `focus_mode`.
+///
+/// When `focus_mode == FocusMode::Foreground` and `target` is `Window` or `App`, this resolves the
+/// target window, focuses it via [`focus_window`] (switching to its workspace and raising it above
+/// occluding windows), waits briefly for the compositor to settle, and re-queries live monitors and
+/// windows before planning the `grim` crop. `FocusMode::Auto` and `FocusMode::Background` never
+/// change window focus, and `Display`/`Region` targets never focus regardless of `focus_mode`.
+pub fn resolve_grim_capture_plan_for_mode(
+    target: &ScreenshotTarget,
+    focus_mode: FocusMode,
+) -> Result<GrimCapturePlan, RpcError> {
+    resolve_grim_capture_plan_with(
+        target,
+        focus_mode,
+        monitors,
+        || windows(None),
+        focus_window,
+        || std::thread::sleep(FOREGROUND_FOCUS_SETTLE),
+    )
+}
+
+fn resolve_grim_capture_plan_with<FMons, FWins, FFocus, FSettle>(
+    target: &ScreenshotTarget,
+    focus_mode: FocusMode,
+    mut fetch_monitors: FMons,
+    mut fetch_windows: FWins,
+    mut focus_win: FFocus,
+    mut settle: FSettle,
+) -> Result<GrimCapturePlan, RpcError>
+where
+    FMons: FnMut() -> Result<Vec<HyprMonitor>, RpcError>,
+    FWins: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FFocus: FnMut(u32) -> Result<WindowInfo, RpcError>,
+    FSettle: FnMut(),
+{
+    let mons = fetch_monitors()?;
+    ensure_monitors_capturable(&mons)?;
+    let needs_windows = matches!(
+        target,
+        ScreenshotTarget::Window { .. } | ScreenshotTarget::App { .. }
+    );
+    let wins = if needs_windows {
+        fetch_windows()?
+    } else {
+        Vec::new()
     };
+
+    if focus_mode == FocusMode::Foreground
+        && let Some(target_win) = resolve_target_window(target, &wins)?
+    {
+        let target_id = target_win.id;
+        focus_win(target_id)?;
+        settle();
+        let fresh_mons = fetch_monitors()?;
+        let fresh_wins = fetch_windows()?;
+        return plan_grim_capture(
+            &ScreenshotTarget::Window {
+                window_id: target_id,
+            },
+            &fresh_mons,
+            &fresh_wins,
+        );
+    }
+
     plan_grim_capture(target, &mons, &wins)
 }
 
@@ -1668,5 +1751,430 @@ mod tests {
                 "Substring Floating",
             ]
         );
+    }
+
+    #[test]
+    fn foreground_focus_mode_focuses_off_workspace_window_and_uses_refreshed_bounds() {
+        let initial_mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let initial_clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
+        let (initial_wins, _) = windows_from_clients(
+            &initial_clients,
+            &initial_mons,
+            Some("0x55d6df410f00"),
+            None,
+        );
+        let foot = initial_wins
+            .iter()
+            .find(|w| w.app.name == "foot")
+            .unwrap()
+            .clone();
+        assert!(!foot.on_screen);
+
+        let refreshed_bounds = Rect {
+            x: 24.0,
+            y: 52.0,
+            width: 1872.0,
+            height: 1004.0,
+        };
+        let mut post_mons = initial_mons.clone();
+        post_mons[0].active_workspace = HyprWorkspaceRef {
+            id: 1,
+            name: "1".into(),
+        };
+        let mut post_wins = initial_wins.clone();
+        for w in &mut post_wins {
+            if w.id == foot.id {
+                w.on_screen = true;
+                w.focused = true;
+                w.bounds = refreshed_bounds;
+            } else {
+                w.on_screen = false;
+                w.focused = false;
+            }
+        }
+
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let focused = std::cell::Cell::new(false);
+
+        let plan = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::Window { window_id: foot.id },
+            FocusMode::Foreground,
+            || {
+                events.borrow_mut().push("monitors".into());
+                Ok(if focused.get() {
+                    post_mons.clone()
+                } else {
+                    initial_mons.clone()
+                })
+            },
+            || {
+                events.borrow_mut().push("windows".into());
+                Ok(if focused.get() {
+                    post_wins.clone()
+                } else {
+                    initial_wins.clone()
+                })
+            },
+            |id| {
+                events.borrow_mut().push(format!("focus:{id}"));
+                assert_eq!(id, foot.id);
+                focused.set(true);
+                Ok(post_wins.iter().find(|w| w.id == id).unwrap().clone())
+            },
+            || {
+                events.borrow_mut().push("settle".into());
+            },
+        )
+        .unwrap();
+
+        assert_eq!(plan.output, None);
+        assert_eq!(plan.region, Some(refreshed_bounds));
+        assert_eq!(plan.logical_bounds, refreshed_bounds);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "monitors".to_string(),
+                "windows".to_string(),
+                format!("focus:{}", foot.id),
+                "settle".to_string(),
+                "monitors".to_string(),
+                "windows".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn foreground_focus_mode_focuses_off_workspace_and_occluded_app_targets() {
+        let initial_mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let initial_clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
+        let (initial_wins, _) = windows_from_clients(
+            &initial_clients,
+            &initial_mons,
+            Some("0x55d6df410f00"),
+            None,
+        );
+        let foot = initial_wins
+            .iter()
+            .find(|w| w.app.name == "foot")
+            .unwrap()
+            .clone();
+        let chrome = initial_wins
+            .iter()
+            .find(|w| w.app.name == "google-chrome")
+            .unwrap()
+            .clone();
+        assert!(!foot.on_screen);
+        assert!(chrome.on_screen);
+
+        // 1. Off-workspace App target focuses its window, switches workspace, and uses new bounds.
+        let foot_post_bounds = Rect {
+            x: 16.0,
+            y: 40.0,
+            width: 1888.0,
+            height: 1024.0,
+        };
+        let mut foot_post_mons = initial_mons.clone();
+        foot_post_mons[0].active_workspace = HyprWorkspaceRef {
+            id: 1,
+            name: "1".into(),
+        };
+        let mut foot_post_wins = initial_wins.clone();
+        for w in &mut foot_post_wins {
+            if w.id == foot.id {
+                w.on_screen = true;
+                w.focused = true;
+                w.bounds = foot_post_bounds;
+            } else {
+                w.on_screen = false;
+                w.focused = false;
+            }
+        }
+        let focused_ids = std::cell::RefCell::new(Vec::<u32>::new());
+        let settled = std::cell::Cell::new(0usize);
+        let app_plan = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::App { app: "foot".into() },
+            FocusMode::Foreground,
+            || {
+                Ok(if focused_ids.borrow().is_empty() {
+                    initial_mons.clone()
+                } else {
+                    foot_post_mons.clone()
+                })
+            },
+            || {
+                Ok(if focused_ids.borrow().is_empty() {
+                    initial_wins.clone()
+                } else {
+                    foot_post_wins.clone()
+                })
+            },
+            |id| {
+                focused_ids.borrow_mut().push(id);
+                Ok(foot_post_wins.iter().find(|w| w.id == id).unwrap().clone())
+            },
+            || settled.set(settled.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(*focused_ids.borrow(), vec![foot.id]);
+        assert_eq!(settled.get(), 1);
+        assert_eq!(app_plan.region, Some(foot_post_bounds));
+        assert_eq!(app_plan.logical_bounds, foot_post_bounds);
+
+        // 2. On-screen but occluded App / Window targets still focus/raise and pick refreshed bounds.
+        let chrome_raised_bounds = Rect {
+            x: 0.0,
+            y: 32.0,
+            width: 1920.0,
+            height: 1048.0,
+        };
+        let mut chrome_post_wins = initial_wins.clone();
+        for w in &mut chrome_post_wins {
+            if w.id == chrome.id {
+                w.bounds = chrome_raised_bounds;
+                w.focused = true;
+                w.on_screen = true;
+            }
+        }
+        for target in [
+            ScreenshotTarget::App {
+                app: "google-chrome".into(),
+            },
+            ScreenshotTarget::Window {
+                window_id: chrome.id,
+            },
+        ] {
+            let calls = std::cell::RefCell::new(Vec::<u32>::new());
+            let plan = resolve_grim_capture_plan_with(
+                &target,
+                FocusMode::Foreground,
+                || Ok(initial_mons.clone()),
+                || {
+                    Ok(if calls.borrow().is_empty() {
+                        initial_wins.clone()
+                    } else {
+                        chrome_post_wins.clone()
+                    })
+                },
+                |id| {
+                    calls.borrow_mut().push(id);
+                    Ok(chrome_post_wins
+                        .iter()
+                        .find(|w| w.id == id)
+                        .unwrap()
+                        .clone())
+                },
+                || {},
+            )
+            .unwrap();
+            assert_eq!(*calls.borrow(), vec![chrome.id]);
+            assert_eq!(plan.region, Some(chrome_raised_bounds));
+            assert_eq!(plan.logical_bounds, chrome_raised_bounds);
+        }
+    }
+
+    #[test]
+    fn auto_and_background_focus_modes_never_focus_and_reject_off_workspace_windows() {
+        let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
+        let (wins, _) = windows_from_clients(&clients, &mons, Some("0x55d6df410f00"), None);
+        let foot = wins.iter().find(|w| w.app.name == "foot").unwrap();
+        let chrome = wins.iter().find(|w| w.app.name == "google-chrome").unwrap();
+
+        for mode in [FocusMode::Auto, FocusMode::Background] {
+            // Off-workspace Window and App targets must fail with the existing BackendError + Next hint
+            // and never invoke focus_window or settle.
+            for target in [
+                ScreenshotTarget::Window { window_id: foot.id },
+                ScreenshotTarget::App { app: "foot".into() },
+            ] {
+                let mon_calls = std::cell::Cell::new(0usize);
+                let win_calls = std::cell::Cell::new(0usize);
+                let err = resolve_grim_capture_plan_with(
+                    &target,
+                    mode,
+                    || {
+                        mon_calls.set(mon_calls.get() + 1);
+                        Ok(mons.clone())
+                    },
+                    || {
+                        win_calls.set(win_calls.get() + 1);
+                        Ok(wins.clone())
+                    },
+                    |_| panic!("focus_window must not be called in {mode:?}"),
+                    || panic!("settle must not be called in {mode:?}"),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::BackendError);
+                assert!(err.message.contains("active Hyprland workspace"));
+                assert!(
+                    err.next
+                        .as_deref()
+                        .is_some_and(|n| n.contains("act(focus_window)"))
+                );
+                assert_eq!(mon_calls.get(), 1);
+                assert_eq!(win_calls.get(), 1);
+            }
+
+            // On-screen Window and App targets succeed without focusing.
+            for target in [
+                ScreenshotTarget::Window {
+                    window_id: chrome.id,
+                },
+                ScreenshotTarget::App {
+                    app: "google-chrome".into(),
+                },
+            ] {
+                let plan = resolve_grim_capture_plan_with(
+                    &target,
+                    mode,
+                    || Ok(mons.clone()),
+                    || Ok(wins.clone()),
+                    |_| panic!("focus_window must not be called in {mode:?}"),
+                    || panic!("settle must not be called in {mode:?}"),
+                )
+                .unwrap();
+                assert_eq!(plan.region, Some(chrome.bounds));
+            }
+        }
+    }
+
+    #[test]
+    fn display_and_region_targets_never_focus_in_any_focus_mode() {
+        let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let targets = [
+            ScreenshotTarget::Display { index: None },
+            ScreenshotTarget::Display { index: Some(0) },
+            ScreenshotTarget::Region {
+                x: 10.0,
+                y: 20.0,
+                width: 400.0,
+                height: 300.0,
+                display: Some(0),
+            },
+        ];
+
+        for mode in [
+            FocusMode::Auto,
+            FocusMode::Background,
+            FocusMode::Foreground,
+        ] {
+            for target in &targets {
+                let mon_calls = std::cell::Cell::new(0usize);
+                let plan = resolve_grim_capture_plan_with(
+                    target,
+                    mode,
+                    || {
+                        mon_calls.set(mon_calls.get() + 1);
+                        Ok(mons.clone())
+                    },
+                    || panic!("fetch_windows must not be called for {target:?}"),
+                    |_| panic!("focus_window must not be called for {target:?} in {mode:?}"),
+                    || panic!("settle must not be called for {target:?} in {mode:?}"),
+                )
+                .unwrap();
+                assert_eq!(mon_calls.get(), 1);
+                match target {
+                    ScreenshotTarget::Display { .. } => {
+                        assert_eq!(plan.output.as_deref(), Some("HEADLESS-1"));
+                    }
+                    ScreenshotTarget::Region { .. } => {
+                        assert_eq!(plan.output, None);
+                        assert!(plan.region.is_some());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_focus_mode_short_circuits_on_lock_dpms_missing_target_and_focus_errors() {
+        let mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
+        let (wins, _) = windows_from_clients(&clients, &mons, Some("0x55d6df410f00"), None);
+        let foot = wins.iter().find(|w| w.app.name == "foot").unwrap();
+
+        // 1. Locked monitor fails before fetching windows or focusing.
+        let mut locked = mons.clone();
+        locked[0].solitary_blocked_by.push("LOCK".into());
+        let err = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::Window { window_id: foot.id },
+            FocusMode::Foreground,
+            || Ok(locked.clone()),
+            || panic!("fetch_windows must not run when session is locked"),
+            |_| panic!("focus_window must not run when session is locked"),
+            || panic!("settle must not run when session is locked"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScreenLocked);
+
+        // 2. All DPMS-off monitors fail before fetching windows or focusing.
+        let mut asleep = mons.clone();
+        asleep[0].dpms_status = false;
+        let err = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::App { app: "foot".into() },
+            FocusMode::Foreground,
+            || Ok(asleep.clone()),
+            || panic!("fetch_windows must not run when all displays have DPMS off"),
+            |_| panic!("focus_window must not run when all displays have DPMS off"),
+            || panic!("settle must not run when all displays have DPMS off"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        // 3. Missing window / app fails with NotFound before focusing.
+        let err = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::Window { window_id: 999_999 },
+            FocusMode::Foreground,
+            || Ok(mons.clone()),
+            || Ok(wins.clone()),
+            |_| panic!("focus_window must not run for nonexistent window"),
+            || panic!("settle must not run for nonexistent window"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        let err = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::App {
+                app: "nonexistent-app".into(),
+            },
+            FocusMode::Foreground,
+            || Ok(mons.clone()),
+            || Ok(wins.clone()),
+            |_| panic!("focus_window must not run for nonexistent app"),
+            || panic!("settle must not run for nonexistent app"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        // 4. Focus error propagates immediately without settling or re-querying.
+        let mon_calls = std::cell::Cell::new(0usize);
+        let err = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::Window { window_id: foot.id },
+            FocusMode::Foreground,
+            || {
+                mon_calls.set(mon_calls.get() + 1);
+                Ok(mons.clone())
+            },
+            || Ok(wins.clone()),
+            |_| Err(RpcError::new(ErrorCode::Timeout, "hyprctl focus timed out")),
+            || panic!("settle must not run after focus error"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(mon_calls.get(), 1);
+
+        // 5. If window remains off-screen after focusing, post-focus planning still rejects cleanly.
+        let err = resolve_grim_capture_plan_with(
+            &ScreenshotTarget::Window { window_id: foot.id },
+            FocusMode::Foreground,
+            || Ok(mons.clone()),
+            || Ok(wins.clone()),
+            |_| Ok(foot.clone()),
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.message.contains("active Hyprland workspace"));
     }
 }
