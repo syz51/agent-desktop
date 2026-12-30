@@ -2894,10 +2894,15 @@ impl DesktopEngine {
     fn resolve_target_point(
         &self,
         target: &Target,
-    ) -> Result<(Point, Option<ActPostTarget>), RpcError> {
+        policy: &PolicyConfig,
+    ) -> Result<ResolvedTargetPoint, RpcError> {
         match target {
             Target::Ref { ref_id } => {
                 let resolved = self.backend.resolve_ref(ref_id)?;
+                // Enforce deny_apps and session scope before inspecting bounds so denied or
+                // out-of-scope refs always fail with PolicyDenied (matching inspect_step_plan,
+                // Click, and Scroll).
+                self.check_app_policy_read_only(&resolved.app, policy, false)?;
                 let post_target = post_target_from_resolved(&resolved);
                 let point = resolved
                     .bounds
@@ -2910,7 +2915,11 @@ impl DesktopEngine {
                             "Take a fresh snapshot or screenshot.",
                         )
                     })?;
-                Ok((point, post_target))
+                Ok(ResolvedTargetPoint {
+                    point,
+                    post_target,
+                    ref_app: Some(resolved.app),
+                })
             }
             Target::Point { x, y, display } => {
                 if let Some(idx) = display {
@@ -2936,26 +2945,38 @@ impl DesktopEngine {
                         }
                     };
                     if let Some(shot) = matching_shot {
-                        let pt = screenshot_to_global(
+                        let point = screenshot_to_global(
                             shot.display_bounds,
                             shot.width,
                             shot.height,
                             *x,
                             *y,
                         )?;
-                        return Ok((pt, None));
+                        return Ok(ResolvedTargetPoint {
+                            point,
+                            post_target: None,
+                            ref_app: None,
+                        });
                     }
-                    let pt = display_local_to_global(disp.bounds, *x, *y)?;
-                    return Ok((pt, None));
+                    let point = display_local_to_global(disp.bounds, *x, *y)?;
+                    return Ok(ResolvedTargetPoint {
+                        point,
+                        post_target: None,
+                        ref_app: None,
+                    });
                 }
                 let cached_shot = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.last_shot.clone()
                 };
                 if let Some(shot) = cached_shot {
-                    let pt =
+                    let point =
                         screenshot_to_global(shot.display_bounds, shot.width, shot.height, *x, *y)?;
-                    return Ok((pt, None));
+                    return Ok(ResolvedTargetPoint {
+                        point,
+                        post_target: None,
+                        ref_app: None,
+                    });
                 }
                 // Fallback: if no screenshot has been taken yet and coordinates are direct display
                 // points (e.g. from snapshot bounds), validate finiteness and pass through directly.
@@ -2965,13 +2986,37 @@ impl DesktopEngine {
                         "point coordinates must be finite numbers",
                     ));
                 }
-                Ok((Point { x: *x, y: *y }, None))
+                Ok(ResolvedTargetPoint {
+                    point: Point { x: *x, y: *y },
+                    post_target: None,
+                    ref_app: None,
+                })
             }
             Target::Query { .. } => Err(RpcError::new(
                 ErrorCode::Internal,
                 "query target must be resolved to a ref before point resolution",
             )),
         }
+    }
+
+    fn ensure_target_point_allowed(
+        &self,
+        resolved: &ResolvedTargetPoint,
+        policy: &PolicyConfig,
+        already_confirmed: bool,
+    ) -> Result<(), RpcError> {
+        if let Some(ref_app) = resolved.ref_app.as_ref() {
+            self.ensure_app_allowed_with_options(ref_app, policy, false, already_confirmed)?;
+        }
+        if let Some(top_app) = self.backend.app_at_point(resolved.point)?
+            && resolved
+                .ref_app
+                .as_ref()
+                .is_none_or(|ref_app| !same_policy_app(ref_app, &top_app))
+        {
+            self.ensure_app_allowed_with_options(&top_app, policy, false, already_confirmed)?;
+        }
+        Ok(())
     }
 
     fn resolve_usable_post_target(
@@ -3930,7 +3975,7 @@ impl DesktopEngine {
                         })
                     }
                     Target::Point { .. } => {
-                        let (pt, _) = self.resolve_target_point(target)?;
+                        let pt = self.resolve_target_point(target, policy)?.point;
                         let (policy_confirm, app_suffix) = match self.backend.app_at_point(pt)? {
                             Some(app) => {
                                 let c = self.check_app_policy_read_only(&app, policy, false)?;
@@ -4068,7 +4113,7 @@ impl DesktopEngine {
                     })
                 }
                 Target::Point { .. } => {
-                    let (pt, _) = self.resolve_target_point(target)?;
+                    let pt = self.resolve_target_point(target, policy)?.point;
                     let policy_confirm = match self.backend.app_at_point(pt)? {
                         Some(app) => self.check_app_policy_read_only(&app, policy, false)?,
                         None => false,
@@ -4193,7 +4238,7 @@ impl DesktopEngine {
                         })
                     }
                     Target::Point { .. } => {
-                        let (pt, _) = self.resolve_target_point(target)?;
+                        let pt = self.resolve_target_point(target, policy)?.point;
                         let policy_confirm = match self.backend.app_at_point(pt)? {
                             Some(app) => self.check_app_policy_read_only(&app, policy, false)?,
                             None => false,
@@ -4734,7 +4779,7 @@ impl DesktopEngine {
                 ))
             }
             Target::Point { .. } => {
-                let (pt, _) = self.resolve_target_point(target)?;
+                let pt = self.resolve_target_point(target, policy)?.point;
                 let c = match self.backend.app_at_point(pt)? {
                     Some(app) => self.check_app_policy_read_only(&app, policy, false)?,
                     None => false,
@@ -4852,7 +4897,7 @@ impl DesktopEngine {
                             .with_optional_target(post_target))
                     }
                     point_target @ Target::Point { display, .. } => {
-                        let (p, _) = self.resolve_target_point(&point_target)?;
+                        let p = self.resolve_target_point(&point_target, policy)?.point;
                         if let Some(app) = self.backend.app_at_point(p)? {
                             self.ensure_app_allowed_with_options(
                                 &app,
@@ -4904,13 +4949,11 @@ impl DesktopEngine {
                         ..
                     }
                 );
-                let (p, post_target) = self.resolve_target_point(&target)?;
-                if let Some(app) = self.backend.app_at_point(p)? {
-                    self.ensure_app_allowed_with_options(&app, policy, false, already_confirmed)?;
-                }
-                let info = self.backend.hover_point(p, focus_mode)?;
+                let resolved = self.resolve_target_point(&target, policy)?;
+                self.ensure_target_point_allowed(&resolved, policy, already_confirmed)?;
+                let info = self.backend.hover_point(resolved.point, focus_mode)?;
                 let mut run = StepRun::mutating(info.detail, info.used_background)
-                    .with_optional_target(post_target);
+                    .with_optional_target(resolved.post_target);
                 if explicit_display {
                     run.post_target = PostTargetUpdate::Clear;
                 }
@@ -4962,7 +5005,7 @@ impl DesktopEngine {
                     }
                     other => other,
                 };
-                let (p1, from_target) = self.resolve_target_point(&from)?;
+                let from_resolved = self.resolve_target_point(&from, policy)?;
                 let to = match to {
                     Target::Query {
                         query,
@@ -4980,23 +5023,21 @@ impl DesktopEngine {
                             policy,
                             active_sid,
                             already_confirmed,
-                            from_target.as_ref().or(post_target_hint),
+                            from_resolved.post_target.as_ref().or(post_target_hint),
                         )?;
                         Target::Ref { ref_id }
                     }
                     other => other,
                 };
                 let explicit_display = from_explicit_display || to_explicit_display;
-                let (p2, to_target) = self.resolve_target_point(&to)?;
-                if let Some(app) = self.backend.app_at_point(p1)? {
-                    self.ensure_app_allowed_with_options(&app, policy, false, already_confirmed)?;
-                }
-                if let Some(app) = self.backend.app_at_point(p2)? {
-                    self.ensure_app_allowed_with_options(&app, policy, false, already_confirmed)?;
-                }
-                let info = self.backend.drag(p1, p2, mods, focus_mode)?;
+                let to_resolved = self.resolve_target_point(&to, policy)?;
+                self.ensure_target_point_allowed(&from_resolved, policy, already_confirmed)?;
+                self.ensure_target_point_allowed(&to_resolved, policy, already_confirmed)?;
+                let info =
+                    self.backend
+                        .drag(from_resolved.point, to_resolved.point, mods, focus_mode)?;
                 let mut run = StepRun::mutating(info.detail, info.used_background)
-                    .with_optional_target(to_target.or(from_target));
+                    .with_optional_target(to_resolved.post_target.or(from_resolved.post_target));
                 if explicit_display && run.post_target == PostTargetUpdate::Keep {
                     run.post_target = PostTargetUpdate::Clear;
                 }
@@ -5062,8 +5103,8 @@ impl DesktopEngine {
                             .with_optional_target(post_target))
                     }
                     point_target @ Target::Point { display, .. } => {
-                        let (p, post_target) = self.resolve_target_point(&point_target)?;
-                        if let Some(app) = self.backend.app_at_point(p)? {
+                        let resolved = self.resolve_target_point(&point_target, policy)?;
+                        if let Some(app) = self.backend.app_at_point(resolved.point)? {
                             self.ensure_app_allowed_with_options(
                                 &app,
                                 policy,
@@ -5071,9 +5112,11 @@ impl DesktopEngine {
                                 already_confirmed,
                             )?;
                         }
-                        let info = self.backend.scroll(p, direction, amount, focus_mode)?;
+                        let info =
+                            self.backend
+                                .scroll(resolved.point, direction, amount, focus_mode)?;
                         let mut run = StepRun::mutating(info.detail, info.used_background)
-                            .with_optional_target(post_target);
+                            .with_optional_target(resolved.post_target);
                         if display.is_some() {
                             run.post_target = PostTargetUpdate::Clear;
                         }
@@ -6003,6 +6046,16 @@ const CONFIRM_ACCENT_COLOR: OverlayColor = OverlayColor {
     b: 0.043,
     a: 1.0,
 };
+
+struct ResolvedTargetPoint {
+    point: Point,
+    post_target: Option<ActPostTarget>,
+    ref_app: Option<AppInfo>,
+}
+
+fn same_policy_app(a: &AppInfo, b: &AppInfo) -> bool {
+    a.name == b.name && a.bundle_id == b.bundle_id && a.path == b.path
+}
 
 struct StepPlan {
     summary: String,
@@ -10026,5 +10079,634 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
         assert_eq!(err.message, "hung app");
+    }
+
+    #[test]
+    fn hover_and_drag_enforce_deny_and_scope_policy_on_ref_owners() {
+        use std::collections::HashMap;
+
+        use desktop_proto::ElementAction;
+
+        use crate::backend::ResolvedRef;
+
+        let notes_app = AppInfo {
+            name: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+            pid: Some(100),
+            path: Some("/System/Applications/Notes.app".into()),
+            running: true,
+        };
+        let denied_app = AppInfo {
+            name: "1Password".into(),
+            bundle_id: Some("com.1password.1password".into()),
+            pid: Some(200),
+            path: Some("/Applications/1Password.app".into()),
+            running: true,
+        };
+        let mail_app = AppInfo {
+            name: "Mail".into(),
+            bundle_id: Some("com.apple.mail".into()),
+            pid: Some(300),
+            path: Some("/System/Applications/Mail.app".into()),
+            running: true,
+        };
+
+        let make_refs = || {
+            let mut refs = HashMap::new();
+            refs.insert(
+                "@e1".to_string(),
+                ResolvedRef {
+                    ref_id: "@e1".into(),
+                    app: notes_app.clone(),
+                    window_id: Some(101),
+                    bounds: Some(Rect {
+                        x: 100.0,
+                        y: 100.0,
+                        width: 80.0,
+                        height: 28.0,
+                    }),
+                    actions: vec![ElementAction::Press],
+                },
+            );
+            refs.insert(
+                "@e2".to_string(),
+                ResolvedRef {
+                    ref_id: "@e2".into(),
+                    app: denied_app.clone(),
+                    window_id: Some(202),
+                    bounds: Some(Rect {
+                        x: 200.0,
+                        y: 200.0,
+                        width: 80.0,
+                        height: 28.0,
+                    }),
+                    actions: vec![ElementAction::Press],
+                },
+            );
+            refs.insert(
+                "@e3".to_string(),
+                ResolvedRef {
+                    ref_id: "@e3".into(),
+                    app: mail_app.clone(),
+                    window_id: Some(303),
+                    bounds: Some(Rect {
+                        x: 300.0,
+                        y: 300.0,
+                        width: 80.0,
+                        height: 28.0,
+                    }),
+                    actions: vec![ElementAction::Press],
+                },
+            );
+            refs.insert(
+                "@e4".to_string(),
+                ResolvedRef {
+                    ref_id: "@e4".into(),
+                    app: denied_app.clone(),
+                    window_id: Some(202),
+                    bounds: None,
+                    actions: vec![ElementAction::Press],
+                },
+            );
+            refs
+        };
+
+        for (label, point_app) in [
+            ("app_at_point=None", None),
+            ("app_at_point=allowed(Notes)", Some(notes_app.clone())),
+        ] {
+            // 1. deny_apps policy enforced on Target::Ref owners for Hover and Drag (from & to).
+            let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+            let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+            backend.enable_lru_refs();
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .lru_refs
+                .as_mut()
+                .unwrap()
+                .insert("snap-1", make_refs());
+            backend.state.lock().unwrap().app_at_point_override = Some(point_app.clone());
+
+            let tmp = TempDir::new().unwrap();
+            let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+            policy_store
+                .save(&PolicyConfig {
+                    mode: PolicyMode::Open,
+                    deny_apps: vec!["1Password".into()],
+                    ..PolicyConfig::default()
+                })
+                .unwrap();
+            let engine = DesktopEngine::new(
+                backend.clone(),
+                clock,
+                policy_store,
+                AuditLog::new(tmp.path()),
+            );
+
+            let run_act = |steps: Vec<ActionStep>, dry_run: bool| match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps,
+                        dry_run,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+
+            let denied_cases: Vec<(&str, ActionStep)> = vec![
+                (
+                    "hover denied ref",
+                    ActionStep::Hover {
+                        target: Target::Ref {
+                            ref_id: "@e2".into(),
+                        },
+                        confirm: false,
+                    },
+                ),
+                (
+                    "hover denied ref without bounds",
+                    ActionStep::Hover {
+                        target: Target::Ref {
+                            ref_id: "@e4".into(),
+                        },
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag from denied ref to allowed ref",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e2".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag from allowed ref to denied ref",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e2".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag from denied ref without bounds to allowed ref",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e4".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag from allowed ref to denied ref without bounds",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e4".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+            ];
+
+            for (case_name, step) in denied_cases {
+                for dry_run in [true, false] {
+                    let res = run_act(vec![step.clone()], dry_run);
+                    assert_eq!(
+                        res.completed, 0,
+                        "{label} / {case_name} (dry_run={dry_run}) must not complete"
+                    );
+                    assert_eq!(
+                        res.error.as_ref().map(|e| e.code),
+                        Some(ErrorCode::PolicyDenied),
+                        "{label} / {case_name} (dry_run={dry_run}) must fail with PolicyDenied"
+                    );
+                }
+            }
+            {
+                let st = backend.state.lock().unwrap();
+                assert!(
+                    st.hover_calls.is_empty(),
+                    "{label}: denied hover must make zero hover_point calls"
+                );
+                assert!(
+                    st.drag_calls.is_empty(),
+                    "{label}: denied drag must make zero drag calls"
+                );
+            }
+
+            // 2. session_start(apps=["Notes"]) rejects out-of-scope Mail ref (@e3) on Hover & Drag.
+            let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+            let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+            backend.enable_lru_refs();
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .lru_refs
+                .as_mut()
+                .unwrap()
+                .insert("snap-1", make_refs());
+            backend.state.lock().unwrap().app_at_point_override = Some(point_app.clone());
+
+            let tmp = TempDir::new().unwrap();
+            let engine = DesktopEngine::new(
+                backend.clone(),
+                clock,
+                PolicyStore::new(tmp.path().join("policy.toml")),
+                AuditLog::new(tmp.path()),
+            );
+
+            let sid = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::SessionStart(SessionStartParams {
+                        reason: Some("scoped test".into()),
+                        apps: Some(vec!["Notes".into()]),
+                        wait_for_lease_ms: None,
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Session { lease, .. } => lease.session_id,
+                other => panic!("expected Session, got {other:?}"),
+            };
+
+            let run_scoped_act = |steps: Vec<ActionStep>, dry_run: bool| match engine
+                .handle(
+                    Some(1),
+                    Some(&sid),
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps,
+                        dry_run,
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+
+            let out_of_scope_cases: Vec<(&str, ActionStep)> = vec![
+                (
+                    "hover out-of-scope ref",
+                    ActionStep::Hover {
+                        target: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag from out-of-scope ref to in-scope ref",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag from in-scope ref to out-of-scope ref",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e1".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+            ];
+
+            for (case_name, step) in out_of_scope_cases {
+                for dry_run in [true, false] {
+                    let res = run_scoped_act(vec![step.clone()], dry_run);
+                    assert_eq!(
+                        res.completed, 0,
+                        "{label} / {case_name} (dry_run={dry_run}) must not complete"
+                    );
+                    assert_eq!(
+                        res.error.as_ref().map(|e| e.code),
+                        Some(ErrorCode::PolicyDenied),
+                        "{label} / {case_name} (dry_run={dry_run}) must fail with PolicyDenied"
+                    );
+                }
+            }
+            {
+                let st = backend.state.lock().unwrap();
+                assert!(st.hover_calls.is_empty());
+                assert!(st.drag_calls.is_empty());
+            }
+
+            // Positive check: in-scope @e1 Hover and Drag succeed.
+            let ok_hover = run_scoped_act(
+                vec![ActionStep::Hover {
+                    target: Target::Ref {
+                        ref_id: "@e1".into(),
+                    },
+                    confirm: false,
+                }],
+                false,
+            );
+            assert!(ok_hover.error.is_none(), "{label}: in-scope hover failed");
+            let ok_drag = run_scoped_act(
+                vec![ActionStep::Drag {
+                    from: Target::Ref {
+                        ref_id: "@e1".into(),
+                    },
+                    to: Target::Ref {
+                        ref_id: "@e1".into(),
+                    },
+                    modifiers: vec![],
+                    confirm: false,
+                }],
+                false,
+            );
+            assert!(ok_drag.error.is_none(), "{label}: in-scope drag failed");
+            {
+                let st = backend.state.lock().unwrap();
+                assert_eq!(st.hover_calls.len(), 1);
+                assert_eq!(st.drag_calls.len(), 1);
+            }
+        }
+
+        // 3. Allowed ref occluded by a denied app at app_at_point is still rejected.
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.enable_lru_refs();
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .lru_refs
+            .as_mut()
+            .unwrap()
+            .insert("snap-1", make_refs());
+        backend.state.lock().unwrap().app_at_point_override = Some(Some(denied_app));
+
+        let tmp = TempDir::new().unwrap();
+        let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+        policy_store
+            .save(&PolicyConfig {
+                mode: PolicyMode::Open,
+                deny_apps: vec!["1Password".into()],
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock,
+            policy_store,
+            AuditLog::new(tmp.path()),
+        );
+
+        for step in [
+            ActionStep::Hover {
+                target: Target::Ref {
+                    ref_id: "@e1".into(),
+                },
+                confirm: false,
+            },
+            ActionStep::Drag {
+                from: Target::Ref {
+                    ref_id: "@e1".into(),
+                },
+                to: Target::Ref {
+                    ref_id: "@e1".into(),
+                },
+                modifiers: vec![],
+                confirm: false,
+            },
+        ] {
+            let res = match engine
+                .handle(
+                    Some(1),
+                    None,
+                    Some("agent"),
+                    RpcMethod::Act(ActParams {
+                        steps: vec![step],
+                        ..ActParams::default()
+                    }),
+                )
+                .unwrap()
+            {
+                RpcResult::Act(r) => *r,
+                other => panic!("expected Act, got {other:?}"),
+            };
+            assert_eq!(res.completed, 0);
+            assert_eq!(
+                res.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::PolicyDenied)
+            );
+        }
+        let st = backend.state.lock().unwrap();
+        assert!(st.hover_calls.is_empty());
+        assert!(st.drag_calls.is_empty());
+    }
+
+    #[test]
+    fn hover_and_drag_confirm_apps_prompt_once_without_duplicate_dialog() {
+        use crate::mock::MockConfirmOutcome;
+
+        let notes_app = AppInfo {
+            name: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+            pid: Some(100),
+            path: Some("/System/Applications/Notes.app".into()),
+            running: true,
+        };
+        let mail_app = AppInfo {
+            name: "Mail".into(),
+            bundle_id: Some("com.apple.mail".into()),
+            pid: Some(300),
+            path: Some("/System/Applications/Mail.app".into()),
+            running: true,
+        };
+
+        for (label, point_app) in [
+            ("app_at_point=None", None),
+            ("app_at_point=same(Notes)", Some(notes_app.clone())),
+        ] {
+            let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+            let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+            backend.state.lock().unwrap().resolved_ref_app = Some(notes_app.clone());
+            backend.state.lock().unwrap().app_at_point_override = Some(point_app);
+
+            let tmp = TempDir::new().unwrap();
+            let policy_store = PolicyStore::new(tmp.path().join("policy.toml"));
+            let policy = PolicyConfig {
+                mode: PolicyMode::Open,
+                confirm_apps: vec!["Notes".into(), "Mail".into()],
+                ..PolicyConfig::default()
+            };
+            policy_store.save(&policy).unwrap();
+            let engine = DesktopEngine::new(
+                backend.clone(),
+                clock,
+                policy_store,
+                AuditLog::new(tmp.path()),
+            );
+
+            for (name, step) in [
+                (
+                    "hover",
+                    ActionStep::Hover {
+                        target: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        confirm: false,
+                    },
+                ),
+                (
+                    "drag",
+                    ActionStep::Drag {
+                        from: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        to: Target::Ref {
+                            ref_id: "@e3".into(),
+                        },
+                        modifiers: vec![],
+                        confirm: false,
+                    },
+                ),
+            ] {
+                {
+                    let mut st = backend.state.lock().unwrap();
+                    st.confirm_step_calls.clear();
+                    st.confirm_dialog_calls = 0;
+                    st.hover_calls.clear();
+                    st.drag_calls.clear();
+                    st.scripted_confirm_outcomes
+                        .push_back(MockConfirmOutcome::Allow);
+                }
+                let allowed = match engine
+                    .handle(
+                        Some(1),
+                        None,
+                        Some("agent"),
+                        RpcMethod::Act(ActParams {
+                            steps: vec![step.clone()],
+                            ..ActParams::default()
+                        }),
+                    )
+                    .unwrap()
+                {
+                    RpcResult::Act(r) => *r,
+                    other => panic!("expected Act, got {other:?}"),
+                };
+                assert_eq!(allowed.completed, 1, "{label}/{name} allow must complete");
+                assert_eq!(allowed.steps[0].confirmed, Some(true));
+                {
+                    let st = backend.state.lock().unwrap();
+                    assert_eq!(
+                        st.confirm_step_calls.len(),
+                        1,
+                        "{label}/{name} must prompt nonblocking confirm once"
+                    );
+                    assert_eq!(
+                        st.confirm_dialog_calls, 0,
+                        "{label}/{name} must not open fallback confirm_dialog after confirm_step"
+                    );
+                }
+
+                {
+                    let mut st = backend.state.lock().unwrap();
+                    st.hover_calls.clear();
+                    st.drag_calls.clear();
+                    st.scripted_confirm_outcomes
+                        .push_back(MockConfirmOutcome::Cancel);
+                }
+                let cancelled = match engine
+                    .handle(
+                        Some(1),
+                        None,
+                        Some("agent"),
+                        RpcMethod::Act(ActParams {
+                            steps: vec![step],
+                            ..ActParams::default()
+                        }),
+                    )
+                    .unwrap()
+                {
+                    RpcResult::Act(r) => *r,
+                    other => panic!("expected Act, got {other:?}"),
+                };
+                assert_eq!(cancelled.completed, 0);
+                assert_eq!(
+                    cancelled.error.as_ref().map(|e| e.code),
+                    Some(ErrorCode::PolicyDenied)
+                );
+                let st = backend.state.lock().unwrap();
+                assert!(st.hover_calls.is_empty());
+                assert!(st.drag_calls.is_empty());
+            }
+
+            // Directly verify ensure_target_point_allowed skips duplicate confirm_dialog when
+            // ref_app and app_at_point have identical policy identity, and checks both when distinct.
+            let resolved = ResolvedTargetPoint {
+                point: Point { x: 100.0, y: 100.0 },
+                post_target: None,
+                ref_app: Some(notes_app.clone()),
+            };
+            backend.state.lock().unwrap().confirm_dialog_calls = 0;
+            backend.state.lock().unwrap().app_at_point_override = Some(Some(notes_app.clone()));
+            engine
+                .ensure_target_point_allowed(&resolved, &policy, false)
+                .unwrap();
+            assert_eq!(
+                backend.state.lock().unwrap().confirm_dialog_calls,
+                1,
+                "{label}: identical ref_app and app_at_point must only prompt once"
+            );
+
+            backend.state.lock().unwrap().confirm_dialog_calls = 0;
+            backend.state.lock().unwrap().app_at_point_override = Some(Some(mail_app.clone()));
+            engine
+                .ensure_target_point_allowed(&resolved, &policy, false)
+                .unwrap();
+            assert_eq!(
+                backend.state.lock().unwrap().confirm_dialog_calls,
+                2,
+                "{label}: distinct ref_app and app_at_point must both be checked"
+            );
+        }
     }
 }
