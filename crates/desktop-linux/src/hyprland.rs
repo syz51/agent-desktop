@@ -495,6 +495,40 @@ pub fn wake_display() -> Result<bool, RpcError> {
     Ok(true)
 }
 
+/// Parsed JSON output of `hyprctl cursorpos -j`.
+#[derive(Debug, Clone, Deserialize)]
+struct HyprCursorPos {
+    x: f64,
+    y: f64,
+}
+
+/// Parse the JSON output of `hyprctl cursorpos -j` into a global logical [`Point`].
+pub fn parse_cursor_pos_json(raw: &str) -> Result<Point, RpcError> {
+    let parsed: HyprCursorPos = serde_json::from_str(raw).map_err(|e| {
+        RpcError::new(
+            ErrorCode::BackendError,
+            format!("failed to parse hyprctl cursorpos JSON: {e}"),
+        )
+    })?;
+    if !parsed.x.is_finite() || !parsed.y.is_finite() {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            "hyprctl cursorpos returned non-finite coordinates",
+        ));
+    }
+    Ok(Point {
+        x: parsed.x,
+        y: parsed.y,
+    })
+}
+
+/// Query the current compositor cursor position in global logical coordinates via
+/// `hyprctl cursorpos -j`.
+pub fn cursor_position() -> Result<Point, RpcError> {
+    let raw = run_hyprctl(&["cursorpos", "-j"])?;
+    parse_cursor_pos_json(&raw)
+}
+
 /// Move the compositor cursor to exact global logical coordinates `(x, y)`.
 pub fn move_cursor(point: Point) -> Result<(), RpcError> {
     let x = point.x.round() as i32;
@@ -504,6 +538,39 @@ pub fn move_cursor(point: Point) -> Result<(), RpcError> {
     let ys = y.to_string();
     dispatch_lua_or_classic(&lua, &["movecursor", &xs, &ys])?;
     Ok(())
+}
+
+/// Query the currently focused Hyprland window's hex address via `hyprctl activewindow -j`.
+/// Returns `None` when no window is focused (empty workspace) or `hyprctl` fails.
+#[must_use]
+pub fn active_window_address() -> Option<String> {
+    run_hyprctl(&["activewindow", "-j"])
+        .ok()
+        .and_then(|raw| parse_active_window_address(&raw))
+}
+
+/// Return `true` when `clients` contains a mapped window matching `addr` (case-insensitively).
+#[must_use]
+pub fn window_address_exists_in_clients(clients: &[HyprClient], addr: &str) -> bool {
+    is_valid_hypr_address(addr)
+        && clients
+            .iter()
+            .any(|c| c.mapped && c.address.eq_ignore_ascii_case(addr))
+}
+
+/// Return `true` when a mapped Hyprland client with hex `addr` currently exists.
+#[must_use]
+pub fn window_address_exists(addr: &str) -> bool {
+    if !is_valid_hypr_address(addr) {
+        return false;
+    }
+    let Ok(raw) = run_hyprctl(&["clients", "-j"]) else {
+        return false;
+    };
+    let Ok(clients) = parse_clients_json(&raw) else {
+        return false;
+    };
+    window_address_exists_in_clients(&clients, addr)
 }
 
 pub fn parse_clients_json(raw: &str) -> Result<Vec<HyprClient>, RpcError> {
@@ -675,9 +742,9 @@ fn lookup_window_address(window_id: u32) -> Result<String, RpcError> {
         })
 }
 
-pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
-    let addr = lookup_window_address(window_id)?;
-    if !is_valid_hypr_address(&addr) {
+/// Focus a Hyprland window directly by its validated hex address without re-querying all windows.
+pub fn focus_window_address(addr: &str) -> Result<(), RpcError> {
+    if !is_valid_hypr_address(addr) {
         return Err(RpcError::new(
             ErrorCode::InvalidInput,
             format!("invalid Hyprland window address {addr:?}"),
@@ -686,6 +753,12 @@ pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
     let lua = format!(r#"hl.dispatch(hl.dsp.focus({{ window = "address:{addr}" }}))"#);
     let classic_arg = format!("address:{addr}");
     dispatch_lua_or_classic(&lua, &["focuswindow", &classic_arg])?;
+    Ok(())
+}
+
+pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
+    let addr = lookup_window_address(window_id)?;
+    focus_window_address(&addr)?;
 
     let wins = windows(None)?;
     wins.into_iter().find(|w| w.id == window_id).ok_or_else(|| {
@@ -2184,5 +2257,58 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
         assert!(err.message.contains("active Hyprland workspace"));
+    }
+
+    #[test]
+    fn parses_cursor_pos_json_valid_negative_fractional_and_rejects_malformed() {
+        assert_eq!(
+            parse_cursor_pos_json(r#"{"x": 960, "y": 540}"#).unwrap(),
+            Point { x: 960.0, y: 540.0 }
+        );
+        assert_eq!(
+            parse_cursor_pos_json("{\n  \"x\": -1920,\n  \"y\": -42\n}\n").unwrap(),
+            Point {
+                x: -1920.0,
+                y: -42.0
+            }
+        );
+        assert_eq!(
+            parse_cursor_pos_json(r#"{"x": 123.5, "y": 456.25, "extra": true}"#).unwrap(),
+            Point {
+                x: 123.5,
+                y: 456.25
+            }
+        );
+
+        for bad in [
+            "",
+            "{}",
+            r#"{"x": 10}"#,
+            r#"{"y": 20}"#,
+            r#"{"x": "10", "y": 20}"#,
+            "960, 540",
+        ] {
+            let err = parse_cursor_pos_json(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BackendError, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn window_address_exists_in_clients_checks_mapped_case_insensitively() {
+        let mut clients = parse_clients_json(SAMPLE_CLIENTS).unwrap();
+        assert!(window_address_exists_in_clients(&clients, "0x55d6df410f00"));
+        assert!(window_address_exists_in_clients(&clients, "0x55D6DF410F00"));
+        assert!(!window_address_exists_in_clients(&clients, "0xdeadbeef"));
+        assert!(!window_address_exists_in_clients(
+            &clients,
+            "not-an-address"
+        ));
+
+        // Unmapped client is treated as no longer existing.
+        clients[1].mapped = false;
+        assert!(!window_address_exists_in_clients(
+            &clients,
+            "0x55d6df410f00"
+        ));
     }
 }
