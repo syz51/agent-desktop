@@ -3431,6 +3431,189 @@ mod x11_cache_tests {
         let untargeted = select_snapshot_window(&wins, &SnapshotParams::default(), None);
         assert_eq!(untargeted.map(|w| w.id), Some(1));
     }
+
+    #[test]
+    fn begin_action_batch_gates_session_kind_and_focus_mode_on_linux_backend() {
+        let x11_backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        assert!(
+            x11_backend
+                .begin_action_batch(FocusMode::Foreground)
+                .is_none()
+        );
+        assert!(
+            x11_backend
+                .begin_action_batch(FocusMode::Background)
+                .is_none()
+        );
+        {
+            let guard = x11_backend.begin_action_batch(FocusMode::Auto);
+            assert!(
+                guard.is_some(),
+                "interactive X11 Auto batch must return a BatchFocusGuard"
+            );
+            assert!(x11_backend.batch_focus.lock().unwrap().is_some());
+        }
+        assert!(x11_backend.batch_focus.lock().unwrap().is_none());
+
+        let xvfb_backend = backend_with_session(SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        });
+        for mode in [
+            FocusMode::Auto,
+            FocusMode::Foreground,
+            FocusMode::Background,
+        ] {
+            assert!(
+                xvfb_backend.begin_action_batch(mode).is_none(),
+                "HeadlessXvfb must never return a BatchFocusGuard for {mode:?}"
+            );
+            assert!(
+                xvfb_backend.begin_action_batch_for(mode, true).is_none(),
+                "HeadlessXvfb must ignore Hyprland flag for {mode:?}"
+            );
+        }
+
+        let wayland_backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: Some(":99998".into()),
+        });
+        assert!(
+            wayland_backend
+                .begin_action_batch_for(FocusMode::Auto, false)
+                .is_none()
+        );
+        assert!(
+            wayland_backend
+                .begin_action_batch_for(FocusMode::Foreground, true)
+                .is_none()
+        );
+        assert!(
+            wayland_backend
+                .begin_action_batch_for(FocusMode::Background, true)
+                .is_none()
+        );
+        {
+            let guard = wayland_backend.begin_action_batch_for(FocusMode::Auto, true);
+            assert!(
+                guard.is_some(),
+                "Hyprland Wayland Auto batch must return a BatchFocusGuard"
+            );
+            assert!(wayland_backend.batch_focus.lock().unwrap().is_some());
+        }
+        assert!(wayland_backend.batch_focus.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn linux_backend_hid_and_move_window_steps_lazily_capture_once_and_restore_on_drop() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+
+        let pt = Point { x: 150.0, y: 250.0 };
+        let prev = SavedFocusWindow::X11(1001);
+        let other = SavedFocusWindow::X11(2002);
+
+        // Each of the 6 focus/cursor-borrowing methods must lazily capture before execution.
+        type StepInvoke = fn(&LinuxBackend);
+        let step_cases: [(&str, StepInvoke); 6] = [
+            ("click_point", |b| {
+                let _ = b.click_point(
+                    Point { x: 10.0, y: 20.0 },
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    FocusMode::Auto,
+                );
+            }),
+            ("hover_point", |b| {
+                let _ = b.hover_point(Point { x: 10.0, y: 20.0 }, FocusMode::Auto);
+            }),
+            ("drag", |b| {
+                let _ = b.drag(
+                    Point { x: 10.0, y: 20.0 },
+                    Point { x: 30.0, y: 40.0 },
+                    Modifiers::default(),
+                    FocusMode::Auto,
+                );
+            }),
+            ("scroll", |b| {
+                let _ = b.scroll(
+                    Point { x: 10.0, y: 20.0 },
+                    ScrollDirection::Down,
+                    2,
+                    FocusMode::Auto,
+                );
+            }),
+            ("set_text_hid", |b| {
+                let _ = b.set_text(None, "hi", false, false, TextMethod::Type, FocusMode::Auto);
+            }),
+            ("move_window", |b| {
+                let _ = b.move_window(42, Some(Point { x: 50.0, y: 60.0 }), None, FocusMode::Auto);
+            }),
+        ];
+
+        for (label, invoke) in step_cases {
+            let backend = backend_with_session(SessionKind::X11 {
+                display: ":99998".into(),
+            });
+            let ops = FakeBatchFocusOps::new(
+                Some(pt),
+                Some(prev.clone()),
+                Some(other.clone()),
+                vec![prev.clone()],
+            );
+            {
+                let _guard = begin_action_batch_with_ops(
+                    &backend.batch_focus,
+                    FocusMode::Auto,
+                    Arc::clone(&backend.stop_flag),
+                    Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+                )
+                .unwrap();
+
+                // Background-rejected HID calls must NOT trigger capture.
+                assert_eq!(
+                    backend
+                        .click_point(
+                            Point { x: 1.0, y: 2.0 },
+                            MouseButton::Left,
+                            1,
+                            Modifiers::default(),
+                            FocusMode::Background
+                        )
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::RequiresFocus
+                );
+                assert!(
+                    ops.events().is_empty(),
+                    "{label}: rejected Background call must not capture"
+                );
+
+                // First Auto call captures once; a second Auto call must not re-capture.
+                invoke(&backend);
+                invoke(&backend);
+                assert_eq!(
+                    ops.events(),
+                    vec![FakeEvent::Capture],
+                    "{label}: should lazily capture exactly once"
+                );
+            }
+
+            assert_eq!(
+                ops.events(),
+                vec![
+                    FakeEvent::Capture,
+                    FakeEvent::RestoreCursor(pt),
+                    FakeEvent::ActiveWindow,
+                    FakeEvent::WindowExists(prev.clone()),
+                    FakeEvent::FocusWindow(prev.clone()),
+                ],
+                "{label}: Drop should restore cursor and prior window once"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -3723,187 +3906,5 @@ mod linux_live_tests {
             display_scale_for_window(&[], Some(&mk_win(Some(0), 0.0, 0.0))),
             None
         );
-    }
-
-    #[test]
-    fn begin_action_batch_gates_session_kind_and_focus_mode_on_linux_backend() {
-        let x11_backend = backend_with_session(SessionKind::X11 {
-            display: ":99998".into(),
-        });
-        assert!(
-            x11_backend
-                .begin_action_batch(FocusMode::Foreground)
-                .is_none()
-        );
-        assert!(
-            x11_backend
-                .begin_action_batch(FocusMode::Background)
-                .is_none()
-        );
-        {
-            let guard = x11_backend.begin_action_batch(FocusMode::Auto);
-            assert!(
-                guard.is_some(),
-                "interactive X11 Auto batch must return a BatchFocusGuard"
-            );
-            assert!(x11_backend.batch_focus.lock().unwrap().is_some());
-        }
-        assert!(x11_backend.batch_focus.lock().unwrap().is_none());
-
-        let xvfb_backend = backend_with_session(SessionKind::HeadlessXvfb {
-            display: ":99998".into(),
-        });
-        for mode in [
-            FocusMode::Auto,
-            FocusMode::Foreground,
-            FocusMode::Background,
-        ] {
-            assert!(
-                xvfb_backend.begin_action_batch(mode).is_none(),
-                "HeadlessXvfb must never return a BatchFocusGuard for {mode:?}"
-            );
-            assert!(
-                xvfb_backend.begin_action_batch_for(mode, true).is_none(),
-                "HeadlessXvfb must ignore Hyprland flag for {mode:?}"
-            );
-        }
-
-        let wayland_backend = backend_with_session(SessionKind::Wayland {
-            wayland_display: "wayland-test-0".into(),
-            xwayland_display: Some(":99998".into()),
-        });
-        assert!(
-            wayland_backend
-                .begin_action_batch_for(FocusMode::Auto, false)
-                .is_none()
-        );
-        assert!(
-            wayland_backend
-                .begin_action_batch_for(FocusMode::Foreground, true)
-                .is_none()
-        );
-        assert!(
-            wayland_backend
-                .begin_action_batch_for(FocusMode::Background, true)
-                .is_none()
-        );
-        {
-            let guard = wayland_backend.begin_action_batch_for(FocusMode::Auto, true);
-            assert!(
-                guard.is_some(),
-                "Hyprland Wayland Auto batch must return a BatchFocusGuard"
-            );
-            assert!(wayland_backend.batch_focus.lock().unwrap().is_some());
-        }
-        assert!(wayland_backend.batch_focus.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn linux_backend_hid_and_move_window_steps_lazily_capture_once_and_restore_on_drop() {
-        use crate::batch_focus::SavedFocusWindow;
-        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
-
-        let pt = Point { x: 150.0, y: 250.0 };
-        let prev = SavedFocusWindow::X11(1001);
-        let other = SavedFocusWindow::X11(2002);
-
-        // Each of the 6 focus/cursor-borrowing methods must lazily capture before execution.
-        let step_cases: [(&str, fn(&LinuxBackend)); 6] = [
-            ("click_point", |b| {
-                let _ = b.click_point(
-                    Point { x: 10.0, y: 20.0 },
-                    MouseButton::Left,
-                    1,
-                    Modifiers::default(),
-                    FocusMode::Auto,
-                );
-            }),
-            ("hover_point", |b| {
-                let _ = b.hover_point(Point { x: 10.0, y: 20.0 }, FocusMode::Auto);
-            }),
-            ("drag", |b| {
-                let _ = b.drag(
-                    Point { x: 10.0, y: 20.0 },
-                    Point { x: 30.0, y: 40.0 },
-                    Modifiers::default(),
-                    FocusMode::Auto,
-                );
-            }),
-            ("scroll", |b| {
-                let _ = b.scroll(
-                    Point { x: 10.0, y: 20.0 },
-                    ScrollDirection::Down,
-                    2,
-                    FocusMode::Auto,
-                );
-            }),
-            ("set_text_hid", |b| {
-                let _ = b.set_text(None, "hi", false, false, TextMethod::Type, FocusMode::Auto);
-            }),
-            ("move_window", |b| {
-                let _ = b.move_window(42, Some(Point { x: 50.0, y: 60.0 }), None, FocusMode::Auto);
-            }),
-        ];
-
-        for (label, invoke) in step_cases {
-            let backend = backend_with_session(SessionKind::X11 {
-                display: ":99998".into(),
-            });
-            let ops = FakeBatchFocusOps::new(
-                Some(pt),
-                Some(prev.clone()),
-                Some(other.clone()),
-                vec![prev.clone()],
-            );
-            {
-                let _guard = begin_action_batch_with_ops(
-                    &backend.batch_focus,
-                    FocusMode::Auto,
-                    Arc::clone(&backend.stop_flag),
-                    Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
-                )
-                .unwrap();
-
-                // Background-rejected HID calls must NOT trigger capture.
-                assert_eq!(
-                    backend
-                        .click_point(
-                            Point { x: 1.0, y: 2.0 },
-                            MouseButton::Left,
-                            1,
-                            Modifiers::default(),
-                            FocusMode::Background
-                        )
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::RequiresFocus
-                );
-                assert!(
-                    ops.events().is_empty(),
-                    "{label}: rejected Background call must not capture"
-                );
-
-                // First Auto call captures once; a second Auto call must not re-capture.
-                invoke(&backend);
-                invoke(&backend);
-                assert_eq!(
-                    ops.events(),
-                    vec![FakeEvent::Capture],
-                    "{label}: should lazily capture exactly once"
-                );
-            }
-
-            assert_eq!(
-                ops.events(),
-                vec![
-                    FakeEvent::Capture,
-                    FakeEvent::RestoreCursor(pt),
-                    FakeEvent::ActiveWindow,
-                    FakeEvent::WindowExists(prev.clone()),
-                    FakeEvent::FocusWindow(prev.clone()),
-                ],
-                "{label}: Drop should restore cursor and prior window once"
-            );
-        }
     }
 }
