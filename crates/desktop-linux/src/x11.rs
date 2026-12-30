@@ -431,7 +431,9 @@ impl X11Session {
         Ok(wins.into_iter().next())
     }
 
-    pub fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
+    /// Dispatch EWMH `_NET_ACTIVE_WINDOW`, raise, and `SetInputFocus` for `window_id` without
+    /// enumerating all windows afterwards.
+    pub fn focus_window_raw(&self, window_id: u32) -> Result<(), RpcError> {
         let root = self.root();
         let data = ClientMessageData::from([1u32, CURRENT_TIME, 0, 0, 0]);
         let event = ClientMessageEvent {
@@ -456,6 +458,11 @@ impl X11Session {
             .conn
             .set_input_focus(InputFocus::PARENT, window_id, CURRENT_TIME);
         self.conn.flush().map_err(x11_err)?;
+        Ok(())
+    }
+
+    pub fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
+        self.focus_window_raw(window_id)?;
 
         let wins = self.windows(None)?;
         wins.into_iter().find(|w| w.id == window_id).ok_or_else(|| {
@@ -465,6 +472,32 @@ impl X11Session {
                 "Call list_windows to inspect currently open windows.",
             )
         })
+    }
+
+    /// Query the current pointer coordinates relative to the X11 root window.
+    pub fn query_pointer(&self) -> Result<Point, RpcError> {
+        let reply = self
+            .conn
+            .query_pointer(self.root())
+            .map_err(x11_err)?
+            .reply()
+            .map_err(x11_reply_err)?;
+        Ok(Point {
+            x: f64::from(reply.root_x),
+            y: f64::from(reply.root_y),
+        })
+    }
+
+    /// Return `true` if `window_id` still exists, is viewable, and is not hidden on this display.
+    #[must_use]
+    pub fn window_exists(&self, window_id: u32) -> bool {
+        let Ok(cookie) = self.conn.get_window_attributes(window_id) else {
+            return false;
+        };
+        let Ok(attrs) = cookie.reply() else {
+            return false;
+        };
+        attrs.map_state == MapState::VIEWABLE && !self.is_hidden_state(window_id)
     }
 
     pub fn move_window(
@@ -1021,7 +1054,7 @@ impl X11Session {
 
     // ---- Internal helpers ----
 
-    fn warp_pointer(&self, point: Point) -> Result<(), RpcError> {
+    pub fn warp_pointer(&self, point: Point) -> Result<(), RpcError> {
         let root = self.root();
         let x = point
             .x
@@ -1109,7 +1142,8 @@ impl X11Session {
         ))
     }
 
-    fn active_window_id(&self) -> Option<Window> {
+    #[must_use]
+    pub fn active_window_id(&self) -> Option<Window> {
         if let Some(wid) = self.read_u32_prop(self.root(), self.atoms.net_active_window)
             && wid != 0
         {
