@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -31,6 +31,9 @@ const ATSPI_APP_NAME_TIMEOUT: Duration = Duration::from_millis(150);
 const ATSPI_MENU_SEARCH_BUDGET: Duration = Duration::from_millis(1000);
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
 const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+/// Maximum number of descendant `Component` refs probed for [`WaylandAtSpiTransform`] detection
+/// when `include_bounds=false` on a stored Wayland snapshot whose root frame reports no bounds.
+const WAYLAND_TRANSFORM_PROBE_LIMIT: usize = 16;
 
 fn atspi_timeout_error(op: &str, timeout: Duration, next: impl Into<String>) -> RpcError {
     RpcError::with_next(
@@ -540,6 +543,7 @@ struct AtSpiNodeProps {
     data: AxNodeData,
     is_password: bool,
     decorative: bool,
+    has_component: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,6 +555,7 @@ async fn build_atspi_node_props_with<FText, TextFut, FExtents, ExtentsFut>(
     interfaces: &[String],
     states: &[u32],
     redact_passwords: bool,
+    include_bounds: bool,
     fetch_text_preview: FText,
     fetch_extents: FExtents,
 ) -> AtSpiNodeProps
@@ -598,7 +603,7 @@ where
             node_states.selected,
             &actions,
         );
-    let want_extents = !likely_decorative && has_component;
+    let want_extents = include_bounds && !likely_decorative && has_component;
 
     // Fetch text preview and component geometry concurrently when both are needed.
     let (value, bounds) = tokio::join!(
@@ -650,6 +655,7 @@ where
         data,
         is_password,
         decorative,
+        has_component,
     }
 }
 
@@ -835,6 +841,418 @@ where
     builder
 }
 
+struct RawAtSpiNode<H> {
+    raw_role: String,
+    name: Option<String>,
+    desc: Option<String>,
+    interfaces: Vec<String>,
+    states: Vec<u32>,
+    handle: H,
+}
+
+struct AtSpiSnapshotConfig<'a> {
+    start: (String, String),
+    app_info: AppInfo,
+    window_title: Option<String>,
+    window_id: Option<u32>,
+    win_hint: Option<WindowInfo>,
+    monitor_scale: Option<f64>,
+    max_depth: usize,
+    max_nodes: usize,
+    walk_budget: Duration,
+    include_bounds: bool,
+    redact_passwords: bool,
+    wayland_session: bool,
+    store_refs: bool,
+    existing_is_subtree: bool,
+    inherited_transform: Option<WaylandAtSpiTransform>,
+    started: Instant,
+    store: &'a LinuxRefStore,
+}
+
+struct AtSpiSnapshotHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange> {
+    fetch_raw_node: FRaw,
+    fetch_text_preview: FText,
+    fetch_extents: FExtents,
+    fetch_child_count: FChildCount,
+    fetch_children_range: FChildrenRange,
+    fetch_lazy_range: FLazyRange,
+}
+
+fn strip_ui_node_bounds(node: &mut UiNode) {
+    node.bounds = None;
+    for child in &mut node.children {
+        strip_ui_node_bounds(child);
+    }
+}
+
+fn apply_probed_bounds(node: &mut UiNode, probed: &HashMap<String, Rect>) {
+    if let Some(&rect) = probed.get(&node.ref_id) {
+        node.bounds = Some(rect);
+    }
+    for child in &mut node.children {
+        apply_probed_bounds(child, probed);
+    }
+}
+
+fn collect_wayland_probe_candidates(
+    node: &UiNode,
+    refs: &HashMap<String, AtSpiRefEntry>,
+    component_nodes: &HashSet<(String, String)>,
+    exclude_ref_id: Option<&str>,
+    out: &mut Vec<(String, String, String)>,
+) {
+    for child in &node.children {
+        if Some(child.ref_id.as_str()) != exclude_ref_id
+            && let Some(entry) = refs.get(&child.ref_id)
+            && !entry.bus_name.is_empty()
+            && !entry.object_path.is_empty()
+            && component_nodes.contains(&(entry.bus_name.clone(), entry.object_path.clone()))
+        {
+            out.push((
+                child.ref_id.clone(),
+                entry.bus_name.clone(),
+                entry.object_path.clone(),
+            ));
+        }
+        collect_wayland_probe_candidates(child, refs, component_nodes, exclude_ref_id, out);
+    }
+}
+
+async fn probe_wayland_bounds_for_transform<FExtents, ExtentsFut>(
+    root: &mut UiNode,
+    refs: &HashMap<String, AtSpiRefEntry>,
+    component_nodes: &HashSet<(String, String)>,
+    probe_timeout: Duration,
+    fetch_extents: &FExtents,
+) where
+    FExtents: Fn(String, String) -> ExtentsFut,
+    ExtentsFut: std::future::Future<Output = Option<Rect>>,
+{
+    let deadline = tokio::time::Instant::now() + probe_timeout;
+    let is_live_component = |entry: &AtSpiRefEntry| {
+        !entry.bus_name.is_empty()
+            && !entry.object_path.is_empty()
+            && component_nodes.contains(&(entry.bus_name.clone(), entry.object_path.clone()))
+    };
+
+    // Fast path: when root is an `application` node (no frame extents of its own),
+    // `atspi_root_frame_bounds` only needs the first direct `window` child's extents.
+    let mut already_probed: Option<String> = None;
+    if root.role == "application"
+        && let Some(win_child_ref_id) = root
+            .children
+            .iter()
+            .find(|c| c.role == "window")
+            .map(|c| c.ref_id.clone())
+        && let Some(entry) = refs.get(&win_child_ref_id).filter(|e| is_live_component(e))
+    {
+        already_probed = Some(win_child_ref_id.clone());
+        let probed = tokio::time::timeout_at(
+            deadline,
+            fetch_extents(entry.bus_name.clone(), entry.object_path.clone()),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|b| b.is_finite() && !b.is_empty());
+        if let Some(rect) = probed {
+            if let Some(win_child) = root
+                .children
+                .iter_mut()
+                .find(|c| c.ref_id == win_child_ref_id)
+            {
+                win_child.bounds = Some(rect);
+            }
+            return;
+        }
+    }
+
+    // Fallback when root frame bounds are absent: probe a bounded, evenly distributed sample
+    // of descendant Component refs so `detect_wayland_atspi_transform` can infer HiDPI scale
+    // and/or window-local offset without querying the whole tree.
+    let mut candidates = Vec::new();
+    collect_wayland_probe_candidates(
+        root,
+        refs,
+        component_nodes,
+        already_probed.as_deref(),
+        &mut candidates,
+    );
+    if candidates.is_empty() {
+        return;
+    }
+
+    let selected: Vec<(String, String, String)> =
+        if candidates.len() <= WAYLAND_TRANSFORM_PROBE_LIMIT {
+            candidates
+        } else {
+            (0..WAYLAND_TRANSFORM_PROBE_LIMIT)
+                .map(|i| {
+                    let idx = i * candidates.len() / WAYLAND_TRANSFORM_PROBE_LIMIT;
+                    candidates[idx].clone()
+                })
+                .collect()
+        };
+
+    let results = join_all(selected.into_iter().map(|(ref_id, bus, path)| async move {
+        let rect = tokio::time::timeout_at(deadline, fetch_extents(bus, path))
+            .await
+            .ok()
+            .flatten()
+            .filter(|b| b.is_finite() && !b.is_empty());
+        (ref_id, rect)
+    }))
+    .await;
+
+    let probed_map: HashMap<String, Rect> = results
+        .into_iter()
+        .filter_map(|(ref_id, rect)| rect.map(|r| (ref_id, r)))
+        .collect();
+    if !probed_map.is_empty() {
+        apply_probed_bounds(root, &probed_map);
+    }
+}
+
+async fn collect_atspi_snapshot_with<
+    H,
+    FRaw,
+    RawFut,
+    FText,
+    TextFut,
+    FExtents,
+    ExtentsFut,
+    FChildCount,
+    ChildCountFut,
+    FChildrenRange,
+    ChildrenRangeFut,
+    FLazyRange,
+    LazyRangeFut,
+>(
+    config: AtSpiSnapshotConfig<'_>,
+    hooks: AtSpiSnapshotHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange>,
+) -> (Snapshot, HashMap<String, AtSpiRefEntry>)
+where
+    H: Clone,
+    FRaw: Fn(String, String) -> RawFut,
+    RawFut: std::future::Future<Output = Option<RawAtSpiNode<H>>>,
+    FText: Fn(String, String) -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+    FExtents: Fn(String, String) -> ExtentsFut,
+    ExtentsFut: std::future::Future<Output = Option<Rect>>,
+    FChildCount: FnMut(H) -> ChildCountFut,
+    ChildCountFut: std::future::Future<Output = i32>,
+    FChildrenRange: FnMut(H, usize, usize) -> ChildrenRangeFut,
+    ChildrenRangeFut: std::future::Future<Output = Vec<(String, String)>>,
+    FLazyRange: FnMut(String, String, usize, usize) -> LazyRangeFut,
+    LazyRangeFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
+{
+    let AtSpiSnapshotConfig {
+        start,
+        app_info,
+        window_title,
+        window_id,
+        win_hint,
+        monitor_scale,
+        max_depth,
+        max_nodes,
+        walk_budget,
+        include_bounds,
+        redact_passwords,
+        wayland_session,
+        store_refs,
+        existing_is_subtree,
+        inherited_transform,
+        started,
+        store,
+    } = config;
+
+    let fallback_root = UiNode {
+        ref_id: "@e1".into(),
+        role: "window".into(),
+        subrole: None,
+        title: window_title.clone(),
+        label: None,
+        value: None,
+        bounds: win_hint.as_ref().map(|w| w.bounds),
+        enabled: true,
+        focused: win_hint.as_ref().is_some_and(|w| w.focused),
+        selected: false,
+        actions: Vec::new(),
+        children: Vec::new(),
+    };
+
+    let win_hint_is_none = win_hint.is_none();
+    let need_wayland_detect =
+        store_refs && wayland_session && inherited_transform.is_none() && win_hint.is_some();
+    let track_component_nodes = !include_bounds && need_wayland_detect;
+    let component_nodes: Mutex<HashSet<(String, String)>> = Mutex::new(HashSet::new());
+    let component_nodes_ref = &component_nodes;
+
+    let fetch_raw_node = &hooks.fetch_raw_node;
+    let fetch_text_preview = &hooks.fetch_text_preview;
+    let fetch_extents = &hooks.fetch_extents;
+
+    let builder = walk_atspi_tree_with(
+        start,
+        WalkBudget::new(max_depth, max_nodes),
+        walk_budget,
+        &app_info,
+        window_id,
+        |bus, path, depth| async move {
+            let raw = fetch_raw_node(bus.clone(), path.clone()).await?;
+            let is_wayland_root_candidate = need_wayland_detect
+                && !(existing_is_subtree && normalize_atspi_role(&raw.raw_role).0 != "window");
+            let fetch_node_bounds =
+                include_bounds || (depth == 0 && (win_hint_is_none || is_wayland_root_candidate));
+            let text_bus = bus.clone();
+            let text_path = path.clone();
+            let ext_bus = bus.clone();
+            let ext_path = path.clone();
+            let props = build_atspi_node_props_with(
+                depth,
+                &raw.raw_role,
+                raw.name.as_deref(),
+                raw.desc.as_deref(),
+                &raw.interfaces,
+                &raw.states,
+                redact_passwords,
+                fetch_node_bounds,
+                || fetch_text_preview(text_bus, text_path),
+                || fetch_extents(ext_bus, ext_path),
+            )
+            .await;
+            if track_component_nodes && props.has_component && !props.decorative {
+                component_nodes_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((bus, path));
+            }
+            Some((props, raw.handle))
+        },
+        hooks.fetch_child_count,
+        hooks.fetch_children_range,
+        hooks.fetch_lazy_range,
+    )
+    .await;
+
+    let mut output = if store_refs {
+        builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count))
+    } else {
+        builder.finish_with_seq(fallback_root, |_| 1)
+    };
+    if store_refs {
+        for (ref_id, entry) in &mut output.refs {
+            entry.ref_id.clone_from(ref_id);
+        }
+    }
+    if track_component_nodes
+        && !output.refs.is_empty()
+        && !(existing_is_subtree && output.root.role != "window")
+        && atspi_root_frame_bounds(&output.root).is_none()
+    {
+        let components = component_nodes
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        probe_wayland_bounds_for_transform(
+            &mut output.root,
+            &output.refs,
+            &components,
+            walk_budget,
+            fetch_extents,
+        )
+        .await;
+    }
+    if !output.refs.is_empty() {
+        normalize_wayland_atspi_bounds(
+            &mut output.root,
+            &mut output.refs,
+            win_hint.as_ref().map(|w| w.bounds),
+            monitor_scale,
+            wayland_session,
+            existing_is_subtree,
+            inherited_transform,
+        );
+    }
+
+    let window_bounds = win_hint.as_ref().map(|w| w.bounds).or(output.root.bounds);
+    if !include_bounds {
+        strip_ui_node_bounds(&mut output.root);
+    }
+
+    let snapshot = Snapshot {
+        snapshot_id: if store_refs {
+            format!("snap_{}", Uuid::new_v4().simple())
+        } else {
+            "ephemeral".into()
+        },
+        app: app_info,
+        window_id,
+        window_title,
+        window_bounds,
+        truncated: output.truncated,
+        total_nodes: output.total_visited,
+        emitted_nodes: output.emitted_nodes,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        root: output.root,
+    };
+    (snapshot, output.refs)
+}
+
+async fn collect_dbus_atspi_snapshot<'a>(
+    conn: &'a Connection,
+    config: AtSpiSnapshotConfig<'_>,
+) -> (Snapshot, HashMap<String, AtSpiRefEntry>) {
+    collect_atspi_snapshot_with(
+        config,
+        AtSpiSnapshotHooks {
+            fetch_raw_node: |bus: String, path: String| async move {
+                // Single non-caching Accessible proxy reused for role, name, description,
+                // interfaces, state, and children.
+                let acc_proxy = uncached_proxy_owned(conn, bus, path, "org.a11y.atspi.Accessible")
+                    .await
+                    .ok()?;
+
+                // Fetch all 5 independent node properties concurrently in a single D-Bus RTT.
+                let (raw_role_res, name_res, desc_res, ifaces_res, states_res) = tokio::join!(
+                    acc_proxy.call::<_, _, String>("GetRoleName", &()),
+                    acc_proxy.get_property::<String>("Name"),
+                    acc_proxy.get_property::<String>("Description"),
+                    acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
+                    acc_proxy.call::<_, _, Vec<u32>>("GetState", &()),
+                );
+                Some(RawAtSpiNode {
+                    raw_role: raw_role_res.unwrap_or_default(),
+                    name: name_res.ok(),
+                    desc: desc_res.ok(),
+                    interfaces: ifaces_res.unwrap_or_default(),
+                    states: states_res.unwrap_or_default(),
+                    handle: acc_proxy,
+                })
+            },
+            fetch_text_preview: |bus: String, path: String| async move {
+                get_text_preview(conn, &bus, &path).await
+            },
+            fetch_extents: |bus: String, path: String| async move {
+                get_extents(conn, &bus, &path).await
+            },
+            fetch_child_count: |acc_proxy: Proxy<'a>| async move {
+                acc_proxy.get_property("ChildCount").await.unwrap_or(0)
+            },
+            fetch_children_range: |acc_proxy: Proxy<'a>, start, end| async move {
+                get_children_range(&acc_proxy, start, end).await
+            },
+            fetch_lazy_range: |bus: String, path: String, start, end| async move {
+                let proxy = uncached_proxy(conn, &bus, &path, "org.a11y.atspi.Accessible")
+                    .await
+                    .ok()?;
+                Some(get_children_range(&proxy, start, end).await)
+            },
+        },
+    )
+    .await
+}
+
 fn take_atspi_snapshot_inner(
     store: &LinuxRefStore,
     params: &SnapshotParams,
@@ -847,6 +1265,7 @@ fn take_atspi_snapshot_inner(
     let started = Instant::now();
     let max_depth = params.max_depth.unwrap_or(DEFAULT_MAX_DEPTH).min(48);
     let max_nodes = params.max_nodes.unwrap_or(DEFAULT_MAX_NODES).min(1000);
+    let include_bounds = params.include_bounds;
     let app_filter = params.app.clone();
     // Validate `root_ref` up-front so expired refs always return `StaleRef`.
     let existing_root = match params.root_ref.as_deref() {
@@ -885,116 +1304,30 @@ fn take_atspi_snapshot_inner(
                 }
             };
 
-        let fallback_root = UiNode {
-            ref_id: "@e1".into(),
-            role: "window".into(),
-            subrole: None,
-            title: window_title.clone(),
-            label: None,
-            value: None,
-            bounds: win_hint.as_ref().map(|w| w.bounds),
-            enabled: true,
-            focused: win_hint.as_ref().is_some_and(|w| w.focused),
-            selected: false,
-            actions: Vec::new(),
-            children: Vec::new(),
-        };
-
-        let conn_ref = &conn;
-        let builder = walk_atspi_tree_with(
-            (start_bus, start_path),
-            WalkBudget::new(max_depth, max_nodes),
-            WALK_BUDGET,
-            &app_info,
-            window_id,
-            |bus, path, depth| async move {
-                // Single non-caching Accessible proxy reused for role, name, description, interfaces, state, and children.
-                let Ok(acc_proxy) = uncached_proxy_owned(
-                    conn_ref,
-                    bus.clone(),
-                    path.clone(),
-                    "org.a11y.atspi.Accessible",
-                )
-                .await
-                else {
-                    return None;
-                };
-
-                // Fetch all 5 independent node properties concurrently in a single D-Bus RTT.
-                let (raw_role_res, name_res, desc_res, ifaces_res, states_res) = tokio::join!(
-                    acc_proxy.call::<_, _, String>("GetRoleName", &()),
-                    acc_proxy.get_property::<String>("Name"),
-                    acc_proxy.get_property::<String>("Description"),
-                    acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
-                    acc_proxy.call::<_, _, Vec<u32>>("GetState", &()),
-                );
-                let raw_role = raw_role_res.unwrap_or_default();
-                let interfaces = ifaces_res.unwrap_or_default();
-                let states = states_res.unwrap_or_default();
-                let props = build_atspi_node_props_with(
-                    depth,
-                    &raw_role,
-                    name_res.ok().as_deref(),
-                    desc_res.ok().as_deref(),
-                    &interfaces,
-                    &states,
-                    redact_passwords,
-                    || get_text_preview(conn_ref, &bus, &path),
-                    || get_extents(conn_ref, &bus, &path),
-                )
-                .await;
-                Some((props, acc_proxy))
-            },
-            |acc_proxy| async move { acc_proxy.get_property("ChildCount").await.unwrap_or(0) },
-            |acc_proxy, start, end| async move { get_children_range(&acc_proxy, start, end).await },
-            |bus, path, start, end| async move {
-                let proxy = uncached_proxy(conn_ref, &bus, &path, "org.a11y.atspi.Accessible")
-                    .await
-                    .ok()?;
-                Some(get_children_range(&proxy, start, end).await)
+        let (snapshot, refs) = collect_dbus_atspi_snapshot(
+            &conn,
+            AtSpiSnapshotConfig {
+                start: (start_bus, start_path),
+                app_info,
+                window_title,
+                window_id,
+                win_hint,
+                monitor_scale,
+                max_depth,
+                max_nodes,
+                walk_budget: WALK_BUDGET,
+                include_bounds,
+                redact_passwords,
+                wayland_session,
+                store_refs,
+                existing_is_subtree,
+                inherited_transform,
+                started,
+                store,
             },
         )
         .await;
-
-        let mut output = if store_refs {
-            builder.finish_with_seq(fallback_root, |count| store.alloc_ref_start(count))
-        } else {
-            builder.finish_with_seq(fallback_root, |_| 1)
-        };
-        if store_refs {
-            for (ref_id, entry) in &mut output.refs {
-                entry.ref_id.clone_from(ref_id);
-            }
-        }
-        if !output.refs.is_empty() {
-            normalize_wayland_atspi_bounds(
-                &mut output.root,
-                &mut output.refs,
-                win_hint.as_ref().map(|w| w.bounds),
-                monitor_scale,
-                wayland_session,
-                existing_is_subtree,
-                inherited_transform,
-            );
-        }
-
-        let snapshot = Snapshot {
-            snapshot_id: if store_refs {
-                format!("snap_{}", Uuid::new_v4().simple())
-            } else {
-                "ephemeral".into()
-            },
-            app: app_info,
-            window_id,
-            window_title,
-            window_bounds: win_hint.as_ref().map(|w| w.bounds).or(output.root.bounds),
-            truncated: output.truncated,
-            total_nodes: output.total_visited,
-            emitted_nodes: output.emitted_nodes,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            root: output.root,
-        };
-        Ok(Some((snapshot, output.refs)))
+        Ok(Some((snapshot, refs)))
     })?;
 
     match result {
@@ -3082,6 +3415,7 @@ mod tests {
             &comp_ifaces,
             &[ENABLED | SENSITIVE, 0],
             true,
+            true,
             || async { None },
             || async move {
                 called_clone.store(true, Ordering::SeqCst);
@@ -3106,6 +3440,7 @@ mod tests {
             None,
             &comp_ifaces,
             &[ENABLED | SENSITIVE | FOCUSED, 0],
+            true,
             true,
             || async { None },
             || async move {
@@ -3132,6 +3467,7 @@ mod tests {
                 None,
                 &comp_ifaces,
                 &[ENABLED | SENSITIVE | bit, 0],
+                true,
                 true,
                 || async { None },
                 || async move {
@@ -3160,6 +3496,7 @@ mod tests {
             ],
             &[SENSITIVE | VISIBLE, 0],
             true,
+            true,
             || async { None },
             || async { Some(rect) },
         )
@@ -3176,6 +3513,7 @@ mod tests {
             None,
             &["org.a11y.atspi.Action".to_string()],
             &[],
+            true,
             true,
             || async { None },
             || async { Some(rect) },
@@ -3336,6 +3674,7 @@ mod tests {
                         &node.ifaces,
                         &node.states,
                         true,
+                        true,
                         || async { None },
                         || async { node.bounds },
                     )
@@ -3482,6 +3821,7 @@ mod tests {
                         None,
                         &node.ifaces,
                         &node.states,
+                        true,
                         true,
                         || async { None },
                         || async { node.bounds },
@@ -3707,6 +4047,7 @@ mod tests {
             },
             is_password: false,
             decorative: false,
+            has_component: true,
         }
     }
 
@@ -6036,5 +6377,854 @@ mod tests {
         let err = resolve_ref(&store, "@e999").unwrap_err();
         assert_eq!(err.code, ErrorCode::StaleRef);
         assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn build_atspi_node_props_with_honors_include_bounds_flag() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const FOCUSED: u32 = 1u32 << ATSPI_STATE_FOCUSED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 32.0,
+        };
+        let entry_ifaces = vec![
+            "org.a11y.atspi.EditableText".to_string(),
+            "org.a11y.atspi.Text".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+
+        // 1. include_bounds=false skips fetch_extents while still fetching text preview and
+        //    preserving role, states, actions, and has_component metadata.
+        let extents_calls = Arc::new(AtomicUsize::new(0));
+        let ext_clone = Arc::clone(&extents_calls);
+        let props = build_atspi_node_props_with(
+            1,
+            "entry",
+            Some("Search"),
+            Some("Find files"),
+            &entry_ifaces,
+            &[ENABLED | SENSITIVE | FOCUSED, 0],
+            true,
+            false,
+            || async { Some("hello".to_string()) },
+            || async move {
+                ext_clone.fetch_add(1, Ordering::SeqCst);
+                Some(rect)
+            },
+        )
+        .await;
+        assert_eq!(extents_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(props.data.bounds, None);
+        assert_eq!(props.data.role, "textfield");
+        assert_eq!(props.data.title.as_deref(), Some("Search"));
+        assert_eq!(props.data.label.as_deref(), Some("Find files"));
+        assert_eq!(props.data.value.as_deref(), Some("hello"));
+        assert!(props.data.enabled);
+        assert!(props.data.focused);
+        assert_eq!(props.data.actions, vec![ElementAction::SetValue]);
+        assert!(props.has_component);
+        assert!(!props.decorative);
+
+        // 2. include_bounds=true still fetches extents and populates bounds.
+        let ext_clone = Arc::clone(&extents_calls);
+        let props_with = build_atspi_node_props_with(
+            1,
+            "entry",
+            Some("Search"),
+            None,
+            &entry_ifaces,
+            &[ENABLED | SENSITIVE, 0],
+            true,
+            true,
+            || async { Some("hello".to_string()) },
+            || async move {
+                ext_clone.fetch_add(1, Ordering::SeqCst);
+                Some(rect)
+            },
+        )
+        .await;
+        assert_eq!(extents_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(props_with.data.bounds, Some(rect));
+        assert!(props_with.has_component);
+    }
+
+    #[derive(Clone)]
+    struct MockAtSpiSnapshotNode {
+        role: String,
+        name: Option<String>,
+        ifaces: Vec<String>,
+        states: Vec<u32>,
+        bounds: Option<Rect>,
+        children: Vec<String>,
+    }
+
+    fn assert_all_ui_node_bounds_none(node: &UiNode) {
+        assert_eq!(
+            node.bounds, None,
+            "expected omitted UiNode.bounds for {} ({})",
+            node.ref_id, node.role
+        );
+        for child in &node.children {
+            assert_all_ui_node_bounds_none(child);
+        }
+    }
+
+    async fn run_mock_atspi_snapshot(
+        nodes: &HashMap<String, MockAtSpiSnapshotNode>,
+        config: AtSpiSnapshotConfig<'_>,
+    ) -> (Snapshot, HashMap<String, AtSpiRefEntry>, Vec<String>) {
+        let queried_extents: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let queried_ref = &queried_extents;
+        let (snap, refs) = collect_atspi_snapshot_with(
+            config,
+            AtSpiSnapshotHooks {
+                fetch_raw_node: |_bus: String, path: String| async move {
+                    let node = nodes.get(&path)?;
+                    Some(RawAtSpiNode {
+                        raw_role: node.role.clone(),
+                        name: node.name.clone(),
+                        desc: None,
+                        interfaces: node.ifaces.clone(),
+                        states: node.states.clone(),
+                        handle: path,
+                    })
+                },
+                fetch_text_preview: |_bus: String, _path: String| async { None },
+                fetch_extents: |_bus: String, path: String| async move {
+                    queried_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.clone());
+                    nodes.get(&path).and_then(|n| n.bounds)
+                },
+                fetch_child_count: |path: String| async move {
+                    nodes.get(&path).map_or(0, |n| n.children.len() as i32)
+                },
+                fetch_children_range: |path: String, start: usize, end: usize| async move {
+                    nodes
+                        .get(&path)
+                        .map(|n| {
+                            n.children[start.min(n.children.len())..end.min(n.children.len())]
+                                .iter()
+                                .map(|c| (":1.42".to_string(), c.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                },
+                fetch_lazy_range: |_bus: String, path: String, start: usize, end: usize| async move {
+                    let children = nodes.get(&path).map(|n| {
+                        n.children[start.min(n.children.len())..end.min(n.children.len())]
+                            .iter()
+                            .map(|c| (":1.42".to_string(), c.clone()))
+                            .collect()
+                    })?;
+                    Some(children)
+                },
+            },
+        )
+        .await;
+        let calls = queried_extents
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        (snap, refs, calls)
+    }
+
+    #[tokio::test]
+    async fn collect_atspi_snapshot_with_skips_extents_on_x11_and_ephemeral_and_preserves_window_bounds()
+     {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+
+        let comp = vec!["org.a11y.atspi.Component".to_string()];
+        let btn_ifaces = vec![
+            "org.a11y.atspi.Action".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+        let root_rect = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let btn1_rect = Rect {
+            x: 120.0,
+            y: 90.0,
+            width: 80.0,
+            height: 30.0,
+        };
+        let btn2_rect = Rect {
+            x: 220.0,
+            y: 90.0,
+            width: 80.0,
+            height: 30.0,
+        };
+
+        let nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "frame".into(),
+                    name: Some("Editor".into()),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(root_rect),
+                    children: vec!["/btn1".into(), "/btn2".into()],
+                },
+            ),
+            (
+                "/btn1".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some("Save".into()),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(btn1_rect),
+                    children: vec![],
+                },
+            ),
+            (
+                "/btn2".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some("Close".into()),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(btn2_rect),
+                    children: vec![],
+                },
+            ),
+        ]);
+
+        let win_hint = make_window(42, "Editor", 1234);
+        let store = LinuxRefStore::new();
+
+        // 1. X11 stored snapshot with include_bounds=false & win_hint=Some: 0 GetExtents calls,
+        //    omitted UiNode.bounds, preserved window_bounds.
+        let (snap, refs, calls) = run_mock_atspi_snapshot(
+            &nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_title: Some("Editor".into()),
+                window_id: Some(42),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: None,
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: false,
+                store_refs: true,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert!(
+            calls.is_empty(),
+            "expected 0 GetExtents calls, got {calls:?}"
+        );
+        assert_eq!(snap.window_bounds, Some(win_hint.bounds));
+        assert_all_ui_node_bounds_none(&snap.root);
+        assert_eq!(snap.root.children.len(), 2);
+        let save_ref = snap.root.children[0].ref_id.clone();
+        assert_eq!(refs[&save_ref].bounds, None);
+
+        // Live resolve_atspi_entry_with still populates live bounds on demand when entry.bounds is None.
+        let resolved = resolve_atspi_entry_with(
+            &save_ref,
+            refs[&save_ref].clone(),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async { Some(btn1_rect) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.bounds, Some(btn1_rect));
+
+        // 2. X11 snapshot with include_bounds=false & win_hint=None: queries ONLY depth==0 root
+        //    to populate Snapshot.window_bounds while omitting UiNode.bounds.
+        let (snap_no_hint, _refs, calls) = run_mock_atspi_snapshot(
+            &nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_title: Some("Editor".into()),
+                window_id: None,
+                win_hint: None,
+                monitor_scale: None,
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: false,
+                store_refs: true,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(calls, vec!["/root".to_string()]);
+        assert_eq!(snap_no_hint.window_bounds, Some(root_rect));
+        assert_all_ui_node_bounds_none(&snap_no_hint.root);
+
+        // 3. Wayland ephemeral snapshot with include_bounds=false & win_hint=Some: 0 GetExtents calls.
+        let (snap_eph, _refs, calls) = run_mock_atspi_snapshot(
+            &nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_title: Some("Editor".into()),
+                window_id: Some(42),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: false,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert!(
+            calls.is_empty(),
+            "ephemeral Wayland snapshot must skip GetExtents: {calls:?}"
+        );
+        assert_eq!(snap_eph.snapshot_id, "ephemeral");
+        assert_eq!(snap_eph.window_bounds, Some(win_hint.bounds));
+        assert_all_ui_node_bounds_none(&snap_eph.root);
+
+        // 3b. Wayland ephemeral snapshot with include_bounds=false & win_hint=None: queries ONLY
+        //     depth==0 root for Snapshot.window_bounds while omitting UiNode.bounds.
+        let (snap_eph_no_hint, _refs, calls) = run_mock_atspi_snapshot(
+            &nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_title: Some("Editor".into()),
+                window_id: None,
+                win_hint: None,
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: false,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(calls, vec!["/root".to_string()]);
+        assert_eq!(snap_eph_no_hint.snapshot_id, "ephemeral");
+        assert_eq!(snap_eph_no_hint.window_bounds, Some(root_rect));
+        assert_all_ui_node_bounds_none(&snap_eph_no_hint.root);
+
+        // 4. include_bounds=true keeps existing behavior: queries every component node and emits bounds.
+        let (snap_with_bounds, refs_with, calls) = run_mock_atspi_snapshot(
+            &nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_title: Some("Editor".into()),
+                window_id: Some(42),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: None,
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: true,
+                redact_passwords: true,
+                wayland_session: false,
+                store_refs: true,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(snap_with_bounds.root.bounds, Some(root_rect));
+        assert_eq!(snap_with_bounds.root.children[0].bounds, Some(btn1_rect));
+        assert_eq!(snap_with_bounds.root.children[1].bounds, Some(btn2_rect));
+        assert_eq!(
+            refs_with[&snap_with_bounds.root.children[0].ref_id].bounds,
+            Some(btn1_rect)
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_atspi_snapshot_with_preserves_wayland_transform_when_include_bounds_false() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+
+        let comp = vec!["org.a11y.atspi.Component".to_string()];
+        let btn_ifaces = vec![
+            "org.a11y.atspi.Action".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+        let mut win_hint = make_window(7, "Chrome", 2222);
+        win_hint.bounds = Rect {
+            x: 12.0,
+            y: 38.0,
+            width: 1416.0,
+            height: 850.0,
+        };
+        let expected_transform = WaylandAtSpiTransform {
+            scale: 2.0,
+            offset: (12.0, 38.0),
+            window_local: true,
+        };
+        let store = LinuxRefStore::new();
+
+        // 1. Bounded Wayland window root: queries ONLY depth==0 root frame (1 GetExtents call),
+        //    omits UiNode.bounds, and stamps WaylandAtSpiTransform onto all stored refs.
+        let bounded_nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "frame".into(),
+                    name: Some("Chrome".into()),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 2832.0,
+                        height: 1700.0,
+                    }),
+                    children: vec!["/btn1".into(), "/btn2".into()],
+                },
+            ),
+            (
+                "/btn1".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some("Back".into()),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 200.0,
+                        y: 100.0,
+                        width: 160.0,
+                        height: 60.0,
+                    }),
+                    children: vec![],
+                },
+            ),
+            (
+                "/btn2".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some("Reload".into()),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 400.0,
+                        y: 100.0,
+                        width: 160.0,
+                        height: 60.0,
+                    }),
+                    children: vec![],
+                },
+            ),
+        ]);
+
+        let (snap, refs, calls) = run_mock_atspi_snapshot(
+            &bounded_nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Chrome"),
+                window_title: Some("Chrome".into()),
+                window_id: Some(7),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: true,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(calls, vec!["/root".to_string()]);
+        assert_eq!(snap.window_bounds, Some(win_hint.bounds));
+        assert_all_ui_node_bounds_none(&snap.root);
+        assert_eq!(refs.len(), 3);
+        for entry in refs.values() {
+            assert_eq!(entry.wayland_transform, Some(expected_transform));
+        }
+        let back_ref = snap.root.children[0].ref_id.clone();
+        let resolved = resolve_atspi_entry_with(
+            &back_ref,
+            refs[&back_ref].clone(),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async {
+                Some(Rect {
+                    x: 200.0,
+                    y: 100.0,
+                    width: 160.0,
+                    height: 60.0,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 2. Application root with direct window child: probes ONLY the window child (1 call total)
+        //    and skips probing all descendant buttons.
+        let mut app_nodes = HashMap::from([
+            (
+                "/app".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "application".into(),
+                    name: Some("Chrome".into()),
+                    ifaces: vec![],
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: None,
+                    children: vec!["/win".into()],
+                },
+            ),
+            (
+                "/win".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "frame".into(),
+                    name: Some("Main".into()),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 2832.0,
+                        height: 1700.0,
+                    }),
+                    children: (0..20).map(|i| format!("/item_{i}")).collect(),
+                },
+            ),
+        ]);
+        for i in 0..20 {
+            app_nodes.insert(
+                format!("/item_{i}"),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some(format!("Item {i}")),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 100.0,
+                        y: 80.0 + (i as f64) * 40.0,
+                        width: 2400.0,
+                        height: 32.0,
+                    }),
+                    children: vec![],
+                },
+            );
+        }
+
+        let (app_snap, app_refs, app_calls) = run_mock_atspi_snapshot(
+            &app_nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/app".into()),
+                app_info: test_app_info("Chrome"),
+                window_title: Some("Main".into()),
+                window_id: Some(7),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: true,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(app_calls, vec!["/win".to_string()]);
+        assert_all_ui_node_bounds_none(&app_snap.root);
+        assert!(app_refs.len() >= 22);
+        for entry in app_refs.values() {
+            assert_eq!(entry.wayland_transform, Some(expected_transform));
+        }
+
+        // 3. Unbounded Wayland window root with 30 component descendants + non-component labels:
+        //    probing is bounded to WAYLAND_TRANSFORM_PROBE_LIMIT, skips non-component nodes,
+        //    omits UiNode.bounds, and stamps WaylandAtSpiTransform on EVERY stored ref.
+        let mut unbounded_nodes = HashMap::from([(
+            "/root".to_string(),
+            MockAtSpiSnapshotNode {
+                role: "frame".into(),
+                name: Some("Unbounded Chrome".into()),
+                ifaces: comp.clone(),
+                states: vec![ENABLED | SENSITIVE, 0],
+                bounds: None,
+                children: (0..30)
+                    .map(|i| format!("/comp_{i}"))
+                    .chain((0..5).map(|i| format!("/nocomp_{i}")))
+                    .collect(),
+            },
+        )]);
+        for i in 0..30 {
+            unbounded_nodes.insert(
+                format!("/comp_{i}"),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some(format!("Action {i}")),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 100.0,
+                        y: 40.0 + (i as f64) * 30.0,
+                        width: if i % 5 == 0 { 2400.0 } else { 320.0 },
+                        height: 28.0,
+                    }),
+                    children: vec![],
+                },
+            );
+        }
+        for i in 0..5 {
+            unbounded_nodes.insert(
+                format!("/nocomp_{i}"),
+                MockAtSpiSnapshotNode {
+                    role: "label".into(),
+                    name: Some(format!("Static {i}")),
+                    ifaces: vec![],
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 20.0,
+                        y: 20.0,
+                        width: 200.0,
+                        height: 20.0,
+                    }),
+                    children: vec![],
+                },
+            );
+        }
+
+        let (unb_snap, unb_refs, unb_calls) = run_mock_atspi_snapshot(
+            &unbounded_nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Chrome"),
+                window_title: Some("Unbounded Chrome".into()),
+                window_id: Some(7),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 100,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: true,
+                existing_is_subtree: false,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        // 1 root check + WAYLAND_TRANSFORM_PROBE_LIMIT bounded probes (never all 30 components).
+        assert_eq!(unb_calls.len(), 1 + WAYLAND_TRANSFORM_PROBE_LIMIT);
+        assert_eq!(unb_calls[0], "/root");
+        assert!(
+            unb_calls.iter().all(|p| !p.starts_with("/nocomp_")),
+            "non-component nodes must not be probed: {unb_calls:?}"
+        );
+        assert_all_ui_node_bounds_none(&unb_snap.root);
+        assert_eq!(unb_refs.len(), 36);
+        for entry in unb_refs.values() {
+            assert_eq!(entry.wayland_transform, Some(expected_transform));
+        }
+
+        // Verify an unprobed stored ref still resolves accurately via resolve_atspi_entry_with.
+        let unprobed_entry = unb_refs
+            .values()
+            .find(|e| e.object_path.starts_with("/comp_") && !unb_calls.contains(&e.object_path))
+            .expect("should have at least one unprobed component ref")
+            .clone();
+        let resolved_unprobed = resolve_atspi_entry_with(
+            &unprobed_entry.ref_id,
+            unprobed_entry.clone(),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async {
+                Some(Rect {
+                    x: 200.0,
+                    y: 100.0,
+                    width: 160.0,
+                    height: 60.0,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved_unprobed.bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 4. Wayland subtree with inherited_transform=Some and include_bounds=false:
+        //    0 GetExtents calls, omitted UiNode.bounds, updated origin stamped on all refs.
+        let mut moved_win = win_hint.clone();
+        moved_win.bounds = Rect {
+            x: 200.0,
+            y: 44.0,
+            width: 1416.0,
+            height: 850.0,
+        };
+        let subtree_nodes = HashMap::from([
+            (
+                "/toolbar".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "toolbar".into(),
+                    name: Some("Navigation".into()),
+                    ifaces: comp.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 2832.0,
+                        height: 80.0,
+                    }),
+                    children: vec!["/sub_btn".into()],
+                },
+            ),
+            (
+                "/sub_btn".to_string(),
+                MockAtSpiSnapshotNode {
+                    role: "push button".into(),
+                    name: Some("Home".into()),
+                    ifaces: btn_ifaces.clone(),
+                    states: vec![ENABLED | SENSITIVE, 0],
+                    bounds: Some(Rect {
+                        x: 200.0,
+                        y: 100.0,
+                        width: 160.0,
+                        height: 60.0,
+                    }),
+                    children: vec![],
+                },
+            ),
+        ]);
+        let (sub_snap, sub_refs, sub_calls) = run_mock_atspi_snapshot(
+            &subtree_nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/toolbar".into()),
+                app_info: test_app_info("Chrome"),
+                window_title: None,
+                window_id: Some(7),
+                win_hint: Some(moved_win.clone()),
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: true,
+                existing_is_subtree: true,
+                inherited_transform: Some(expected_transform),
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert!(
+            sub_calls.is_empty(),
+            "Wayland subtree with inherited_transform must skip GetExtents: {sub_calls:?}"
+        );
+        assert_all_ui_node_bounds_none(&sub_snap.root);
+        let expected_moved = WaylandAtSpiTransform {
+            scale: 2.0,
+            offset: (200.0, 44.0),
+            window_local: true,
+        };
+        for entry in sub_refs.values() {
+            assert_eq!(entry.wayland_transform, Some(expected_moved));
+        }
+
+        // 5. Wayland non-window subtree with inherited_transform=None and include_bounds=false:
+        //    0 GetExtents calls (detect_wayland_atspi_transform skips non-window subtrees).
+        let (plain_sub_snap, plain_sub_refs, plain_sub_calls) = run_mock_atspi_snapshot(
+            &subtree_nodes,
+            AtSpiSnapshotConfig {
+                start: (":1.42".into(), "/toolbar".into()),
+                app_info: test_app_info("Chrome"),
+                window_title: None,
+                window_id: Some(7),
+                win_hint: Some(moved_win),
+                monitor_scale: Some(2.0),
+                max_depth: 12,
+                max_nodes: 64,
+                walk_budget: Duration::from_secs(1),
+                include_bounds: false,
+                redact_passwords: true,
+                wayland_session: true,
+                store_refs: true,
+                existing_is_subtree: true,
+                inherited_transform: None,
+                started: Instant::now(),
+                store: &store,
+            },
+        )
+        .await;
+        assert!(
+            plain_sub_calls.is_empty(),
+            "non-window subtree without inherited_transform must skip GetExtents: {plain_sub_calls:?}"
+        );
+        assert_all_ui_node_bounds_none(&plain_sub_snap.root);
+        for entry in plain_sub_refs.values() {
+            assert_eq!(entry.wayland_transform, None);
+        }
     }
 }
