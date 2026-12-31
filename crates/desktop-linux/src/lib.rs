@@ -1650,17 +1650,20 @@ where
     (hooks.scroll_point)(bounds.center())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FocusResolveHooks<FFocused, FFocus, FSettle, FResolve> {
+    focused_window_id: FFocused,
+    focus_window: FFocus,
+    settle: FSettle,
+    resolve_entry: FResolve,
+}
+
 fn focus_and_resolve_ref_bounds<FFocused, FFocus, FSettle, FResolve>(
     rid: &str,
     entry: atspi::AtSpiRefEntry,
     focus_mode: FocusMode,
     stop: &AtomicBool,
     for_submit: bool,
-    focused_window_id: FFocused,
-    focus_window: FFocus,
-    settle: FSettle,
-    resolve_entry: FResolve,
+    hooks: FocusResolveHooks<FFocused, FFocus, FSettle, FResolve>,
 ) -> Result<Rect, RpcError>
 where
     FFocused: FnOnce() -> Option<u32>,
@@ -1672,11 +1675,11 @@ where
         entry.window_id,
         focus_mode,
         stop,
-        focused_window_id,
-        focus_window,
-        settle,
+        hooks.focused_window_id,
+        hooks.focus_window,
+        hooks.settle,
     )?;
-    let resolved = resolve_entry(rid, entry)?;
+    let resolved = (hooks.resolve_entry)(rid, entry)?;
     resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
         if for_submit {
             RpcError::with_next(
@@ -1777,10 +1780,12 @@ where
                         focus_mode,
                         stop,
                         true,
-                        focused_window_id,
-                        focus_window,
-                        settle,
-                        resolve_entry,
+                        FocusResolveHooks {
+                            focused_window_id,
+                            focus_window,
+                            settle,
+                            resolve_entry,
+                        },
                     )?;
                     submit_return(bounds)?;
                     return Ok(StepExecInfo {
@@ -1836,10 +1841,12 @@ where
             focus_mode,
             stop,
             false,
-            focused_window_id,
-            focus_window,
-            settle,
-            resolve_entry,
+            FocusResolveHooks {
+                focused_window_id,
+                focus_window,
+                settle,
+                resolve_entry,
+            },
         )?)
     } else {
         None
