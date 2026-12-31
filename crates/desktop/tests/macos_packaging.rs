@@ -17,6 +17,12 @@ use tempfile::TempDir;
 const LABEL: &str = "com.syz.agent-desktop-copilot";
 const UID_NUM: &str = "501";
 const SERVICE: &str = "gui/501/com.syz.agent-desktop-copilot";
+// Generous default command timeout (~2s at 10ms poll interval) so normal non-hanging
+// mock launchctl invocations do not hit false timeouts under CI CPU contention.
+const DEFAULT_TIMEOUT_POLLS: u32 = 200;
+// Bounded timeout (~500ms at 10ms poll interval) for tests that intentionally hang
+// `launchctl kickstart` and assert prompt termination (<5s).
+const HANGING_TIMEOUT_POLLS: u32 = 50;
 
 fn build_app_script_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -60,6 +66,10 @@ impl MockLaunchctlHarness {
     }
 
     fn run_reload(&self) -> (Output, Duration) {
+        self.run_reload_with_timeout_polls(DEFAULT_TIMEOUT_POLLS)
+    }
+
+    fn run_reload_with_timeout_polls(&self, timeout_polls: u32) -> (Output, Duration) {
         let script_path = build_app_script_path();
         let existing_path = std::env::var("PATH").unwrap_or_default();
         let test_path = format!("{}:{existing_path}", self.bin_dir.display());
@@ -77,7 +87,10 @@ impl MockLaunchctlHarness {
             .env("AGENT_DESKTOP_LAUNCHCTL_POLL_INTERVAL", "0.01")
             .env("AGENT_DESKTOP_BOOTOUT_WAIT_POLLS", "20")
             .env("AGENT_DESKTOP_START_WAIT_POLLS", "5")
-            .env("AGENT_DESKTOP_LAUNCHCTL_TIMEOUT_POLLS", "15")
+            .env(
+                "AGENT_DESKTOP_LAUNCHCTL_TIMEOUT_POLLS",
+                timeout_polls.to_string(),
+            )
             .output()
             .expect("spawn bash for reload_launch_agent");
         (output, started.elapsed())
@@ -315,7 +328,7 @@ esac
     );
     harness.write_state("state", "unloaded");
 
-    let (output, elapsed) = harness.run_reload();
+    let (output, elapsed) = harness.run_reload_with_timeout_polls(HANGING_TIMEOUT_POLLS);
     assert!(
         output.status.success(),
         "timed-out kickstart with healthy running agent should succeed; stderr={}",
@@ -355,7 +368,7 @@ esac
     );
     harness.write_state("state", "unloaded");
 
-    let (output, elapsed) = harness.run_reload();
+    let (output, elapsed) = harness.run_reload_with_timeout_polls(HANGING_TIMEOUT_POLLS);
     assert!(
         !output.status.success(),
         "timed-out kickstart with non-running agent must fail"
@@ -457,6 +470,47 @@ esac
     assert_eq!(
         bootstrap_count, 2,
         "expected 2 bootstrap attempts: {calls:?}"
+    );
+}
+
+#[test]
+fn reload_tolerates_slow_non_hanging_bootstrap_under_default_timeout() {
+    let harness = MockLaunchctlHarness::new(
+        r#"
+case "$1" in
+    print)
+        state="$(cat "$STATE_DIR/state")"
+        if [[ "$state" == "running_new" ]]; then
+            printf '%s = {\n\tstate = running\n\tpid = 9999\n}\n' "$2"
+        else
+            exit 113
+        fi
+        ;;
+    bootstrap)
+        # Simulate CI scheduling jitter exceeding the old ~150ms timeout.
+        sleep 0.25
+        echo "running_new" > "$STATE_DIR/state"
+        ;;
+esac
+"#,
+    );
+    harness.write_state("state", "unloaded");
+
+    let (output, elapsed) = harness.run_reload();
+    assert!(
+        output.status.success(),
+        "slow non-hanging bootstrap should not time out under default harness timeout; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "slow non-hanging bootstrap took unexpectedly long: {elapsed:?}"
+    );
+    let calls = harness.calls();
+    let bootstrap_count = calls.iter().filter(|c| c.starts_with("bootstrap ")).count();
+    assert_eq!(
+        bootstrap_count, 1,
+        "slow non-hanging bootstrap must succeed on first attempt without spurious retry: {calls:?}"
     );
 }
 

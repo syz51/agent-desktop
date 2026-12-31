@@ -35,7 +35,9 @@ run_with_timeout() {
     local polls=0
     while kill -0 "$cmd_pid" 2>/dev/null; do
         if [[ "$polls" -ge "$max_polls" ]]; then
-            kill -TERM "$cmd_pid" 2>/dev/null || true
+            if ! kill -TERM "$cmd_pid" 2>/dev/null; then
+                break
+            fi
             sleep "$poll_interval"
             kill -KILL "$cmd_pid" 2>/dev/null || true
             wait "$cmd_pid" 2>/dev/null || true
