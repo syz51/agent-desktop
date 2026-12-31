@@ -57,6 +57,12 @@ const REF_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(40);
 /// Brief abortable settle delay after spawning a newly launched application process.
 const OPEN_APP_SETTLE_DELAY: Duration = Duration::from_millis(120);
 
+/// Abortable settle delay after clicking a target element to focus it before HID text entry.
+const HID_CLICK_FOCUS_SETTLE: Duration = Duration::from_millis(30);
+
+/// Abortable settle delay after `Ctrl+A` before replacing text via HID input.
+const HID_SELECT_ALL_SETTLE: Duration = Duration::from_millis(15);
+
 /// Configuration for starting [`LinuxBackend`].
 #[derive(Debug, Clone, Default)]
 pub struct LinuxConfig {
@@ -1158,25 +1164,15 @@ impl PlatformBackend for LinuxBackend {
                                 1,
                                 Modifiers::default(),
                             )?;
-                            std::thread::sleep(Duration::from_millis(30));
                             Ok(())
                         },
-                        |combo| {
-                            wayland::wayland_key_combo(combo, 1)?;
-                            if combo.key == KeyCode::A && combo.modifiers.ctrl {
-                                wayland::sleep_abortable(
-                                    &self.stop_flag,
-                                    Duration::from_millis(15),
-                                )?;
-                            }
-                            Ok(())
-                        },
+                        |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
                         || wayland::wayland_enter_text(&self.stop_flag, text, method),
                     );
                 }
 
                 let xauth = self.xauth_path();
-                let is_short_ascii = text.len() <= 16 && text.is_ascii();
                 self.with_x11_action(|conn, dpy| {
                     run_hid_text_sequence(
                         &self.stop_flag,
@@ -1190,51 +1186,19 @@ impl PlatformBackend for LinuxBackend {
                                 MouseButton::Left,
                                 1,
                                 Modifiers::default(),
-                            )?;
-                            std::thread::sleep(Duration::from_millis(30));
-                            Ok(())
+                            )
+                            .map(|_| ())
                         },
-                        |combo| {
-                            conn.press_key_combo(&self.stop_flag, combo, 1)?;
-                            if combo.key == KeyCode::A && combo.modifiers.ctrl {
-                                std::thread::sleep(Duration::from_millis(15));
-                            }
-                            Ok(())
-                        },
+                        |combo| conn.press_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
+                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
                         || {
-                            let detail = match method {
-                                TextMethod::Type => {
-                                    let n = conn.type_text(&self.stop_flag, text)?;
-                                    format!("xtest typed {n} chars")
-                                }
-                                TextMethod::Paste => {
-                                    conn.paste_text_via_clipboard(
-                                        &self.stop_flag,
-                                        dpy,
-                                        xauth,
-                                        text,
-                                    )?;
-                                    format!("clipboard pasted {} chars", text.chars().count())
-                                }
-                                TextMethod::Auto | TextMethod::Ax => {
-                                    if is_short_ascii {
-                                        let n = conn.type_text(&self.stop_flag, text)?;
-                                        format!("xtest typed {n} chars")
-                                    } else if conn
-                                        .paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text)
-                                        .is_ok()
-                                    {
-                                        format!("clipboard pasted {} chars", text.chars().count())
-                                    } else {
-                                        let n = conn.type_text(&self.stop_flag, text)?;
-                                        format!("xtest typed {n} chars")
-                                    }
-                                }
-                            };
-                            Ok(StepExecInfo {
-                                detail,
-                                used_background: false,
-                            })
+                            x11_enter_text_with(
+                                &self.stop_flag,
+                                text,
+                                method,
+                                || conn.type_text(&self.stop_flag, text),
+                                || conn.paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text),
+                            )
                         },
                     )
                 })
@@ -1811,23 +1775,73 @@ where
     run_hid(focus_bounds)
 }
 
-fn run_hid_text_sequence<FClick, FKey, FEnter>(
+fn x11_enter_text_with<FType, FPaste>(
+    stop: &AtomicBool,
+    text: &str,
+    method: TextMethod,
+    type_text: FType,
+    paste_text: FPaste,
+) -> Result<StepExecInfo, RpcError>
+where
+    FType: FnOnce() -> Result<usize, RpcError>,
+    FPaste: FnOnce() -> Result<(), RpcError>,
+{
+    check_stop_flag(stop)?;
+    let is_short_single_line_ascii =
+        text.len() <= 16 && text.is_ascii() && !text.contains('\n') && !text.contains('\r');
+    let detail = match method {
+        TextMethod::Type => {
+            let n = type_text()?;
+            format!("xtest typed {n} chars")
+        }
+        TextMethod::Paste => {
+            paste_text()?;
+            format!("clipboard pasted {} chars", text.chars().count())
+        }
+        TextMethod::Auto | TextMethod::Ax => {
+            if is_short_single_line_ascii {
+                let n = type_text()?;
+                format!("xtest typed {n} chars")
+            } else {
+                match paste_text() {
+                    Ok(()) => format!("clipboard pasted {} chars", text.chars().count()),
+                    Err(err) if err.code == ErrorCode::StoppedByUser => return Err(err),
+                    Err(_) => {
+                        check_stop_flag(stop)?;
+                        let n = type_text()?;
+                        format!("xtest typed {n} chars")
+                    }
+                }
+            }
+        }
+    };
+    Ok(StepExecInfo {
+        detail,
+        used_background: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hid_text_sequence<FClick, FKey, FSettle, FEnter>(
     stop: &AtomicBool,
     focus_bounds: Option<Rect>,
     replace: bool,
     submit: bool,
     click_focus: FClick,
     mut send_key: FKey,
+    mut settle: FSettle,
     enter_text: FEnter,
 ) -> Result<StepExecInfo, RpcError>
 where
     FClick: FnOnce(Point) -> Result<(), RpcError>,
     FKey: FnMut(KeyCombo) -> Result<(), RpcError>,
+    FSettle: FnMut(Duration) -> Result<(), RpcError>,
     FEnter: FnOnce() -> Result<StepExecInfo, RpcError>,
 {
     check_stop_flag(stop)?;
     if let Some(bounds) = focus_bounds {
         click_focus(bounds.center())?;
+        settle(HID_CLICK_FOCUS_SETTLE)?;
         check_stop_flag(stop)?;
     }
     if replace {
@@ -1838,6 +1852,7 @@ where
                 ..Modifiers::default()
             },
         })?;
+        settle(HID_SELECT_ALL_SETTLE)?;
         check_stop_flag(stop)?;
     }
     let info = enter_text()?;
@@ -2419,6 +2434,12 @@ mod x11_cache_tests {
                 ));
                 Ok(())
             },
+            |dur| {
+                events
+                    .borrow_mut()
+                    .push(format!("sleep({}ms)", dur.as_millis()));
+                Ok(())
+            },
             || {
                 events.borrow_mut().push("enter".into());
                 Ok(StepExecInfo {
@@ -2433,13 +2454,16 @@ mod x11_cache_tests {
             events.into_inner(),
             vec![
                 "click(60,35)",
+                "sleep(30ms)",
                 "key(A,ctrl=true)",
+                "sleep(15ms)",
                 "enter",
                 "key(Return,ctrl=false)"
             ]
         );
 
-        // 4. Latching stop mid-sequence (after focus click) aborts before Ctrl+A / text / Return.
+        // 4. Latching stop mid-sequence (after focus click) aborts in abortable click settle
+        //    before Ctrl+A / text / Return.
         let mid_stop = AtomicBool::new(false);
         let err = run_hid_text_sequence(
             &mid_stop,
@@ -2451,12 +2475,32 @@ mod x11_cache_tests {
                 Ok(())
             },
             |_| unreachable!("must abort before Ctrl+A when stop is latched after click"),
+            |dur| wayland::sleep_abortable(&mid_stop, dur),
             || unreachable!("must abort before text entry when stop is latched"),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::StoppedByUser);
 
-        // 5. Error during focus click aborts before Ctrl+A, text entry, or Return.
+        // 4b. Latching stop after Ctrl+A aborts in abortable select-all settle before text entry.
+        let replace_stop = AtomicBool::new(false);
+        let err = run_hid_text_sequence(
+            &replace_stop,
+            None,
+            true,
+            true,
+            |_| unreachable!("no focus bounds"),
+            |combo| {
+                assert_eq!(combo.key, KeyCode::A);
+                replace_stop.store(true, Ordering::Release);
+                Ok(())
+            },
+            |dur| wayland::sleep_abortable(&replace_stop, dur),
+            || unreachable!("must abort before text entry when stop is latched after Ctrl+A"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 5. Error during focus click aborts before settle, Ctrl+A, text entry, or Return.
         let mut entered = false;
         let err = run_hid_text_sequence(
             &stop,
@@ -2465,6 +2509,7 @@ mod x11_cache_tests {
             true,
             |_| Err(RpcError::new(ErrorCode::StoppedByUser, "stopped on click")),
             |_| unreachable!("must not send keys after focus click failure"),
+            |_| unreachable!("must not sleep after focus click failure"),
             || {
                 entered = true;
                 Ok(StepExecInfo {
@@ -2477,7 +2522,7 @@ mod x11_cache_tests {
         assert_eq!(err.code, ErrorCode::StoppedByUser);
         assert!(!entered);
 
-        // 6. Error during replace (Ctrl+A) propagates and prevents text entry and Return.
+        // 6. Error during replace (Ctrl+A) propagates and prevents settle, text entry, and Return.
         let mut entered_after_replace_err = false;
         let err = run_hid_text_sequence(
             &stop,
@@ -2488,6 +2533,10 @@ mod x11_cache_tests {
             |combo| {
                 assert_eq!(combo.key, KeyCode::A);
                 Err(RpcError::new(ErrorCode::StoppedByUser, "stopped on Ctrl+A"))
+            },
+            |dur| {
+                assert_eq!(dur, HID_CLICK_FOCUS_SETTLE);
+                Ok(())
             },
             || {
                 entered_after_replace_err = true;
@@ -2512,6 +2561,7 @@ mod x11_cache_tests {
                 assert_eq!(combo.key, KeyCode::Return);
                 Err(RpcError::new(ErrorCode::BackendError, "wtype missing"))
             },
+            |_| unreachable!("no settle when focus_bounds is None and replace is false"),
             || {
                 Ok(StepExecInfo {
                     detail: "typed".into(),
@@ -2521,6 +2571,137 @@ mod x11_cache_tests {
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
+    }
+
+    #[test]
+    fn x11_enter_text_with_routes_multiline_short_ascii_and_propagates_stopped_by_user() {
+        let stop = AtomicBool::new(false);
+
+        // 0. Pre-latched stop aborts immediately before type or paste.
+        let stopped = AtomicBool::new(true);
+        let err = x11_enter_text_with(
+            &stopped,
+            "hi",
+            TextMethod::Auto,
+            || unreachable!("must not type when stop is latched"),
+            || unreachable!("must not paste when stop is latched"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 1. Explicit Type never invokes paste, even for long/non-ASCII/multiline text.
+        let info = x11_enter_text_with(
+            &stop,
+            "line1\nline2",
+            TextMethod::Type,
+            || Ok(11),
+            || unreachable!("Type must not paste"),
+        )
+        .unwrap();
+        assert_eq!(info.detail, "xtest typed 11 chars");
+        assert!(!info.used_background);
+
+        // 2. Explicit Paste invokes paste and propagates errors without falling back to type.
+        let info = x11_enter_text_with(
+            &stop,
+            "hi",
+            TextMethod::Paste,
+            || unreachable!("Paste must not type"),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(info.detail, "clipboard pasted 2 chars");
+
+        let err = x11_enter_text_with(
+            &stop,
+            "hi",
+            TextMethod::Paste,
+            || unreachable!("Paste must not fall back to type"),
+            || Err(RpcError::new(ErrorCode::BackendError, "xclip missing")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        // 3. Auto uses XTest typing for short single-line ASCII (up to 16 bytes, no \n or \r).
+        for short_text in ["hello world", "0123456789abcdef"] {
+            let info = x11_enter_text_with(
+                &stop,
+                short_text,
+                TextMethod::Auto,
+                || Ok(short_text.len()),
+                || unreachable!("short single-line ASCII Auto should type"),
+            )
+            .unwrap();
+            assert_eq!(
+                info.detail,
+                format!("xtest typed {} chars", short_text.len())
+            );
+        }
+
+        // 4. Auto routes short multiline ASCII (\n, \r, \r\n), Unicode, and >16-byte ASCII
+        //    through clipboard paste first (avoiding accidental XK_Return form submits).
+        for text in [
+            "a\nb",
+            "a\rb",
+            "a\r\nb",
+            "café",
+            "more than sixteen ascii chars",
+        ] {
+            for method in [TextMethod::Auto, TextMethod::Ax] {
+                let pasted = x11_enter_text_with(
+                    &stop,
+                    text,
+                    method,
+                    || unreachable!("paste succeeded; should not type"),
+                    || Ok(()),
+                )
+                .unwrap();
+                assert_eq!(
+                    pasted.detail,
+                    format!("clipboard pasted {} chars", text.chars().count())
+                );
+
+                // Non-stop paste failure falls back to XTest typing.
+                let fallback = x11_enter_text_with(
+                    &stop,
+                    text,
+                    method,
+                    || Ok(text.chars().count()),
+                    || Err(RpcError::new(ErrorCode::BackendError, "xclip missing")),
+                )
+                .unwrap();
+                assert_eq!(
+                    fallback.detail,
+                    format!("xtest typed {} chars", text.chars().count())
+                );
+
+                // StoppedByUser from paste propagates immediately without falling back to type.
+                let stopped_err = x11_enter_text_with(
+                    &stop,
+                    text,
+                    method,
+                    || unreachable!("must not fall back to type_text after StoppedByUser"),
+                    || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+                )
+                .unwrap_err();
+                assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
+
+                // Concurrent stop latched during a failing paste aborts before fallback type.
+                let concurrent_stop = AtomicBool::new(false);
+                let concurrent_err = x11_enter_text_with(
+                    &concurrent_stop,
+                    text,
+                    method,
+                    || unreachable!("must not fall back to type_text after concurrent stop"),
+                    || {
+                        concurrent_stop.store(true, Ordering::Release);
+                        Err(RpcError::new(ErrorCode::BackendError, "xclip failed"))
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(concurrent_err.code, ErrorCode::StoppedByUser);
+            }
+        }
     }
 
     fn make_test_ref_entry(
@@ -3152,6 +3333,7 @@ mod x11_cache_tests {
                             focus_click_pt = Some(pt);
                             Ok(())
                         },
+                        |_| Ok(()),
                         |_| Ok(()),
                         || {
                             Ok(StepExecInfo {
