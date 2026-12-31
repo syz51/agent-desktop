@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use desktop_core::{
-    ActionBatchGuard, AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef,
-    StepExecInfo, VisualSample,
+    ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
+    ResolvedRef, StepExecInfo, VisualSample,
 };
 use desktop_proto::{
-    AppInfo, ClickMode, DisplayInfo, ErrorCode, FocusMode, ImageFormat, KeyCode, KeyCombo,
-    Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect, RpcError,
-    ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod,
+    AppInfo, ClickMode, DisplayInfo, ErrorCode, FindParams, FocusMode, ImageFormat, KeyCode,
+    KeyCombo, Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect,
+    RpcError, ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod,
     WindowInfo,
 };
 
@@ -346,15 +346,16 @@ pub(crate) fn app_at_point_in_windows(windows: &[WindowInfo], point: Point) -> O
         .map(|w| w.app.clone())
 }
 
-fn select_snapshot_window<'a>(
+fn select_target_window<'a>(
     wins: &'a [WindowInfo],
-    params: &SnapshotParams,
+    window_id: Option<u32>,
+    app: Option<&str>,
     root_ref_window_id: Option<u32>,
 ) -> Option<&'a WindowInfo> {
-    if let Some(wid) = params.window_id {
+    if let Some(wid) = window_id {
         return wins.iter().find(|w| w.id == wid);
     }
-    if let Some(q) = params.app.as_deref() {
+    if let Some(q) = app {
         return desktop_proto::best_matching_window(wins, q).or_else(|| {
             let mut best: Option<(desktop_proto::AppMatchRank, bool, &'a WindowInfo)> = None;
             for w in wins {
@@ -385,6 +386,19 @@ fn select_snapshot_window<'a>(
         return wins.iter().find(|w| w.id == wid);
     }
     wins.iter().find(|w| w.focused).or_else(|| wins.first())
+}
+
+fn select_snapshot_window<'a>(
+    wins: &'a [WindowInfo],
+    params: &SnapshotParams,
+    root_ref_window_id: Option<u32>,
+) -> Option<&'a WindowInfo> {
+    select_target_window(
+        wins,
+        params.window_id,
+        params.app.as_deref(),
+        root_ref_window_id,
+    )
 }
 
 fn display_scale_for_window(displays: &[DisplayInfo], win: Option<&WindowInfo>) -> Option<f64> {
@@ -488,6 +502,52 @@ impl LinuxBackend {
                 }
             }
         }
+    }
+
+    fn find_elements_with<F>(
+        &self,
+        params: &FindParams,
+        redact_passwords: bool,
+        finder: F,
+    ) -> Result<Option<FastFindResult>, RpcError>
+    where
+        F: FnOnce(
+            &LinuxRefStore,
+            &FindParams,
+            Option<&WindowInfo>,
+            Option<f64>,
+            bool,
+            bool,
+        ) -> Result<Option<FastFindResult>, RpcError>,
+    {
+        let wayland_session = self.session.is_wayland();
+        let (wins, displays) = if wayland_session && hyprland::is_hyprland() {
+            hyprland::windows_and_displays(None).unwrap_or_default()
+        } else {
+            let wins = self.windows(None).unwrap_or_default();
+            let displays = if wayland_session {
+                self.displays().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (wins, displays)
+        };
+        let fallback_win =
+            select_target_window(&wins, params.window_id, params.app.as_deref(), None);
+        let monitor_scale = if wayland_session {
+            display_scale_for_window(&displays, fallback_win)
+        } else {
+            None
+        };
+
+        finder(
+            &self.refs,
+            params,
+            fallback_win,
+            monitor_scale,
+            redact_passwords,
+            wayland_session,
+        )
     }
 }
 
@@ -826,6 +886,14 @@ impl PlatformBackend for LinuxBackend {
 
     fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
         self.refs.alias_snapshot_refs(snapshot_id, aliases);
+    }
+
+    fn find_elements(
+        &self,
+        params: &FindParams,
+        redact_passwords: bool,
+    ) -> Result<Option<FastFindResult>, RpcError> {
+        self.find_elements_with(params, redact_passwords, atspi::find_atspi_elements)
     }
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
@@ -4993,6 +5061,61 @@ mod x11_cache_tests {
             "Drop should restore cursor and prior window after scroll_ref pre-focus"
         );
     }
+
+    #[test]
+    fn find_elements_with_returns_none_when_atspi_unavailable_without_evicting_refs() {
+        let x11_backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("@e1".into(), make_test_ref_entry("@e1", "", "", None, None));
+        x11_backend.refs.insert("snap_seed", seeded);
+
+        let params = FindParams {
+            query: "Save".into(),
+            role: Some("button".into()),
+            app: None,
+            window_id: None,
+            limit: 1,
+        };
+        let mut saw_wayland = None;
+        let mut saw_redact = None;
+        let res = x11_backend
+            .find_elements_with(
+                &params,
+                true,
+                |_store, _params, _win, _scale, redact, wayland| {
+                    saw_redact = Some(redact);
+                    saw_wayland = Some(wayland);
+                    Ok(None)
+                },
+            )
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(saw_wayland, Some(false));
+        assert_eq!(saw_redact, Some(true));
+        // Caller-held ref remains intact when AT-SPI2 is unavailable.
+        assert!(x11_backend.refs.get("@e1").is_ok());
+
+        let wayland_backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let mut wayland_flag = None;
+        let res = wayland_backend
+            .find_elements_with(
+                &params,
+                false,
+                |_store, _params, _win, _scale, redact, wayland| {
+                    assert!(!redact);
+                    wayland_flag = Some(wayland);
+                    Ok(None)
+                },
+            )
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(wayland_flag, Some(true));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5103,6 +5226,22 @@ mod linux_live_tests {
             )
             .unwrap();
         assert!(matches!(snap, RpcResult::Snapshot(_)));
+
+        let found = engine
+            .handle(
+                Some(1),
+                None,
+                Some("test"),
+                RpcMethod::Find(FindParams {
+                    query: "desktop".into(),
+                    role: None,
+                    app: None,
+                    window_id: None,
+                    limit: 5,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(found, RpcResult::Find { .. }));
 
         let shot = engine
             .handle(

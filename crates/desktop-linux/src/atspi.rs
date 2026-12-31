@@ -8,12 +8,13 @@ use desktop_core::menu::{
 };
 use desktop_core::tree::{
     AxNodeData, DEFAULT_PRIMARY_FANOUT, RecordOutcome, SnapshotWalkBuilder, WalkBudget,
-    is_decorative_container,
+    is_decorative_container, is_label_inheriting_wrapper_role, is_primary_interactive_role,
 };
-use desktop_core::{ResolvedRef, SnapshotRefLru};
+use desktop_core::{FastFindResult, ResolvedRef, SnapshotRefLru};
 use desktop_proto::{
-    AppInfo, AppMatchRank, ElementAction, ErrorCode, ReadTextMode, ReadTextResult, Rect, RpcError,
-    Snapshot, SnapshotParams, UiNode, WindowInfo, best_matching_window, sanitize_text,
+    AppInfo, AppMatchRank, ElementAction, ErrorCode, FindMatch, FindParams, ReadTextMode,
+    ReadTextResult, Rect, RpcError, Snapshot, SnapshotParams, UiNode, WindowInfo,
+    best_matching_window, rendered_display_name, sanitize_text,
 };
 use futures_util::future::join_all;
 use uuid::Uuid;
@@ -23,6 +24,8 @@ use zbus::{Connection, OwnedObjectPath, Proxy};
 
 const DEFAULT_MAX_DEPTH: usize = 24;
 const DEFAULT_MAX_NODES: usize = 250;
+const FIND_MAX_DEPTH: usize = 16;
+const FIND_MAX_VISITS: usize = 2_500;
 const WALK_BUDGET: Duration = Duration::from_millis(250);
 const ATSPI_LIVENESS_TIMEOUT: Duration = Duration::from_millis(150);
 const ATSPI_DIAL_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -870,13 +873,583 @@ struct AtSpiSnapshotConfig<'a> {
     store: &'a LinuxRefStore,
 }
 
-struct AtSpiSnapshotHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange> {
+struct AtSpiWalkHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange> {
     fetch_raw_node: FRaw,
     fetch_text_preview: FText,
     fetch_extents: FExtents,
     fetch_child_count: FChildCount,
     fetch_children_range: FChildrenRange,
     fetch_lazy_range: FLazyRange,
+}
+
+struct AtSpiFindConfig<'a> {
+    start: (String, String),
+    app_info: AppInfo,
+    window_id: Option<u32>,
+    win_hint: Option<WindowInfo>,
+    monitor_scale: Option<f64>,
+    query: &'a str,
+    role_filter: Option<&'a str>,
+    limit: usize,
+    max_depth: usize,
+    max_visits: usize,
+    walk_budget: Duration,
+    redact_passwords: bool,
+    wayland_session: bool,
+    store: &'a LinuxRefStore,
+}
+
+fn pop_round_robin<T>(buckets: &mut VecDeque<VecDeque<T>>) -> Option<T> {
+    while let Some(mut bucket) = buckets.pop_front() {
+        if let Some(item) = bucket.pop_front() {
+            if !bucket.is_empty() {
+                buckets.push_back(bucket);
+            }
+            return Some(item);
+        }
+    }
+    None
+}
+
+async fn probe_wayland_transform_for_find<FExtents, ExtentsFut>(
+    root_probe: Option<(String, String, String, bool)>,
+    first_window_child: Option<(String, String)>,
+    component_nodes: Vec<(String, String)>,
+    win: Rect,
+    monitor_scale: Option<f64>,
+    probe_timeout: Duration,
+    fetch_extents: &FExtents,
+) -> Option<WaylandAtSpiTransform>
+where
+    FExtents: Fn(String, String) -> ExtentsFut,
+    ExtentsFut: std::future::Future<Output = Option<Rect>>,
+{
+    let deadline = tokio::time::Instant::now() + probe_timeout;
+    let mut already_probed: HashSet<(String, String)> = HashSet::new();
+
+    if let Some((bus, path, role, has_component)) = root_probe {
+        if has_component {
+            already_probed.insert((bus.clone(), path.clone()));
+            let probed = tokio::time::timeout_at(deadline, fetch_extents(bus, path))
+                .await
+                .ok()
+                .flatten()
+                .filter(|b| b.is_finite() && !b.is_empty());
+            if let Some(rb) = probed {
+                return detect_wayland_transform_from_root_frame(rb, win, monitor_scale);
+            }
+        }
+        if role == "application"
+            && let Some((wbus, wpath)) = first_window_child
+        {
+            already_probed.insert((wbus.clone(), wpath.clone()));
+            let probed = tokio::time::timeout_at(deadline, fetch_extents(wbus, wpath))
+                .await
+                .ok()
+                .flatten()
+                .filter(|b| b.is_finite() && !b.is_empty());
+            if let Some(rb) = probed {
+                return detect_wayland_transform_from_root_frame(rb, win, monitor_scale);
+            }
+        }
+    }
+
+    let mut seen = already_probed;
+    let mut candidates = Vec::new();
+    for (bus, path) in component_nodes {
+        if !bus.is_empty() && !path.is_empty() && seen.insert((bus.clone(), path.clone())) {
+            candidates.push((bus, path));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let selected: Vec<(String, String)> = if candidates.len() <= WAYLAND_TRANSFORM_PROBE_LIMIT {
+        candidates
+    } else {
+        (0..WAYLAND_TRANSFORM_PROBE_LIMIT)
+            .map(|i| {
+                let idx = i * candidates.len() / WAYLAND_TRANSFORM_PROBE_LIMIT;
+                candidates[idx].clone()
+            })
+            .collect()
+    };
+
+    let rects: Vec<Rect> = join_all(selected.into_iter().map(|(bus, path)| async move {
+        tokio::time::timeout_at(deadline, fetch_extents(bus, path))
+            .await
+            .ok()
+            .flatten()
+            .filter(|b| b.is_finite() && !b.is_empty())
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if rects.is_empty() {
+        return None;
+    }
+
+    let mut stats_1x = DescendantFitStats::new();
+    for &r in &rects {
+        stats_1x.record_rect(r, win, 1.0);
+    }
+    detect_wayland_transform_from_descendants(
+        stats_1x,
+        |scale| {
+            let mut stats_sx = DescendantFitStats::new();
+            for &r in &rects {
+                stats_sx.record_rect(r, win, scale);
+            }
+            stats_sx
+        },
+        win,
+        monitor_scale,
+    )
+}
+
+async fn find_atspi_elements_with<
+    H,
+    FRaw,
+    RawFut,
+    FText,
+    TextFut,
+    FExtents,
+    ExtentsFut,
+    FChildCount,
+    ChildCountFut,
+    FChildrenRange,
+    ChildrenRangeFut,
+    FLazyRange,
+    LazyRangeFut,
+>(
+    config: AtSpiFindConfig<'_>,
+    mut hooks: AtSpiWalkHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange>,
+) -> FastFindResult
+where
+    H: Clone,
+    FRaw: Fn(String, String) -> RawFut,
+    RawFut: std::future::Future<Output = Option<RawAtSpiNode<H>>>,
+    FText: Fn(String, String) -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+    FExtents: Fn(String, String) -> ExtentsFut,
+    ExtentsFut: std::future::Future<Output = Option<Rect>>,
+    FChildCount: FnMut(H) -> ChildCountFut,
+    ChildCountFut: std::future::Future<Output = i32>,
+    FChildrenRange: FnMut(H, usize, usize) -> ChildrenRangeFut,
+    ChildrenRangeFut: std::future::Future<Output = Vec<(String, String)>>,
+    FLazyRange: FnMut(String, String, usize, usize) -> LazyRangeFut,
+    LazyRangeFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
+{
+    let AtSpiFindConfig {
+        start,
+        app_info,
+        window_id,
+        win_hint,
+        monitor_scale,
+        query,
+        role_filter,
+        limit,
+        max_depth,
+        max_visits,
+        walk_budget,
+        redact_passwords,
+        wayland_session,
+        store,
+    } = config;
+
+    let q = query.trim().to_ascii_lowercase();
+    let role_q = role_filter
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty());
+    let limit = limit.max(1);
+
+    struct PendingFindItem {
+        bus: String,
+        path: String,
+        depth: usize,
+        path_segs: Vec<String>,
+        inherited_wrapper_label: Option<String>,
+    }
+
+    struct FindLazyChildrenTail {
+        bus: String,
+        path: String,
+        child_depth: usize,
+        child_path_segs: Vec<String>,
+        child_inherited_label: Option<String>,
+        next_idx: usize,
+        total: usize,
+    }
+
+    let deadline = tokio::time::Instant::now() + walk_budget;
+    let mut cur_level: VecDeque<VecDeque<PendingFindItem>> = VecDeque::new();
+    let mut next_level: VecDeque<VecDeque<PendingFindItem>> = VecDeque::new();
+    let mut lazy_tails: VecDeque<FindLazyChildrenTail> = VecDeque::new();
+    let mut root_bucket = VecDeque::with_capacity(1);
+    root_bucket.push_back(PendingFindItem {
+        bus: start.0,
+        path: start.1,
+        depth: 0,
+        path_segs: Vec::new(),
+        inherited_wrapper_label: None,
+    });
+    cur_level.push_back(root_bucket);
+
+    let win_bounds = win_hint
+        .as_ref()
+        .map(|w| w.bounds)
+        .filter(|b| b.is_finite());
+    let need_wayland_detect = wayland_session && win_bounds.is_some();
+    let mut root_probe: Option<(String, String, String, bool)> = None;
+    let mut first_window_child: Option<(String, String)> = None;
+    let mut component_nodes: Vec<(String, String)> = Vec::new();
+
+    let mut total_visited = 0usize;
+    let mut truncated = false;
+    let mut raw_matches: Vec<(FindMatch, AtSpiRefEntry)> = Vec::new();
+
+    while raw_matches.len() < limit {
+        let next_item = if let Some(item) = pop_round_robin(&mut cur_level) {
+            Some(item)
+        } else if !next_level.is_empty() {
+            cur_level = std::mem::take(&mut next_level);
+            pop_round_robin(&mut cur_level)
+        } else if !lazy_tails.is_empty() {
+            if total_visited >= max_visits || tokio::time::Instant::now() >= deadline {
+                truncated = true;
+                break;
+            }
+            let mut tail = lazy_tails.pop_front().expect("checked non-empty");
+            let batch_end = (tail.next_idx + DEFAULT_PRIMARY_FANOUT).min(tail.total);
+            let Ok(batch_opt) = tokio::time::timeout_at(
+                deadline,
+                (hooks.fetch_lazy_range)(
+                    tail.bus.clone(),
+                    tail.path.clone(),
+                    tail.next_idx,
+                    batch_end,
+                ),
+            )
+            .await
+            else {
+                truncated = true;
+                break;
+            };
+            if let Some(batch) = batch_opt {
+                let mut wave = VecDeque::with_capacity(batch.len());
+                for (cbus, cpath) in batch {
+                    wave.push_back(PendingFindItem {
+                        bus: cbus,
+                        path: cpath,
+                        depth: tail.child_depth,
+                        path_segs: tail.child_path_segs.clone(),
+                        inherited_wrapper_label: tail.child_inherited_label.clone(),
+                    });
+                }
+                if !wave.is_empty() {
+                    cur_level.push_back(wave);
+                }
+                tail.next_idx = batch_end;
+                if tail.next_idx < tail.total {
+                    lazy_tails.push_back(tail);
+                }
+            }
+            continue;
+        } else {
+            None
+        };
+
+        let Some(item) = next_item else {
+            break;
+        };
+        if total_visited >= max_visits || tokio::time::Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        total_visited += 1;
+
+        let Ok(raw_opt) = tokio::time::timeout_at(
+            deadline,
+            (hooks.fetch_raw_node)(item.bus.clone(), item.path.clone()),
+        )
+        .await
+        else {
+            truncated = true;
+            break;
+        };
+        let Some(raw) = raw_opt else {
+            continue;
+        };
+
+        let text_bus = item.bus.clone();
+        let text_path = item.path.clone();
+        let fetch_text = &hooks.fetch_text_preview;
+        let Ok(props) = tokio::time::timeout_at(
+            deadline,
+            build_atspi_node_props_with(
+                item.depth,
+                &raw.raw_role,
+                raw.name.as_deref(),
+                raw.desc.as_deref(),
+                &raw.interfaces,
+                &raw.states,
+                redact_passwords,
+                false,
+                || fetch_text(text_bus, text_path),
+                || async { None },
+            ),
+        )
+        .await
+        else {
+            truncated = true;
+            break;
+        };
+
+        if need_wayland_detect {
+            if item.depth == 0 {
+                root_probe = Some((
+                    item.bus.clone(),
+                    item.path.clone(),
+                    props.data.role.clone(),
+                    props.has_component,
+                ));
+            } else {
+                if item.depth == 1
+                    && first_window_child.is_none()
+                    && props.data.role == "window"
+                    && props.has_component
+                {
+                    first_window_child = Some((item.bus.clone(), item.path.clone()));
+                }
+                if props.has_component && !props.decorative {
+                    component_nodes.push((item.bus.clone(), item.path.clone()));
+                }
+            }
+        }
+
+        if !props.decorative {
+            let role_matches = role_q
+                .as_deref()
+                .is_none_or(|rf| props.data.role.to_ascii_lowercase().contains(rf));
+            let has_own_text = props
+                .data
+                .title
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || props
+                    .data
+                    .label
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || props.data.value.as_deref().is_some_and(|s| !s.is_empty());
+            let inherited_match = !has_own_text
+                && is_primary_interactive_role(&props.data.role)
+                && item
+                    .inherited_wrapper_label
+                    .as_deref()
+                    .is_some_and(|lbl| lbl.contains(&q));
+            let text_matches = q.is_empty()
+                || props
+                    .data
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                || props
+                    .data
+                    .label
+                    .as_deref()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
+                || props
+                    .data
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
+                || props.data.role.to_ascii_lowercase().contains(&q)
+                || inherited_match;
+
+            if role_matches && text_matches {
+                let m = FindMatch {
+                    ref_id: String::new(),
+                    role: props.data.role.clone(),
+                    title: props.data.title.clone(),
+                    label: props.data.label.clone(),
+                    value: props.data.value.clone(),
+                    bounds: None,
+                    actions: props.data.actions.clone(),
+                    path: item.path_segs.clone(),
+                };
+                let entry = AtSpiRefEntry {
+                    ref_id: String::new(),
+                    bus_name: item.bus.clone(),
+                    object_path: item.path.clone(),
+                    app: app_info.clone(),
+                    window_id,
+                    bounds: None,
+                    actions: props.data.actions.clone(),
+                    is_password: props.is_password,
+                    wayland_transform: None,
+                };
+                raw_matches.push((m, entry));
+                if raw_matches.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        if item.depth < max_depth {
+            let Ok(raw_count) =
+                tokio::time::timeout_at(deadline, (hooks.fetch_child_count)(raw.handle.clone()))
+                    .await
+            else {
+                truncated = true;
+                break;
+            };
+            let total = raw_count.clamp(0, 64) as usize;
+            if raw_count > 64 {
+                truncated = true;
+            }
+            let first_end = total.min(DEFAULT_PRIMARY_FANOUT);
+            if first_end > 0 {
+                let Ok(first_batch) = tokio::time::timeout_at(
+                    deadline,
+                    (hooks.fetch_children_range)(raw.handle, 0, first_end),
+                )
+                .await
+                else {
+                    truncated = true;
+                    break;
+                };
+                let mut child_path = item.path_segs;
+                let next_inherited = if props.decorative {
+                    // Transparently pass an immediate wrapper label through anonymous decorative containers.
+                    item.inherited_wrapper_label
+                } else {
+                    let own_display = rendered_display_name(
+                        props.data.title.as_deref(),
+                        props.data.label.as_deref(),
+                    );
+                    let seg = own_display
+                        .as_deref()
+                        .map(|s| format!("{}:{s}", props.data.role))
+                        .unwrap_or_else(|| props.data.role.clone());
+                    child_path.push(seg);
+                    if is_label_inheriting_wrapper_role(&props.data.role) {
+                        if let Some(d) = own_display {
+                            Some(d.to_ascii_lowercase())
+                        } else {
+                            item.inherited_wrapper_label
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let mut bucket = VecDeque::with_capacity(first_batch.len());
+                for (cbus, cpath) in first_batch {
+                    bucket.push_back(PendingFindItem {
+                        bus: cbus,
+                        path: cpath,
+                        depth: item.depth + 1,
+                        path_segs: child_path.clone(),
+                        inherited_wrapper_label: next_inherited.clone(),
+                    });
+                }
+                if !bucket.is_empty() {
+                    next_level.push_back(bucket);
+                }
+                if first_end < total {
+                    lazy_tails.push_back(FindLazyChildrenTail {
+                        bus: item.bus,
+                        path: item.path,
+                        child_depth: item.depth + 1,
+                        child_path_segs: child_path,
+                        child_inherited_label: next_inherited,
+                        next_idx: first_end,
+                        total,
+                    });
+                }
+            }
+        }
+    }
+
+    let wayland_transform = if !raw_matches.is_empty()
+        && need_wayland_detect
+        && let Some(win) = win_bounds
+    {
+        probe_wayland_transform_for_find(
+            root_probe,
+            first_window_child,
+            component_nodes,
+            win,
+            monitor_scale,
+            walk_budget,
+            &hooks.fetch_extents,
+        )
+        .await
+    } else {
+        None
+    };
+
+    let emitted_nodes = raw_matches.len();
+    let snapshot_id = format!("snap_{}", Uuid::new_v4().simple());
+    let mut matches = Vec::with_capacity(emitted_nodes);
+    if emitted_nodes > 0 {
+        let start_seq = store.alloc_ref_start(emitted_nodes);
+        let mut refs = HashMap::with_capacity(emitted_nodes);
+        for (idx, (mut m, mut entry)) in raw_matches.into_iter().enumerate() {
+            let ref_id = format!("@e{}", start_seq + idx);
+            m.ref_id = ref_id.clone();
+            entry.ref_id = ref_id.clone();
+            entry.wayland_transform = wayland_transform;
+            refs.insert(ref_id, entry);
+            matches.push(m);
+        }
+        // Never insert empty find results into SnapshotRefLru, so polling `Target::Query` or
+        // `wait(exists)` with 0 matches cannot evict active `@eN` refs held by the caller.
+        store.insert(snapshot_id.clone(), refs);
+    }
+
+    FastFindResult {
+        snapshot_id,
+        app: app_info,
+        window_id,
+        matches,
+        truncated,
+        total_nodes: total_visited,
+        emitted_nodes,
+    }
+}
+
+async fn run_atspi_find_session_with<C, FConn, ConnFut, FTarget, TargetFut, FRun, RunFut>(
+    connect: FConn,
+    find_target: FTarget,
+    run_find: FRun,
+) -> Result<Option<FastFindResult>, RpcError>
+where
+    C: Clone,
+    FConn: FnOnce() -> ConnFut,
+    ConnFut: std::future::Future<Output = Result<C, RpcError>>,
+    FTarget: FnOnce(C) -> TargetFut,
+    TargetFut: std::future::Future<
+            Output = Result<
+                Option<(String, String, AppInfo, Option<String>, Option<u32>)>,
+                RpcError,
+            >,
+        >,
+    FRun: FnOnce(C, (String, String, AppInfo, Option<String>, Option<u32>)) -> RunFut,
+    RunFut: std::future::Future<Output = FastFindResult>,
+{
+    let conn = match connect().await {
+        Ok(conn) => conn,
+        Err(err) if err.code == ErrorCode::Timeout => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let Some(target) = find_target(conn.clone()).await? else {
+        return Ok(None);
+    };
+    Ok(Some(run_find(conn, target).await))
 }
 
 fn strip_ui_node_bounds(node: &mut UiNode) {
@@ -1030,7 +1603,7 @@ async fn collect_atspi_snapshot_with<
     LazyRangeFut,
 >(
     config: AtSpiSnapshotConfig<'_>,
-    hooks: AtSpiSnapshotHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange>,
+    hooks: AtSpiWalkHooks<FRaw, FText, FExtents, FChildCount, FChildrenRange, FLazyRange>,
 ) -> (Snapshot, HashMap<String, AtSpiRefEntry>)
 where
     H: Clone,
@@ -1199,37 +1772,43 @@ where
     (snapshot, output.refs)
 }
 
+async fn fetch_raw_node_dbus<'a>(
+    conn: &'a Connection,
+    bus: String,
+    path: String,
+) -> Option<RawAtSpiNode<Proxy<'a>>> {
+    // Single non-caching Accessible proxy reused for role, name, description,
+    // interfaces, state, and children.
+    let acc_proxy = uncached_proxy_owned(conn, bus, path, "org.a11y.atspi.Accessible")
+        .await
+        .ok()?;
+
+    // Fetch all 5 independent node properties concurrently in a single D-Bus RTT.
+    let (raw_role_res, name_res, desc_res, ifaces_res, states_res) = tokio::join!(
+        acc_proxy.call::<_, _, String>("GetRoleName", &()),
+        acc_proxy.get_property::<String>("Name"),
+        acc_proxy.get_property::<String>("Description"),
+        acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
+        acc_proxy.call::<_, _, Vec<u32>>("GetState", &()),
+    );
+    Some(RawAtSpiNode {
+        raw_role: raw_role_res.unwrap_or_default(),
+        name: name_res.ok(),
+        desc: desc_res.ok(),
+        interfaces: ifaces_res.unwrap_or_default(),
+        states: states_res.unwrap_or_default(),
+        handle: acc_proxy,
+    })
+}
+
 async fn collect_dbus_atspi_snapshot<'a>(
     conn: &'a Connection,
     config: AtSpiSnapshotConfig<'_>,
 ) -> (Snapshot, HashMap<String, AtSpiRefEntry>) {
     collect_atspi_snapshot_with(
         config,
-        AtSpiSnapshotHooks {
-            fetch_raw_node: |bus: String, path: String| async move {
-                // Single non-caching Accessible proxy reused for role, name, description,
-                // interfaces, state, and children.
-                let acc_proxy = uncached_proxy_owned(conn, bus, path, "org.a11y.atspi.Accessible")
-                    .await
-                    .ok()?;
-
-                // Fetch all 5 independent node properties concurrently in a single D-Bus RTT.
-                let (raw_role_res, name_res, desc_res, ifaces_res, states_res) = tokio::join!(
-                    acc_proxy.call::<_, _, String>("GetRoleName", &()),
-                    acc_proxy.get_property::<String>("Name"),
-                    acc_proxy.get_property::<String>("Description"),
-                    acc_proxy.call::<_, _, Vec<String>>("GetInterfaces", &()),
-                    acc_proxy.call::<_, _, Vec<u32>>("GetState", &()),
-                );
-                Some(RawAtSpiNode {
-                    raw_role: raw_role_res.unwrap_or_default(),
-                    name: name_res.ok(),
-                    desc: desc_res.ok(),
-                    interfaces: ifaces_res.unwrap_or_default(),
-                    states: states_res.unwrap_or_default(),
-                    handle: acc_proxy,
-                })
-            },
+        AtSpiWalkHooks {
+            fetch_raw_node: |bus: String, path: String| fetch_raw_node_dbus(conn, bus, path),
             fetch_text_preview: |bus: String, path: String| async move {
                 get_text_preview(conn, &bus, &path).await
             },
@@ -1251,6 +1830,93 @@ async fn collect_dbus_atspi_snapshot<'a>(
         },
     )
     .await
+}
+
+async fn find_dbus_atspi_elements<'a>(
+    conn: &'a Connection,
+    config: AtSpiFindConfig<'_>,
+) -> FastFindResult {
+    find_atspi_elements_with(
+        config,
+        AtSpiWalkHooks {
+            fetch_raw_node: |bus: String, path: String| fetch_raw_node_dbus(conn, bus, path),
+            fetch_text_preview: |bus: String, path: String| async move {
+                get_text_preview(conn, &bus, &path).await
+            },
+            fetch_extents: |bus: String, path: String| async move {
+                get_extents(conn, &bus, &path).await
+            },
+            fetch_child_count: |acc_proxy: Proxy<'a>| async move {
+                acc_proxy.get_property("ChildCount").await.unwrap_or(0)
+            },
+            fetch_children_range: |acc_proxy: Proxy<'a>, start, end| async move {
+                get_children_range(&acc_proxy, start, end).await
+            },
+            fetch_lazy_range: |bus: String, path: String, start, end| async move {
+                let proxy = uncached_proxy(conn, &bus, &path, "org.a11y.atspi.Accessible")
+                    .await
+                    .ok()?;
+                Some(get_children_range(&proxy, start, end).await)
+            },
+        },
+    )
+    .await
+}
+
+/// Fast early-exit AT-SPI2 accessibility element search that skips `Component.GetExtents`
+/// during traversal, stops immediately once `params.limit` matches are collected, preserves
+/// [`WaylandAtSpiTransform`] on matched refs, and skips [`LinuxRefStore::insert`] on 0 matches.
+///
+/// Returns `Ok(None)` when the AT-SPI2 bus is unavailable or has no matching accessible target
+/// so callers fall back cleanly to X11/Xvfb window snapshots. Propagates explicit caller errors
+/// (`NotFound` on explicit `app`, bus `Timeout`).
+pub fn find_atspi_elements(
+    store: &LinuxRefStore,
+    params: &FindParams,
+    fallback_window: Option<&WindowInfo>,
+    monitor_scale: Option<f64>,
+    redact_passwords: bool,
+    wayland_session: bool,
+) -> Result<Option<FastFindResult>, RpcError> {
+    let app_filter = params.app.clone();
+    let query = params.query.clone();
+    let role_filter = params.role.clone();
+    let limit = params.limit;
+    let win_hint = fallback_window.cloned();
+
+    block_on_dbus(async move {
+        let target_app = app_filter.clone();
+        let target_win = win_hint.clone();
+        run_atspi_find_session_with(
+            connect_atspi_bus,
+            move |conn| async move {
+                find_atspi_target(&conn, target_app.as_deref(), target_win.as_ref()).await
+            },
+            move |conn, (start_bus, start_path, app_info, _window_title, window_id)| async move {
+                find_dbus_atspi_elements(
+                    &conn,
+                    AtSpiFindConfig {
+                        start: (start_bus, start_path),
+                        app_info,
+                        window_id,
+                        win_hint,
+                        monitor_scale,
+                        query: &query,
+                        role_filter: role_filter.as_deref(),
+                        limit,
+                        max_depth: FIND_MAX_DEPTH,
+                        max_visits: FIND_MAX_VISITS,
+                        walk_budget: WALK_BUDGET,
+                        redact_passwords,
+                        wayland_session,
+                        store,
+                    },
+                )
+                .await
+            },
+        )
+        .await
+    })
 }
 
 fn take_atspi_snapshot_inner(
@@ -2506,6 +3172,40 @@ impl DescendantFitStats {
         }
     }
 
+    fn record_rect(&mut self, raw: Rect, win: Rect, scale: f64) {
+        if !raw.is_finite() || raw.is_empty() {
+            return;
+        }
+        let b = Rect {
+            x: raw.x / scale,
+            y: raw.y / scale,
+            width: raw.width / scale,
+            height: raw.height / scale,
+        };
+        self.total += 1;
+        self.min_x = self.min_x.min(b.x);
+        self.min_y = self.min_y.min(b.y);
+        let fits_x_global = b.x >= win.x - WAYLAND_LOCAL_ORIGIN_TOLERANCE
+            && b.x + b.width <= win.x + win.width + WAYLAND_LOCAL_ORIGIN_TOLERANCE;
+        let fits_x_local = b.x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+            && b.x + b.width <= win.width + WAYLAND_LOCAL_ORIGIN_TOLERANCE;
+        if !fits_x_global && !fits_x_local {
+            self.horizontal_overflow = true;
+        }
+        if rect_within_bounds(b, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
+            self.untranslated_inside += 1;
+        }
+        let shifted = Rect {
+            x: b.x + win.x,
+            y: b.y + win.y,
+            width: b.width,
+            height: b.height,
+        };
+        if rect_within_bounds(shifted, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
+            self.translated_inside += 1;
+        }
+    }
+
     fn best_inside(&self, has_origin_offset: bool) -> usize {
         let local_valid = has_origin_offset
             && self.min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
@@ -2525,38 +3225,93 @@ fn collect_descendant_fit_stats_at_scale(
     stats: &mut DescendantFitStats,
 ) {
     for child in &node.children {
-        if let Some(raw) = child.bounds.filter(|b| b.is_finite() && !b.is_empty()) {
-            let b = Rect {
-                x: raw.x / scale,
-                y: raw.y / scale,
-                width: raw.width / scale,
-                height: raw.height / scale,
-            };
-            stats.total += 1;
-            stats.min_x = stats.min_x.min(b.x);
-            stats.min_y = stats.min_y.min(b.y);
-            let fits_x_global = b.x >= win.x - WAYLAND_LOCAL_ORIGIN_TOLERANCE
-                && b.x + b.width <= win.x + win.width + WAYLAND_LOCAL_ORIGIN_TOLERANCE;
-            let fits_x_local = b.x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
-                && b.x + b.width <= win.width + WAYLAND_LOCAL_ORIGIN_TOLERANCE;
-            if !fits_x_global && !fits_x_local {
-                stats.horizontal_overflow = true;
-            }
-            if rect_within_bounds(b, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
-                stats.untranslated_inside += 1;
-            }
-            let shifted = Rect {
-                x: b.x + win.x,
-                y: b.y + win.y,
-                width: b.width,
-                height: b.height,
-            };
-            if rect_within_bounds(shifted, win, WAYLAND_LOCAL_ORIGIN_TOLERANCE) {
-                stats.translated_inside += 1;
-            }
+        if let Some(raw) = child.bounds {
+            stats.record_rect(raw, win, scale);
         }
         collect_descendant_fit_stats_at_scale(child, win, scale, stats);
     }
+}
+
+fn detect_wayland_transform_from_root_frame(
+    rb: Rect,
+    win: Rect,
+    monitor_scale: Option<f64>,
+) -> Option<WaylandAtSpiTransform> {
+    let has_origin_offset = win.x.hypot(win.y) >= 0.5;
+    let candidate_scale = monitor_scale.filter(|&s| s.is_finite() && s > HIDPI_SCALE_THRESHOLD);
+    let scale = match candidate_scale {
+        Some(s) if root_bounds_match_scale(rb, win, s) => s,
+        _ => 1.0,
+    };
+    let rb_scaled = Rect {
+        x: rb.x / scale,
+        y: rb.y / scale,
+        width: rb.width / scale,
+        height: rb.height / scale,
+    };
+    let (window_local, offset) = if has_origin_offset {
+        let dist_to_zero = rb_scaled.x.hypot(rb_scaled.y);
+        let dist_to_win = (rb_scaled.x - win.x).hypot(rb_scaled.y - win.y);
+        if dist_to_zero <= WAYLAND_LOCAL_ORIGIN_TOLERANCE && dist_to_zero < dist_to_win {
+            (true, (win.x, win.y))
+        } else {
+            (false, (0.0, 0.0))
+        }
+    } else {
+        (false, (0.0, 0.0))
+    };
+    let transform = WaylandAtSpiTransform {
+        scale,
+        offset,
+        window_local,
+    };
+    (!transform.is_identity()).then_some(transform)
+}
+
+fn detect_wayland_transform_from_descendants<FScaled>(
+    stats_1x: DescendantFitStats,
+    compute_scaled: FScaled,
+    win: Rect,
+    monitor_scale: Option<f64>,
+) -> Option<WaylandAtSpiTransform>
+where
+    FScaled: FnOnce(f64) -> DescendantFitStats,
+{
+    if stats_1x.total == 0 {
+        return None;
+    }
+    let has_origin_offset = win.x.hypot(win.y) >= 0.5;
+    let candidate_scale = monitor_scale.filter(|&s| s.is_finite() && s > HIDPI_SCALE_THRESHOLD);
+
+    let (scale, chosen_stats) = if let Some(s) = candidate_scale
+        && stats_1x.horizontal_overflow
+    {
+        let stats_sx = compute_scaled(s);
+        if stats_sx.best_inside(has_origin_offset) > stats_1x.best_inside(has_origin_offset) {
+            (s, stats_sx)
+        } else {
+            (1.0, stats_1x)
+        }
+    } else {
+        (1.0, stats_1x)
+    };
+
+    let (window_local, offset) = if has_origin_offset
+        && chosen_stats.translated_inside > chosen_stats.untranslated_inside
+        && chosen_stats.min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+        && chosen_stats.min_y >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
+    {
+        (true, (win.x, win.y))
+    } else {
+        (false, (0.0, 0.0))
+    };
+
+    let transform = WaylandAtSpiTransform {
+        scale,
+        offset,
+        window_local,
+    };
+    (!transform.is_identity()).then_some(transform)
 }
 
 /// Compute the [`WaylandAtSpiTransform`] needed to map raw Wayland AT-SPI2
@@ -2602,75 +3357,23 @@ fn detect_wayland_atspi_transform(
     }
 
     let win = win_bounds.filter(|b| b.is_finite())?;
-    let has_origin_offset = win.x.hypot(win.y) >= 0.5;
-    let candidate_scale = monitor_scale.filter(|&s| s.is_finite() && s > HIDPI_SCALE_THRESHOLD);
 
     if let Some(rb) = atspi_root_frame_bounds(root) {
-        let scale = match candidate_scale {
-            Some(s) if root_bounds_match_scale(rb, win, s) => s,
-            _ => 1.0,
-        };
-        let rb_scaled = Rect {
-            x: rb.x / scale,
-            y: rb.y / scale,
-            width: rb.width / scale,
-            height: rb.height / scale,
-        };
-        let (window_local, offset) = if has_origin_offset {
-            let dist_to_zero = rb_scaled.x.hypot(rb_scaled.y);
-            let dist_to_win = (rb_scaled.x - win.x).hypot(rb_scaled.y - win.y);
-            if dist_to_zero <= WAYLAND_LOCAL_ORIGIN_TOLERANCE && dist_to_zero < dist_to_win {
-                (true, (win.x, win.y))
-            } else {
-                (false, (0.0, 0.0))
-            }
-        } else {
-            (false, (0.0, 0.0))
-        };
-        let transform = WaylandAtSpiTransform {
-            scale,
-            offset,
-            window_local,
-        };
-        return (!transform.is_identity()).then_some(transform);
+        return detect_wayland_transform_from_root_frame(rb, win, monitor_scale);
     }
 
     let mut stats_1x = DescendantFitStats::new();
     collect_descendant_fit_stats_at_scale(root, win, 1.0, &mut stats_1x);
-    if stats_1x.total == 0 {
-        return None;
-    }
-
-    let (scale, chosen_stats) = if let Some(s) = candidate_scale
-        && stats_1x.horizontal_overflow
-    {
-        let mut stats_sx = DescendantFitStats::new();
-        collect_descendant_fit_stats_at_scale(root, win, s, &mut stats_sx);
-        if stats_sx.best_inside(has_origin_offset) > stats_1x.best_inside(has_origin_offset) {
-            (s, stats_sx)
-        } else {
-            (1.0, stats_1x)
-        }
-    } else {
-        (1.0, stats_1x)
-    };
-
-    let (window_local, offset) = if has_origin_offset
-        && chosen_stats.translated_inside > chosen_stats.untranslated_inside
-        && chosen_stats.min_x >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
-        && chosen_stats.min_y >= -WAYLAND_LOCAL_ORIGIN_TOLERANCE
-    {
-        (true, (win.x, win.y))
-    } else {
-        (false, (0.0, 0.0))
-    };
-
-    let transform = WaylandAtSpiTransform {
-        scale,
-        offset,
-        window_local,
-    };
-    (!transform.is_identity()).then_some(transform)
+    detect_wayland_transform_from_descendants(
+        stats_1x,
+        |s| {
+            let mut stats_sx = DescendantFitStats::new();
+            collect_descendant_fit_stats_at_scale(root, win, s, &mut stats_sx);
+            stats_sx
+        },
+        win,
+        monitor_scale,
+    )
 }
 
 fn transform_ui_node_bounds(node: &mut UiNode, transform: WaylandAtSpiTransform) {
@@ -6459,10 +7162,34 @@ mod tests {
     struct MockAtSpiSnapshotNode {
         role: String,
         name: Option<String>,
+        desc: Option<String>,
+        text_preview: Option<String>,
         ifaces: Vec<String>,
         states: Vec<u32>,
         bounds: Option<Rect>,
         children: Vec<String>,
+    }
+
+    impl MockAtSpiSnapshotNode {
+        fn new(
+            role: impl Into<String>,
+            name: Option<&str>,
+            ifaces: Vec<String>,
+            states: Vec<u32>,
+            bounds: Option<Rect>,
+            children: Vec<String>,
+        ) -> Self {
+            Self {
+                role: role.into(),
+                name: name.map(str::to_string),
+                desc: None,
+                text_preview: None,
+                ifaces,
+                states,
+                bounds,
+                children,
+            }
+        }
     }
 
     fn assert_all_ui_node_bounds_none(node: &UiNode) {
@@ -6484,19 +7211,21 @@ mod tests {
         let queried_ref = &queried_extents;
         let (snap, refs) = collect_atspi_snapshot_with(
             config,
-            AtSpiSnapshotHooks {
+            AtSpiWalkHooks {
                 fetch_raw_node: |_bus: String, path: String| async move {
                     let node = nodes.get(&path)?;
                     Some(RawAtSpiNode {
                         raw_role: node.role.clone(),
                         name: node.name.clone(),
-                        desc: None,
+                        desc: node.desc.clone(),
                         interfaces: node.ifaces.clone(),
                         states: node.states.clone(),
                         handle: path,
                     })
                 },
-                fetch_text_preview: |_bus: String, _path: String| async { None },
+                fetch_text_preview: |_bus: String, path: String| async move {
+                    nodes.get(&path).and_then(|n| n.text_preview.clone())
+                },
                 fetch_extents: |_bus: String, path: String| async move {
                     queried_ref
                         .lock()
@@ -6569,36 +7298,36 @@ mod tests {
         let nodes = HashMap::from([
             (
                 "/root".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "frame".into(),
-                    name: Some("Editor".into()),
-                    ifaces: comp.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(root_rect),
-                    children: vec!["/btn1".into(), "/btn2".into()],
-                },
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Editor"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(root_rect),
+                    vec!["/btn1".into(), "/btn2".into()],
+                ),
             ),
             (
                 "/btn1".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some("Save".into()),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(btn1_rect),
-                    children: vec![],
-                },
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Save"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(btn1_rect),
+                    vec![],
+                ),
             ),
             (
                 "/btn2".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some("Close".into()),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(btn2_rect),
-                    children: vec![],
-                },
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Close"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(btn2_rect),
+                    vec![],
+                ),
             ),
         ]);
 
@@ -6806,51 +7535,51 @@ mod tests {
         let bounded_nodes = HashMap::from([
             (
                 "/root".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "frame".into(),
-                    name: Some("Chrome".into()),
-                    ifaces: comp.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Chrome"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 0.0,
                         y: 0.0,
                         width: 2832.0,
                         height: 1700.0,
                     }),
-                    children: vec!["/btn1".into(), "/btn2".into()],
-                },
+                    vec!["/btn1".into(), "/btn2".into()],
+                ),
             ),
             (
                 "/btn1".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some("Back".into()),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Back"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 200.0,
                         y: 100.0,
                         width: 160.0,
                         height: 60.0,
                     }),
-                    children: vec![],
-                },
+                    vec![],
+                ),
             ),
             (
                 "/btn2".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some("Reload".into()),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Reload"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 400.0,
                         y: 100.0,
                         width: 160.0,
                         height: 60.0,
                     }),
-                    children: vec![],
-                },
+                    vec![],
+                ),
             ),
         ]);
 
@@ -6916,48 +7645,48 @@ mod tests {
         let mut app_nodes = HashMap::from([
             (
                 "/app".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "application".into(),
-                    name: Some("Chrome".into()),
-                    ifaces: vec![],
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: None,
-                    children: vec!["/win".into()],
-                },
+                MockAtSpiSnapshotNode::new(
+                    "application",
+                    Some("Chrome"),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/win".into()],
+                ),
             ),
             (
                 "/win".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "frame".into(),
-                    name: Some("Main".into()),
-                    ifaces: comp.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Main"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 0.0,
                         y: 0.0,
                         width: 2832.0,
                         height: 1700.0,
                     }),
-                    children: (0..20).map(|i| format!("/item_{i}")).collect(),
-                },
+                    (0..20).map(|i| format!("/item_{i}")).collect(),
+                ),
             ),
         ]);
         for i in 0..20 {
             app_nodes.insert(
                 format!("/item_{i}"),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some(format!("Item {i}")),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some(&format!("Item {i}")),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 100.0,
                         y: 80.0 + (i as f64) * 40.0,
                         width: 2400.0,
                         height: 32.0,
                     }),
-                    children: vec![],
-                },
+                    vec![],
+                ),
             );
         }
 
@@ -6996,52 +7725,52 @@ mod tests {
         //    omits UiNode.bounds, and stamps WaylandAtSpiTransform on EVERY stored ref.
         let mut unbounded_nodes = HashMap::from([(
             "/root".to_string(),
-            MockAtSpiSnapshotNode {
-                role: "frame".into(),
-                name: Some("Unbounded Chrome".into()),
-                ifaces: comp.clone(),
-                states: vec![ENABLED | SENSITIVE, 0],
-                bounds: None,
-                children: (0..30)
+            MockAtSpiSnapshotNode::new(
+                "frame",
+                Some("Unbounded Chrome"),
+                comp.clone(),
+                vec![ENABLED | SENSITIVE, 0],
+                None,
+                (0..30)
                     .map(|i| format!("/comp_{i}"))
                     .chain((0..5).map(|i| format!("/nocomp_{i}")))
                     .collect(),
-            },
+            ),
         )]);
         for i in 0..30 {
             unbounded_nodes.insert(
                 format!("/comp_{i}"),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some(format!("Action {i}")),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some(&format!("Action {i}")),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 100.0,
                         y: 40.0 + (i as f64) * 30.0,
                         width: if i % 5 == 0 { 2400.0 } else { 320.0 },
                         height: 28.0,
                     }),
-                    children: vec![],
-                },
+                    vec![],
+                ),
             );
         }
         for i in 0..5 {
             unbounded_nodes.insert(
                 format!("/nocomp_{i}"),
-                MockAtSpiSnapshotNode {
-                    role: "label".into(),
-                    name: Some(format!("Static {i}")),
-                    ifaces: vec![],
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "label",
+                    Some(&format!("Static {i}")),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 20.0,
                         y: 20.0,
                         width: 200.0,
                         height: 20.0,
                     }),
-                    children: vec![],
-                },
+                    vec![],
+                ),
             );
         }
 
@@ -7125,35 +7854,35 @@ mod tests {
         let subtree_nodes = HashMap::from([
             (
                 "/toolbar".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "toolbar".into(),
-                    name: Some("Navigation".into()),
-                    ifaces: comp.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "toolbar",
+                    Some("Navigation"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 0.0,
                         y: 0.0,
                         width: 2832.0,
                         height: 80.0,
                     }),
-                    children: vec!["/sub_btn".into()],
-                },
+                    vec!["/sub_btn".into()],
+                ),
             ),
             (
                 "/sub_btn".to_string(),
-                MockAtSpiSnapshotNode {
-                    role: "push button".into(),
-                    name: Some("Home".into()),
-                    ifaces: btn_ifaces.clone(),
-                    states: vec![ENABLED | SENSITIVE, 0],
-                    bounds: Some(Rect {
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Home"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
                         x: 200.0,
                         y: 100.0,
                         width: 160.0,
                         height: 60.0,
                     }),
-                    children: vec![],
-                },
+                    vec![],
+                ),
             ),
         ]);
         let (sub_snap, sub_refs, sub_calls) = run_mock_atspi_snapshot(
@@ -7226,5 +7955,1043 @@ mod tests {
         for entry in plain_sub_refs.values() {
             assert_eq!(entry.wayland_transform, None);
         }
+    }
+
+    struct MockFindTrace {
+        visited: Vec<String>,
+        extents_calls: Vec<String>,
+        text_calls: Vec<String>,
+        child_count_calls: Vec<String>,
+        lazy_calls: Vec<(String, usize, usize)>,
+    }
+
+    async fn run_mock_atspi_find(
+        nodes: &HashMap<String, MockAtSpiSnapshotNode>,
+        config: AtSpiFindConfig<'_>,
+    ) -> (FastFindResult, MockFindTrace) {
+        let visited: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let extents_calls: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let text_calls: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let child_count_calls: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let lazy_calls: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+
+        let visited_ref = &visited;
+        let extents_ref = &extents_calls;
+        let text_ref = &text_calls;
+        let child_count_ref = &child_count_calls;
+        let lazy_ref = &lazy_calls;
+
+        let res = find_atspi_elements_with(
+            config,
+            AtSpiWalkHooks {
+                fetch_raw_node: |_bus: String, path: String| async move {
+                    visited_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.clone());
+                    let node = nodes.get(&path)?;
+                    Some(RawAtSpiNode {
+                        raw_role: node.role.clone(),
+                        name: node.name.clone(),
+                        desc: node.desc.clone(),
+                        interfaces: node.ifaces.clone(),
+                        states: node.states.clone(),
+                        handle: path,
+                    })
+                },
+                fetch_text_preview: |_bus: String, path: String| async move {
+                    text_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.clone());
+                    nodes.get(&path).and_then(|n| n.text_preview.clone())
+                },
+                fetch_extents: |_bus: String, path: String| async move {
+                    extents_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.clone());
+                    nodes.get(&path).and_then(|n| n.bounds)
+                },
+                fetch_child_count: |path: String| async move {
+                    child_count_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.clone());
+                    nodes.get(&path).map_or(0, |n| n.children.len() as i32)
+                },
+                fetch_children_range: |path: String, start: usize, end: usize| async move {
+                    nodes
+                        .get(&path)
+                        .map(|n| {
+                            n.children[start.min(n.children.len())..end.min(n.children.len())]
+                                .iter()
+                                .map(|c| (":1.42".to_string(), c.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                },
+                fetch_lazy_range: |_bus: String, path: String, start: usize, end: usize| async move {
+                    lazy_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((path.clone(), start, end));
+                    let children = nodes.get(&path).map(|n| {
+                        n.children[start.min(n.children.len())..end.min(n.children.len())]
+                            .iter()
+                            .map(|c| (":1.42".to_string(), c.clone()))
+                            .collect()
+                    })?;
+                    Some(children)
+                },
+            },
+        )
+        .await;
+
+        let trace = MockFindTrace {
+            visited: visited.into_inner().unwrap_or_else(|e| e.into_inner()),
+            extents_calls: extents_calls
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner()),
+            text_calls: text_calls.into_inner().unwrap_or_else(|e| e.into_inner()),
+            child_count_calls: child_count_calls
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner()),
+            lazy_calls: lazy_calls.into_inner().unwrap_or_else(|e| e.into_inner()),
+        };
+        (res, trace)
+    }
+
+    #[tokio::test]
+    async fn find_atspi_elements_with_exits_early_drains_lazy_tails_and_skips_extents() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        let btn_ifaces = vec![
+            "org.a11y.atspi.Action".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+        let comp = vec!["org.a11y.atspi.Component".to_string()];
+
+        let mut nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Editor"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                    }),
+                    vec!["/list_wrap".into(), "/toolbar".into()],
+                ),
+            ),
+            (
+                "/list_wrap".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "panel",
+                    None,
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    (0..20).map(|i| format!("/row_{i}")).collect(),
+                ),
+            ),
+            (
+                "/toolbar".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "toolbar",
+                    Some("Actions"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/save_now".into(), "/save_later".into()],
+                ),
+            ),
+            (
+                "/save_now".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Save Now"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 10.0,
+                        y: 10.0,
+                        width: 80.0,
+                        height: 30.0,
+                    }),
+                    vec!["/save_now_icon".into()],
+                ),
+            ),
+            (
+                "/save_now_icon".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "label",
+                    Some("Save icon"),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec![],
+                ),
+            ),
+            (
+                "/save_later".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Save Later"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 100.0,
+                        y: 10.0,
+                        width: 80.0,
+                        height: 30.0,
+                    }),
+                    vec![],
+                ),
+            ),
+        ]);
+        for i in 0..20 {
+            nodes.insert(
+                format!("/row_{i}"),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some(if i == 18 {
+                        "Target Overflow"
+                    } else {
+                        "Row Item"
+                    }),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 10.0,
+                        y: 50.0 + (i as f64) * 24.0,
+                        width: 120.0,
+                        height: 22.0,
+                    }),
+                    vec![],
+                ),
+            );
+        }
+
+        let store = LinuxRefStore::new();
+        let win_hint = make_window(42, "Editor", 1234);
+
+        // 1. Early exit at limit=1 stops immediately without visiting trailing sibling /save_later,
+        //    without calling ChildCount on /save_now, without draining lazy tails, and with 0 GetExtents.
+        let (early, trace) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_id: Some(42),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: None,
+                query: "save",
+                role_filter: Some("button"),
+                limit: 1,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert!(!early.truncated);
+        assert_eq!(early.matches.len(), 1);
+        assert_eq!(early.emitted_nodes, 1);
+        assert_eq!(early.matches[0].title.as_deref(), Some("Save Now"));
+        assert_eq!(early.matches[0].bounds, None);
+        assert_eq!(early.matches[0].actions, vec![ElementAction::Press]);
+        assert_eq!(
+            early.matches[0].path,
+            vec!["window:Editor", "toolbar:Actions"]
+        );
+        assert!(
+            !trace.visited.iter().any(|p| p == "/save_later"),
+            "early exit must stop before trailing sibling /save_later: {:?}",
+            trace.visited
+        );
+        assert!(
+            !trace.visited.iter().any(|p| p == "/save_now_icon"),
+            "early exit must not descend into matched node children: {:?}",
+            trace.visited
+        );
+        assert!(
+            !trace.child_count_calls.iter().any(|p| p == "/save_now"),
+            "early exit must skip ChildCount on final matched node: {:?}",
+            trace.child_count_calls
+        );
+        assert!(
+            trace.lazy_calls.is_empty(),
+            "early exit must not drain lazy tails: {:?}",
+            trace.lazy_calls
+        );
+        assert!(
+            trace.extents_calls.is_empty(),
+            "X11 find must issue 0 GetExtents calls: {:?}",
+            trace.extents_calls
+        );
+        assert_eq!(early.total_nodes, trace.visited.len());
+        let stored = store.get(&early.matches[0].ref_id).unwrap();
+        assert_eq!(stored.object_path, "/save_now");
+        assert_eq!(stored.bounds, None);
+
+        // 2. Lazy tail draining finds /row_18 (past DEFAULT_PRIMARY_FANOUT=16) and omits the
+        //    anonymous decorative panel (/list_wrap) from its path.
+        let (overflow, overflow_trace) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Editor"),
+                window_id: Some(42),
+                win_hint: Some(win_hint),
+                monitor_scale: None,
+                query: "target overflow",
+                role_filter: Some("button"),
+                limit: 1,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert!(!overflow.truncated);
+        assert_eq!(overflow.matches.len(), 1);
+        assert_eq!(
+            overflow.matches[0].title.as_deref(),
+            Some("Target Overflow")
+        );
+        assert_eq!(overflow.matches[0].path, vec!["window:Editor"]);
+        assert_eq!(
+            overflow_trace.lazy_calls,
+            vec![("/list_wrap".to_string(), DEFAULT_PRIMARY_FANOUT, 20)]
+        );
+        assert!(
+            !overflow_trace.visited.iter().any(|p| p == "/row_19"),
+            "must stop before visiting trailing overflow sibling /row_19"
+        );
+        assert!(overflow_trace.extents_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn find_atspi_elements_with_inherits_wrapper_label_through_decorative_containers() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        let btn_ifaces = vec!["org.a11y.atspi.Action".to_string()];
+
+        // `<frame "T3 Code"> -> <panel desc="Copy thread ID"> -> <filler (decorative)> -> <push button (unlabeled)>`
+        // plus sibling `<push button "Delete">` (must NOT inherit) and `<toolbar "Tools"> -> <push button (unlabeled)>`
+        // (toolbar is NOT a label-inheriting wrapper so must NOT pass its label down).
+        let mut wrapper = MockAtSpiSnapshotNode::new(
+            "panel",
+            None,
+            vec![],
+            vec![ENABLED | SENSITIVE, 0],
+            None,
+            vec!["/anon_filler".into(), "/delete_btn".into()],
+        );
+        wrapper.desc = Some("Copy thread ID".into());
+
+        let nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("T3 Code"),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/wrapper".into(), "/toolbar".into()],
+                ),
+            ),
+            ("/wrapper".to_string(), wrapper),
+            (
+                "/anon_filler".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "filler",
+                    None,
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/copy_btn".into()],
+                ),
+            ),
+            (
+                "/copy_btn".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    None,
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec![],
+                ),
+            ),
+            (
+                "/delete_btn".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Delete"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec![],
+                ),
+            ),
+            (
+                "/toolbar".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "toolbar",
+                    Some("Copy toolbar"),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/toolbar_btn".into()],
+                ),
+            ),
+            (
+                "/toolbar_btn".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    None,
+                    btn_ifaces,
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec![],
+                ),
+            ),
+        ]);
+
+        let store = LinuxRefStore::new();
+        let (res, _) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("T3 Code"),
+                window_id: Some(1),
+                win_hint: None,
+                monitor_scale: None,
+                query: "copy",
+                role_filter: Some("button"),
+                limit: 5,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+
+        assert_eq!(res.matches.len(), 1);
+        assert_eq!(
+            store.get(&res.matches[0].ref_id).unwrap().object_path,
+            "/copy_btn"
+        );
+        assert_eq!(
+            res.matches[0].path,
+            vec!["window:T3 Code", "group:Copy thread ID"]
+        );
+    }
+
+    #[tokio::test]
+    async fn find_atspi_elements_with_redacts_passwords_and_matches_unredacted_when_disabled() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+        let text_ifaces = vec![
+            "org.a11y.atspi.Text".to_string(),
+            "org.a11y.atspi.EditableText".to_string(),
+        ];
+
+        let mut pw_node = MockAtSpiSnapshotNode::new(
+            "password text",
+            Some("Account Password"),
+            text_ifaces.clone(),
+            vec![ENABLED | SENSITIVE, 0],
+            None,
+            vec![],
+        );
+        pw_node.text_preview = Some("hunter2-secret".into());
+
+        let mut search_node = MockAtSpiSnapshotNode::new(
+            "entry",
+            Some("Filter"),
+            text_ifaces,
+            vec![ENABLED | SENSITIVE, 0],
+            None,
+            vec![],
+        );
+        search_node.text_preview = Some("needle-in-value".into());
+
+        let nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Login"),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/pw".into(), "/search".into()],
+                ),
+            ),
+            ("/pw".to_string(), pw_node),
+            ("/search".to_string(), search_node),
+        ]);
+
+        let store = LinuxRefStore::new();
+
+        // 1. With redact_passwords=true, secret text is never fetched or matched.
+        let (secret_res, secret_trace) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Login"),
+                window_id: Some(1),
+                win_hint: None,
+                monitor_scale: None,
+                query: "hunter2",
+                role_filter: None,
+                limit: 5,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert!(secret_res.matches.is_empty());
+        assert!(
+            !secret_trace.text_calls.iter().any(|p| p == "/pw"),
+            "redacted password field must not query Text.GetText: {:?}",
+            secret_trace.text_calls
+        );
+
+        // 2. Matching the password field by title returns `<redacted>` value and stamps is_password=true.
+        let (pw_res, _) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Login"),
+                window_id: Some(1),
+                win_hint: None,
+                monitor_scale: None,
+                query: "account password",
+                role_filter: Some("textfield"),
+                limit: 5,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(pw_res.matches.len(), 1);
+        assert_eq!(pw_res.matches[0].role, "textfield:secure");
+        assert_eq!(pw_res.matches[0].value.as_deref(), Some("<redacted>"));
+        assert!(store.get(&pw_res.matches[0].ref_id).unwrap().is_password);
+
+        // 3. Regular text fields still match by Text.GetText value.
+        let (val_res, _) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Login"),
+                window_id: Some(1),
+                win_hint: None,
+                monitor_scale: None,
+                query: "needle-in-value",
+                role_filter: None,
+                limit: 5,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(val_res.matches.len(), 1);
+        assert_eq!(val_res.matches[0].title.as_deref(), Some("Filter"));
+        assert_eq!(val_res.matches[0].value.as_deref(), Some("needle-in-value"));
+
+        // 4. With redact_passwords=false, password field value is fetched and matchable.
+        let (unredacted_res, _) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Login"),
+                window_id: Some(1),
+                win_hint: None,
+                monitor_scale: None,
+                query: "hunter2",
+                role_filter: None,
+                limit: 5,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: false,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(unredacted_res.matches.len(), 1);
+        assert_eq!(
+            unredacted_res.matches[0].value.as_deref(),
+            Some("hunter2-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn find_atspi_elements_with_skips_ref_store_insert_on_empty_results() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+
+        let store = LinuxRefStore::with_capacity(2);
+        let win_a = make_window(1, "Notes", 1001);
+        let win_b = make_window(2, "Terminal", 1002);
+        let snap_a = fallback_window_snapshot(&store, &[win_a], &SnapshotParams::default());
+        let snap_b = fallback_window_snapshot(&store, &[win_b], &SnapshotParams::default());
+        assert_eq!(snap_a.root.ref_id, "@e1");
+        assert_eq!(snap_b.root.ref_id, "@e2");
+
+        let nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Notes"),
+                    vec!["org.a11y.atspi.Component".into()],
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                    }),
+                    vec!["/btn".into()],
+                ),
+            ),
+            (
+                "/btn".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Save"),
+                    vec![
+                        "org.a11y.atspi.Action".into(),
+                        "org.a11y.atspi.Component".into(),
+                    ],
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 20.0,
+                        y: 20.0,
+                        width: 80.0,
+                        height: 30.0,
+                    }),
+                    vec![],
+                ),
+            ),
+        ]);
+
+        // Poll 5 times with 0 matches (even on Wayland): must NOT evict @e1/@e2 and must issue 0 GetExtents.
+        for _ in 0..5 {
+            let (empty, trace) = run_mock_atspi_find(
+                &nodes,
+                AtSpiFindConfig {
+                    start: (":1.42".into(), "/root".into()),
+                    app_info: test_app_info("Notes"),
+                    window_id: Some(1),
+                    win_hint: Some(make_window(1, "Notes", 1001)),
+                    monitor_scale: Some(2.0),
+                    query: "nonexistent-control",
+                    role_filter: None,
+                    limit: 1,
+                    max_depth: FIND_MAX_DEPTH,
+                    max_visits: FIND_MAX_VISITS,
+                    walk_budget: Duration::from_secs(1),
+                    redact_passwords: true,
+                    wayland_session: true,
+                    store: &store,
+                },
+            )
+            .await;
+            assert!(empty.matches.is_empty());
+            assert_eq!(empty.emitted_nodes, 0);
+            assert!(
+                trace.extents_calls.is_empty(),
+                "0-match Wayland find must issue 0 GetExtents calls: {:?}",
+                trace.extents_calls
+            );
+        }
+
+        // Both caller-held refs remain valid after repeated empty polls.
+        assert_eq!(store.resolve("@e1").unwrap().app.name, "Notes");
+        assert_eq!(store.resolve("@e2").unwrap().app.name, "Terminal");
+
+        // Next matching find allocates @e3 directly (empty polls did not burn ref IDs) and inserts it.
+        let (hit, _) = run_mock_atspi_find(
+            &nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Notes"),
+                window_id: Some(1),
+                win_hint: None,
+                monitor_scale: None,
+                query: "Save",
+                role_filter: Some("button"),
+                limit: 1,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: false,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(hit.matches.len(), 1);
+        assert_eq!(hit.matches[0].ref_id, "@e3");
+        assert_eq!(store.get("@e3").unwrap().object_path, "/btn");
+    }
+
+    #[tokio::test]
+    async fn find_atspi_elements_with_preserves_wayland_transform_on_matched_refs() {
+        const ENABLED: u32 = 1u32 << ATSPI_STATE_ENABLED_BIT;
+        const SENSITIVE: u32 = 1u32 << ATSPI_STATE_SENSITIVE_BIT;
+
+        let comp = vec!["org.a11y.atspi.Component".to_string()];
+        let btn_ifaces = vec![
+            "org.a11y.atspi.Action".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+        let mut win_hint = make_window(7, "Chrome", 2222);
+        win_hint.bounds = Rect {
+            x: 12.0,
+            y: 38.0,
+            width: 1416.0,
+            height: 850.0,
+        };
+        let expected_transform = WaylandAtSpiTransform {
+            scale: 2.0,
+            offset: (12.0, 38.0),
+            window_local: true,
+        };
+        let store = LinuxRefStore::new();
+
+        // 1. Bounded Wayland window root: probes ONLY /root (1 GetExtents call), emits bounds: None,
+        //    and stamps WaylandAtSpiTransform on matched AtSpiRefEntry so live resolve_ref transforms accurately.
+        let bounded_nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Chrome"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 2832.0,
+                        height: 1700.0,
+                    }),
+                    vec!["/btn1".into(), "/btn2".into()],
+                ),
+            ),
+            (
+                "/btn1".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Back"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 200.0,
+                        y: 100.0,
+                        width: 160.0,
+                        height: 60.0,
+                    }),
+                    vec![],
+                ),
+            ),
+            (
+                "/btn2".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Reload"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 400.0,
+                        y: 100.0,
+                        width: 160.0,
+                        height: 60.0,
+                    }),
+                    vec![],
+                ),
+            ),
+        ]);
+
+        let (res, trace) = run_mock_atspi_find(
+            &bounded_nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Chrome"),
+                window_id: Some(7),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: Some(2.0),
+                query: "Back",
+                role_filter: Some("button"),
+                limit: 1,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: true,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(res.matches.len(), 1);
+        assert_eq!(res.matches[0].bounds, None);
+        assert_eq!(trace.extents_calls, vec!["/root".to_string()]);
+        let entry = store.get(&res.matches[0].ref_id).unwrap();
+        assert_eq!(entry.bounds, None);
+        assert_eq!(entry.wayland_transform, Some(expected_transform));
+
+        let resolved = resolve_atspi_entry_with(
+            &entry.ref_id,
+            entry.clone(),
+            ATSPI_CALL_TIMEOUT,
+            || async { Some(vec![ENABLED | SENSITIVE, 0]) },
+            || async {
+                Some(Rect {
+                    x: 200.0,
+                    y: 100.0,
+                    width: 160.0,
+                    height: 60.0,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.bounds,
+            Some(Rect {
+                x: 112.0,
+                y: 88.0,
+                width: 80.0,
+                height: 30.0,
+            })
+        );
+
+        // 2. Application root with direct window child: probes ONLY /win (1 call).
+        let app_nodes = HashMap::from([
+            (
+                "/app".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "application",
+                    Some("Chrome"),
+                    vec![],
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/win".into()],
+                ),
+            ),
+            (
+                "/win".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Main"),
+                    comp.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 2832.0,
+                        height: 1700.0,
+                    }),
+                    vec!["/btn".into()],
+                ),
+            ),
+            (
+                "/btn".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Submit"),
+                    btn_ifaces.clone(),
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 100.0,
+                        y: 100.0,
+                        width: 120.0,
+                        height: 40.0,
+                    }),
+                    vec![],
+                ),
+            ),
+        ]);
+        let (app_res, app_trace) = run_mock_atspi_find(
+            &app_nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/app".into()),
+                app_info: test_app_info("Chrome"),
+                window_id: Some(7),
+                win_hint: Some(win_hint.clone()),
+                monitor_scale: Some(2.0),
+                query: "Submit",
+                role_filter: Some("button"),
+                limit: 1,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: true,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(app_res.matches.len(), 1);
+        assert_eq!(app_trace.extents_calls, vec!["/win".to_string()]);
+        assert_eq!(
+            store
+                .get(&app_res.matches[0].ref_id)
+                .unwrap()
+                .wayland_transform,
+            Some(expected_transform)
+        );
+
+        // 3. Unbounded Wayland root (returns None for /root): falls back to probing visited
+        //    component nodes and still infers WaylandAtSpiTransform.
+        let unbounded_nodes = HashMap::from([
+            (
+                "/root".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "frame",
+                    Some("Unbounded"),
+                    comp,
+                    vec![ENABLED | SENSITIVE, 0],
+                    None,
+                    vec!["/wide_bar".into()],
+                ),
+            ),
+            (
+                "/wide_bar".to_string(),
+                MockAtSpiSnapshotNode::new(
+                    "push button",
+                    Some("Wide Action"),
+                    btn_ifaces,
+                    vec![ENABLED | SENSITIVE, 0],
+                    Some(Rect {
+                        x: 100.0,
+                        y: 40.0,
+                        width: 2400.0,
+                        height: 60.0,
+                    }),
+                    vec![],
+                ),
+            ),
+        ]);
+        let (unb_res, unb_trace) = run_mock_atspi_find(
+            &unbounded_nodes,
+            AtSpiFindConfig {
+                start: (":1.42".into(), "/root".into()),
+                app_info: test_app_info("Chrome"),
+                window_id: Some(7),
+                win_hint: Some(win_hint),
+                monitor_scale: Some(2.0),
+                query: "Wide Action",
+                role_filter: Some("button"),
+                limit: 1,
+                max_depth: FIND_MAX_DEPTH,
+                max_visits: FIND_MAX_VISITS,
+                walk_budget: Duration::from_secs(1),
+                redact_passwords: true,
+                wayland_session: true,
+                store: &store,
+            },
+        )
+        .await;
+        assert_eq!(unb_res.matches.len(), 1);
+        assert_eq!(
+            unb_trace.extents_calls,
+            vec!["/root".to_string(), "/wide_bar".to_string()]
+        );
+        assert_eq!(
+            store
+                .get(&unb_res.matches[0].ref_id)
+                .unwrap()
+                .wayland_transform,
+            Some(expected_transform)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_atspi_find_session_with_falls_back_when_unavailable_and_propagates_real_errors() {
+        // 1. AT-SPI2 bus unavailable (BackendError) -> Ok(None) fallback.
+        let unavail = run_atspi_find_session_with(
+            || async {
+                Err::<(), _>(RpcError::new(
+                    ErrorCode::BackendError,
+                    "session D-Bus unavailable",
+                ))
+            },
+            |_| async { unreachable!("must not lookup target when bus unavailable") },
+            |_, _| async { unreachable!("must not walk tree when bus unavailable") },
+        )
+        .await
+        .unwrap();
+        assert!(unavail.is_none());
+
+        // 2. AT-SPI2 bus timeout -> propagates Err(Timeout).
+        let timed_out = run_atspi_find_session_with(
+            || async { Err::<(), _>(RpcError::new(ErrorCode::Timeout, "AT-SPI bus timed out")) },
+            |_| async { unreachable!() },
+            |_, _| async { unreachable!() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+
+        // 3. Empty AT-SPI2 registry / no matching default app -> Ok(None) fallback.
+        let no_apps = run_atspi_find_session_with(
+            || async { Ok::<_, RpcError>(()) },
+            |_| async { Ok(None) },
+            |_, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert!(no_apps.is_none());
+
+        // 4. Explicit app filter missing on live AT-SPI2 bus -> propagates Err(NotFound).
+        let missing_app = run_atspi_find_session_with(
+            || async { Ok::<_, RpcError>(()) },
+            |_| async {
+                Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    "no accessible AT-SPI2 application matching \"Missing\"",
+                ))
+            },
+            |_, _| async { unreachable!() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_app.code, ErrorCode::NotFound);
     }
 }
