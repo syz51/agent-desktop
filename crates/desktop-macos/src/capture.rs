@@ -659,22 +659,29 @@ fn build_capture_plan(
             height,
             display,
         } => {
-            let disp_info = match display {
-                Some(i) => displays.get(*i as usize).ok_or_else(|| {
-                    RpcError::new(ErrorCode::NotFound, format!("display {i} not found"))
-                })?,
-                None => displays
-                    .iter()
-                    .find(|d| d.main)
-                    .or_else(|| displays.first())
-                    .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no active displays"))?,
-            };
+            let plan = resolve_region_capture(
+                displays,
+                Rect {
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                },
+                *display,
+                format,
+                max_width,
+            )?;
+            // SAFETY: `content` is a valid retained SCShareableContent snapshot.
             let sc_displays = unsafe { content.displays() };
             let sc_display = sc_displays
                 .iter()
-                .find(|d| unsafe { d.displayID() } == disp_info.id)
+                // SAFETY: `displayID` is a read-only property on valid SCDisplay.
+                .find(|d| unsafe { d.displayID() } == plan.display.id)
                 .ok_or_else(|| {
-                    RpcError::new(ErrorCode::NotFound, "ScreenCaptureKit display not found")
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("ScreenCaptureKit display {} not found", plan.display.id),
+                    )
                 })?;
             let (excluded_windows, _) = excluded_sc_windows(content);
             // SAFETY: `sc_display` and `excluded_windows` are valid ObjC objects.
@@ -685,39 +692,171 @@ fn build_capture_plan(
                     &excluded_windows,
                 )
             };
-            let scale = disp_info.scale.max(1.0);
-            let native_w = (width * scale).round().max(1.0) as u32;
-            let native_h = (height * scale).round().max(1.0) as u32;
-            let (out_w, out_h) = fit_screenshot_for(native_w, native_h, format, max_width);
+            // SAFETY: Allocates and configures a new SCStreamConfiguration.
             let cfg = unsafe { SCStreamConfiguration::new() };
+            // SAFETY: Configures clipped display-local sourceRect, dimensions, and cursor visibility.
             unsafe {
                 cfg.setSourceRect(ObjcCGRect {
                     origin: objc2_core_foundation::CGPoint {
-                        x: x - disp_info.bounds.x,
-                        y: y - disp_info.bounds.y,
+                        x: plan.source_rect.x,
+                        y: plan.source_rect.y,
                     },
                     size: objc2_core_foundation::CGSize {
-                        width: *width,
-                        height: *height,
+                        width: plan.source_rect.width,
+                        height: plan.source_rect.height,
                     },
                 });
-                cfg.setWidth(out_w as usize);
-                cfg.setHeight(out_h as usize);
+                cfg.setWidth(plan.out_width as usize);
+                cfg.setHeight(plan.out_height as usize);
                 cfg.setShowsCursor(true);
             }
             (
                 filter,
                 cfg,
-                out_w,
-                out_h,
-                Rect {
-                    x: *x,
-                    y: *y,
-                    width: *width,
-                    height: *height,
-                },
+                plan.out_width,
+                plan.out_height,
+                plan.display_bounds,
             )
         }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RegionCapturePlan<'a> {
+    display: &'a desktop_proto::DisplayInfo,
+    source_rect: Rect,
+    display_bounds: Rect,
+    out_width: u32,
+    out_height: u32,
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+    })
+}
+
+/// Resolve the target display, display-local `SCStreamConfiguration::setSourceRect`,
+/// clipped global `display_bounds`, and fitted output pixel dimensions for a
+/// [`ScreenshotTarget::Region`] request.
+fn resolve_region_capture<'a>(
+    displays: &'a [desktop_proto::DisplayInfo],
+    region: Rect,
+    display: Option<u32>,
+    format: ImageFormat,
+    max_width: Option<u32>,
+) -> Result<RegionCapturePlan<'a>, RpcError> {
+    if region.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "requested capture region requires finite coordinates and positive width/height",
+            "Pass a region with finite coordinates and positive width and height overlapping an active display.",
+        ));
+    }
+
+    let (disp_info, clipped) = match display {
+        Some(i) => {
+            let disp_info = displays.get(i as usize).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("display {i} not found ({} displays active)", displays.len()),
+                    "Call list_windows with include_displays=true to inspect active displays.",
+                )
+            })?;
+            let clipped = intersect_rect(region, disp_info.bounds).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("requested capture region does not overlap display {i}"),
+                    "Pass a region overlapping the target display's bounds, or omit display to select the overlapping display automatically.",
+                )
+            })?;
+            (disp_info, clipped)
+        }
+        None => {
+            if displays.is_empty() {
+                return Err(RpcError::new(ErrorCode::NotFound, "no active displays"));
+            }
+            let center = region.center();
+            if let Some((disp_info, clipped)) = displays.iter().find_map(|d| {
+                d.bounds
+                    .contains(center)
+                    .then(|| intersect_rect(region, d.bounds).map(|c| (d, c)))
+                    .flatten()
+            }) {
+                (disp_info, clipped)
+            } else {
+                let mut best: Option<(&desktop_proto::DisplayInfo, Rect, f64)> = None;
+                for d in displays {
+                    if let Some(clipped) = intersect_rect(region, d.bounds) {
+                        let area = clipped.width * clipped.height;
+                        let is_better = match best {
+                            None => true,
+                            Some((best_disp, _, best_area)) => {
+                                area > best_area || (area == best_area && d.main && !best_disp.main)
+                            }
+                        };
+                        if is_better {
+                            best = Some((d, clipped, area));
+                        }
+                    }
+                }
+                match best {
+                    Some((disp_info, clipped, _)) => (disp_info, clipped),
+                    None => {
+                        return Err(RpcError::with_next(
+                            ErrorCode::InvalidInput,
+                            "requested capture region does not overlap any active display",
+                            "Pass a region overlapping an active display's bounds (call list_windows with include_displays=true to inspect displays).",
+                        ));
+                    }
+                }
+            }
+        }
+    };
+
+    let source_rect = Rect {
+        x: (clipped.x - disp_info.bounds.x).max(0.0),
+        y: (clipped.y - disp_info.bounds.y).max(0.0),
+        width: clipped.width,
+        height: clipped.height,
+    };
+    let scale = if disp_info.scale.is_finite() {
+        disp_info.scale.max(1.0)
+    } else {
+        1.0
+    };
+    let native_width = (clipped.width * scale).round().max(1.0) as u32;
+    let native_height = (clipped.height * scale).round().max(1.0) as u32;
+    let (out_width, out_height) =
+        fit_screenshot_for(native_width, native_height, format, max_width);
+
+    Ok(RegionCapturePlan {
+        display: disp_info,
+        source_rect,
+        display_bounds: clipped,
+        out_width,
+        out_height,
     })
 }
 
@@ -1814,5 +1953,436 @@ mod tests {
         // Warm stream eligibility check: warm 1356x848 satisfies 1280x800 JPEG but NOT 2880x1800 native.
         assert!(warm_frame_satisfies_target(1356, 848, 1280, 800));
         assert!(!warm_frame_satisfies_target(1356, 848, 2880, 1800));
+    }
+
+    fn test_display(
+        index: u32,
+        id: u32,
+        main: bool,
+        bounds: Rect,
+        scale: f64,
+    ) -> desktop_proto::DisplayInfo {
+        desktop_proto::DisplayInfo {
+            index,
+            id,
+            main,
+            bounds,
+            pixel_width: (bounds.width * scale).round() as u32,
+            pixel_height: (bounds.height * scale).round() as u32,
+            scale,
+        }
+    }
+
+    #[test]
+    fn resolve_region_capture_primary_and_secondary_negative_origin_hidpi() {
+        let displays = vec![
+            test_display(
+                0,
+                10,
+                true,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                2.0,
+            ),
+            test_display(
+                1,
+                20,
+                false,
+                Rect {
+                    x: -1920.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                2.0,
+            ),
+            test_display(
+                2,
+                30,
+                false,
+                Rect {
+                    x: 1440.0,
+                    y: -180.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                },
+                1.0,
+            ),
+        ];
+
+        // Primary display with display=None: local sourceRect equals global rect, HiDPI scaled.
+        let primary_region = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let plan =
+            resolve_region_capture(&displays, primary_region, None, ImageFormat::Png, Some(0))
+                .unwrap();
+        assert_eq!(plan.display.id, 10);
+        assert_eq!(plan.source_rect, primary_region);
+        assert_eq!(plan.display_bounds, primary_region);
+        assert_eq!((plan.out_width, plan.out_height), (800, 600));
+
+        // Secondary negative-origin HiDPI display with display=None: selects display 1,
+        // converts sourceRect to display-local points, keeps global display_bounds, and applies
+        // 2x HiDPI pixel sizing (plus default JPEG width cap when max_width is None).
+        let neg_region = Rect {
+            x: -1620.0,
+            y: 120.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let neg_native =
+            resolve_region_capture(&displays, neg_region, None, ImageFormat::Png, Some(0)).unwrap();
+        assert_eq!(neg_native.display.id, 20);
+        assert_eq!(
+            neg_native.source_rect,
+            Rect {
+                x: 300.0,
+                y: 120.0,
+                width: 1000.0,
+                height: 500.0,
+            }
+        );
+        assert_eq!(neg_native.display_bounds, neg_region);
+        assert_eq!((neg_native.out_width, neg_native.out_height), (2000, 1000));
+
+        let neg_jpeg =
+            resolve_region_capture(&displays, neg_region, None, ImageFormat::Jpeg, None).unwrap();
+        assert_eq!(neg_jpeg.display.id, 20);
+        assert_eq!((neg_jpeg.out_width, neg_jpeg.out_height), (1280, 640));
+        let mapped = desktop_proto::screenshot_to_global(
+            neg_jpeg.display_bounds,
+            neg_jpeg.out_width,
+            neg_jpeg.out_height,
+            640.0,
+            320.0,
+        )
+        .unwrap();
+        assert!((mapped.x - (-1120.0)).abs() < 1e-6);
+        assert!((mapped.y - 370.0).abs() < 1e-6);
+
+        // Right secondary display with negative Y offset and 1x scale.
+        let right_region = Rect {
+            x: 1540.0,
+            y: -80.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let right_plan =
+            resolve_region_capture(&displays, right_region, None, ImageFormat::Png, Some(0))
+                .unwrap();
+        assert_eq!(right_plan.display.id, 30);
+        assert_eq!(
+            right_plan.source_rect,
+            Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 300.0,
+                height: 200.0,
+            }
+        );
+        assert_eq!(right_plan.display_bounds, right_region);
+        assert_eq!((right_plan.out_width, right_plan.out_height), (300, 200));
+    }
+
+    #[test]
+    fn resolve_region_capture_explicit_display_validates_and_clips() {
+        let displays = vec![
+            test_display(
+                0,
+                10,
+                true,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                2.0,
+            ),
+            test_display(
+                1,
+                20,
+                false,
+                Rect {
+                    x: 1440.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                1.0,
+            ),
+        ];
+
+        // Region straddling the seam between display 0 and display 1: explicit display=Some(1)
+        // clips strictly to display 1's bounds even though the center is on display 0.
+        let seam_region = Rect {
+            x: 1000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 200.0,
+        };
+        let plan =
+            resolve_region_capture(&displays, seam_region, Some(1), ImageFormat::Png, Some(0))
+                .unwrap();
+        assert_eq!(plan.display.id, 20);
+        assert_eq!(
+            plan.source_rect,
+            Rect {
+                x: 0.0,
+                y: 100.0,
+                width: 260.0,
+                height: 200.0,
+            }
+        );
+        assert_eq!(
+            plan.display_bounds,
+            Rect {
+                x: 1440.0,
+                y: 100.0,
+                width: 260.0,
+                height: 200.0,
+            }
+        );
+        assert_eq!((plan.out_width, plan.out_height), (260, 200));
+
+        // Out-of-range display index returns NotFound with actionable next hint.
+        let err = resolve_region_capture(&displays, seam_region, Some(2), ImageFormat::Jpeg, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.next.is_some());
+
+        // Explicit display=Some(0) with region wholly on display 1 returns InvalidInput.
+        let err = resolve_region_capture(
+            &displays,
+            Rect {
+                x: 1600.0,
+                y: 100.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            Some(0),
+            ImageFormat::Jpeg,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.next.is_some());
+    }
+
+    #[test]
+    fn resolve_region_capture_clips_partial_overhang_and_uses_max_intersection_fallback() {
+        let displays = vec![
+            test_display(
+                0,
+                10,
+                true,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                },
+                2.0,
+            ),
+            test_display(
+                1,
+                20,
+                false,
+                Rect {
+                    x: -1920.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                2.0,
+            ),
+        ];
+
+        // Overhang off left/top of negative-origin display with center off-screen (-1950, -50):
+        // falls back to positive intersection area and clips sourceRect and display_bounds.
+        let overhang = Rect {
+            x: -2100.0,
+            y: -200.0,
+            width: 300.0,
+            height: 300.0,
+        };
+        let plan =
+            resolve_region_capture(&displays, overhang, None, ImageFormat::Png, Some(0)).unwrap();
+        assert_eq!(plan.display.id, 20);
+        assert_eq!(
+            plan.source_rect,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!(
+            plan.display_bounds,
+            Rect {
+                x: -1920.0,
+                y: 0.0,
+                width: 120.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!((plan.out_width, plan.out_height), (240, 200));
+
+        // Center lies off-screen above both monitors (x = 50, y = -100), overlapping primary
+        // display 0 by 200x100 (area 20_000) vs secondary display 1 by 100x100 (area 10_000):
+        // selects display 0 by largest positive intersection area.
+        let split_above = Rect {
+            x: -100.0,
+            y: -300.0,
+            width: 300.0,
+            height: 400.0,
+        };
+        let best_plan =
+            resolve_region_capture(&displays, split_above, None, ImageFormat::Png, Some(0))
+                .unwrap();
+        assert_eq!(best_plan.display.id, 10);
+        assert_eq!(
+            best_plan.source_rect,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!(
+            best_plan.display_bounds,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!((best_plan.out_width, best_plan.out_height), (400, 200));
+
+        // Symmetric overlap with center off-screen above both monitors, larger intersection on
+        // secondary display 1 (250x100 vs 50x100): selects display 1.
+        let split_secondary = Rect {
+            x: -250.0,
+            y: -300.0,
+            width: 300.0,
+            height: 400.0,
+        };
+        let sec_plan =
+            resolve_region_capture(&displays, split_secondary, None, ImageFormat::Png, Some(0))
+                .unwrap();
+        assert_eq!(sec_plan.display.id, 20);
+        assert_eq!(
+            sec_plan.source_rect,
+            Rect {
+                x: 1670.0,
+                y: 0.0,
+                width: 250.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!(
+            sec_plan.display_bounds,
+            Rect {
+                x: -250.0,
+                y: 0.0,
+                width: 250.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!((sec_plan.out_width, sec_plan.out_height), (500, 200));
+    }
+
+    #[test]
+    fn resolve_region_capture_rejects_off_screen_empty_and_no_display_cases() {
+        let displays = vec![test_display(
+            0,
+            10,
+            true,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+            2.0,
+        )];
+
+        // Completely off-screen region -> InvalidInput with actionable next hint.
+        let off_screen = resolve_region_capture(
+            &displays,
+            Rect {
+                x: 2000.0,
+                y: 100.0,
+                width: 300.0,
+                height: 200.0,
+            },
+            None,
+            ImageFormat::Jpeg,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(off_screen.code, ErrorCode::InvalidInput);
+        assert!(off_screen.next.is_some());
+
+        // Edge-touching region with zero intersection width -> InvalidInput.
+        let edge_touch = resolve_region_capture(
+            &displays,
+            Rect {
+                x: 1440.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            None,
+            ImageFormat::Jpeg,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(edge_touch.code, ErrorCode::InvalidInput);
+        assert!(edge_touch.next.is_some());
+
+        // Non-positive or non-finite region -> InvalidInput.
+        let invalid_region = resolve_region_capture(
+            &displays,
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 0.0,
+                height: 100.0,
+            },
+            None,
+            ImageFormat::Jpeg,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(invalid_region.code, ErrorCode::InvalidInput);
+        assert!(invalid_region.next.is_some());
+
+        // No active displays with display=None -> NotFound.
+        let no_displays = resolve_region_capture(
+            &[],
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            None,
+            ImageFormat::Jpeg,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(no_displays.code, ErrorCode::NotFound);
     }
 }
