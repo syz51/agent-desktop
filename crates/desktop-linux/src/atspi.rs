@@ -37,6 +37,10 @@ const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 /// Maximum number of descendant `Component` refs probed for [`WaylandAtSpiTransform`] detection
 /// when `include_bounds=false` on a stored Wayland snapshot whose root frame reports no bounds.
 const WAYLAND_TRANSFORM_PROBE_LIMIT: usize = 16;
+/// Maximum number of AT-SPI2 nodes visited during bounded `read_text` window/focused target
+/// resolution (mirrors `WINDOW_READ_TEXT_MAX_NODES` on macOS).
+const WINDOW_READ_TEXT_MAX_NODES: usize = 120;
+const REDACTED_PASSWORD_TEXT: &str = "<redacted>";
 
 fn atspi_timeout_error(op: &str, timeout: Duration, next: impl Into<String>) -> RpcError {
     RpcError::with_next(
@@ -612,7 +616,7 @@ where
     let (value, bounds) = tokio::join!(
         async {
             if is_password && redact_passwords {
-                Some("<redacted>".to_string())
+                Some(REDACTED_PASSWORD_TEXT.to_string())
             } else if want_text_preview {
                 fetch_text_preview()
                     .await
@@ -2227,6 +2231,60 @@ pub fn set_editable_text(entry: &AtSpiRefEntry, text: &str) -> Result<bool, RpcE
     })
 }
 
+async fn get_full_text(conn: &Connection, bus: &str, path: &str) -> Option<String> {
+    let proxy = uncached_proxy(conn, bus, path, "org.a11y.atspi.Text")
+        .await
+        .ok()?;
+    match proxy.call::<_, _, String>("GetText", &(0i32, -1i32)).await {
+        Ok(text) => Some(text),
+        Err(_) => {
+            evict_closed_atspi_conn(conn);
+            None
+        }
+    }
+}
+
+async fn get_selected_text(conn: &Connection, bus: &str, path: &str) -> Option<String> {
+    let proxy = uncached_proxy(conn, bus, path, "org.a11y.atspi.Text")
+        .await
+        .ok()?;
+    let (start, end): (i32, i32) = match proxy.call("GetSelection", &(0i32,)).await {
+        Ok(range) => range,
+        Err(_) => {
+            evict_closed_atspi_conn(conn);
+            return None;
+        }
+    };
+    if start < 0 || end <= start {
+        return None;
+    }
+    match proxy.call::<_, _, String>("GetText", &(start, end)).await {
+        Ok(text) => Some(text),
+        Err(_) => {
+            evict_closed_atspi_conn(conn);
+            None
+        }
+    }
+}
+
+async fn get_accessible_property(
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    prop: &str,
+) -> Option<String> {
+    let proxy = uncached_proxy(conn, bus, path, "org.a11y.atspi.Accessible")
+        .await
+        .ok()?;
+    match proxy.get_property::<String>(prop).await {
+        Ok(val) => Some(val),
+        Err(_) => {
+            evict_closed_atspi_conn(conn);
+            None
+        }
+    }
+}
+
 async fn read_atspi_text_with<F, Fut>(
     timeout: Duration,
     read_text: F,
@@ -2244,7 +2302,117 @@ where
     .await
 }
 
-/// Read text from an AT-SPI2 element (`Text.GetText` or `Text.GetSelection`).
+#[allow(clippy::too_many_arguments)]
+async fn extract_atspi_node_text_with<
+    FSelected,
+    SelectedFut,
+    FText,
+    TextFut,
+    FName,
+    NameFut,
+    FDesc,
+    DescFut,
+>(
+    mode: ReadTextMode,
+    is_password: bool,
+    redact_passwords: bool,
+    fetch_selected: FSelected,
+    fetch_text: FText,
+    fetch_name: FName,
+    fetch_desc: FDesc,
+) -> String
+where
+    FSelected: FnOnce() -> SelectedFut,
+    SelectedFut: std::future::Future<Output = Option<String>>,
+    FText: FnOnce() -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+    FName: FnOnce() -> NameFut,
+    NameFut: std::future::Future<Output = Option<String>>,
+    FDesc: FnOnce() -> DescFut,
+    DescFut: std::future::Future<Output = Option<String>>,
+{
+    if is_password && redact_passwords {
+        return REDACTED_PASSWORD_TEXT.into();
+    }
+    match mode {
+        ReadTextMode::Selection => fetch_selected().await.unwrap_or_default(),
+        ReadTextMode::Value => {
+            if let Some(text) = fetch_text().await.filter(|s| !s.is_empty()) {
+                return text;
+            }
+            if let Some(name) = fetch_name().await.filter(|s| !s.is_empty()) {
+                return name;
+            }
+            if let Some(desc) = fetch_desc().await.filter(|s| !s.is_empty()) {
+                return desc;
+            }
+            String::new()
+        }
+        ReadTextMode::Clipboard => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_atspi_entry_text_with<
+    FSelected,
+    SelectedFut,
+    FText,
+    TextFut,
+    FName,
+    NameFut,
+    FDesc,
+    DescFut,
+>(
+    mode: ReadTextMode,
+    is_password: bool,
+    redact_passwords: bool,
+    timeout: Duration,
+    fetch_selected: FSelected,
+    fetch_text: FText,
+    fetch_name: FName,
+    fetch_desc: FDesc,
+) -> Result<ReadTextResult, RpcError>
+where
+    FSelected: FnOnce() -> SelectedFut,
+    SelectedFut: std::future::Future<Output = Option<String>>,
+    FText: FnOnce() -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+    FName: FnOnce() -> NameFut,
+    NameFut: std::future::Future<Output = Option<String>>,
+    FDesc: FnOnce() -> DescFut,
+    DescFut: std::future::Future<Output = Option<String>>,
+{
+    if is_password && redact_passwords {
+        return Ok(ReadTextResult {
+            text: REDACTED_PASSWORD_TEXT.into(),
+            source: "atspi:redacted".into(),
+        });
+    }
+    let source = match mode {
+        ReadTextMode::Selection => "atspi:selection",
+        ReadTextMode::Value | ReadTextMode::Clipboard => "atspi:text",
+    };
+    read_atspi_text_with(timeout, || async move {
+        let text = extract_atspi_node_text_with(
+            mode,
+            is_password,
+            redact_passwords,
+            fetch_selected,
+            fetch_text,
+            fetch_name,
+            fetch_desc,
+        )
+        .await;
+        Ok(ReadTextResult {
+            text,
+            source: source.into(),
+        })
+    })
+    .await
+}
+
+/// Read text from an AT-SPI2 element (`Text.GetText` -> `Accessible.Name` ->
+/// `Accessible.Description` in `Value` mode, or `Text.GetSelection` in `Selection` mode).
 pub fn read_atspi_text(
     entry: &AtSpiRefEntry,
     mode: ReadTextMode,
@@ -2252,7 +2420,7 @@ pub fn read_atspi_text(
 ) -> Result<ReadTextResult, RpcError> {
     if entry.is_password && redact_passwords {
         return Ok(ReadTextResult {
-            text: "<redacted>".into(),
+            text: REDACTED_PASSWORD_TEXT.into(),
             source: "atspi:redacted".into(),
         });
     }
@@ -2265,50 +2433,430 @@ pub fn read_atspi_text(
     }
     let bus = entry.bus_name.clone();
     let path = entry.object_path.clone();
+    let is_password = entry.is_password;
     block_on_dbus(async move {
-        let conn = connect_atspi_bus().await?;
-        read_atspi_text_with(ATSPI_CALL_TIMEOUT, || async {
-            let proxy =
-                uncached_proxy(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Text").await?;
-            let (raw, source): (String, &str) = match mode {
+        let conn = match connect_atspi_bus().await {
+            Ok(conn) => conn,
+            Err(err) if err.code == ErrorCode::Timeout => return Err(err),
+            Err(err) => {
+                return Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!("AT-SPI2 accessibility bus unavailable: {}", err.message),
+                    "Use mode=\"clipboard\" or ensure at-spi2-core is running.",
+                ));
+            }
+        };
+        let conn_ref = &conn;
+        let bus_ref = bus.as_str();
+        let path_ref = path.as_str();
+        read_atspi_entry_text_with(
+            mode,
+            is_password,
+            redact_passwords,
+            ATSPI_CALL_TIMEOUT,
+            || get_selected_text(conn_ref, bus_ref, path_ref),
+            || get_full_text(conn_ref, bus_ref, path_ref),
+            || get_accessible_property(conn_ref, bus_ref, path_ref, "Name"),
+            || get_accessible_property(conn_ref, bus_ref, path_ref, "Description"),
+        )
+        .await
+    })
+}
+
+fn is_atspi_text_control(role: &str, interfaces: &[String]) -> bool {
+    matches!(
+        role,
+        "textfield" | "textarea" | "textfield:secure" | "terminal" | "popup"
+    ) || interfaces
+        .iter()
+        .any(|i| i == "org.a11y.atspi.EditableText")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AtSpiReadTarget<N> {
+    node: N,
+    is_password: bool,
+    has_text: bool,
+    name: Option<String>,
+    desc: Option<String>,
+    prefetched_text: Option<String>,
+}
+
+fn missing_atspi_read_target_error(source: &str) -> RpcError {
+    if source == "focused" {
+        RpcError::with_next(
+            ErrorCode::NotFound,
+            "no focused accessible AT-SPI2 window or element found",
+            "Focus an accessible application window, pass window_id or ref_id, or use mode=\"clipboard\".",
+        )
+    } else {
+        RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("window {source} has no accessible AT-SPI2 tree"),
+            "Ensure the application exposes AT-SPI2 accessibility, pass ref_id from snapshot, or use mode=\"clipboard\".",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_atspi_read_target_with<
+    N,
+    H,
+    FNode,
+    NodeFut,
+    FText,
+    TextFut,
+    FSelected,
+    SelectedFut,
+    FChildren,
+    ChildrenFut,
+>(
+    root: N,
+    mode: ReadTextMode,
+    redact_passwords: bool,
+    max_nodes: usize,
+    budget: Duration,
+    mut fetch_node: FNode,
+    mut fetch_text: FText,
+    mut fetch_selected: FSelected,
+    mut fetch_children: FChildren,
+) -> Result<Option<AtSpiReadTarget<N>>, RpcError>
+where
+    N: Clone,
+    FNode: FnMut(N) -> NodeFut,
+    NodeFut: std::future::Future<Output = Option<RawAtSpiNode<H>>>,
+    FText: FnMut(N) -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+    FSelected: FnMut(N) -> SelectedFut,
+    SelectedFut: std::future::Future<Output = Option<String>>,
+    FChildren: FnMut(H) -> ChildrenFut,
+    ChildrenFut: std::future::Future<Output = Vec<N>>,
+{
+    let max_nodes = max_nodes.max(1);
+    let deadline = tokio::time::Instant::now() + budget;
+
+    let Ok(root_raw_opt) = tokio::time::timeout_at(deadline, fetch_node(root.clone())).await else {
+        return Err(atspi_timeout_error(
+            "read_text target lookup",
+            budget,
+            "The target application did not respond to AT-SPI2 read_text; check if it is hung, or retry with mode=\"clipboard\".",
+        ));
+    };
+    let Some(root_raw) = root_raw_opt else {
+        return Ok(None);
+    };
+    if atspi_state_has_bit(&root_raw.states, ATSPI_STATE_DEFUNCT_BIT) {
+        return Ok(None);
+    }
+
+    let (_, root_is_password) = normalize_atspi_role(&root_raw.raw_role);
+    let root_has_text = root_raw
+        .interfaces
+        .iter()
+        .any(|i| i == "org.a11y.atspi.Text");
+    let root_target = AtSpiReadTarget {
+        node: root,
+        is_password: root_is_password,
+        has_text: root_has_text,
+        name: root_raw.name,
+        desc: root_raw.desc,
+        prefetched_text: None,
+    };
+
+    let mut visited = 1usize;
+    if visited >= max_nodes || tokio::time::Instant::now() >= deadline {
+        return Ok(Some(root_target));
+    }
+
+    let mut queue: VecDeque<N> = VecDeque::new();
+    let Ok(root_children) =
+        tokio::time::timeout_at(deadline, fetch_children(root_raw.handle)).await
+    else {
+        return Ok(Some(root_target));
+    };
+    queue.extend(root_children);
+
+    let mut first_text_candidate: Option<AtSpiReadTarget<N>> = None;
+    let mut first_password_candidate: Option<AtSpiReadTarget<N>> = None;
+
+    while let Some(node) = queue.pop_front() {
+        if visited >= max_nodes || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        visited += 1;
+
+        let Ok(raw_opt) = tokio::time::timeout_at(deadline, fetch_node(node.clone())).await else {
+            break;
+        };
+        let Some(raw) = raw_opt else {
+            continue;
+        };
+        if atspi_state_has_bit(&raw.states, ATSPI_STATE_DEFUNCT_BIT) {
+            continue;
+        }
+
+        let (role, is_password) = normalize_atspi_role(&raw.raw_role);
+        let is_focused = atspi_state_has_bit(&raw.states, ATSPI_STATE_FOCUSED_BIT);
+        let has_text = raw.interfaces.iter().any(|i| i == "org.a11y.atspi.Text");
+        let is_container_window = matches!(role.as_str(), "window" | "application");
+
+        if !is_container_window {
+            match mode {
                 ReadTextMode::Selection => {
-                    let (start, end): (i32, i32) = match proxy.call("GetSelection", &(0i32,)).await
-                    {
-                        Ok(range) => range,
-                        Err(_) => {
-                            evict_closed_atspi_conn(&conn);
-                            (0, 0)
+                    if is_focused && is_password {
+                        return Ok(Some(AtSpiReadTarget {
+                            node,
+                            is_password: true,
+                            has_text,
+                            name: raw.name,
+                            desc: raw.desc,
+                            prefetched_text: None,
+                        }));
+                    }
+                    if !(is_password && redact_passwords) && has_text {
+                        let Ok(sel_opt) =
+                            tokio::time::timeout_at(deadline, fetch_selected(node.clone())).await
+                        else {
+                            break;
+                        };
+                        if let Some(sel) = sel_opt.filter(|s| !s.is_empty()) {
+                            return Ok(Some(AtSpiReadTarget {
+                                node,
+                                is_password,
+                                has_text,
+                                name: raw.name,
+                                desc: raw.desc,
+                                prefetched_text: Some(sel),
+                            }));
                         }
-                    };
-                    let s = if end > start {
-                        match proxy.call("GetText", &(start, end)).await {
-                            Ok(text) => text,
-                            Err(_) => {
-                                evict_closed_atspi_conn(&conn);
-                                String::new()
+                    }
+                }
+                ReadTextMode::Value => {
+                    if is_focused {
+                        return Ok(Some(AtSpiReadTarget {
+                            node,
+                            is_password,
+                            has_text,
+                            name: raw.name,
+                            desc: raw.desc,
+                            prefetched_text: None,
+                        }));
+                    }
+                    if first_text_candidate.is_none()
+                        && is_atspi_text_control(&role, &raw.interfaces)
+                    {
+                        if is_password && redact_passwords {
+                            if first_password_candidate.is_none() {
+                                first_password_candidate = Some(AtSpiReadTarget {
+                                    node: node.clone(),
+                                    is_password: true,
+                                    has_text,
+                                    name: raw.name,
+                                    desc: raw.desc,
+                                    prefetched_text: None,
+                                });
+                            }
+                        } else if has_text {
+                            let Ok(val_opt) =
+                                tokio::time::timeout_at(deadline, fetch_text(node.clone())).await
+                            else {
+                                break;
+                            };
+                            if let Some(val) = val_opt.filter(|s| !s.is_empty()) {
+                                first_text_candidate = Some(AtSpiReadTarget {
+                                    node: node.clone(),
+                                    is_password,
+                                    has_text,
+                                    name: raw.name,
+                                    desc: raw.desc,
+                                    prefetched_text: Some(val),
+                                });
                             }
                         }
-                    } else {
-                        String::new()
-                    };
-                    (s, "atspi:selection")
+                    }
                 }
-                _ => {
-                    let s = match proxy.call("GetText", &(0i32, -1i32)).await {
-                        Ok(text) => text,
-                        Err(_) => {
-                            evict_closed_atspi_conn(&conn);
-                            String::new()
-                        }
-                    };
-                    (s, "atspi:text")
+                ReadTextMode::Clipboard => {}
+            }
+        }
+
+        if visited >= max_nodes || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(children) = tokio::time::timeout_at(deadline, fetch_children(raw.handle)).await
+        else {
+            break;
+        };
+        queue.extend(children);
+    }
+
+    Ok(Some(
+        first_text_candidate
+            .or(first_password_candidate)
+            .unwrap_or(root_target),
+    ))
+}
+
+async fn select_dbus_atspi_read_target<'a>(
+    conn: &'a Connection,
+    root: (String, String),
+    mode: ReadTextMode,
+    redact_passwords: bool,
+) -> Result<Option<AtSpiReadTarget<(String, String)>>, RpcError> {
+    select_atspi_read_target_with(
+        root,
+        mode,
+        redact_passwords,
+        WINDOW_READ_TEXT_MAX_NODES,
+        ATSPI_CALL_TIMEOUT,
+        |(bus, path)| fetch_raw_node_dbus(conn, bus, path),
+        |(bus, path)| async move { get_full_text(conn, &bus, &path).await },
+        |(bus, path)| async move { get_selected_text(conn, &bus, &path).await },
+        |acc_proxy: Proxy<'a>| async move { get_children_via(&acc_proxy).await },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_atspi_window_read_with<
+    C,
+    FConn,
+    ConnFut,
+    FTarget,
+    TargetFut,
+    FSelect,
+    SelectFut,
+    FSelected,
+    SelectedFut,
+    FText,
+    TextFut,
+>(
+    source: &str,
+    mode: ReadTextMode,
+    redact_passwords: bool,
+    call_timeout: Duration,
+    connect: FConn,
+    find_target: FTarget,
+    select_target: FSelect,
+    fetch_selected: FSelected,
+    fetch_text: FText,
+) -> Result<ReadTextResult, RpcError>
+where
+    C: Clone,
+    FConn: FnOnce() -> ConnFut,
+    ConnFut: std::future::Future<Output = Result<C, RpcError>>,
+    FTarget: FnOnce(C) -> TargetFut,
+    TargetFut: std::future::Future<
+            Output = Result<
+                Option<(String, String, AppInfo, Option<String>, Option<u32>)>,
+                RpcError,
+            >,
+        >,
+    FSelect: FnOnce(C, (String, String)) -> SelectFut,
+    SelectFut:
+        std::future::Future<Output = Result<Option<AtSpiReadTarget<(String, String)>>, RpcError>>,
+    FSelected: FnOnce(C, String, String) -> SelectedFut,
+    SelectedFut: std::future::Future<Output = Option<String>>,
+    FText: FnOnce(C, String, String) -> TextFut,
+    TextFut: std::future::Future<Output = Option<String>>,
+{
+    let conn = match connect().await {
+        Ok(conn) => conn,
+        Err(err) if err.code == ErrorCode::Timeout => return Err(err),
+        Err(err) => {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("AT-SPI2 accessibility bus unavailable: {}", err.message),
+                "Use mode=\"clipboard\" or ensure at-spi2-core is running.",
+            ));
+        }
+    };
+    let Some((start_bus, start_path, _app_info, _window_title, _window_id)) =
+        find_target(conn.clone()).await?
+    else {
+        return Err(missing_atspi_read_target_error(source));
+    };
+    let Some(target) = select_target(conn.clone(), (start_bus, start_path)).await? else {
+        return Err(missing_atspi_read_target_error(source));
+    };
+
+    if target.is_password && redact_passwords {
+        return Ok(ReadTextResult {
+            text: REDACTED_PASSWORD_TEXT.into(),
+            source: source.to_string(),
+        });
+    }
+    if let Some(prefetched) = target.prefetched_text {
+        return Ok(ReadTextResult {
+            text: prefetched,
+            source: source.to_string(),
+        });
+    }
+
+    let (bus, path) = target.node;
+    let has_text = target.has_text;
+    let name = target.name;
+    let desc = target.desc;
+    let source_owned = source.to_string();
+    let conn_sel = conn.clone();
+    let bus_sel = bus.clone();
+    let path_sel = path.clone();
+
+    read_atspi_text_with(call_timeout, || async move {
+        let text = extract_atspi_node_text_with(
+            mode,
+            target.is_password,
+            redact_passwords,
+            || async move {
+                if has_text {
+                    fetch_selected(conn_sel, bus_sel, path_sel).await
+                } else {
+                    None
                 }
-            };
-            Ok(ReadTextResult {
-                text: raw,
-                source: source.into(),
-            })
+            },
+            || async move {
+                if has_text {
+                    fetch_text(conn, bus, path).await
+                } else {
+                    None
+                }
+            },
+            || async move { name },
+            || async move { desc },
+        )
+        .await;
+        Ok(ReadTextResult {
+            text,
+            source: source_owned,
         })
+    })
+    .await
+}
+
+/// Read text from the focused element or first matching text/selection node in an AT-SPI2
+/// window (`win_hint = Some(win)` for an explicit `window_id` or active window, `None` for
+/// AT-SPI2 active fallback), bounded by [`ATSPI_CALL_TIMEOUT`] and [`WINDOW_READ_TEXT_MAX_NODES`].
+pub fn read_atspi_window_text(
+    win_hint: Option<&WindowInfo>,
+    mode: ReadTextMode,
+    redact_passwords: bool,
+    source: &str,
+) -> Result<ReadTextResult, RpcError> {
+    let win_owned = win_hint.cloned();
+    let source_owned = source.to_string();
+    block_on_dbus(async move {
+        run_atspi_window_read_with(
+            &source_owned,
+            mode,
+            redact_passwords,
+            ATSPI_CALL_TIMEOUT,
+            connect_atspi_bus,
+            move |conn| async move { find_atspi_target(&conn, None, win_owned.as_ref()).await },
+            move |conn, root| async move {
+                select_dbus_atspi_read_target(&conn, root, mode, redact_passwords).await
+            },
+            |conn, bus, path| async move { get_selected_text(&conn, &bus, &path).await },
+            |conn, bus, path| async move { get_full_text(&conn, &bus, &path).await },
+        )
         .await
     })
 }
@@ -8993,5 +9541,749 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(missing_app.code, ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn read_atspi_entry_text_with_covers_value_fallback_selection_redaction_and_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Value mode prefers non-empty Text.GetText without querying Name or Description.
+        let name_calls = AtomicUsize::new(0);
+        let desc_calls = AtomicUsize::new(0);
+        let res = read_atspi_entry_text_with(
+            ReadTextMode::Value,
+            false,
+            true,
+            Duration::from_secs(1),
+            || async { unreachable!("Value mode must not query GetSelection") },
+            || async { Some("typed value".into()) },
+            || async {
+                name_calls.fetch_add(1, Ordering::SeqCst);
+                Some("Field Name".into())
+            },
+            || async {
+                desc_calls.fetch_add(1, Ordering::SeqCst);
+                Some("Field Desc".into())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.text, "typed value");
+        assert_eq!(res.source, "atspi:text");
+        assert_eq!(name_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(desc_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Empty Text.GetText falls back to Accessible.Name without querying Description.
+        let desc_calls = AtomicUsize::new(0);
+        let res = read_atspi_entry_text_with(
+            ReadTextMode::Value,
+            false,
+            true,
+            Duration::from_secs(1),
+            || async { None },
+            || async { Some(String::new()) },
+            || async { Some("Submit".into()) },
+            || async {
+                desc_calls.fetch_add(1, Ordering::SeqCst);
+                Some("Submit form".into())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.text, "Submit");
+        assert_eq!(res.source, "atspi:text");
+        assert_eq!(desc_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Missing Text interface + empty Name falls back to Accessible.Description.
+        let res = read_atspi_entry_text_with(
+            ReadTextMode::Value,
+            false,
+            true,
+            Duration::from_secs(1),
+            || async { None },
+            || async { None },
+            || async { Some(String::new()) },
+            || async { Some("Close active tab".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.text, "Close active tab");
+        assert_eq!(res.source, "atspi:text");
+
+        // 4. All sources absent/empty yields empty string.
+        let res = read_atspi_entry_text_with(
+            ReadTextMode::Value,
+            false,
+            true,
+            Duration::from_secs(1),
+            || async { None },
+            || async { None },
+            || async { None },
+            || async { Some(String::new()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.text, "");
+        assert_eq!(res.source, "atspi:text");
+
+        // 5. Selection mode returns selected text and does not fall back to Name/Description.
+        let res = read_atspi_entry_text_with(
+            ReadTextMode::Selection,
+            false,
+            true,
+            Duration::from_secs(1),
+            || async { Some("highlighted".into()) },
+            || async { unreachable!("Selection mode must not query full GetText") },
+            || async { unreachable!("Selection mode must not query Accessible.Name") },
+            || async { unreachable!("Selection mode must not query Accessible.Description") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.text, "highlighted");
+        assert_eq!(res.source, "atspi:selection");
+
+        let empty_sel = read_atspi_entry_text_with(
+            ReadTextMode::Selection,
+            false,
+            true,
+            Duration::from_secs(1),
+            || async { None },
+            || async { Some("full value".into()) },
+            || async { Some("Button Name".into()) },
+            || async { Some("Button Desc".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_sel.text, "");
+        assert_eq!(empty_sel.source, "atspi:selection");
+
+        // 6. Password redaction short-circuits both Value and Selection without calling D-Bus.
+        for mode in [ReadTextMode::Value, ReadTextMode::Selection] {
+            let redacted = read_atspi_entry_text_with(
+                mode,
+                true,
+                true,
+                Duration::from_secs(1),
+                || async { unreachable!("redacted password must not query GetSelection") },
+                || async { unreachable!("redacted password must not query GetText") },
+                || async { unreachable!("redacted password must not query Name") },
+                || async { unreachable!("redacted password must not query Description") },
+            )
+            .await
+            .unwrap();
+            assert_eq!(redacted.text, REDACTED_PASSWORD_TEXT);
+            assert_eq!(redacted.source, "atspi:redacted");
+        }
+
+        // 7. With redact_passwords=false, password node text and selection are readable.
+        let unredacted_val = read_atspi_entry_text_with(
+            ReadTextMode::Value,
+            true,
+            false,
+            Duration::from_secs(1),
+            || async { None },
+            || async { Some("s3cr3t".into()) },
+            || async { None },
+            || async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unredacted_val.text, "s3cr3t");
+        assert_eq!(unredacted_val.source, "atspi:text");
+
+        let unredacted_sel = read_atspi_entry_text_with(
+            ReadTextMode::Selection,
+            true,
+            false,
+            Duration::from_secs(1),
+            || async { Some("s3c".into()) },
+            || async { None },
+            || async { None },
+            || async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unredacted_sel.text, "s3c");
+        assert_eq!(unredacted_sel.source, "atspi:selection");
+
+        // 8. Stalled Name fallback is bounded by timeout and returns actionable ErrorCode::Timeout.
+        let err = read_atspi_entry_text_with(
+            ReadTextMode::Value,
+            false,
+            true,
+            Duration::from_millis(30),
+            || async { None },
+            || async { None },
+            std::future::pending::<Option<String>>,
+            || async { None },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn select_atspi_read_target_with_resolves_focused_text_selection_passwords_and_budgets() {
+        #[derive(Clone)]
+        struct FakeNode {
+            role: &'static str,
+            name: Option<&'static str>,
+            desc: Option<&'static str>,
+            interfaces: Vec<&'static str>,
+            states: Vec<u32>,
+            text: Option<&'static str>,
+            selected: Option<&'static str>,
+            children: Vec<&'static str>,
+        }
+
+        let focused_bit = 1u32 << ATSPI_STATE_FOCUSED_BIT;
+        let defunct_bit = 1u32 << ATSPI_STATE_DEFUNCT_BIT;
+
+        let build_raw = |tree: &HashMap<&'static str, FakeNode>, id: &'static str| {
+            tree.get(id).map(|n| RawAtSpiNode {
+                raw_role: n.role.into(),
+                name: n.name.map(str::to_string),
+                desc: n.desc.map(str::to_string),
+                interfaces: n.interfaces.iter().map(|s| (*s).to_string()).collect(),
+                states: n.states.clone(),
+                handle: n.children.clone(),
+            })
+        };
+
+        // 1. Root frame with FOCUSED bit descends into children and picks the focused button over
+        //    an earlier non-focused text field.
+        let mut tree: HashMap<&'static str, FakeNode> = HashMap::new();
+        tree.insert(
+            "root",
+            FakeNode {
+                role: "frame",
+                name: Some("Editor Window"),
+                desc: None,
+                interfaces: vec!["org.a11y.atspi.Accessible"],
+                states: vec![focused_bit],
+                text: None,
+                selected: None,
+                children: vec!["field", "defunct", "btn"],
+            },
+        );
+        tree.insert(
+            "field",
+            FakeNode {
+                role: "entry",
+                name: Some("Title"),
+                desc: None,
+                interfaces: vec!["org.a11y.atspi.Text", "org.a11y.atspi.EditableText"],
+                states: vec![],
+                text: Some("Draft note"),
+                selected: Some("Draft"),
+                children: vec![],
+            },
+        );
+        tree.insert(
+            "defunct",
+            FakeNode {
+                role: "entry",
+                name: Some("Gone"),
+                desc: None,
+                interfaces: vec!["org.a11y.atspi.Text"],
+                states: vec![focused_bit | defunct_bit],
+                text: Some("stale"),
+                selected: Some("stale"),
+                children: vec![],
+            },
+        );
+        tree.insert(
+            "btn",
+            FakeNode {
+                role: "push button",
+                name: Some("Save"),
+                desc: Some("Save document"),
+                interfaces: vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Action"],
+                states: vec![focused_bit],
+                text: None,
+                selected: None,
+                children: vec![],
+            },
+        );
+
+        let target = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Value,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&tree, id);
+                async move { raw }
+            },
+            |id| {
+                let txt = tree.get(id).and_then(|n| n.text).map(str::to_string);
+                async move { txt }
+            },
+            |id| {
+                let sel = tree.get(id).and_then(|n| n.selected).map(str::to_string);
+                async move { sel }
+            },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(target.node, "btn");
+        assert_eq!(target.name.as_deref(), Some("Save"));
+        assert!(!target.has_text);
+
+        // 2. Without a focused descendant, Value mode picks the first non-empty text control
+        //    with prefetched text; Selection mode picks the first non-empty selected text node.
+        tree.get_mut("btn").unwrap().states.clear();
+        let target_val = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Value,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&tree, id);
+                async move { raw }
+            },
+            |id| {
+                let txt = tree.get(id).and_then(|n| n.text).map(str::to_string);
+                async move { txt }
+            },
+            |id| {
+                let sel = tree.get(id).and_then(|n| n.selected).map(str::to_string);
+                async move { sel }
+            },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(target_val.node, "field");
+        assert_eq!(target_val.prefetched_text.as_deref(), Some("Draft note"));
+
+        let target_sel = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Selection,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&tree, id);
+                async move { raw }
+            },
+            |id| {
+                let txt = tree.get(id).and_then(|n| n.text).map(str::to_string);
+                async move { txt }
+            },
+            |id| {
+                let sel = tree.get(id).and_then(|n| n.selected).map(str::to_string);
+                async move { sel }
+            },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(target_sel.node, "field");
+        assert_eq!(target_sel.prefetched_text.as_deref(), Some("Draft"));
+
+        // 3. Focused password field in Selection mode returns immediately without probing
+        //    GetSelection; unfocused password field never probes GetText/GetSelection when
+        //    redact_passwords=true.
+        let mut pw_tree: HashMap<&'static str, FakeNode> = HashMap::new();
+        pw_tree.insert(
+            "root",
+            FakeNode {
+                role: "dialog",
+                name: Some("Unlock"),
+                desc: None,
+                interfaces: vec!["org.a11y.atspi.Accessible"],
+                states: vec![],
+                text: None,
+                selected: None,
+                children: vec!["pw"],
+            },
+        );
+        pw_tree.insert(
+            "pw",
+            FakeNode {
+                role: "password text",
+                name: Some("Password"),
+                desc: None,
+                interfaces: vec!["org.a11y.atspi.Text", "org.a11y.atspi.EditableText"],
+                states: vec![focused_bit],
+                text: Some("s3cr3t"),
+                selected: Some("s3c"),
+                children: vec![],
+            },
+        );
+
+        let mut pw_sel_probed = 0usize;
+        let pw_sel_target = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Selection,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&pw_tree, id);
+                async move { raw }
+            },
+            |_| async { unreachable!("Selection mode must not call fetch_text") },
+            |_| {
+                pw_sel_probed += 1;
+                async { Some("s3c".into()) }
+            },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pw_sel_target.node, "pw");
+        assert!(pw_sel_target.is_password);
+        assert_eq!(pw_sel_probed, 0);
+
+        // Unfocused password field (only text control in dialog) is chosen as redacted fallback
+        // without querying GetText.
+        pw_tree.get_mut("pw").unwrap().states.clear();
+        let mut pw_text_probed = 0usize;
+        let pw_unfocused = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Value,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&pw_tree, id);
+                async move { raw }
+            },
+            |_| {
+                pw_text_probed += 1;
+                async { Some("s3cr3t".into()) }
+            },
+            |_| async { None },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pw_unfocused.node, "pw");
+        assert!(pw_unfocused.is_password);
+        assert!(pw_unfocused.prefetched_text.is_none());
+        assert_eq!(pw_text_probed, 0);
+
+        // Unfocused password followed by a non-password text field: never probes password
+        // text/selection when redact_passwords=true, and picks the non-password text/selection.
+        pw_tree.get_mut("root").unwrap().children = vec!["pw", "note"];
+        pw_tree.insert(
+            "note",
+            FakeNode {
+                role: "entry",
+                name: Some("Note"),
+                desc: None,
+                interfaces: vec!["org.a11y.atspi.Text"],
+                states: vec![],
+                text: Some("public note"),
+                selected: Some("public"),
+                children: vec![],
+            },
+        );
+        let mut pw_val_probes = 0usize;
+        let prefer_non_pw_val = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Value,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&pw_tree, id);
+                async move { raw }
+            },
+            |id| {
+                if id == "pw" {
+                    pw_val_probes += 1;
+                }
+                let txt = pw_tree.get(id).and_then(|n| n.text).map(str::to_string);
+                async move { txt }
+            },
+            |_| async { None },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(prefer_non_pw_val.node, "note");
+        assert_eq!(
+            prefer_non_pw_val.prefetched_text.as_deref(),
+            Some("public note")
+        );
+        assert_eq!(pw_val_probes, 0);
+
+        let mut pw_sel_probes = 0usize;
+        let prefer_non_pw_sel = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Selection,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_secs(1),
+            |id| {
+                let raw = build_raw(&pw_tree, id);
+                async move { raw }
+            },
+            |_| async { None },
+            |id| {
+                if id == "pw" {
+                    pw_sel_probes += 1;
+                }
+                let sel = pw_tree.get(id).and_then(|n| n.selected).map(str::to_string);
+                async move { sel }
+            },
+            |children| async move { children },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(prefer_non_pw_sel.node, "note");
+        assert_eq!(prefer_non_pw_sel.prefetched_text.as_deref(), Some("public"));
+        assert_eq!(pw_sel_probes, 0);
+
+        // 4. Node budget halts BFS cleanly and falls back to root without visiting excess nodes.
+        let mut visited_ids = Vec::new();
+        let capped = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Value,
+            true,
+            1,
+            Duration::from_secs(1),
+            |id| {
+                visited_ids.push(id);
+                let raw = build_raw(&tree, id);
+                async move { raw }
+            },
+            |_| async { unreachable!("budget=1 must not inspect descendants") },
+            |_| async { unreachable!() },
+            |_| async { unreachable!("budget=1 must not fetch root children") },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(capped.node, "root");
+        assert_eq!(capped.name.as_deref(), Some("Editor Window"));
+        assert_eq!(visited_ids, vec!["root"]);
+
+        // 5. Stalled root node fetch times out with ErrorCode::Timeout and Next hint.
+        let timeout_err = select_atspi_read_target_with(
+            "root",
+            ReadTextMode::Value,
+            true,
+            WINDOW_READ_TEXT_MAX_NODES,
+            Duration::from_millis(30),
+            |_| std::future::pending::<Option<RawAtSpiNode<Vec<&'static str>>>>(),
+            |_| async { None },
+            |_| async { None },
+            |_| async { Vec::new() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err.code, ErrorCode::Timeout);
+        assert!(timeout_err.next.as_deref().is_some_and(|n| !n.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn run_atspi_window_read_with_covers_window_focused_redaction_and_errors() {
+        let app = test_app_info("Editor");
+        let fake_target = (
+            ":1.50".to_string(),
+            "/org/a11y/atspi/accessible/1".to_string(),
+            app.clone(),
+            Some("Doc".to_string()),
+            Some(42u32),
+        );
+
+        // 1. Explicit window_id ("w42") focused button with no Text interface falls back to Name.
+        let res_w42 = run_atspi_window_read_with(
+            "w42",
+            ReadTextMode::Value,
+            true,
+            Duration::from_secs(1),
+            || async { Ok::<_, RpcError>(()) },
+            |_| {
+                let target = fake_target.clone();
+                async move { Ok(Some(target)) }
+            },
+            |_, root| async move {
+                Ok(Some(AtSpiReadTarget {
+                    node: root,
+                    is_password: false,
+                    has_text: false,
+                    name: Some("Apply".into()),
+                    desc: Some("Apply settings".into()),
+                    prefetched_text: None,
+                }))
+            },
+            |_, _, _| async { unreachable!() },
+            |_, _, _| async { unreachable!("has_text=false must skip Text.GetText") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_w42.text, "Apply");
+        assert_eq!(res_w42.source, "w42");
+
+        // 2. Focused icon button with empty Name falls back to Description and returns "focused".
+        let res_desc = run_atspi_window_read_with(
+            "focused",
+            ReadTextMode::Value,
+            true,
+            Duration::from_secs(1),
+            || async { Ok::<_, RpcError>(()) },
+            |_| {
+                let target = fake_target.clone();
+                async move { Ok(Some(target)) }
+            },
+            |_, root| async move {
+                Ok(Some(AtSpiReadTarget {
+                    node: root,
+                    is_password: false,
+                    has_text: false,
+                    name: Some(String::new()),
+                    desc: Some("Pin panel".into()),
+                    prefetched_text: None,
+                }))
+            },
+            |_, _, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_desc.text, "Pin panel");
+        assert_eq!(res_desc.source, "focused");
+
+        // 3. Password redaction in both window ("w42") and "focused" paths preserves source and
+        //    never invokes Text.GetText / Text.GetSelection; redact_passwords=false reads secret.
+        for (source, mode) in [
+            ("w42", ReadTextMode::Value),
+            ("focused", ReadTextMode::Selection),
+        ] {
+            let redacted = run_atspi_window_read_with(
+                source,
+                mode,
+                true,
+                Duration::from_secs(1),
+                || async { Ok::<_, RpcError>(()) },
+                |_| {
+                    let target = fake_target.clone();
+                    async move { Ok(Some(target)) }
+                },
+                |_, root| async move {
+                    Ok(Some(AtSpiReadTarget {
+                        node: root,
+                        is_password: true,
+                        has_text: true,
+                        name: Some("Password".into()),
+                        desc: None,
+                        prefetched_text: None,
+                    }))
+                },
+                |_, _, _| async { unreachable!("redacted password must not fetch selection") },
+                |_, _, _| async { unreachable!("redacted password must not fetch text") },
+            )
+            .await
+            .unwrap();
+            assert_eq!(redacted.text, REDACTED_PASSWORD_TEXT);
+            assert_eq!(redacted.source, source);
+        }
+
+        let unredacted = run_atspi_window_read_with(
+            "focused",
+            ReadTextMode::Value,
+            false,
+            Duration::from_secs(1),
+            || async { Ok::<_, RpcError>(()) },
+            |_| {
+                let target = fake_target.clone();
+                async move { Ok(Some(target)) }
+            },
+            |_, root| async move {
+                Ok(Some(AtSpiReadTarget {
+                    node: root,
+                    is_password: true,
+                    has_text: true,
+                    name: Some("Password".into()),
+                    desc: None,
+                    prefetched_text: None,
+                }))
+            },
+            |_, _, _| async { None },
+            |_, _, _| async { Some("top-secret".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unredacted.text, "top-secret");
+        assert_eq!(unredacted.source, "focused");
+
+        // 4. AT-SPI2 bus unavailable returns actionable BackendError with Next hint.
+        let unavail = run_atspi_window_read_with(
+            "w42",
+            ReadTextMode::Value,
+            true,
+            Duration::from_secs(1),
+            || async {
+                Err::<(), _>(RpcError::new(
+                    ErrorCode::BackendError,
+                    "session D-Bus unavailable",
+                ))
+            },
+            |_| async { unreachable!() },
+            |_, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unavail.code, ErrorCode::BackendError);
+        assert!(unavail.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        // 5. Missing AT-SPI2 target returns actionable NotFound with Next hint for both w{wid}
+        //    and focused sources.
+        let missing_win = run_atspi_window_read_with(
+            "w42",
+            ReadTextMode::Value,
+            true,
+            Duration::from_secs(1),
+            || async { Ok::<_, RpcError>(()) },
+            |_| async { Ok(None) },
+            |_, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_win.code, ErrorCode::NotFound);
+        assert!(missing_win.message.contains("w42"));
+        assert!(missing_win.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        let missing_focused = run_atspi_window_read_with(
+            "focused",
+            ReadTextMode::Selection,
+            true,
+            Duration::from_secs(1),
+            || async { Ok::<_, RpcError>(()) },
+            |_| async { Ok(None) },
+            |_, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_focused.code, ErrorCode::NotFound);
+        assert!(missing_focused.message.contains("focused"));
+        assert!(
+            missing_focused
+                .next
+                .as_deref()
+                .is_some_and(|n| !n.is_empty())
+        );
     }
 }
