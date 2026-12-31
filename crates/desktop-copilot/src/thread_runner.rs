@@ -1138,7 +1138,7 @@ fn parse_host_session_object(
 const MAX_RECENT_MESSAGE_BYTES: usize = 1500;
 
 /// Extract bounded recent message entries from a `board host read --json` payload
-/// so callers such as `copilot` MCP `host_session_read` can return up to `max_messages`
+/// so callers of `show_thread_with_recent_messages` can return up to `max_messages`
 /// recent turns even when the full raw JSON exceeds `ThreadSummary::raw_output`'s 4 KiB cap.
 pub(crate) fn extract_bounded_read_messages(val: &Value, max_messages: usize) -> Vec<Value> {
     if max_messages == 0 {

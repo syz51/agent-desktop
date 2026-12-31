@@ -2927,7 +2927,6 @@ fn tool_status_phrase(tool_name: &str, is_cjk: bool) -> &'static str {
         }
     } else if lower.starts_with("host_session")
         || lower.starts_with("host_project")
-        || lower.contains("mcp_copilot_host_")
         || lower.contains("mcp_board_host_")
     {
         if is_cjk {
@@ -11932,7 +11931,7 @@ esac
             "正在查看会话。"
         );
         assert_eq!(
-            tool_status_phrase("mcp_copilot_host_session_launch", false),
+            tool_status_phrase("mcp_board_host_session_launch", false),
             "Checking your sessions."
         );
         assert_eq!(
