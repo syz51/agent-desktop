@@ -23,9 +23,9 @@ use desktop_core::{
     StepExecInfo, VisualSample,
 };
 use desktop_proto::{
-    AppInfo, ClickMode, DisplayInfo, ErrorCode, FocusMode, ImageFormat, KeyCode, KeyCombo,
-    Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect, RpcError,
-    ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod,
+    AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FocusMode, ImageFormat, KeyCode,
+    KeyCombo, Modifiers, MouseButton, PermissionsStatus, Point, ReadTextMode, ReadTextResult, Rect,
+    RpcError, ScreenState, ScreenshotTarget, ScrollDirection, Snapshot, SnapshotParams, TextMethod,
     WindowInfo,
 };
 
@@ -1428,13 +1428,30 @@ where
         && mods.is_empty()
         && focus_mode != FocusMode::Foreground
         && !entry.bus_name.is_empty()
-        && !entry.object_path.is_empty();
+        && !entry.object_path.is_empty()
+        && entry.actions.contains(&ElementAction::Press);
 
-    if try_semantic && matches!(do_action(&entry), Ok(true)) {
-        return Ok(StepExecInfo {
-            detail: format!("AT-SPI DoAction on {ref_id}"),
-            used_background: true,
-        });
+    if try_semantic {
+        match do_action(&entry) {
+            Ok(true) => {
+                return Ok(StepExecInfo {
+                    detail: format!("AT-SPI DoAction on {ref_id}"),
+                    used_background: true,
+                });
+            }
+            Ok(false) => {}
+            Err(err) if matches!(err.code, ErrorCode::Timeout | ErrorCode::StoppedByUser) => {
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    ref_id,
+                    code = ?err.code,
+                    error = %err,
+                    "AT-SPI DoAction failed; falling back"
+                );
+            }
+        }
     }
 
     if click_mode == ClickMode::Semantic || focus_mode == FocusMode::Background {
@@ -1542,19 +1559,35 @@ where
         && matches!(method, TextMethod::Auto | TextMethod::Ax)
     {
         let entry = refs.get(rid)?;
-        if !entry.bus_name.is_empty()
+        let try_editable = !entry.bus_name.is_empty()
             && !entry.object_path.is_empty()
+            && entry.actions.contains(&ElementAction::SetValue)
             && !submit
-            && replace
-            && matches!(set_editable_text(&entry, text), Ok(true))
-        {
-            return Ok(StepExecInfo {
-                detail: format!(
-                    "AT-SPI SetTextContents on {rid} ({} chars)",
-                    text.chars().count()
-                ),
-                used_background: true,
-            });
+            && replace;
+        if try_editable {
+            match set_editable_text(&entry, text) {
+                Ok(true) => {
+                    return Ok(StepExecInfo {
+                        detail: format!(
+                            "AT-SPI SetTextContents on {rid} ({} chars)",
+                            text.chars().count()
+                        ),
+                        used_background: true,
+                    });
+                }
+                Ok(false) => {}
+                Err(err) if matches!(err.code, ErrorCode::Timeout | ErrorCode::StoppedByUser) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        ref_id = rid,
+                        code = ?err.code,
+                        error = %err,
+                        "AT-SPI SetTextContents failed; falling back"
+                    );
+                }
+            }
         }
         if method == TextMethod::Ax {
             return Err(RpcError::with_next(
@@ -2376,16 +2409,15 @@ mod x11_cache_tests {
 
         let refs = LinuxRefStore::new();
         let mut entries = std::collections::HashMap::new();
-        entries.insert(
-            "@e1".into(),
-            make_test_ref_entry(
-                "@e1",
-                ":1.42",
-                "/org/a11y/atspi/accessible/1",
-                Some(cached),
-                None,
-            ),
+        let mut e1 = make_test_ref_entry(
+            "@e1",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(cached),
+            None,
         );
+        e1.actions = vec![ElementAction::Press];
+        entries.insert("@e1".into(), e1);
         entries.insert(
             "@e2".into(),
             make_test_ref_entry(
@@ -2874,16 +2906,15 @@ mod x11_cache_tests {
 
         let refs = LinuxRefStore::new();
         let mut entries = std::collections::HashMap::new();
-        entries.insert(
-            "@e1".into(),
-            make_test_ref_entry(
-                "@e1",
-                ":1.42",
-                "/org/a11y/atspi/accessible/1",
-                Some(cached),
-                None,
-            ),
+        let mut e1 = make_test_ref_entry(
+            "@e1",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(cached),
+            None,
         );
+        e1.actions = vec![ElementAction::SetValue];
+        entries.insert("@e1".into(), e1);
         entries.insert(
             "@e2".into(),
             make_test_ref_entry(
@@ -3232,6 +3263,7 @@ mod x11_cache_tests {
             None,
         );
         win7.window_id = Some(7);
+        win7.actions = vec![ElementAction::Press];
         let mut no_win = make_test_ref_entry(
             "@nowin",
             ":1.42",
@@ -3519,6 +3551,7 @@ mod x11_cache_tests {
             None,
         );
         win7.window_id = Some(7);
+        win7.actions = vec![ElementAction::SetValue];
         let mut no_win = make_test_ref_entry(
             "@nowin",
             ":1.42",
@@ -3839,6 +3872,464 @@ mod x11_cache_tests {
         )
         .unwrap();
         assert!(hid_after_focus_err);
+    }
+
+    #[test]
+    fn click_ref_with_gates_do_action_on_press_and_propagates_timeout_and_stop() {
+        let stop = AtomicBool::new(false);
+        let bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        let mut pressable = make_test_ref_entry(
+            "@press",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(bounds),
+            None,
+        );
+        pressable.window_id = Some(7);
+        pressable.actions = vec![ElementAction::Press];
+
+        let mut no_actions = make_test_ref_entry(
+            "@no_actions",
+            ":1.42",
+            "/org/a11y/atspi/accessible/2",
+            Some(bounds),
+            None,
+        );
+        no_actions.window_id = Some(7);
+
+        let mut editable_only = make_test_ref_entry(
+            "@editable_only",
+            ":1.42",
+            "/org/a11y/atspi/accessible/3",
+            Some(bounds),
+            None,
+        );
+        editable_only.window_id = Some(7);
+        editable_only.actions = vec![ElementAction::SetValue];
+
+        entries.insert("@press".into(), pressable);
+        entries.insert("@no_actions".into(), no_actions);
+        entries.insert("@editable_only".into(), editable_only);
+        refs.insert("s_gate_click", entries);
+
+        let resolve_ok = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(bounds),
+                actions: entry.actions,
+            })
+        };
+
+        // 1. Refs without ElementAction::Press skip do_action completely across Auto,
+        //    Semantic, and Background modes.
+        for rid in ["@no_actions", "@editable_only"] {
+            let mut clicked = None;
+            let info = click_ref_with(
+                &refs,
+                &stop,
+                rid,
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                ClickMode::Auto,
+                FocusMode::Auto,
+                |_| unreachable!("ref {rid} lacks ElementAction::Press and must skip DoAction"),
+                || Some(7),
+                |_| unreachable!("already focused"),
+                |_| unreachable!("already focused"),
+                resolve_ok,
+                |pt| {
+                    clicked = Some(pt);
+                    Ok(StepExecInfo {
+                        detail: "clicked".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            assert_eq!(clicked, Some(bounds.center()));
+
+            for (click_mode, focus_mode) in [
+                (ClickMode::Semantic, FocusMode::Auto),
+                (ClickMode::Auto, FocusMode::Background),
+            ] {
+                let err = click_ref_with(
+                    &refs,
+                    &stop,
+                    rid,
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    click_mode,
+                    focus_mode,
+                    |_| unreachable!("ref {rid} lacks ElementAction::Press and must skip DoAction"),
+                    || unreachable!("RequiresFocus must not query focused window"),
+                    |_| unreachable!("RequiresFocus must not focus window"),
+                    |_| unreachable!("RequiresFocus must not settle"),
+                    |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                    |_| unreachable!("RequiresFocus must not click pointer"),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::RequiresFocus);
+            }
+        }
+
+        // 2. Timeout and StoppedByUser from do_action propagate immediately across Background,
+        //    Semantic, and Auto modes without falling through to RequiresFocus or pointer fallback.
+        for (expected_code, make_err) in [
+            (
+                ErrorCode::Timeout,
+                (|| {
+                    RpcError::with_next(
+                        ErrorCode::Timeout,
+                        "Action.DoAction timed out",
+                        "check if hung",
+                    )
+                }) as fn() -> RpcError,
+            ),
+            (
+                ErrorCode::StoppedByUser,
+                (|| RpcError::new(ErrorCode::StoppedByUser, "aborted")) as fn() -> RpcError,
+            ),
+        ] {
+            for (click_mode, focus_mode) in [
+                (ClickMode::Auto, FocusMode::Background),
+                (ClickMode::Semantic, FocusMode::Auto),
+                (ClickMode::Semantic, FocusMode::Background),
+                (ClickMode::Auto, FocusMode::Auto),
+            ] {
+                let err = click_ref_with(
+                    &refs,
+                    &stop,
+                    "@press",
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    click_mode,
+                    focus_mode,
+                    |_| Err(make_err()),
+                    || unreachable!("{expected_code:?} must not query focused window"),
+                    |_| unreachable!("{expected_code:?} must not focus window"),
+                    |_| unreachable!("{expected_code:?} must not settle"),
+                    |_, _| unreachable!("{expected_code:?} must not resolve bounds"),
+                    |_| unreachable!("{expected_code:?} must not click pointer"),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.code, expected_code,
+                    "click_mode={click_mode:?} focus_mode={focus_mode:?}"
+                );
+                if expected_code == ErrorCode::Timeout {
+                    assert_eq!(err.next.as_deref(), Some("check if hung"));
+                }
+            }
+        }
+
+        // 3. Non-timeout BackendError still falls back to pointer click under Auto/Auto, and to
+        //    RequiresFocus under Semantic or Background modes.
+        let mut clicked_after_err = false;
+        let info = click_ref_with(
+            &refs,
+            &stop,
+            "@press",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            |_| Err(RpcError::new(ErrorCode::BackendError, "DoAction failed")),
+            || Some(7),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
+            resolve_ok,
+            |_| {
+                clicked_after_err = true;
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(!info.used_background);
+        assert!(clicked_after_err);
+
+        for (click_mode, focus_mode) in [
+            (ClickMode::Semantic, FocusMode::Auto),
+            (ClickMode::Auto, FocusMode::Background),
+        ] {
+            let err = click_ref_with(
+                &refs,
+                &stop,
+                "@press",
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                click_mode,
+                focus_mode,
+                |_| Err(RpcError::new(ErrorCode::BackendError, "DoAction failed")),
+                || unreachable!("RequiresFocus must not query focused window"),
+                |_| unreachable!("RequiresFocus must not focus window"),
+                |_| unreachable!("RequiresFocus must not settle"),
+                |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                |_| unreachable!("RequiresFocus must not click pointer"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+        }
+    }
+
+    #[test]
+    fn set_text_with_gates_editable_text_on_set_value_and_propagates_timeout_and_stop() {
+        let session = SessionKind::X11 {
+            display: ":99998".into(),
+        };
+        let stop = AtomicBool::new(false);
+        let bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        let mut editable = make_test_ref_entry(
+            "@editable",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(bounds),
+            None,
+        );
+        editable.window_id = Some(7);
+        editable.actions = vec![ElementAction::SetValue];
+
+        let mut no_actions = make_test_ref_entry(
+            "@no_actions",
+            ":1.42",
+            "/org/a11y/atspi/accessible/2",
+            Some(bounds),
+            None,
+        );
+        no_actions.window_id = Some(7);
+
+        let mut press_only = make_test_ref_entry(
+            "@press_only",
+            ":1.42",
+            "/org/a11y/atspi/accessible/3",
+            Some(bounds),
+            None,
+        );
+        press_only.window_id = Some(7);
+        press_only.actions = vec![ElementAction::Press];
+
+        entries.insert("@editable".into(), editable);
+        entries.insert("@no_actions".into(), no_actions);
+        entries.insert("@press_only".into(), press_only);
+        refs.insert("s_gate_text", entries);
+
+        let resolve_ok = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(bounds),
+                actions: entry.actions,
+            })
+        };
+
+        // 1. Refs without ElementAction::SetValue skip set_editable_text completely across Auto,
+        //    Ax, and Background modes.
+        for rid in ["@no_actions", "@press_only"] {
+            let mut hid_bounds = None;
+            let info = set_text_with(
+                &session,
+                &refs,
+                &stop,
+                Some(rid),
+                "hello",
+                true,
+                false,
+                TextMethod::Auto,
+                FocusMode::Auto,
+                |_, _| {
+                    unreachable!(
+                        "ref {rid} lacks ElementAction::SetValue and must skip SetTextContents"
+                    )
+                },
+                || Some(7),
+                |_| unreachable!("already focused"),
+                |_| unreachable!("already focused"),
+                resolve_ok,
+                |focus_bounds| {
+                    hid_bounds = focus_bounds;
+                    Ok(StepExecInfo {
+                        detail: "typed".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            assert_eq!(hid_bounds, Some(bounds));
+
+            for (method, focus_mode) in [
+                (TextMethod::Ax, FocusMode::Auto),
+                (TextMethod::Auto, FocusMode::Background),
+            ] {
+                let err = set_text_with(
+                    &session,
+                    &refs,
+                    &stop,
+                    Some(rid),
+                    "hello",
+                    true,
+                    false,
+                    method,
+                    focus_mode,
+                    |_, _| {
+                        unreachable!(
+                            "ref {rid} lacks ElementAction::SetValue and must skip SetTextContents"
+                        )
+                    },
+                    || unreachable!("RequiresFocus must not query focused window"),
+                    |_| unreachable!("RequiresFocus must not focus window"),
+                    |_| unreachable!("RequiresFocus must not settle"),
+                    |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                    |_| unreachable!("RequiresFocus must not run HID"),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::RequiresFocus);
+            }
+        }
+
+        // 2. Timeout and StoppedByUser from set_editable_text propagate immediately across
+        //    Background, Ax, Auto, and Foreground modes without falling through to RequiresFocus
+        //    or HID fallback.
+        for (expected_code, make_err) in [
+            (
+                ErrorCode::Timeout,
+                (|| {
+                    RpcError::with_next(
+                        ErrorCode::Timeout,
+                        "EditableText.SetTextContents timed out",
+                        "check if hung",
+                    )
+                }) as fn() -> RpcError,
+            ),
+            (
+                ErrorCode::StoppedByUser,
+                (|| RpcError::new(ErrorCode::StoppedByUser, "aborted")) as fn() -> RpcError,
+            ),
+        ] {
+            for (method, focus_mode) in [
+                (TextMethod::Auto, FocusMode::Background),
+                (TextMethod::Ax, FocusMode::Auto),
+                (TextMethod::Ax, FocusMode::Background),
+                (TextMethod::Auto, FocusMode::Auto),
+                (TextMethod::Auto, FocusMode::Foreground),
+            ] {
+                let err = set_text_with(
+                    &session,
+                    &refs,
+                    &stop,
+                    Some("@editable"),
+                    "hello",
+                    true,
+                    false,
+                    method,
+                    focus_mode,
+                    |_, _| Err(make_err()),
+                    || unreachable!("{expected_code:?} must not query focused window"),
+                    |_| unreachable!("{expected_code:?} must not focus window"),
+                    |_| unreachable!("{expected_code:?} must not settle"),
+                    |_, _| unreachable!("{expected_code:?} must not resolve bounds"),
+                    |_| unreachable!("{expected_code:?} must not run HID"),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.code, expected_code,
+                    "method={method:?} focus_mode={focus_mode:?}"
+                );
+                if expected_code == ErrorCode::Timeout {
+                    assert_eq!(err.next.as_deref(), Some("check if hung"));
+                }
+            }
+        }
+
+        // 3. Non-timeout BackendError still falls back to HID under Auto/Auto, and to
+        //    RequiresFocus under Ax or Background modes.
+        let mut hid_after_err = false;
+        let info = set_text_with(
+            &session,
+            &refs,
+            &stop,
+            Some("@editable"),
+            "hello",
+            true,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _| {
+                Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "SetTextContents failed",
+                ))
+            },
+            || Some(7),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
+            resolve_ok,
+            |_| {
+                hid_after_err = true;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(!info.used_background);
+        assert!(hid_after_err);
+
+        for (method, focus_mode) in [
+            (TextMethod::Ax, FocusMode::Auto),
+            (TextMethod::Auto, FocusMode::Background),
+        ] {
+            let err = set_text_with(
+                &session,
+                &refs,
+                &stop,
+                Some("@editable"),
+                "hello",
+                true,
+                false,
+                method,
+                focus_mode,
+                |_, _| {
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "SetTextContents failed",
+                    ))
+                },
+                || unreachable!("RequiresFocus must not query focused window"),
+                |_| unreachable!("RequiresFocus must not focus window"),
+                |_| unreachable!("RequiresFocus must not settle"),
+                |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                |_| unreachable!("RequiresFocus must not run HID"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+        }
     }
 
     #[test]
