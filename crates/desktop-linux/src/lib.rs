@@ -1050,7 +1050,7 @@ impl PlatformBackend for LinuxBackend {
         self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
         self.capture_batch_focus_if_needed(focus_mode);
         if self.session.is_wayland() {
-            return wayland::wayland_click_point(point, button, count, mods);
+            return wayland::wayland_click_point(&self.stop_flag, point, button, count, mods);
         }
         self.with_x11_action(|conn, _| {
             conn.click_point(&self.stop_flag, point, button, count, mods)
@@ -1061,7 +1061,7 @@ impl PlatformBackend for LinuxBackend {
         self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
         self.capture_batch_focus_if_needed(focus_mode);
         if self.session.is_wayland() {
-            return wayland::wayland_hover_point(point);
+            return wayland::wayland_hover_point(&self.stop_flag, point);
         }
         self.with_x11_action(|conn, _| conn.hover_point(&self.stop_flag, point))
     }
@@ -1091,7 +1091,7 @@ impl PlatformBackend for LinuxBackend {
         self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
         self.capture_batch_focus_if_needed(focus_mode);
         if self.session.is_wayland() {
-            return wayland::wayland_scroll(point, direction, amount);
+            return wayland::wayland_scroll(&self.stop_flag, point, direction, amount);
         }
         self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, point, direction, amount))
     }
@@ -1157,6 +1157,7 @@ impl PlatformBackend for LinuxBackend {
                         focus_bounds,
                         |pt| {
                             wayland::wayland_click_point(
+                                &self.stop_flag,
                                 pt,
                                 MouseButton::Left,
                                 1,
@@ -1164,7 +1165,7 @@ impl PlatformBackend for LinuxBackend {
                             )
                             .map(|_| ())
                         },
-                        |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                        |combo| wayland::wayland_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
                         |dur| wayland::sleep_abortable(&self.stop_flag, dur),
                     );
                 }
@@ -1198,6 +1199,7 @@ impl PlatformBackend for LinuxBackend {
                         submit,
                         |pt| {
                             wayland::wayland_click_point(
+                                &self.stop_flag,
                                 pt,
                                 MouseButton::Left,
                                 1,
@@ -1205,7 +1207,7 @@ impl PlatformBackend for LinuxBackend {
                             )?;
                             Ok(())
                         },
-                        |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                        |combo| wayland::wayland_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
                         |dur| wayland::sleep_abortable(&self.stop_flag, dur),
                         || wayland::wayland_enter_text(&self.stop_flag, text, method),
                     );
@@ -1253,7 +1255,7 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<StepExecInfo, RpcError> {
         self.key_with(focus_mode, || {
             if self.session.is_wayland() {
-                return wayland::wayland_key_combo(combo, repeat);
+                return wayland::wayland_key_combo(&self.stop_flag, combo, repeat);
             }
             self.with_x11_action(|conn, _| conn.press_key_combo(&self.stop_flag, combo, repeat))
         })

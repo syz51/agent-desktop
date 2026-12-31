@@ -785,41 +785,72 @@ fn release_ydotool_modifiers_with(
     let _ = run_cmd(&refs);
 }
 
+fn release_timed_out_ydotool_code(code: &str) {
+    let up = format!("{code}:0");
+    let _ = run_ydotool_with_stdin(
+        OsStr::new("ydotool"),
+        &["key", &up],
+        None,
+        YDOTOOL_MODIFIER_RELEASE_TIMEOUT,
+    );
+}
+
 /// Hold `mods` via `ydotool key` across `action`, always releasing any pressed modifiers afterwards.
 fn with_ydotool_modifiers<T>(
+    stop: &AtomicBool,
     mods: Modifiers,
     action: impl FnOnce() -> Result<T, RpcError>,
 ) -> Result<T, RpcError> {
+    with_ydotool_modifiers_with(
+        stop,
+        mods,
+        run_ydotool,
+        release_timed_out_ydotool_code,
+        |_| action(),
+    )
+}
+
+fn with_ydotool_modifiers_with<T, F>(
+    stop: &AtomicBool,
+    mods: Modifiers,
+    mut run_cmd: F,
+    mut release_timed_out_code: impl FnMut(&str),
+    action: impl FnOnce(&mut F) -> Result<T, RpcError>,
+) -> Result<T, RpcError>
+where
+    F: FnMut(&[&str]) -> Result<(), RpcError>,
+{
     let codes = ydotool_modifier_codes(mods);
     if codes.is_empty() {
-        return action();
+        return action(&mut run_cmd);
     }
     let mut pressed = Vec::with_capacity(codes.len());
     for code in codes {
+        if let Err(err) = crate::check_stop_flag(stop) {
+            for p in pressed.into_iter().rev() {
+                let up = format!("{p}:0");
+                let _ = run_cmd(&["key", &up]);
+            }
+            return Err(err);
+        }
         let down = format!("{code}:1");
-        if let Err(err) = run_ydotool(&["key", &down]) {
+        if let Err(err) = run_cmd(&["key", &down]) {
             if err.code == ErrorCode::Timeout {
-                let up = format!("{code}:0");
-                let _ = run_ydotool_with_stdin(
-                    OsStr::new("ydotool"),
-                    &["key", &up],
-                    None,
-                    YDOTOOL_MODIFIER_RELEASE_TIMEOUT,
-                );
+                release_timed_out_code(code);
             }
             for p in pressed.into_iter().rev() {
                 let up = format!("{p}:0");
-                let _ = run_ydotool(&["key", &up]);
+                let _ = run_cmd(&["key", &up]);
             }
             return Err(err);
         }
         pressed.push(code);
     }
-    let res = action();
+    let res = action(&mut run_cmd);
     let mut release_err = None;
     for p in pressed.into_iter().rev() {
         let up = format!("{p}:0");
-        if let Err(err) = run_ydotool(&["key", &up])
+        if let Err(err) = run_cmd(&["key", &up])
             && release_err.is_none()
         {
             release_err = Some(err);
@@ -832,32 +863,78 @@ fn with_ydotool_modifiers<T>(
     Ok(val)
 }
 
+struct WaylandClickHooks<FMove, FYdotool, FReleaseTimeout> {
+    has_ydotool: bool,
+    move_cursor: FMove,
+    run_ydotool_cmd: FYdotool,
+    release_timed_out_code: FReleaseTimeout,
+}
+
 /// Click a point on Wayland via Hyprland cursor placement + `ydotool` button events (or pure `ydotool`).
 pub fn wayland_click_point(
+    stop: &AtomicBool,
     point: Point,
     button: MouseButton,
     count: u8,
     mods: Modifiers,
 ) -> Result<StepExecInfo, RpcError> {
-    if !command_exists("ydotool") {
+    crate::check_stop_flag(stop)?;
+    wayland_click_point_with(
+        stop,
+        point,
+        button,
+        count,
+        mods,
+        WaylandClickHooks {
+            has_ydotool: command_exists("ydotool"),
+            move_cursor: position_wayland_cursor,
+            run_ydotool_cmd: run_ydotool,
+            release_timed_out_code: release_timed_out_ydotool_code,
+        },
+    )
+}
+
+fn wayland_click_point_with<FMove, FYdotool, FReleaseTimeout>(
+    stop: &AtomicBool,
+    point: Point,
+    button: MouseButton,
+    count: u8,
+    mods: Modifiers,
+    hooks: WaylandClickHooks<FMove, FYdotool, FReleaseTimeout>,
+) -> Result<StepExecInfo, RpcError>
+where
+    FMove: FnOnce(Point) -> Result<&'static str, RpcError>,
+    FYdotool: FnMut(&[&str]) -> Result<(), RpcError>,
+    FReleaseTimeout: FnMut(&str),
+{
+    crate::check_stop_flag(stop)?;
+    if !hooks.has_ydotool {
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
             "pure Wayland pointer injection requires ydotool (or an X11/Xvfb session)",
             "Install and start ydotoold/ydotool, use AT-SPI2 semantic refs, or run `desktopd --xvfb`.",
         ));
     }
-    let mover = position_wayland_cursor(point)?;
+    let mover = (hooks.move_cursor)(point)?;
+    crate::check_stop_flag(stop)?;
     let code = match button {
         MouseButton::Left => "0xC0",
         MouseButton::Right => "0xC1",
         MouseButton::Middle => "0xC2",
     };
-    with_ydotool_modifiers(mods, || {
-        for _ in 0..count.max(1) {
-            run_ydotool(&["click", code])?;
-        }
-        Ok(())
-    })?;
+    with_ydotool_modifiers_with(
+        stop,
+        mods,
+        hooks.run_ydotool_cmd,
+        hooks.release_timed_out_code,
+        |run_cmd| {
+            for _ in 0..count.max(1) {
+                crate::check_stop_flag(stop)?;
+                run_cmd(&["click", code])?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(StepExecInfo {
         detail: format!(
             "{mover}+ydotool clicked ({:.0},{:.0}) x{}",
@@ -869,8 +946,20 @@ pub fn wayland_click_point(
     })
 }
 
-pub fn wayland_hover_point(point: Point) -> Result<StepExecInfo, RpcError> {
-    let mover = position_wayland_cursor(point)?;
+pub fn wayland_hover_point(stop: &AtomicBool, point: Point) -> Result<StepExecInfo, RpcError> {
+    wayland_hover_point_with(stop, point, position_wayland_cursor)
+}
+
+fn wayland_hover_point_with<FMove>(
+    stop: &AtomicBool,
+    point: Point,
+    move_cursor: FMove,
+) -> Result<StepExecInfo, RpcError>
+where
+    FMove: FnOnce(Point) -> Result<&'static str, RpcError>,
+{
+    crate::check_stop_flag(stop)?;
+    let mover = move_cursor(point)?;
     Ok(StepExecInfo {
         detail: format!("{mover} hovered ({:.0},{:.0})", point.x, point.y),
         used_background: false,
@@ -892,7 +981,9 @@ pub fn wayland_drag(
         ));
     }
     let mover = position_wayland_cursor(from)?;
-    with_ydotool_modifiers(mods, || {
+    crate::check_stop_flag(stop)?;
+    with_ydotool_modifiers(stop, mods, || {
+        crate::check_stop_flag(stop)?;
         run_ydotool(&["click", "0x40"])?; // Left button down
         let drag_res = (|| -> Result<(), RpcError> {
             let steps = 4u32;
@@ -923,18 +1014,46 @@ pub fn wayland_drag(
 }
 
 pub fn wayland_scroll(
+    stop: &AtomicBool,
     point: Point,
     direction: ScrollDirection,
     amount: u32,
 ) -> Result<StepExecInfo, RpcError> {
-    if !command_exists("ydotool") {
+    crate::check_stop_flag(stop)?;
+    wayland_scroll_with(
+        stop,
+        point,
+        direction,
+        amount,
+        command_exists("ydotool"),
+        position_wayland_cursor,
+        run_ydotool,
+    )
+}
+
+fn wayland_scroll_with<FMove, FYdotool>(
+    stop: &AtomicBool,
+    point: Point,
+    direction: ScrollDirection,
+    amount: u32,
+    has_ydotool: bool,
+    move_cursor: FMove,
+    mut run_ydotool_cmd: FYdotool,
+) -> Result<StepExecInfo, RpcError>
+where
+    FMove: FnOnce(Point) -> Result<&'static str, RpcError>,
+    FYdotool: FnMut(&[&str]) -> Result<(), RpcError>,
+{
+    crate::check_stop_flag(stop)?;
+    if !has_ydotool {
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
             "pure Wayland scroll requires ydotool",
             "Install ydotool/ydotoold or run under X11/Xvfb.",
         ));
     }
-    let mover = position_wayland_cursor(point)?;
+    let mover = move_cursor(point)?;
+    crate::check_stop_flag(stop)?;
     let amt = amount.clamp(1, 50) as i32;
     let (dx, dy) = match direction {
         ScrollDirection::Up => (0, amt),
@@ -942,7 +1061,7 @@ pub fn wayland_scroll(
         ScrollDirection::Left => (-amt, 0),
         ScrollDirection::Right => (amt, 0),
     };
-    run_ydotool(&[
+    run_ydotool_cmd(&[
         "mousemove",
         "--wheel",
         "-x",
@@ -972,9 +1091,11 @@ fn wayland_type_timeout(text: &str) -> Duration {
         .min(WAYLAND_TYPE_MAX_TIMEOUT)
 }
 
-pub fn wayland_type_text(text: &str) -> Result<StepExecInfo, RpcError> {
+pub fn wayland_type_text(stop: &AtomicBool, text: &str) -> Result<StepExecInfo, RpcError> {
+    crate::check_stop_flag(stop)?;
     let timeout = wayland_type_timeout(text);
     wayland_type_text_with(
+        stop,
         text,
         command_exists("ydotool"),
         command_exists("wtype"),
@@ -986,6 +1107,7 @@ pub fn wayland_type_text(text: &str) -> Result<StepExecInfo, RpcError> {
 }
 
 fn wayland_type_text_with<FYdotool, FWtype>(
+    stop: &AtomicBool,
     text: &str,
     has_ydotool: bool,
     has_wtype: bool,
@@ -996,6 +1118,7 @@ where
     FYdotool: FnMut(&[&str], &[u8]) -> Result<(), RpcError>,
     FWtype: FnMut(&[&str]) -> Result<bool, RpcError>,
 {
+    crate::check_stop_flag(stop)?;
     if text.is_empty() {
         return Ok(StepExecInfo {
             detail: "entered 0 chars".into(),
@@ -1026,8 +1149,11 @@ where
                     used_background: false,
                 });
             }
-            Err(err) if err.code == ErrorCode::Timeout => return Err(err),
+            Err(err) if err.code == ErrorCode::Timeout || err.code == ErrorCode::StoppedByUser => {
+                return Err(err);
+            }
             Err(err) => {
+                crate::check_stop_flag(stop)?;
                 if !has_wtype {
                     return Err(err);
                 }
@@ -1037,6 +1163,7 @@ where
     }
 
     if has_wtype {
+        crate::check_stop_flag(stop)?;
         let ok = run_wtype(&["-d", WTYPE_KEY_DELAY_MS, "--", text])?;
         if ok {
             return Ok(StepExecInfo {
@@ -1134,7 +1261,7 @@ pub fn wayland_paste_text(stop: &AtomicBool, text: &str) -> Result<StepExecInfo,
         },
         write_wayland_clipboard,
         clear_wayland_clipboard,
-        |combo| wayland_key_combo(combo, 1).map(|_| ()),
+        |combo| wayland_key_combo(stop, combo, 1).map(|_| ()),
         |dur| sleep_abortable(stop, dur),
     )
 }
@@ -1192,7 +1319,7 @@ pub fn wayland_enter_text(
         stop,
         text,
         method,
-        || wayland_type_text(text),
+        || wayland_type_text(stop, text),
         || wayland_paste_text(stop, text),
     )
 }
@@ -1456,35 +1583,49 @@ fn build_ydotool_key_args(combo: KeyCombo, repeat: u8) -> Vec<String> {
     args
 }
 
-pub fn wayland_key_combo(combo: KeyCombo, repeat: u8) -> Result<StepExecInfo, RpcError> {
+struct WaylandKeyComboHooks<FWtype, FYdotool, FRelease> {
+    has_wtype: bool,
+    has_ydotool: bool,
+    run_wtype: FWtype,
+    run_ydotool_cmd: FYdotool,
+    release_mods: FRelease,
+}
+
+pub fn wayland_key_combo(
+    stop: &AtomicBool,
+    combo: KeyCombo,
+    repeat: u8,
+) -> Result<StepExecInfo, RpcError> {
+    crate::check_stop_flag(stop)?;
     wayland_key_combo_with(
+        stop,
         combo,
         repeat,
-        command_exists("wtype"),
-        command_exists("ydotool"),
-        |args| {
-            run_wtype_with(OsStr::new("wtype"), args, WAYLAND_INPUT_TIMEOUT)
-                .map(|status| status.success())
+        WaylandKeyComboHooks {
+            has_wtype: command_exists("wtype"),
+            has_ydotool: command_exists("ydotool"),
+            run_wtype: |args: &[&str]| {
+                run_wtype_with(OsStr::new("wtype"), args, WAYLAND_INPUT_TIMEOUT)
+                    .map(|status| status.success())
+            },
+            run_ydotool_cmd: run_ydotool,
+            release_mods: release_ydotool_modifiers,
         },
-        run_ydotool,
-        release_ydotool_modifiers,
     )
 }
 
 fn wayland_key_combo_with<FWtype, FYdotool, FRelease>(
+    stop: &AtomicBool,
     combo: KeyCombo,
     repeat: u8,
-    has_wtype: bool,
-    has_ydotool: bool,
-    mut run_wtype: FWtype,
-    mut run_ydotool_cmd: FYdotool,
-    mut release_mods: FRelease,
+    mut hooks: WaylandKeyComboHooks<FWtype, FYdotool, FRelease>,
 ) -> Result<StepExecInfo, RpcError>
 where
     FWtype: FnMut(&[&str]) -> Result<bool, RpcError>,
     FYdotool: FnMut(&[&str]) -> Result<(), RpcError>,
     FRelease: FnMut(Modifiers),
 {
+    crate::check_stop_flag(stop)?;
     let key_name = xkb_keysym_name(combo.key);
     let count = repeat.max(1);
     let mut ydotool_err: Option<RpcError> = None;
@@ -1492,24 +1633,25 @@ where
     // Prefer `ydotool key` over `wtype`: real kernel evdev events via ydotoold do not collide
     // with fcitx5 (`zwp_input_method_v2`) or Chrome Wayland's virtual-keyboard modifier handling,
     // preventing dropped Ctrl+V / Ctrl+A combos and stuck seat modifiers.
-    if has_ydotool {
+    if hooks.has_ydotool {
         let owned = build_ydotool_key_args(combo, count);
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        match run_ydotool_cmd(&refs) {
+        match (hooks.run_ydotool_cmd)(&refs) {
             Ok(()) => {
                 return Ok(StepExecInfo {
                     detail: format!("ydotool pressed {key_name} x{count}"),
                     used_background: false,
                 });
             }
-            Err(err) if err.code == ErrorCode::Timeout => {
+            Err(err) if err.code == ErrorCode::Timeout || err.code == ErrorCode::StoppedByUser => {
                 if !combo.modifiers.is_empty() {
-                    release_mods(combo.modifiers);
+                    (hooks.release_mods)(combo.modifiers);
                 }
                 return Err(err);
             }
             Err(err) => {
-                if !has_wtype {
+                crate::check_stop_flag(stop)?;
+                if !hooks.has_wtype {
                     return Err(err);
                 }
                 ydotool_err = Some(err);
@@ -1517,10 +1659,11 @@ where
         }
     }
 
-    if has_wtype {
+    if hooks.has_wtype {
         let args = build_wtype_key_args(combo);
         for _ in 0..count {
-            if !run_wtype(&args)? {
+            crate::check_stop_flag(stop)?;
+            if !(hooks.run_wtype)(&args)? {
                 if let Some(yerr) = ydotool_err {
                     return Err(RpcError::with_next(
                         ErrorCode::BackendError,
@@ -2679,6 +2822,7 @@ mod tests {
 
     #[test]
     fn wayland_key_combo_prefers_ydotool_releases_mods_on_timeout_and_falls_back_to_wtype() {
+        let stop = AtomicBool::new(false);
         let ctrl_a = KeyCombo {
             key: KeyCode::A,
             modifiers: Modifiers {
@@ -2691,16 +2835,19 @@ mod tests {
         //    virtual-keyboard drops and stuck modifiers).
         let mut ydo_calls = Vec::new();
         let info = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             2,
-            true,
-            true,
-            |_| unreachable!("wtype must not run when ydotool succeeds"),
-            |args| {
-                ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                Ok(())
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| unreachable!("wtype must not run when ydotool succeeds"),
+                run_ydotool_cmd: |args: &[&str]| {
+                    ydo_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                    Ok(())
+                },
+                release_mods: |_: Modifiers| unreachable!("no modifier release needed on success"),
             },
-            |_| unreachable!("no modifier release needed on success"),
         )
         .expect("ydotool ok");
         assert_eq!(info.detail, "ydotool pressed a x2");
@@ -2712,21 +2859,26 @@ mod tests {
         // 2. Non-timeout ydotool failure (e.g. ydotoold not running) falls back cleanly to paced wtype.
         let mut wtype_calls = Vec::new();
         let info = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             2,
-            true,
-            true,
-            |args| {
-                wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                Ok(true)
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |args: &[&str]| {
+                    wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                    Ok(true)
+                },
+                run_ydotool_cmd: |_: &[&str]| {
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "ydotoold unavailable",
+                    ))
+                },
+                release_mods: |_: Modifiers| {
+                    unreachable!("non-timeout socket failure should not run release")
+                },
             },
-            |_| {
-                Err(RpcError::new(
-                    ErrorCode::BackendError,
-                    "ydotoold unavailable",
-                ))
-            },
-            |_| unreachable!("non-timeout socket failure should not run release"),
         )
         .expect("wtype fallback when ydotoold unavailable");
         assert_eq!(info.detail, "wtype pressed a x2");
@@ -2741,16 +2893,19 @@ mod tests {
         // 3. Missing ydotool uses paced wtype directly.
         let mut wtype_calls = Vec::new();
         let info = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             1,
-            true,
-            false,
-            |args| {
-                wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                Ok(true)
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: false,
+                run_wtype: |args: &[&str]| {
+                    wtype_calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                    Ok(true)
+                },
+                run_ydotool_cmd: |_: &[&str]| unreachable!("ydotool is absent"),
+                release_mods: |_: Modifiers| unreachable!(),
             },
-            |_| unreachable!("ydotool is absent"),
-            |_| unreachable!(),
         )
         .expect("wtype when ydotool absent");
         assert_eq!(info.detail, "wtype pressed a x1");
@@ -2760,13 +2915,20 @@ mod tests {
         //    falling back to wtype.
         let mut released = Vec::new();
         let err = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             1,
-            true,
-            true,
-            |_| unreachable!("must not fall back to wtype after ydotool Timeout"),
-            |_| Err(RpcError::new(ErrorCode::Timeout, "ydotool timed out")),
-            |mods| released.push(mods),
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| {
+                    unreachable!("must not fall back to wtype after ydotool Timeout")
+                },
+                run_ydotool_cmd: |_: &[&str]| {
+                    Err(RpcError::new(ErrorCode::Timeout, "ydotool timed out"))
+                },
+                release_mods: |mods: Modifiers| released.push(mods),
+            },
         )
         .expect_err("ydotool timeout must propagate");
         assert_eq!(err.code, ErrorCode::Timeout);
@@ -2774,31 +2936,37 @@ mod tests {
 
         // 5. Timeout from wtype (when ydotool absent) propagates immediately.
         let err = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             1,
-            true,
-            false,
-            |_| Err(RpcError::new(ErrorCode::Timeout, "wtype timed out")),
-            |_| unreachable!(),
-            |_| unreachable!(),
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: false,
+                run_wtype: |_: &[&str]| Err(RpcError::new(ErrorCode::Timeout, "wtype timed out")),
+                run_ydotool_cmd: |_: &[&str]| unreachable!(),
+                release_mods: |_: Modifiers| unreachable!(),
+            },
         )
         .expect_err("wtype timeout must propagate");
         assert_eq!(err.code, ErrorCode::Timeout);
 
         // 6. Both ydotool and wtype failing returns BackendError mentioning both with next hint.
         let err = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             1,
-            true,
-            true,
-            |_| Ok(false),
-            |_| {
-                Err(RpcError::new(
-                    ErrorCode::BackendError,
-                    "ydotoold unavailable",
-                ))
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| Ok(false),
+                run_ydotool_cmd: |_: &[&str]| {
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "ydotoold unavailable",
+                    ))
+                },
+                release_mods: |_: Modifiers| {},
             },
-            |_| {},
         )
         .expect_err("both tools failed");
         assert_eq!(err.code, ErrorCode::BackendError);
@@ -2807,13 +2975,16 @@ mod tests {
 
         // 7. Non-zero wtype exit with no ydotool returns BackendError with actionable next hint.
         let err = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             1,
-            true,
-            false,
-            |_| Ok(false),
-            |_| unreachable!("ydotool is unavailable"),
-            |_| unreachable!(),
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: false,
+                run_wtype: |_: &[&str]| Ok(false),
+                run_ydotool_cmd: |_: &[&str]| unreachable!("ydotool is unavailable"),
+                release_mods: |_: Modifiers| unreachable!(),
+            },
         )
         .expect_err("wtype fail without ydotool");
         assert_eq!(err.code, ErrorCode::BackendError);
@@ -2821,13 +2992,16 @@ mod tests {
 
         // 8. Neither wtype nor ydotool returns BackendError mentioning both tools.
         let err = wayland_key_combo_with(
+            &stop,
             ctrl_a,
             1,
-            false,
-            false,
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| unreachable!(),
+            WaylandKeyComboHooks {
+                has_wtype: false,
+                has_ydotool: false,
+                run_wtype: |_: &[&str]| unreachable!(),
+                run_ydotool_cmd: |_: &[&str]| unreachable!(),
+                release_mods: |_: Modifiers| unreachable!(),
+            },
         )
         .expect_err("neither tool available");
         assert_eq!(err.code, ErrorCode::BackendError);
@@ -2856,8 +3030,11 @@ mod tests {
 
     #[test]
     fn wayland_type_text_prefers_ydotool_stdin_for_ascii_and_wtype_for_unicode() {
+        let stop = AtomicBool::new(false);
+
         // 0. Empty text succeeds without spawning any tool.
         let info = wayland_type_text_with(
+            &stop,
             "",
             true,
             true,
@@ -2872,6 +3049,7 @@ mod tests {
         let mut ydo_args = Vec::new();
         let mut ydo_stdin = Vec::new();
         let info = wayland_type_text_with(
+            &stop,
             sample,
             true,
             true,
@@ -2890,6 +3068,7 @@ mod tests {
         // 2. Non-timeout ydotool failure falls back cleanly to paced wtype for ASCII.
         let mut wtype_args = Vec::new();
         let info = wayland_type_text_with(
+            &stop,
             "hello",
             true,
             true,
@@ -2910,6 +3089,7 @@ mod tests {
 
         // 3. Timeout from ydotool type propagates immediately without double-typing via wtype.
         let err = wayland_type_text_with(
+            &stop,
             "hello",
             true,
             true,
@@ -2922,6 +3102,7 @@ mod tests {
         // 4. Non-ASCII Unicode text uses wtype directly (ydotool type cannot emit Unicode).
         let mut wtype_args = Vec::new();
         let info = wayland_type_text_with(
+            &stop,
             "café 日本語",
             true,
             true,
@@ -2938,6 +3119,7 @@ mod tests {
         // 5. Non-ASCII Unicode without wtype returns actionable error instead of silently
         //    dropping characters through ydotool type.
         let err = wayland_type_text_with(
+            &stop,
             "café",
             true,
             false,
@@ -2952,6 +3134,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wayland_key_combo_subprocess_timeout_releases_mods_and_does_not_invoke_wtype() {
+        let stop = AtomicBool::new(false);
         let dir = tempfile::tempdir().expect("tempdir");
         let ydo_slow =
             write_executable_script(dir.path(), "ydotool-slow", "#!/bin/sh\nexec sleep 60\n");
@@ -2965,19 +3148,30 @@ mod tests {
 
         let mut released_args = Vec::new();
         let err = wayland_key_combo_with(
+            &stop,
             combo,
             1,
-            true,
-            true,
-            |_| unreachable!("must not fall back to wtype after ydotool subprocess Timeout"),
-            |args| {
-                run_ydotool_with_stdin(ydo_slow.as_os_str(), args, None, Duration::from_millis(120))
-            },
-            |mods| {
-                release_ydotool_modifiers_with(mods, |args| {
-                    released_args.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                    Ok(())
-                });
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| {
+                    unreachable!("must not fall back to wtype after ydotool subprocess Timeout")
+                },
+                run_ydotool_cmd: |args: &[&str]| {
+                    run_ydotool_with_stdin(
+                        ydo_slow.as_os_str(),
+                        args,
+                        None,
+                        Duration::from_millis(120),
+                    )
+                },
+                release_mods: |mods: Modifiers| {
+                    release_ydotool_modifiers_with(mods, |args| {
+                        released_args
+                            .push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                        Ok(())
+                    });
+                },
             },
         )
         .expect_err("stalled ydotool must time out immediately");
@@ -2989,6 +3183,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wayland_type_text_delivers_stdin_bytes_to_ydotool_subprocess() {
+        let stop = AtomicBool::new(false);
         let dir = tempfile::tempdir().expect("tempdir");
         let stdin_out = dir.path().join("typed.txt");
         let args_out = dir.path().join("args.txt");
@@ -3004,6 +3199,7 @@ mod tests {
 
         let text = "hello\\nworld --not-a-flag";
         let info = wayland_type_text_with(
+            &stop,
             text,
             true,
             true,
@@ -3061,18 +3257,23 @@ mod tests {
             || unreachable!("should restore previous clipboard"),
             |combo| {
                 wayland_key_combo_with(
+                    &stop,
                     combo,
                     1,
-                    true,
-                    true,
-                    |_| unreachable!("ydotool should be preferred over wtype for Ctrl+V"),
-                    |args| {
-                        ydo_args
-                            .borrow_mut()
-                            .push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-                        Ok(())
+                    WaylandKeyComboHooks {
+                        has_wtype: true,
+                        has_ydotool: true,
+                        run_wtype: |_: &[&str]| {
+                            unreachable!("ydotool should be preferred over wtype for Ctrl+V")
+                        },
+                        run_ydotool_cmd: |args: &[&str]| {
+                            ydo_args
+                                .borrow_mut()
+                                .push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                            Ok(())
+                        },
+                        release_mods: |_: Modifiers| {},
                     },
-                    |_| {},
                 )
                 .map(|_| ())
             },
@@ -3084,6 +3285,466 @@ mod tests {
         assert_eq!(
             ydo_args.into_inner(),
             vec![vec!["key", "29:1", "47:1", "47:0", "29:0"]]
+        );
+    }
+
+    #[test]
+    fn wayland_click_point_aborts_on_preset_and_mid_loop_stop_and_releases_modifiers() {
+        use std::sync::atomic::Ordering;
+
+        let pt = Point { x: 100.0, y: 200.0 };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        // 1. Pre-set stop aborts before tool check, cursor move, or clicks.
+        let stop = AtomicBool::new(true);
+        let err = wayland_click_point_with(
+            &stop,
+            pt,
+            MouseButton::Left,
+            3,
+            ctrl_shift,
+            WaylandClickHooks {
+                has_ydotool: false,
+                move_cursor: |_: Point| unreachable!("cursor must not move when stop is pre-set"),
+                run_ydotool_cmd: |_: &[&str]| {
+                    unreachable!("ydotool must not run when stop is pre-set")
+                },
+                release_timed_out_code: |_: &str| unreachable!(),
+            },
+        )
+        .expect_err("pre-set stop must abort click");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 2. Stop triggered during cursor move aborts before pressing modifiers or clicking.
+        let stop = AtomicBool::new(false);
+        let err = wayland_click_point_with(
+            &stop,
+            pt,
+            MouseButton::Left,
+            2,
+            ctrl_shift,
+            WaylandClickHooks {
+                has_ydotool: true,
+                move_cursor: |_: Point| {
+                    stop.store(true, Ordering::SeqCst);
+                    Ok("hyprctl")
+                },
+                run_ydotool_cmd: |_: &[&str]| {
+                    unreachable!("ydotool must not run after stop flips during cursor move")
+                },
+                release_timed_out_code: |_: &str| unreachable!(),
+            },
+        )
+        .expect_err("post-move stop must abort click");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 3. Stop triggered mid-modifier-press releases already-pressed modifiers and skips clicks.
+        let stop = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let err = wayland_click_point_with(
+            &stop,
+            pt,
+            MouseButton::Left,
+            2,
+            ctrl_shift,
+            WaylandClickHooks {
+                has_ydotool: true,
+                move_cursor: |_: Point| Ok("hyprctl"),
+                run_ydotool_cmd: |args: &[&str]| {
+                    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    if owned == ["key", "29:1"] {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    calls.push(owned);
+                    Ok(())
+                },
+                release_timed_out_code: |_: &str| unreachable!(),
+            },
+        )
+        .expect_err("mid-modifier stop must abort click");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(calls, vec![vec!["key", "29:1"], vec!["key", "29:0"]]);
+
+        // 4. Stop triggered after click 1 of 3 aborts before click 2 and releases held modifiers
+        //    in reverse order.
+        let stop = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let err = wayland_click_point_with(
+            &stop,
+            pt,
+            MouseButton::Left,
+            3,
+            ctrl_shift,
+            WaylandClickHooks {
+                has_ydotool: true,
+                move_cursor: |_: Point| Ok("hyprctl"),
+                run_ydotool_cmd: |args: &[&str]| {
+                    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    if owned == ["click", "0xC0"] {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    calls.push(owned);
+                    Ok(())
+                },
+                release_timed_out_code: |_: &str| unreachable!(),
+            },
+        )
+        .expect_err("mid-loop stop must abort remaining clicks");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(
+            calls,
+            vec![
+                vec!["key", "29:1"],
+                vec!["key", "42:1"],
+                vec!["click", "0xC0"],
+                vec!["key", "42:0"],
+                vec!["key", "29:0"],
+            ]
+        );
+
+        // 5. Normal multi-click completes all clicks and releases held modifiers.
+        let stop = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let info = wayland_click_point_with(
+            &stop,
+            pt,
+            MouseButton::Right,
+            2,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            WaylandClickHooks {
+                has_ydotool: true,
+                move_cursor: |_: Point| Ok("hyprctl"),
+                run_ydotool_cmd: |args: &[&str]| {
+                    calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                    Ok(())
+                },
+                release_timed_out_code: |_: &str| unreachable!(),
+            },
+        )
+        .expect("normal click succeeds");
+        assert_eq!(info.detail, "hyprctl+ydotool clicked (100,200) x2");
+        assert_eq!(
+            calls,
+            vec![
+                vec!["key", "29:1"],
+                vec!["click", "0xC1"],
+                vec!["click", "0xC1"],
+                vec!["key", "29:0"],
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_hover_point_aborts_on_preset_stop() {
+        let pt = Point { x: 42.0, y: 84.0 };
+
+        let stop = AtomicBool::new(true);
+        let err = wayland_hover_point_with(&stop, pt, |_| {
+            unreachable!("cursor must not move when stop is pre-set")
+        })
+        .expect_err("pre-set stop must abort hover");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let stop = AtomicBool::new(false);
+        let info = wayland_hover_point_with(&stop, pt, |_| Ok("hyprctl")).expect("hover succeeds");
+        assert_eq!(info.detail, "hyprctl hovered (42,84)");
+    }
+
+    #[test]
+    fn wayland_scroll_aborts_on_preset_and_post_move_stop() {
+        use std::sync::atomic::Ordering;
+
+        let pt = Point { x: 10.0, y: 20.0 };
+
+        // 1. Pre-set stop aborts before tool check, cursor move, or wheel scroll.
+        let stop = AtomicBool::new(true);
+        let err = wayland_scroll_with(
+            &stop,
+            pt,
+            ScrollDirection::Down,
+            5,
+            false,
+            |_| unreachable!("cursor must not move when stop is pre-set"),
+            |_| unreachable!("ydotool must not run when stop is pre-set"),
+        )
+        .expect_err("pre-set stop must abort scroll");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 2. Stop triggered during cursor move aborts before injecting wheel event.
+        let stop = AtomicBool::new(false);
+        let err = wayland_scroll_with(
+            &stop,
+            pt,
+            ScrollDirection::Up,
+            3,
+            true,
+            |_| {
+                stop.store(true, Ordering::SeqCst);
+                Ok("hyprctl")
+            },
+            |_| unreachable!("ydotool wheel must not run after stop flips during cursor move"),
+        )
+        .expect_err("post-move stop must abort scroll");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 3. Normal scroll moves cursor and invokes ydotool mousemove --wheel.
+        let stop = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let info = wayland_scroll_with(
+            &stop,
+            pt,
+            ScrollDirection::Up,
+            3,
+            true,
+            |_| Ok("hyprctl"),
+            |args| {
+                calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .expect("normal scroll succeeds");
+        assert_eq!(info.detail, "hyprctl+ydotool scrolled Up x3");
+        assert_eq!(
+            calls,
+            vec![vec!["mousemove", "--wheel", "-x", "0", "-y", "3"]]
+        );
+    }
+
+    #[test]
+    fn wayland_type_text_aborts_on_preset_stop_and_skips_wtype_fallback_after_stop() {
+        use std::sync::atomic::Ordering;
+
+        // 1. Pre-set stop aborts immediately even for empty text or without tools.
+        let stop = AtomicBool::new(true);
+        for sample in ["", "hello", "café"] {
+            let err = wayland_type_text_with(
+                &stop,
+                sample,
+                true,
+                true,
+                |_, _| unreachable!("ydotool must not run when stop is pre-set"),
+                |_| unreachable!("wtype must not run when stop is pre-set"),
+            )
+            .expect_err("pre-set stop must abort type_text");
+            assert_eq!(err.code, ErrorCode::StoppedByUser);
+        }
+
+        // 2. StoppedByUser from ydotool propagates directly without falling back to wtype.
+        let stop = AtomicBool::new(false);
+        let err = wayland_type_text_with(
+            &stop,
+            "hello",
+            true,
+            true,
+            |_, _| Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+            |_| unreachable!("must not fall back to wtype after StoppedByUser"),
+        )
+        .expect_err("StoppedByUser must propagate");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 3. Stop flipped during a failing ydotool call aborts before falling back to wtype.
+        let stop = AtomicBool::new(false);
+        let err = wayland_type_text_with(
+            &stop,
+            "hello",
+            true,
+            true,
+            |_, _| {
+                stop.store(true, Ordering::SeqCst);
+                Err(RpcError::new(
+                    ErrorCode::BackendError,
+                    "ydotoold unavailable",
+                ))
+            },
+            |_| unreachable!("must not fall back to wtype once stop_flag is set"),
+        )
+        .expect_err("stop before fallback must abort");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+    }
+
+    #[test]
+    fn wayland_key_combo_aborts_on_preset_fallback_and_mid_wtype_repeat_stop() {
+        use std::sync::atomic::Ordering;
+
+        let ctrl_a = KeyCombo {
+            key: KeyCode::A,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        };
+
+        // 1. Pre-set stop aborts before invoking ydotool, wtype, or modifier release.
+        let stop = AtomicBool::new(true);
+        let err = wayland_key_combo_with(
+            &stop,
+            ctrl_a,
+            3,
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| unreachable!("wtype must not run when stop is pre-set"),
+                run_ydotool_cmd: |_: &[&str]| {
+                    unreachable!("ydotool must not run when stop is pre-set")
+                },
+                release_mods: |_: Modifiers| {
+                    unreachable!("release_mods must not run when nothing was pressed")
+                },
+            },
+        )
+        .expect_err("pre-set stop must abort key combo");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 2. StoppedByUser from ydotool releases held modifiers and does not fall back to wtype.
+        let stop = AtomicBool::new(false);
+        let mut released = Vec::new();
+        let err = wayland_key_combo_with(
+            &stop,
+            ctrl_a,
+            1,
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| {
+                    unreachable!("must not fall back to wtype after StoppedByUser")
+                },
+                run_ydotool_cmd: |_: &[&str]| {
+                    Err(RpcError::new(ErrorCode::StoppedByUser, "stopped"))
+                },
+                release_mods: |mods: Modifiers| released.push(mods),
+            },
+        )
+        .expect_err("StoppedByUser from ydotool must propagate");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(released, vec![ctrl_a.modifiers]);
+
+        // 3. Stop flipped during a failing ydotool call aborts before falling back to wtype.
+        let stop = AtomicBool::new(false);
+        let err = wayland_key_combo_with(
+            &stop,
+            ctrl_a,
+            2,
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| {
+                    unreachable!("must not fall back to wtype once stop_flag is set")
+                },
+                run_ydotool_cmd: |_: &[&str]| {
+                    stop.store(true, Ordering::SeqCst);
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "ydotoold unavailable",
+                    ))
+                },
+                release_mods: |_: Modifiers| unreachable!(),
+            },
+        )
+        .expect_err("stop before wtype fallback must abort");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 4. Stop flipped mid-repeat in direct wtype loop aborts remaining iterations.
+        let stop = AtomicBool::new(false);
+        let mut wtype_calls = 0usize;
+        let err = wayland_key_combo_with(
+            &stop,
+            ctrl_a,
+            3,
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: false,
+                run_wtype: |_: &[&str]| {
+                    wtype_calls += 1;
+                    stop.store(true, Ordering::SeqCst);
+                    Ok(true)
+                },
+                run_ydotool_cmd: |_: &[&str]| unreachable!("ydotool is absent"),
+                release_mods: |_: Modifiers| unreachable!(),
+            },
+        )
+        .expect_err("mid-repeat stop must abort wtype loop");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(wtype_calls, 1);
+
+        // 5. Stop flipped mid-repeat in ydotool->wtype fallback loop aborts remaining iterations.
+        let stop = AtomicBool::new(false);
+        let mut wtype_calls = 0usize;
+        let err = wayland_key_combo_with(
+            &stop,
+            ctrl_a,
+            4,
+            WaylandKeyComboHooks {
+                has_wtype: true,
+                has_ydotool: true,
+                run_wtype: |_: &[&str]| {
+                    wtype_calls += 1;
+                    if wtype_calls == 2 {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    Ok(true)
+                },
+                run_ydotool_cmd: |_: &[&str]| {
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "ydotoold unavailable",
+                    ))
+                },
+                release_mods: |_: Modifiers| unreachable!(),
+            },
+        )
+        .expect_err("mid-repeat fallback stop must abort wtype loop");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(wtype_calls, 2);
+    }
+
+    #[test]
+    fn wayland_public_hid_entrypoints_abort_immediately_when_stop_is_preset() {
+        let stop = AtomicBool::new(true);
+        let pt = Point { x: 10.0, y: 20.0 };
+
+        assert_eq!(
+            wayland_click_point(&stop, pt, MouseButton::Left, 2, Modifiers::default())
+                .expect_err("click_point must abort")
+                .code,
+            ErrorCode::StoppedByUser
+        );
+        assert_eq!(
+            wayland_hover_point(&stop, pt)
+                .expect_err("hover_point must abort")
+                .code,
+            ErrorCode::StoppedByUser
+        );
+        assert_eq!(
+            wayland_scroll(&stop, pt, ScrollDirection::Down, 3)
+                .expect_err("scroll must abort")
+                .code,
+            ErrorCode::StoppedByUser
+        );
+        assert_eq!(
+            wayland_type_text(&stop, "hello")
+                .expect_err("type_text must abort")
+                .code,
+            ErrorCode::StoppedByUser
+        );
+        assert_eq!(
+            wayland_key_combo(
+                &stop,
+                KeyCombo {
+                    key: KeyCode::Return,
+                    modifiers: Modifiers::default(),
+                },
+                2,
+            )
+            .expect_err("key_combo must abort")
+            .code,
+            ErrorCode::StoppedByUser
         );
     }
 }
