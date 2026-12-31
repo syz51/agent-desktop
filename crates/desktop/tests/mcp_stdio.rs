@@ -399,7 +399,7 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 6);
     for expected in [
         "notify",
         "reminder",
@@ -407,6 +407,13 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
         "threads",
         "fleet_status",
         "allowlist",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "expected copilot MCP tool {expected} in tools/list"
+        );
+    }
+    for retired in [
         "host_projects_list",
         "host_sessions_list",
         "host_session_read",
@@ -414,13 +421,13 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
         "host_session_send",
     ] {
         assert!(
-            tools.iter().any(|t| t["name"] == expected),
-            "expected copilot MCP tool {expected} in tools/list"
+            !tools.iter().any(|t| t["name"] == retired),
+            "retired host wrapper tool {retired} must not appear in copilot MCP tools/list"
         );
     }
 
-    // Calling host_session_launch with blank project returns a validation error (not unknown tool).
-    let bad_launch = rpc_roundtrip(
+    // Calling retired host_session_launch on copilot MCP returns an unknown-tool error.
+    let retired_call = rpc_roundtrip(
         &mut stdin,
         &mut stdout,
         json!({
@@ -430,19 +437,19 @@ async fn compiled_desktop_copilot_mcp_binary_full_jsonrpc_flow() {
             "params": {
                 "name": "host_session_launch",
                 "arguments": {
-                    "project": "  ",
+                    "project": "agent-desktop",
                     "prompt": "test"
                 }
             }
         }),
     )
     .await;
-    assert_eq!(bad_launch["result"]["isError"], Value::Bool(true));
+    assert_eq!(retired_call["result"]["isError"], Value::Bool(true));
     assert!(
-        bad_launch["result"]["content"][0]["text"]
+        retired_call["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("non-empty `project`")
+            .contains("unknown copilot tool")
     );
 
     // Add and list a reminder over live stdio MCP.

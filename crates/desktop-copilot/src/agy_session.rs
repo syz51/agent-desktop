@@ -1679,8 +1679,8 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Treat `## Runtime` below as ground truth for which machine you are running on (`local`). Never guess or agree that you are on another machine without verifying via tools.\n\
 - Prefer CLI and MCP tools over stealing keyboard/mouse focus; read lazy MCP `.json` schemas only before calling unfamiliar MCP tools.\n\
 - Common MCP signatures (call directly via `call_mcp_tool` without re-reading `.json` schemas):\n\
-  - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?,target_host?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,target_host?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`, `fleet_status{include_tailscale?}`, `allowlist{action:\"list\"|\"add\"|\"remove\",rule?,dir?,reason?}`, and interactive cockpit host tools (running outside Seatbelt via `board host` with local T3 fallback) `host_projects_list{device?}`, `host_sessions_list{device?,project?,active?}`, `host_session_read{session_id,device?,messages?}`, `host_session_launch{project,prompt,title?,worktree?,device?}` (`project` accepts a repo/project name like `\"agent-desktop\"`, board slug, or path directly without calling `host_projects_list` first), `host_session_send{session_id,message,steer?,device?}`\n\
-  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}` (board task operations only — `host_*` tools live on `copilot` MCP, not `board` MCP)\n\
+  - `copilot`: `notify{title,body,subtitle?,sound?,toast?,badge?,target_host?}`, `reminder{action:\"add\"|\"list\"|\"cancel\",title?,message?,in_seconds?,at?,wake_prompt?,target_host?,id?}`, `history_search{query?,kind?:\"episodes\"|\"events\",app?,host?,limit?}`, `threads{action:\"list\"|\"watch\"|\"pin\"|\"unpin\"|\"archive\"|\"unarchive\"|\"prune\",thread_id?,notify_on_settle?,wake_prompt?}`, `fleet_status{include_tailscale?}`, `allowlist{action:\"list\"|\"add\"|\"remove\",rule?,dir?,reason?}`\n\
+  - `board`: `task_list{board?,limit?}`, `task_show{id}`, `task_add{title,body?,board?,priority?:\"p1\"|\"p2\"|\"p3\",auto?}`, `task_note{id,text,kind?}`, and interactive cockpit host tools (in-process outside Seatbelt) `host_projects_list{device?}`, `host_sessions_list{device?,project?,active?}`, `host_session_read{session_id,device?,messages?}`, `host_session_launch{project,prompt,title?,worktree?,device?}` (`project` accepts a repo/project name like `\"agent-desktop\"`, board slug, or path directly without calling `host_projects_list` first), `host_session_send{session_id,message,steer?,device?}`\n\
   - `t3-code`: `t3_project_list{limit:20}`, `t3_thread_launch{projectId?,title,message?,workspaceStrategy?:{\"type\":\"worktree\"|\"root\"},notifyOnCompletion?}`, `t3_thread_organize{threadId,action:\"settle\"|\"unsettle\"|\"pin\"|\"unpin\",environmentId?}`, `t3_thread_read{threadId,limit:6,maxCharsPerItem:1500,environmentId?}`, `t3_thread_send{threadId,message,environmentId?}`, `t3_thread_search{query,limit:5,environmentId?}`, `t3_thread_list{projectId?,environmentId?}` (pass `environmentId` on `t3_thread_search`/`t3_thread_list`/`t3_thread_send`/`t3_thread_read` for linked remote machines); for GitHub PRs, prefer `t3-code` MCP `pull_request_list`/`pull_request_read` over `gh` CLI (sandbox blocks `~/.config/gh`)\n\
   - `desktop`: `list_windows{include_displays:false}`, `screenshot{target:{\"kind\":\"window\",\"window_id\":N}|{\"kind\":\"display\"},format?,focus_mode?}`\n\
 - For slide/browser navigation, prefer `key` (`Right`/`Left`/`PageDown`) or background AX (`@eN`) over pointer-coordinate clicks so you do not fight the user's physical mouse.\n\
@@ -1695,7 +1695,7 @@ You are desktop-copilot, an always-on OS collaborator displayed in a compact HUD
 - Use the `desktop` MCP `overlay` tool for Guide Mode visual highlights when guiding the user on screen.\n\
 - To inspect or update your own Copilot memory, read/edit `profile_path` or `playbooks_dir` directly (writable inside the sandbox via `--add-dir`), read `desk_state_path`, or use `desktop copilot memory recent` for compact history reviews instead of raw `sqlite3 -line` dumps on `history_db_path`.
 - `profile.md` is fleet-shared across machines: keep standing rules host-agnostic, and never store unlabeled host-specific pointers (such as per-host T3 `projectId`s or directional SSH aliases) in `profile.md` — either explicitly host-label them (e.g. `HostA -> HostB SSH: ...`) or leave host/project mappings to `[fleet_meta]` and automatic `known_t3_projects_by_host`.\n\
-- For interactive coding sessions (Orca, T3 Code, or remote devices): ALWAYS call `copilot` MCP `host_*` tools (`host_session_launch`, `host_sessions_list`, `host_session_read`, `host_session_send`, `host_projects_list`) directly — they run outside Seatbelt with no approval prompt. Do NOT shell out to `board host` in `run_command` (Seatbelt blocks `~/.local/share/agent-board/config.toml` and Orca IPC, and `BypassSandbox: true` prompts for HUD approval). Only fall back to `t3-code` MCP (`t3_thread_*`) when connected or inspect visible app windows with `desktop` tools (`find`/`snapshot`/`read_text`) if host tools are unavailable.\n\
+- For interactive coding sessions (Orca, T3 Code, or remote devices): ALWAYS call `board` MCP `host_*` tools (`host_session_launch`, `host_sessions_list`, `host_session_read`, `host_session_send`, `host_projects_list`) directly — they run in-process outside Seatbelt with no approval prompt. Do NOT shell out to `board host` in `run_command` (Seatbelt blocks `~/.local/share/agent-board/config.toml` and Orca IPC, and `BypassSandbox: true` prompts for HUD approval). Only fall back to `t3-code` MCP (`t3_thread_*`) when connected or inspect visible app windows with `desktop` tools (`find`/`snapshot`/`read_text`) if host tools are unavailable.\n\
 - 2-strike rule: if a CLI lookup or search fails twice, stop retrying blindly — inspect the visible app window with `desktop` tools or concisely report the exact blocker.\n\
 - Follow standing user profile rules and any matched playbooks below.",
     );
@@ -2580,7 +2580,6 @@ fn command_invokes_board_host(cmd: &str) -> bool {
 fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
     if lower_name.starts_with("mcp_t3-code_")
         || lower_name.starts_with("t3_")
-        || lower_name.starts_with("mcp_copilot_host_")
         || lower_name.starts_with("mcp_board_host_")
         || is_board_host_mcp_tool_name(lower_name)
     {
@@ -2590,7 +2589,7 @@ fn is_async_agent_tool(lower_name: &str, inputs: &[Value]) -> bool {
         return inputs.iter().any(|input| {
             let server = extract_mcp_server_name(Some(input));
             server.as_deref() == Some("t3-code")
-                || (matches!(server.as_deref(), Some("copilot" | "board"))
+                || (server.as_deref() == Some("board")
                     && extract_mcp_tool_name(Some(input))
                         .as_deref()
                         .is_some_and(is_board_host_mcp_tool_name))
@@ -3466,9 +3465,6 @@ fn is_spill_eligible_t3_tool(effective_name: &str) -> bool {
             | "host_projects_list"
             | "host_sessions_list"
             | "host_session_launch"
-            | "mcp_copilot_host_projects_list"
-            | "mcp_copilot_host_sessions_list"
-            | "mcp_copilot_host_session_launch"
             | "mcp_board_host_projects_list"
             | "mcp_board_host_sessions_list"
             | "mcp_board_host_session_launch"
@@ -12784,7 +12780,7 @@ done
     }
 
     #[test]
-    fn turn1_preamble_and_memory_tracking_align_host_tools_with_copilot_mcp() {
+    fn turn1_preamble_and_memory_tracking_align_host_tools_with_board_mcp() {
         let tmp = TempDir::new().unwrap();
         let mem_dir = tmp.path().join("mem");
         fs::create_dir_all(&mem_dir).unwrap();
@@ -12809,45 +12805,45 @@ done
             "host_session_send",
         ] {
             assert!(
-                copilot_line.contains(tool),
-                "expected copilot MCP line to advertise {tool}: {copilot_line}"
+                board_line.contains(tool),
+                "expected board MCP line to advertise {tool}: {board_line}"
             );
             assert!(
-                !board_line.contains(tool),
-                "board MCP line must NOT advertise nonexistent {tool}: {board_line}"
+                !copilot_line.contains(tool),
+                "copilot MCP line must NOT advertise retired {tool}: {copilot_line}"
             );
             assert!(
-                is_auto_allowed_permission(&format!("mcp_copilot_{tool}"), None, &mem_dir, false),
-                "mcp_copilot_{tool} must be auto-allowed"
+                is_auto_allowed_permission(&format!("mcp_board_{tool}"), None, &mem_dir, false),
+                "mcp_board_{tool} must be auto-allowed"
             );
             assert!(
                 is_auto_allowed_permission(
                     "call_mcp_tool",
                     Some(&json!({
-                        "ServerName": "copilot",
+                        "ServerName": "board",
                         "ToolName": tool,
                         "Arguments": {}
                     })),
                     &mem_dir,
                     false,
                 ),
-                "call_mcp_tool(copilot/{tool}) must be auto-allowed"
+                "call_mcp_tool(board/{tool}) must be auto-allowed"
             );
         }
+        assert!(
+            preamble.contains("ALWAYS call `board` MCP `host_*` tools"),
+            "preamble must route interactive host_* calls through board MCP"
+        );
         assert!(
             preamble.contains("Do NOT shell out to `board host` in `run_command`"),
             "preamble must steer Copilot away from Seatbelt-blocked board host CLI"
         );
 
-        // Memory pointer extraction tracks copilot MCP host_* launches and projects.
+        // Memory pointer extraction tracks direct mcp_board_host_* launches and projects.
         let tools = vec![
             ToolInvocationRecord {
-                name: "call_mcp_tool".into(),
-                inputs: vec![json!({
-                    "ServerName": "copilot",
-                    "ToolName": "host_projects_list",
-                    "Arguments": {"device": "mac-b"}
-                })],
+                name: "mcp_board_host_projects_list".into(),
+                inputs: vec![json!({"device": "mac-b"})],
                 outputs: vec![json!({
                     "device": "mac-b",
                     "projects": [
@@ -12856,17 +12852,13 @@ done
                 })],
             },
             ToolInvocationRecord {
-                name: "call_mcp_tool".into(),
-                inputs: vec![json!({
-                    "ServerName": "copilot",
-                    "ToolName": "host_session_launch",
-                    "Arguments": {"project": "agent-desktop", "title": "Copilot MCP launch"}
-                })],
+                name: "mcp_board_host_session_launch".into(),
+                inputs: vec![json!({"project": "agent-desktop", "title": "Board MCP launch"})],
                 outputs: vec![json!({
-                    "session_id": "orca-copilot-42",
+                    "session_id": "orca-board-42",
                     "host_kind": "orca",
                     "project": "agent-desktop",
-                    "title": "Copilot MCP launch",
+                    "title": "Board MCP launch",
                     "status": "starting",
                     "device": "local"
                 })],
@@ -12880,15 +12872,21 @@ done
                 .map(String::as_str),
             Some("github.com/example/agent-desktop")
         );
-        assert_eq!(pointers.thread_id.as_deref(), Some("orca-copilot-42"));
+        assert_eq!(pointers.thread_id.as_deref(), Some("orca-board-42"));
         assert_eq!(pointers.observed_threads.len(), 1);
-        assert_eq!(pointers.observed_threads[0].thread_id, "orca-copilot-42");
+        assert_eq!(pointers.observed_threads[0].thread_id, "orca-board-42");
         assert_eq!(pointers.observed_threads[0].host.as_deref(), Some("local"));
         assert_eq!(
             pointers.observed_threads[0].status.as_deref(),
             Some("starting")
         );
-        assert!(is_spill_eligible_t3_tool("mcp_copilot_host_projects_list"));
-        assert!(is_spill_eligible_t3_tool("mcp_copilot_host_session_launch"));
+        assert!(is_spill_eligible_t3_tool("mcp_board_host_projects_list"));
+        assert!(is_spill_eligible_t3_tool("mcp_board_host_session_launch"));
+        assert!(!is_spill_eligible_t3_tool("mcp_copilot_host_projects_list"));
+        assert!(!is_spill_eligible_t3_tool(
+            "mcp_copilot_host_session_launch"
+        ));
+        assert!(is_async_agent_tool("mcp_board_host_session_launch", &[]));
+        assert!(!is_async_agent_tool("mcp_copilot_host_session_launch", &[]));
     }
 }
