@@ -953,6 +953,32 @@ impl PlatformBackend for LinuxBackend {
         self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, point, direction, amount))
     }
 
+    fn scroll_ref(
+        &self,
+        ref_id: &str,
+        direction: ScrollDirection,
+        amount: u32,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        scroll_ref_with(
+            &self.session,
+            &self.refs,
+            &self.stop_flag,
+            ref_id,
+            focus_mode,
+            ScrollRefHooks {
+                focused_window_id: || self.focused_window_id(),
+                focus_window: |wid| {
+                    self.capture_batch_focus_if_needed(focus_mode);
+                    self.focus_window(wid).map(|_| ())
+                },
+                settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                resolve_entry: atspi::resolve_entry,
+                scroll_point: |pt| self.scroll(pt, direction, amount, focus_mode),
+            },
+        )
+    }
+
     fn set_text(
         &self,
         ref_id: Option<&str>,
@@ -1424,6 +1450,51 @@ where
     click_point(bounds.center())
 }
 
+struct ScrollRefHooks<FFocused, FFocus, FSettle, FResolve, FScroll> {
+    focused_window_id: FFocused,
+    focus_window: FFocus,
+    settle: FSettle,
+    resolve_entry: FResolve,
+    scroll_point: FScroll,
+}
+
+fn scroll_ref_with<'a, FFocused, FFocus, FSettle, FResolve, FScroll>(
+    session: &SessionKind,
+    refs: &LinuxRefStore,
+    stop: &AtomicBool,
+    ref_id: &'a str,
+    focus_mode: FocusMode,
+    hooks: ScrollRefHooks<FFocused, FFocus, FSettle, FResolve, FScroll>,
+) -> Result<StepExecInfo, RpcError>
+where
+    FFocused: FnOnce() -> Option<u32>,
+    FFocus: FnOnce(u32) -> Result<(), RpcError>,
+    FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+    FResolve: FnOnce(&'a str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
+    FScroll: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+{
+    let entry = refs.get(ref_id)?;
+    ensure_hid_allowed_in_focus_mode(session, "scroll", focus_mode)?;
+    check_stop_flag(stop)?;
+    focus_target_window_if_needed(
+        entry.window_id,
+        focus_mode,
+        stop,
+        hooks.focused_window_id,
+        hooks.focus_window,
+        hooks.settle,
+    )?;
+    let resolved = (hooks.resolve_entry)(ref_id, entry)?;
+    let bounds = resolved.bounds.filter(|b| !b.is_empty()).ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::StaleRef,
+            format!("{ref_id} has no visible bounding box"),
+            "Take a fresh snapshot or scroll an explicit coordinate.",
+        )
+    })?;
+    (hooks.scroll_point)(bounds.center())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_text_with<FEditable, FFocused, FFocus, FSettle, FResolve, FHid>(
     session: &SessionKind,
@@ -1841,6 +1912,13 @@ mod x11_cache_tests {
             );
             assert_eq!(
                 backend
+                    .scroll_ref("@e1", ScrollDirection::Down, 3, FocusMode::Background)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RequiresFocus
+            );
+            assert_eq!(
+                backend
                     .key(combo, 1, FocusMode::Background)
                     .unwrap_err()
                     .code,
@@ -1906,6 +1984,13 @@ mod x11_cache_tests {
                     Modifiers::default(),
                     FocusMode::Background
                 )
+                .unwrap_err()
+                .code,
+            ErrorCode::BackendError
+        );
+        assert_eq!(
+            xvfb_backend
+                .scroll_ref("@e1", ScrollDirection::Down, 3, FocusMode::Background)
                 .unwrap_err()
                 .code,
             ErrorCode::BackendError
@@ -3742,6 +3827,406 @@ mod x11_cache_tests {
     }
 
     #[test]
+    fn scroll_ref_with_focuses_unfocused_window_refreshes_bounds_and_handles_guards() {
+        let session = SessionKind::X11 {
+            display: ":99998".into(),
+        };
+        let xvfb = SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        };
+        let stop = AtomicBool::new(false);
+        let stale_bounds = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 40.0,
+            height: 20.0,
+        };
+        let live_bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        let mut win7 = make_test_ref_entry(
+            "@e1",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(stale_bounds),
+            None,
+        );
+        win7.window_id = Some(7);
+        let mut no_win = make_test_ref_entry(
+            "@nowin",
+            ":1.42",
+            "/org/a11y/atspi/accessible/2",
+            Some(stale_bounds),
+            None,
+        );
+        no_win.window_id = None;
+        entries.insert("@e1".into(), win7);
+        entries.insert("@nowin".into(), no_win);
+        refs.insert("s_focus_scroll", entries);
+
+        let resolve_ok = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(live_bounds),
+                actions: entry.actions,
+            })
+        };
+
+        // 1. Unfocused window_id is focused and settled BEFORE live bounds resolution and pointer
+        //    scroll under both FocusMode::Auto and FocusMode::Foreground, using refreshed center.
+        for (focus_mode, current_focused) in [
+            (FocusMode::Auto, Some(99)),
+            (FocusMode::Auto, None),
+            (FocusMode::Foreground, Some(99)),
+            (FocusMode::Foreground, None),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let info = scroll_ref_with(
+                &session,
+                &refs,
+                &stop,
+                "@e1",
+                focus_mode,
+                ScrollRefHooks {
+                    focused_window_id: || {
+                        events.borrow_mut().push("focused_check".to_string());
+                        current_focused
+                    },
+                    focus_window: |wid| {
+                        events.borrow_mut().push(format!("focus({wid})"));
+                        Ok(())
+                    },
+                    settle: |dur| {
+                        assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                        events.borrow_mut().push("settle".to_string());
+                        Ok(())
+                    },
+                    resolve_entry: |rid, entry| {
+                        events.borrow_mut().push("resolve".to_string());
+                        resolve_ok(rid, entry)
+                    },
+                    scroll_point: |pt: Point| {
+                        events
+                            .borrow_mut()
+                            .push(format!("scroll({:.0},{:.0})", pt.x, pt.y));
+                        Ok(StepExecInfo {
+                            detail: "scrolled".into(),
+                            used_background: false,
+                        })
+                    },
+                },
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            assert_eq!(
+                events.into_inner(),
+                vec![
+                    "focused_check",
+                    "focus(7)",
+                    "settle",
+                    "resolve",
+                    "scroll(140,220)",
+                ],
+                "focus_mode={focus_mode:?} current_focused={current_focused:?}"
+            );
+        }
+
+        // 2. Already-focused window_id skips focus_window and settle sleep completely.
+        let mut scrolled_pt = None;
+        scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@e1",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || Some(7),
+                focus_window: |_| unreachable!("already-focused window must not call focus_window"),
+                settle: |_| unreachable!("already-focused window must not sleep"),
+                resolve_entry: resolve_ok,
+                scroll_point: |pt| {
+                    scrolled_pt = Some(pt);
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(scrolled_pt, Some(live_bounds.center()));
+
+        // 2b. Ref with window_id=None skips focused_window_id, focus_window, and settle sleep.
+        let mut scrolled_no_win = false;
+        scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@nowin",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || unreachable!("None window_id must not query focused window"),
+                focus_window: |_| unreachable!("None window_id must not call focus_window"),
+                settle: |_| unreachable!("None window_id must not sleep"),
+                resolve_entry: resolve_ok,
+                scroll_point: |pt| {
+                    assert_eq!(pt, live_bounds.center());
+                    scrolled_no_win = true;
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert!(scrolled_no_win);
+
+        // 3. FocusMode::Background on interactive X11/Wayland rejects with RequiresFocus before
+        //    touching focus, settle sleep, D-Bus resolve, or pointer scroll.
+        for interactive in [
+            session.clone(),
+            SessionKind::Wayland {
+                wayland_display: "wayland-test-0".into(),
+                xwayland_display: None,
+            },
+            SessionKind::Wayland {
+                wayland_display: "wayland-test-0".into(),
+                xwayland_display: Some(":99998".into()),
+            },
+        ] {
+            let err = scroll_ref_with(
+                &interactive,
+                &refs,
+                &stop,
+                "@e1",
+                FocusMode::Background,
+                ScrollRefHooks {
+                    focused_window_id: || {
+                        unreachable!("Background RequiresFocus must not query focused window")
+                    },
+                    focus_window: |_| {
+                        unreachable!("Background RequiresFocus must not call focus_window")
+                    },
+                    settle: |_| unreachable!("Background RequiresFocus must not sleep"),
+                    resolve_entry: |_, _| {
+                        unreachable!("Background RequiresFocus must not resolve bounds")
+                    },
+                    scroll_point: |_| {
+                        unreachable!("Background RequiresFocus must not scroll pointer")
+                    },
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+        }
+
+        // 3b. HeadlessXvfb under FocusMode::Background is allowed and skips focus/settle calls.
+        let mut xvfb_scrolled = false;
+        scroll_ref_with(
+            &xvfb,
+            &refs,
+            &stop,
+            "@e1",
+            FocusMode::Background,
+            ScrollRefHooks {
+                focused_window_id: || {
+                    unreachable!("FocusMode::Background must not query focused window")
+                },
+                focus_window: |_| unreachable!("FocusMode::Background must not call focus_window"),
+                settle: |_| unreachable!("FocusMode::Background must not sleep"),
+                resolve_entry: resolve_ok,
+                scroll_point: |pt| {
+                    assert_eq!(pt, live_bounds.center());
+                    xvfb_scrolled = true;
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert!(xvfb_scrolled);
+
+        // 4. Latched stop_flag (with or without window_id), focus_window StoppedByUser, and settle
+        //    StoppedByUser abort before resolve/scroll; non-stop focus_window errors skip settle
+        //    and proceed to resolve+scroll.
+        let stopped = AtomicBool::new(true);
+        for rid in ["@e1", "@nowin"] {
+            let err = scroll_ref_with(
+                &session,
+                &refs,
+                &stopped,
+                rid,
+                FocusMode::Auto,
+                ScrollRefHooks {
+                    focused_window_id: || {
+                        unreachable!("stop_flag must abort before querying focused window")
+                    },
+                    focus_window: |_| unreachable!("stop_flag must abort before focus_window"),
+                    settle: |_| unreachable!("stop_flag must abort before settle"),
+                    resolve_entry: |_, _| unreachable!("stop_flag must abort before resolve"),
+                    scroll_point: |_| unreachable!("stop_flag must abort before scroll"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StoppedByUser);
+        }
+
+        let err = scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@e1",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || Some(99),
+                focus_window: |_| Err(RpcError::new(ErrorCode::StoppedByUser, "aborted")),
+                settle: |_| unreachable!("StoppedByUser focus must not sleep"),
+                resolve_entry: |_, _| unreachable!("StoppedByUser focus must stop before resolve"),
+                scroll_point: |_| unreachable!("StoppedByUser focus must stop before scroll"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let err = scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@e1",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || Some(99),
+                focus_window: |_| Ok(()),
+                settle: |_| Err(RpcError::new(ErrorCode::StoppedByUser, "aborted")),
+                resolve_entry: |_, _| unreachable!("settle abort must stop before resolve"),
+                scroll_point: |_| unreachable!("settle abort must stop before scroll"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        let mut scrolled_after_focus_err = false;
+        scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@e1",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || None,
+                focus_window: |_| Err(RpcError::new(ErrorCode::BackendError, "no X11 display")),
+                settle: |_| unreachable!("failed best-effort focus_window must not sleep"),
+                resolve_entry: resolve_ok,
+                scroll_point: |pt| {
+                    assert_eq!(pt, live_bounds.center());
+                    scrolled_after_focus_err = true;
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert!(scrolled_after_focus_err);
+
+        // 5. Unknown ref_id, missing bounds, and empty bounds return StaleRef without scrolling;
+        //    resolve_entry errors propagate without scrolling.
+        let err = scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@missing",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || unreachable!("unknown ref must fail before focus"),
+                focus_window: |_| unreachable!("unknown ref must fail before focus_window"),
+                settle: |_| unreachable!("unknown ref must fail before settle"),
+                resolve_entry: |_, _| unreachable!("unknown ref must fail before resolve"),
+                scroll_point: |_| unreachable!("unknown ref must fail before scroll"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+
+        for empty_bounds in [
+            None,
+            Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 40.0,
+            }),
+            Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 0.0,
+            }),
+        ] {
+            let err = scroll_ref_with(
+                &session,
+                &refs,
+                &stop,
+                "@e1",
+                FocusMode::Auto,
+                ScrollRefHooks {
+                    focused_window_id: || Some(7),
+                    focus_window: |_| {
+                        unreachable!("already-focused window must not call focus_window")
+                    },
+                    settle: |_| unreachable!("already-focused window must not sleep"),
+                    resolve_entry: |rid: &str, entry: atspi::AtSpiRefEntry| {
+                        Ok(ResolvedRef {
+                            ref_id: rid.to_string(),
+                            app: entry.app,
+                            window_id: entry.window_id,
+                            bounds: empty_bounds,
+                            actions: entry.actions,
+                        })
+                    },
+                    scroll_point: |_| unreachable!("empty/missing bounds must not scroll"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        }
+
+        let err = scroll_ref_with(
+            &session,
+            &refs,
+            &stop,
+            "@e1",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || Some(7),
+                focus_window: |_| unreachable!("already-focused window must not call focus_window"),
+                settle: |_| unreachable!("already-focused window must not sleep"),
+                resolve_entry: |_, _| {
+                    Err(RpcError::new(
+                        ErrorCode::Timeout,
+                        "at-spi resolve timed out",
+                    ))
+                },
+                scroll_point: |_| unreachable!("resolve error must not scroll"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[test]
     fn open_url_focus_mode_guard_blocks_background_on_interactive_sessions_only() {
         let interactive_x11 = SessionKind::X11 {
             display: ":0".into(),
@@ -4319,7 +4804,7 @@ mod x11_cache_tests {
         // Each focus/cursor-borrowing method (including ref pointer/HID fallback pre-focusing an
         // unfocused target window) must lazily capture before execution.
         type StepInvoke = fn(&LinuxBackend);
-        let step_cases: [(&str, StepInvoke); 8] = [
+        let step_cases: [(&str, StepInvoke); 9] = [
             ("click_point", |b| {
                 let _ = b.click_point(
                     Point { x: 10.0, y: 20.0 },
@@ -4357,6 +4842,9 @@ mod x11_cache_tests {
                     2,
                     FocusMode::Auto,
                 );
+            }),
+            ("scroll_ref_unfocused_window", |b| {
+                let _ = b.scroll_ref("@e1", ScrollDirection::Down, 2, FocusMode::Auto);
             }),
             ("set_text_hid", |b| {
                 let _ = b.set_text(None, "hi", false, false, TextMethod::Type, FocusMode::Auto);
@@ -4409,6 +4897,13 @@ mod x11_cache_tests {
                         .code,
                     ErrorCode::RequiresFocus
                 );
+                assert_eq!(
+                    backend
+                        .scroll_ref("@e1", ScrollDirection::Down, 2, FocusMode::Background)
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::RequiresFocus
+                );
                 assert!(
                     ops.events().is_empty(),
                     "{label}: rejected Background call must not capture"
@@ -4436,6 +4931,52 @@ mod x11_cache_tests {
                 "{label}: Drop should restore cursor and prior window once"
             );
         }
+
+        // Verify scroll_ref captures batch focus BEFORE focus_window even when resolve_entry
+        // returns empty bounds (StaleRef) so self.scroll is never reached.
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let mut empty_entries = std::collections::HashMap::new();
+        let mut empty_ref = make_test_ref_entry("@empty", "", "", None, None);
+        empty_ref.window_id = Some(1);
+        empty_entries.insert("@empty".into(), empty_ref);
+        backend.refs.insert("s_empty", empty_entries);
+        let ops = FakeBatchFocusOps::new(
+            Some(pt),
+            Some(prev.clone()),
+            Some(other.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            let err = backend
+                .scroll_ref("@empty", ScrollDirection::Down, 2, FocusMode::Auto)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+            assert_eq!(
+                ops.events(),
+                vec![FakeEvent::Capture],
+                "scroll_ref must capture batch focus before focus_window even if bounds are empty"
+            );
+        }
+        assert_eq!(
+            ops.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev.clone()),
+            ],
+            "Drop should restore cursor and prior window after scroll_ref pre-focus"
+        );
     }
 }
 
