@@ -88,6 +88,14 @@ pub struct LinuxBackend {
     reaper: ChildReaper,
 }
 
+struct OpenAppHooks<FWindows, FFocus, FExists, FSpawn, FSettle> {
+    list_windows: FWindows,
+    focus_window: FFocus,
+    exists: FExists,
+    spawn: FSpawn,
+    settle: FSettle,
+}
+
 impl LinuxBackend {
     /// Connect to an existing X11/Wayland session or launch a managed headless `Xvfb` server.
     pub fn connect(config: LinuxConfig) -> Result<Self, RpcError> {
@@ -269,19 +277,14 @@ impl LinuxBackend {
         Ok(pid)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn open_app_with<FWindows, FFocus, FExists, FSpawn, FSettle>(
+    fn open_app_with<'a, FWindows, FFocus, FExists, FSpawn, FSettle>(
         &self,
-        app: &str,
+        app: &'a str,
         focus_mode: FocusMode,
-        list_windows: FWindows,
-        focus_window: FFocus,
-        exists: FExists,
-        spawn: FSpawn,
-        settle: FSettle,
+        hooks: OpenAppHooks<FWindows, FFocus, FExists, FSpawn, FSettle>,
     ) -> Result<AppInfo, RpcError>
     where
-        FWindows: FnOnce(&str) -> Result<Vec<WindowInfo>, RpcError>,
+        FWindows: FnOnce(&'a str) -> Result<Vec<WindowInfo>, RpcError>,
         FFocus: FnOnce(u32) -> Result<WindowInfo, RpcError>,
         FExists: FnMut(&str) -> bool,
         FSpawn: FnOnce(Command) -> std::io::Result<u32>,
@@ -295,11 +298,11 @@ impl LinuxBackend {
             ));
         }
         // If a window for this app already exists, only raise/focus it in Foreground mode.
-        if let Ok(wins) = list_windows(trimmed)
+        if let Ok(wins) = (hooks.list_windows)(trimmed)
             && let Some(first) = wins.first()
         {
             if focus_mode == FocusMode::Foreground {
-                let _ = focus_window(first.id);
+                let _ = (hooks.focus_window)(first.id);
             }
             return Ok(first.app.clone());
         }
@@ -316,17 +319,17 @@ impl LinuxBackend {
             ));
         }
 
-        let cmd = build_open_app_command(trimmed, exists)?;
+        let cmd = build_open_app_command(trimmed, hooks.exists)?;
         check_stop_flag(&self.stop_flag)?;
         self.capture_batch_focus_if_needed(focus_mode);
-        let pid = spawn(cmd).map_err(|e| {
+        let pid = (hooks.spawn)(cmd).map_err(|e| {
             RpcError::new(
                 ErrorCode::BackendError,
                 format!("failed to launch {trimmed:?}: {e}"),
             )
         })?;
 
-        settle(OPEN_APP_SETTLE_DELAY)?;
+        (hooks.settle)(OPEN_APP_SETTLE_DELAY)?;
         Ok(AppInfo {
             name: trimmed.to_string(),
             bundle_id: Some(trimmed.to_string()),
@@ -813,11 +816,13 @@ impl PlatformBackend for LinuxBackend {
         self.open_app_with(
             app,
             focus_mode,
-            |query| self.windows(Some(query)),
-            |wid| self.focus_window(wid),
-            command_exists,
-            |cmd| self.spawn_detached(cmd),
-            |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+            OpenAppHooks {
+                list_windows: |query| self.windows(Some(query)),
+                focus_window: |wid| self.focus_window(wid),
+                exists: command_exists,
+                spawn: |cmd| self.spawn_detached(cmd),
+                settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+            },
         )
     }
 
@@ -5847,11 +5852,13 @@ mod x11_cache_tests {
                 .open_app_with(
                     "firefox",
                     FocusMode::Auto,
-                    |_| Ok(vec![existing_win.clone()]),
-                    |_| unreachable!("Auto must not focus already-running app"),
-                    |_| unreachable!("already-running app must not probe PATH"),
-                    |_| unreachable!("already-running app must not spawn"),
-                    |_| unreachable!("already-running app must not settle"),
+                    OpenAppHooks {
+                        list_windows: |_| Ok(vec![existing_win.clone()]),
+                        focus_window: |_| unreachable!("Auto must not focus already-running app"),
+                        exists: |_: &str| unreachable!("already-running app must not probe PATH"),
+                        spawn: |_| unreachable!("already-running app must not spawn"),
+                        settle: |_| unreachable!("already-running app must not settle"),
+                    },
                 )
                 .unwrap();
             assert_eq!(existing_auto.pid, Some(500));
@@ -5863,14 +5870,16 @@ mod x11_cache_tests {
                 .open_app_with(
                     "firefox",
                     FocusMode::Foreground,
-                    |_| Ok(vec![existing_win.clone()]),
-                    |wid| {
-                        focused_wid = Some(wid);
-                        Ok(existing_win.clone())
+                    OpenAppHooks {
+                        list_windows: |_| Ok(vec![existing_win.clone()]),
+                        focus_window: |wid| {
+                            focused_wid = Some(wid);
+                            Ok(existing_win.clone())
+                        },
+                        exists: |_: &str| unreachable!(),
+                        spawn: |_| unreachable!(),
+                        settle: |_| unreachable!(),
                     },
-                    |_| unreachable!(),
-                    |_| unreachable!(),
-                    |_| unreachable!(),
                 )
                 .unwrap();
             assert_eq!(focused_wid, Some(77));
@@ -5882,11 +5891,15 @@ mod x11_cache_tests {
                 .open_app_with(
                     "xterm",
                     FocusMode::Background,
-                    |_| Ok(Vec::new()),
-                    |_| unreachable!(),
-                    |_| unreachable!("Background rejection must happen before PATH lookup"),
-                    |_| unreachable!(),
-                    |_| unreachable!(),
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |_: &str| {
+                            unreachable!("Background rejection must happen before PATH lookup")
+                        },
+                        spawn: |_| unreachable!(),
+                        settle: |_| unreachable!(),
+                    },
                 )
                 .unwrap_err();
             assert_eq!(bg_err.code, ErrorCode::RequiresFocus);
@@ -5897,11 +5910,13 @@ mod x11_cache_tests {
                 .open_app_with(
                     "missing-bin",
                     FocusMode::Auto,
-                    |_| Ok(Vec::new()),
-                    |_| unreachable!(),
-                    |_| false,
-                    |_| unreachable!("NotFound must not spawn"),
-                    |_| unreachable!("NotFound must not settle"),
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |_: &str| false,
+                        spawn: |_| unreachable!("NotFound must not spawn"),
+                        settle: |_| unreachable!("NotFound must not settle"),
+                    },
                 )
                 .unwrap_err();
             assert_eq!(nf_err.code, ErrorCode::NotFound);
@@ -5913,16 +5928,18 @@ mod x11_cache_tests {
                 .open_app_with(
                     "xterm",
                     FocusMode::Foreground,
-                    |_| Ok(Vec::new()),
-                    |_| unreachable!(),
-                    |bin| bin == "xterm",
-                    |_| {
-                        assert!(ops.events().is_empty());
-                        Ok(9001)
-                    },
-                    |dur| {
-                        fg_settled = Some(dur);
-                        Ok(())
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |bin: &str| bin == "xterm",
+                        spawn: |_| {
+                            assert!(ops.events().is_empty());
+                            Ok(9001)
+                        },
+                        settle: |dur| {
+                            fg_settled = Some(dur);
+                            Ok(())
+                        },
                     },
                 )
                 .unwrap();
@@ -5959,21 +5976,23 @@ mod x11_cache_tests {
                 .open_app_with(
                     "xterm",
                     FocusMode::Auto,
-                    |_| Ok(Vec::new()),
-                    |_| unreachable!(),
-                    |bin| bin == "xterm",
-                    |cmd| {
-                        assert_eq!(cmd.get_program(), OsStr::new("xterm"));
-                        assert_eq!(
-                            ops.events(),
-                            vec![FakeEvent::Capture],
-                            "Auto open_app must capture batch focus before spawning the new process"
-                        );
-                        Ok(4242)
-                    },
-                    |dur| {
-                        settled_dur = Some(dur);
-                        Ok(())
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |bin: &str| bin == "xterm",
+                        spawn: |cmd: Command| {
+                            assert_eq!(cmd.get_program(), OsStr::new("xterm"));
+                            assert_eq!(
+                                ops.events(),
+                                vec![FakeEvent::Capture],
+                                "Auto open_app must capture batch focus before spawning the new process"
+                            );
+                            Ok(4242)
+                        },
+                        settle: |dur| {
+                            settled_dur = Some(dur);
+                            Ok(())
+                        },
                     },
                 )
                 .unwrap();
@@ -6017,11 +6036,13 @@ mod x11_cache_tests {
                 .open_app_with(
                     "xterm",
                     FocusMode::Auto,
-                    |_| Ok(Vec::new()),
-                    |_| unreachable!(),
-                    |bin| bin == "xterm",
-                    |_| unreachable!("pre-latched stop_flag must abort before spawn"),
-                    |_| unreachable!(),
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |bin: &str| bin == "xterm",
+                        spawn: |_| unreachable!("pre-latched stop_flag must abort before spawn"),
+                        settle: |_| unreachable!(),
+                    },
                 )
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::StoppedByUser);
@@ -6038,14 +6059,16 @@ mod x11_cache_tests {
             .open_app_with(
                 "xterm",
                 FocusMode::Auto,
-                |_| Ok(Vec::new()),
-                |_| unreachable!(),
-                |bin| bin == "xterm",
-                |_| {
-                    stop_for_spawn.store(true, Ordering::Release);
-                    Ok(5151)
+                OpenAppHooks {
+                    list_windows: |_| Ok(Vec::new()),
+                    focus_window: |_| unreachable!(),
+                    exists: |bin: &str| bin == "xterm",
+                    spawn: |_| {
+                        stop_for_spawn.store(true, Ordering::Release);
+                        Ok(5151)
+                    },
+                    settle: |dur| wayland::sleep_abortable(&backend.stop_flag, dur),
                 },
-                |dur| wayland::sleep_abortable(&backend.stop_flag, dur),
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::StoppedByUser);
