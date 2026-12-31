@@ -54,6 +54,9 @@ const ZENITY_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(ZENITY_CONFIRM_T
 /// refreshing live AT-SPI2 bounds and dispatching pointer/keyboard fallback input.
 const REF_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(40);
 
+/// Brief abortable settle delay after spawning a newly launched application process.
+const OPEN_APP_SETTLE_DELAY: Duration = Duration::from_millis(120);
+
 /// Abortable settle delay after clicking a target element to focus it before HID text entry.
 const HID_CLICK_FOCUS_SETTLE: Duration = Duration::from_millis(30);
 
@@ -89,6 +92,14 @@ pub struct LinuxBackend {
     batch_focus: BatchFocusHandle,
     refs: LinuxRefStore,
     reaper: ChildReaper,
+}
+
+struct OpenAppHooks<FWindows, FFocus, FExists, FSpawn, FSettle> {
+    list_windows: FWindows,
+    focus_window: FFocus,
+    exists: FExists,
+    spawn: FSpawn,
+    settle: FSettle,
 }
 
 impl LinuxBackend {
@@ -270,6 +281,81 @@ impl LinuxBackend {
         let pid = child.id();
         self.reaper.register(child);
         Ok(pid)
+    }
+
+    fn open_app_with<'a, FWindows, FFocus, FExists, FSpawn, FSettle>(
+        &self,
+        app: &'a str,
+        focus_mode: FocusMode,
+        hooks: OpenAppHooks<FWindows, FFocus, FExists, FSpawn, FSettle>,
+    ) -> Result<AppInfo, RpcError>
+    where
+        FWindows: FnOnce(&'a str) -> Result<Vec<WindowInfo>, RpcError>,
+        FFocus: FnOnce(u32) -> Result<WindowInfo, RpcError>,
+        FExists: FnMut(&str) -> bool,
+        FSpawn: FnOnce(Command) -> std::io::Result<u32>,
+        FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+    {
+        let trimmed = app.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidInput,
+                "app name cannot be empty",
+            ));
+        }
+        // If a window for this app already exists, only raise/focus it in Foreground mode.
+        if let Ok(wins) = (hooks.list_windows)(trimmed)
+            && let Some(first) = wins.first()
+        {
+            if focus_mode == FocusMode::Foreground {
+                let _ = (hooks.focus_window)(first.id);
+            }
+            return Ok(first.app.clone());
+        }
+
+        if focus_mode == FocusMode::Background
+            && !matches!(self.session, SessionKind::HeadlessXvfb { .. })
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::RequiresFocus,
+                format!(
+                    "launching new app {trimmed:?} on an interactive Linux session may steal foreground focus"
+                ),
+                "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
+            ));
+        }
+
+        let cmd = build_open_app_command(trimmed, hooks.exists)?;
+        check_stop_flag(&self.stop_flag)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        let pid = (hooks.spawn)(cmd).map_err(|e| {
+            RpcError::new(
+                ErrorCode::BackendError,
+                format!("failed to launch {trimmed:?}: {e}"),
+            )
+        })?;
+
+        (hooks.settle)(OPEN_APP_SETTLE_DELAY)?;
+        Ok(AppInfo {
+            name: trimmed.to_string(),
+            bundle_id: Some(trimmed.to_string()),
+            pid: Some(pid),
+            path: None,
+            running: true,
+        })
+    }
+
+    fn key_with<FDispatch>(
+        &self,
+        focus_mode: FocusMode,
+        dispatch: FDispatch,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FDispatch: FnOnce() -> Result<StepExecInfo, RpcError>,
+    {
+        self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        dispatch()
     }
 
     fn open_url_with(&self, launcher: &str, url: &str, background: bool) -> Result<(), RpcError> {
@@ -733,51 +819,17 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn open_app(&self, app: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
-        let trimmed = app.trim();
-        if trimmed.is_empty() {
-            return Err(RpcError::new(
-                ErrorCode::InvalidInput,
-                "app name cannot be empty",
-            ));
-        }
-        // If a window for this app already exists, only raise/focus it in Foreground mode.
-        if let Ok(wins) = self.windows(Some(trimmed))
-            && let Some(first) = wins.first()
-        {
-            if focus_mode == FocusMode::Foreground {
-                let _ = self.focus_window(first.id);
-            }
-            return Ok(first.app.clone());
-        }
-
-        if focus_mode == FocusMode::Background
-            && !matches!(self.session, SessionKind::HeadlessXvfb { .. })
-        {
-            return Err(RpcError::with_next(
-                ErrorCode::RequiresFocus,
-                format!(
-                    "launching new app {trimmed:?} on an interactive Linux session may steal foreground focus"
-                ),
-                "Use focus_mode=\"auto\" or \"foreground\", or run desktopd with --xvfb.",
-            ));
-        }
-
-        let cmd = build_open_app_command(trimmed, command_exists)?;
-        let pid = self.spawn_detached(cmd).map_err(|e| {
-            RpcError::new(
-                ErrorCode::BackendError,
-                format!("failed to launch {trimmed:?}: {e}"),
-            )
-        })?;
-
-        std::thread::sleep(Duration::from_millis(120));
-        Ok(AppInfo {
-            name: trimmed.to_string(),
-            bundle_id: Some(trimmed.to_string()),
-            pid: Some(pid),
-            path: None,
-            running: true,
-        })
+        self.open_app_with(
+            app,
+            focus_mode,
+            OpenAppHooks {
+                list_windows: |query| self.windows(Some(query)),
+                focus_window: |wid| self.focus_window(wid),
+                exists: command_exists,
+                spawn: |cmd| self.spawn_detached(cmd),
+                settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+            },
+        )
     }
 
     fn default_url_app(&self, url: &str) -> Result<Option<AppInfo>, RpcError> {
@@ -1160,11 +1212,12 @@ impl PlatformBackend for LinuxBackend {
         repeat: u8,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
-        if self.session.is_wayland() {
-            return wayland::wayland_key_combo(combo, repeat);
-        }
-        self.with_x11_action(|conn, _| conn.press_key_combo(&self.stop_flag, combo, repeat))
+        self.key_with(focus_mode, || {
+            if self.session.is_wayland() {
+                return wayland::wayland_key_combo(combo, repeat);
+            }
+            self.with_x11_action(|conn, _| conn.press_key_combo(&self.stop_flag, combo, repeat))
+        })
     }
 
     fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {
@@ -5612,7 +5665,7 @@ mod x11_cache_tests {
         // Each focus/cursor-borrowing method (including ref pointer/HID fallback pre-focusing an
         // unfocused target window) must lazily capture before execution.
         type StepInvoke = fn(&LinuxBackend);
-        let step_cases: [(&str, StepInvoke); 9] = [
+        let step_cases: [(&str, StepInvoke); 10] = [
             ("click_point", |b| {
                 let _ = b.click_point(
                     Point { x: 10.0, y: 20.0 },
@@ -5667,6 +5720,16 @@ mod x11_cache_tests {
                     FocusMode::Auto,
                 );
             }),
+            ("key", |b| {
+                let _ = b.key(
+                    KeyCombo {
+                        key: KeyCode::A,
+                        modifiers: Modifiers::default(),
+                    },
+                    1,
+                    FocusMode::Auto,
+                );
+            }),
             ("move_window", |b| {
                 let _ = b.move_window(42, Some(Point { x: 50.0, y: 60.0 }), None, FocusMode::Auto);
             }),
@@ -5708,6 +5771,20 @@ mod x11_cache_tests {
                 assert_eq!(
                     backend
                         .scroll_ref("@e1", ScrollDirection::Down, 2, FocusMode::Background)
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::RequiresFocus
+                );
+                assert_eq!(
+                    backend
+                        .key(
+                            KeyCombo {
+                                key: KeyCode::A,
+                                modifiers: Modifiers::default(),
+                            },
+                            1,
+                            FocusMode::Background,
+                        )
                         .unwrap_err()
                         .code,
                     ErrorCode::RequiresFocus
@@ -5784,6 +5861,402 @@ mod x11_cache_tests {
                 FakeEvent::FocusWindow(prev.clone()),
             ],
             "Drop should restore cursor and prior window after scroll_ref pre-focus"
+        );
+    }
+
+    #[test]
+    fn key_with_captures_batch_focus_before_dispatch_in_auto_only() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+
+        let pt = Point { x: 120.0, y: 240.0 };
+        let prev = SavedFocusWindow::X11(1001);
+        let other = SavedFocusWindow::X11(2002);
+
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let ops = FakeBatchFocusOps::new(
+            Some(pt),
+            Some(prev.clone()),
+            Some(other.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            // Background mode on interactive X11 is rejected before capture or dispatch.
+            let mut dispatched = false;
+            let err = backend
+                .key_with(FocusMode::Background, || {
+                    dispatched = true;
+                    Ok(StepExecInfo {
+                        detail: "unexpected".into(),
+                        used_background: false,
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+            assert!(!dispatched);
+            assert!(ops.events().is_empty());
+
+            // Foreground mode dispatches without capturing Auto batch focus.
+            let fg_res = backend
+                .key_with(FocusMode::Foreground, || {
+                    assert!(
+                        ops.events().is_empty(),
+                        "Foreground key must not capture Auto batch focus"
+                    );
+                    Ok(StepExecInfo {
+                        detail: "fg key".into(),
+                        used_background: false,
+                    })
+                })
+                .unwrap();
+            assert_eq!(fg_res.detail, "fg key");
+            assert!(ops.events().is_empty());
+
+            // Auto mode captures BEFORE dispatch executes, and only once across repeated calls.
+            let auto_res = backend
+                .key_with(FocusMode::Auto, || {
+                    assert_eq!(
+                        ops.events(),
+                        vec![FakeEvent::Capture],
+                        "Auto key must capture batch focus before dispatching the key combo"
+                    );
+                    Ok(StepExecInfo {
+                        detail: "auto key 1".into(),
+                        used_background: false,
+                    })
+                })
+                .unwrap();
+            assert_eq!(auto_res.detail, "auto key 1");
+
+            let auto_res2 = backend
+                .key_with(FocusMode::Auto, || {
+                    Ok(StepExecInfo {
+                        detail: "auto key 2".into(),
+                        used_background: false,
+                    })
+                })
+                .unwrap();
+            assert_eq!(auto_res2.detail, "auto key 2");
+            assert_eq!(ops.events(), vec![FakeEvent::Capture]);
+        }
+
+        assert_eq!(
+            ops.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev.clone()),
+            ]
+        );
+
+        // HeadlessXvfb allows Background key dispatch without capturing batch focus.
+        let xvfb_backend = backend_with_session(SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        });
+        let xvfb_res = xvfb_backend
+            .key_with(FocusMode::Background, || {
+                Ok(StepExecInfo {
+                    detail: "xvfb bg key".into(),
+                    used_background: false,
+                })
+            })
+            .unwrap();
+        assert_eq!(xvfb_res.detail, "xvfb bg key");
+    }
+
+    #[test]
+    fn open_app_with_captures_batch_focus_for_new_auto_launch_and_honors_stop_flag() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+        use std::time::Instant;
+
+        let pt = Point { x: 80.0, y: 160.0 };
+        let prev = SavedFocusWindow::X11(1001);
+        let other = SavedFocusWindow::X11(2002);
+        let existing_win = WindowInfo {
+            id: 77,
+            title: "Firefox".into(),
+            app: AppInfo {
+                name: "firefox".into(),
+                bundle_id: Some("firefox".into()),
+                pid: Some(500),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: false,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+
+        // 1. Already-running app (Auto & Foreground), Background rejection, NotFound, and
+        //    Foreground new launch must NOT capture Auto batch focus.
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let ops = FakeBatchFocusOps::new(
+            Some(pt),
+            Some(prev.clone()),
+            Some(other.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            // Already running in Auto: no focus_window, no capture, no spawn, no settle.
+            let existing_auto = backend
+                .open_app_with(
+                    "firefox",
+                    FocusMode::Auto,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(vec![existing_win.clone()]),
+                        focus_window: |_| unreachable!("Auto must not focus already-running app"),
+                        exists: |_: &str| unreachable!("already-running app must not probe PATH"),
+                        spawn: |_| unreachable!("already-running app must not spawn"),
+                        settle: |_| unreachable!("already-running app must not settle"),
+                    },
+                )
+                .unwrap();
+            assert_eq!(existing_auto.pid, Some(500));
+            assert!(ops.events().is_empty());
+
+            // Already running in Foreground: raises existing window, still no Auto capture.
+            let mut focused_wid = None;
+            let existing_fg = backend
+                .open_app_with(
+                    "firefox",
+                    FocusMode::Foreground,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(vec![existing_win.clone()]),
+                        focus_window: |wid| {
+                            focused_wid = Some(wid);
+                            Ok(existing_win.clone())
+                        },
+                        exists: |_: &str| unreachable!(),
+                        spawn: |_| unreachable!(),
+                        settle: |_| unreachable!(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(focused_wid, Some(77));
+            assert_eq!(existing_fg.pid, Some(500));
+            assert!(ops.events().is_empty());
+
+            // Background rejection for new process on interactive X11: no PATH probe, no capture.
+            let bg_err = backend
+                .open_app_with(
+                    "xterm",
+                    FocusMode::Background,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |_: &str| {
+                            unreachable!("Background rejection must happen before PATH lookup")
+                        },
+                        spawn: |_| unreachable!(),
+                        settle: |_| unreachable!(),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(bg_err.code, ErrorCode::RequiresFocus);
+            assert!(ops.events().is_empty());
+
+            // NotFound executable in Auto: fails before capture or spawn.
+            let nf_err = backend
+                .open_app_with(
+                    "missing-bin",
+                    FocusMode::Auto,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |_: &str| false,
+                        spawn: |_| unreachable!("NotFound must not spawn"),
+                        settle: |_| unreachable!("NotFound must not settle"),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(nf_err.code, ErrorCode::NotFound);
+            assert!(ops.events().is_empty());
+
+            // New process in Foreground: spawns and settles without capturing Auto batch focus.
+            let mut fg_settled = None;
+            let fg_launched = backend
+                .open_app_with(
+                    "xterm",
+                    FocusMode::Foreground,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |bin: &str| bin == "xterm",
+                        spawn: |_| {
+                            assert!(ops.events().is_empty());
+                            Ok(9001)
+                        },
+                        settle: |dur| {
+                            fg_settled = Some(dur);
+                            Ok(())
+                        },
+                    },
+                )
+                .unwrap();
+            assert_eq!(fg_launched.pid, Some(9001));
+            assert_eq!(fg_settled, Some(OPEN_APP_SETTLE_DELAY));
+            assert!(ops.events().is_empty());
+        }
+        assert!(
+            ops.events().is_empty(),
+            "Drop must not restore when no Auto focus-borrowing launch occurred"
+        );
+
+        // 2. New process launch in FocusMode::Auto captures BEFORE spawn_detached and restores on Drop.
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let ops = FakeBatchFocusOps::new(
+            Some(pt),
+            Some(prev.clone()),
+            Some(other.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            let mut settled_dur = None;
+            let launched = backend
+                .open_app_with(
+                    "xterm",
+                    FocusMode::Auto,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |bin: &str| bin == "xterm",
+                        spawn: |cmd: Command| {
+                            assert_eq!(cmd.get_program(), OsStr::new("xterm"));
+                            assert_eq!(
+                                ops.events(),
+                                vec![FakeEvent::Capture],
+                                "Auto open_app must capture batch focus before spawning the new process"
+                            );
+                            Ok(4242)
+                        },
+                        settle: |dur| {
+                            settled_dur = Some(dur);
+                            Ok(())
+                        },
+                    },
+                )
+                .unwrap();
+            assert_eq!(launched.name, "xterm");
+            assert_eq!(launched.pid, Some(4242));
+            assert!(launched.running);
+            assert_eq!(settled_dur, Some(OPEN_APP_SETTLE_DELAY));
+            assert_eq!(ops.events(), vec![FakeEvent::Capture]);
+        }
+        assert_eq!(
+            ops.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev.clone()),
+            ]
+        );
+
+        // 3. Stop flag latched before launch aborts without capturing or spawning.
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        backend.stop_flag.store(true, Ordering::Release);
+        let ops = FakeBatchFocusOps::new(
+            Some(pt),
+            Some(prev.clone()),
+            Some(other.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            let err = backend
+                .open_app_with(
+                    "xterm",
+                    FocusMode::Auto,
+                    OpenAppHooks {
+                        list_windows: |_| Ok(Vec::new()),
+                        focus_window: |_| unreachable!(),
+                        exists: |bin: &str| bin == "xterm",
+                        spawn: |_| unreachable!("pre-latched stop_flag must abort before spawn"),
+                        settle: |_| unreachable!(),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StoppedByUser);
+            assert!(ops.events().is_empty());
+        }
+
+        // 4. Stop flag latched during post-launch settle aborts sleep_abortable promptly.
+        let backend = backend_with_session(SessionKind::X11 {
+            display: ":99998".into(),
+        });
+        let stop_for_spawn = Arc::clone(&backend.stop_flag);
+        let started = Instant::now();
+        let err = backend
+            .open_app_with(
+                "xterm",
+                FocusMode::Auto,
+                OpenAppHooks {
+                    list_windows: |_| Ok(Vec::new()),
+                    focus_window: |_| unreachable!(),
+                    exists: |bin: &str| bin == "xterm",
+                    spawn: |_| {
+                        stop_for_spawn.store(true, Ordering::Release);
+                        Ok(5151)
+                    },
+                    settle: |dur| wayland::sleep_abortable(&backend.stop_flag, dur),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(
+            started.elapsed() < OPEN_APP_SETTLE_DELAY,
+            "post-launch settle sleep must abort immediately when stop_flag is latched"
         );
     }
 
