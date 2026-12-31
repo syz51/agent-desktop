@@ -1542,33 +1542,40 @@ pub fn press_key_combo(
         combo,
         repeat,
         focus_mode,
-        windows::frontmost_pid,
-        |pid| {
-            let src = event_source()?;
-            let code = combo.key.macos_keycode();
-            for _ in 0..repeat.max(1) {
-                check_interrupt(stop, paused)?;
-                for down in [true, false] {
-                    let ev = make_key(&src, code, down)?;
-                    apply_event_flags(&ev, combo.modifiers);
-                    // SAFETY: `ev` is a valid retained CGEventRef; tag `SYNTHETIC_MARK` and post to `pid`.
-                    unsafe {
-                        ffi::CGEventSetIntegerValueField(
-                            ev.as_mut_ptr(),
-                            K_CG_EVENT_SOURCE_USER_DATA,
-                            SYNTHETIC_MARK,
-                        );
-                        ffi::CGEventPostToPid(pid, ev.as_mut_ptr());
+        KeyComboHooks {
+            frontmost_pid: windows::frontmost_pid,
+            post_to_pid: |pid| {
+                let src = event_source()?;
+                let code = combo.key.macos_keycode();
+                for _ in 0..repeat.max(1) {
+                    check_interrupt(stop, paused)?;
+                    for down in [true, false] {
+                        let ev = make_key(&src, code, down)?;
+                        apply_event_flags(&ev, combo.modifiers);
+                        // SAFETY: `ev` is a valid retained CGEventRef; tag `SYNTHETIC_MARK` and post to `pid`.
+                        unsafe {
+                            ffi::CGEventSetIntegerValueField(
+                                ev.as_mut_ptr(),
+                                K_CG_EVENT_SOURCE_USER_DATA,
+                                SYNTHETIC_MARK,
+                            );
+                            ffi::CGEventPostToPid(pid, ev.as_mut_ptr());
+                        }
                     }
                 }
-            }
-            Ok(())
+                Ok(())
+            },
+            post_raw: || press_key_raw(stop, paused, combo, repeat),
         },
-        || press_key_raw(stop, paused, combo, repeat),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct KeyComboHooks<FPid, FPostPid, FPostRaw> {
+    frontmost_pid: FPid,
+    post_to_pid: FPostPid,
+    post_raw: FPostRaw,
+}
+
 fn press_key_combo_with<FPid, FPostPid, FPostRaw>(
     stop: &AtomicBool,
     paused: &AtomicBool,
@@ -1576,9 +1583,7 @@ fn press_key_combo_with<FPid, FPostPid, FPostRaw>(
     combo: KeyCombo,
     repeat: u8,
     focus_mode: FocusMode,
-    frontmost_pid: FPid,
-    post_to_pid: FPostPid,
-    post_raw: FPostRaw,
+    hooks: KeyComboHooks<FPid, FPostPid, FPostRaw>,
 ) -> Result<StepExecInfo, RpcError>
 where
     FPid: FnOnce() -> Option<i32>,
@@ -1588,21 +1593,21 @@ where
     if focus_mode == FocusMode::Background {
         // Attempt `CGEventPostToPid` to focused app if a valid positive PID is known, otherwise
         // fail closed with RequiresFocus.
-        let Some(pid) = frontmost_pid().filter(|&pid| pid > 0) else {
+        let Some(pid) = (hooks.frontmost_pid)().filter(|&pid| pid > 0) else {
             return Err(RpcError::with_next(
                 ErrorCode::RequiresFocus,
                 "cannot post background key event without an active target application PID",
                 "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", or focus an app first.",
             ));
         };
-        post_to_pid(pid)?;
+        (hooks.post_to_pid)(pid)?;
         return Ok(StepExecInfo {
             detail: format!("posted {:?} x{repeat} to pid {pid}", combo.key),
             used_background: true,
         });
     }
     let _guard = FocusRestoreGuard::enter(None, focus_mode, stop, paused, batch);
-    post_raw()?;
+    (hooks.post_raw)()?;
     Ok(StepExecInfo {
         detail: format!("pressed {:?} x{repeat}", combo.key),
         used_background: false,
@@ -1768,14 +1773,16 @@ mod tests {
                 combo,
                 1,
                 FocusMode::Background,
-                || bad_pid,
-                |pid| {
-                    posted_pid = Some(pid);
-                    Ok(())
-                },
-                || {
-                    posted_raw = true;
-                    Ok(())
+                KeyComboHooks {
+                    frontmost_pid: || bad_pid,
+                    post_to_pid: |pid| {
+                        posted_pid = Some(pid);
+                        Ok(())
+                    },
+                    post_raw: || {
+                        posted_raw = true;
+                        Ok(())
+                    },
                 },
             )
             .unwrap_err();
@@ -1794,14 +1801,16 @@ mod tests {
             combo,
             2,
             FocusMode::Background,
-            || Some(4242),
-            |pid| {
-                posted_pid = Some(pid);
-                Ok(())
-            },
-            || {
-                posted_raw = true;
-                Ok(())
+            KeyComboHooks {
+                frontmost_pid: || Some(4242),
+                post_to_pid: |pid| {
+                    posted_pid = Some(pid);
+                    Ok(())
+                },
+                post_raw: || {
+                    posted_raw = true;
+                    Ok(())
+                },
             },
         )
         .unwrap();
@@ -1828,14 +1837,16 @@ mod tests {
             combo,
             1,
             FocusMode::Auto,
-            || {
-                pid_queried = true;
-                None
-            },
-            |_| unreachable!("auto mode should not use background post_to_pid"),
-            || {
-                posted_raw = true;
-                Ok(())
+            KeyComboHooks {
+                frontmost_pid: || {
+                    pid_queried = true;
+                    None
+                },
+                post_to_pid: |_| unreachable!("auto mode should not use background post_to_pid"),
+                post_raw: || {
+                    posted_raw = true;
+                    Ok(())
+                },
             },
         )
         .unwrap();
@@ -1982,12 +1993,14 @@ mod tests {
             combo,
             1,
             FocusMode::Background,
-            || Some(4242),
-            |pid| {
-                posted_pid = Some(pid);
-                Ok(())
+            KeyComboHooks {
+                frontmost_pid: || Some(4242),
+                post_to_pid: |pid| {
+                    posted_pid = Some(pid);
+                    Ok(())
+                },
+                post_raw: || unreachable!("background key must not post raw HID"),
             },
-            || unreachable!("background key must not post raw HID"),
         )
         .unwrap();
         assert!(bg_info.used_background);
@@ -2006,11 +2019,13 @@ mod tests {
             combo,
             1,
             FocusMode::Foreground,
-            || unreachable!("foreground key must not query background PID"),
-            |_| unreachable!("foreground key must not use CGEventPostToPid"),
-            || {
-                fg_posted_raw = true;
-                Ok(())
+            KeyComboHooks {
+                frontmost_pid: || unreachable!("foreground key must not query background PID"),
+                post_to_pid: |_| unreachable!("foreground key must not use CGEventPostToPid"),
+                post_raw: || {
+                    fg_posted_raw = true;
+                    Ok(())
+                },
             },
         )
         .unwrap();
@@ -2030,11 +2045,15 @@ mod tests {
             combo,
             1,
             FocusMode::Auto,
-            || unreachable!("auto key must not use background frontmost_pid hook"),
-            |_| unreachable!("auto key must not use CGEventPostToPid"),
-            || {
-                saved_before_key = handle.lock().unwrap().as_ref().unwrap().saved;
-                Ok(())
+            KeyComboHooks {
+                frontmost_pid: || {
+                    unreachable!("auto key must not use background frontmost_pid hook")
+                },
+                post_to_pid: |_| unreachable!("auto key must not use CGEventPostToPid"),
+                post_raw: || {
+                    saved_before_key = handle.lock().unwrap().as_ref().unwrap().saved;
+                    Ok(())
+                },
             },
         )
         .unwrap();
@@ -2069,9 +2088,13 @@ mod tests {
             combo,
             1,
             FocusMode::Auto,
-            || unreachable!("auto key must not use background frontmost_pid hook"),
-            |_| unreachable!("auto key must not use CGEventPostToPid"),
-            || Ok(()),
+            KeyComboHooks {
+                frontmost_pid: || {
+                    unreachable!("auto key must not use background frontmost_pid hook")
+                },
+                post_to_pid: |_| unreachable!("auto key must not use CGEventPostToPid"),
+                post_raw: || Ok(()),
+            },
         )
         .unwrap();
         {
