@@ -1100,6 +1100,45 @@ impl PlatformBackend for LinuxBackend {
             |focus_bounds| {
                 self.capture_batch_focus_if_needed(focus_mode);
                 if self.session.is_wayland() {
+                    return run_hid_submit_sequence(
+                        &self.stop_flag,
+                        focus_bounds,
+                        |pt| {
+                            wayland::wayland_click_point(
+                                pt,
+                                MouseButton::Left,
+                                1,
+                                Modifiers::default(),
+                            )
+                            .map(|_| ())
+                        },
+                        |combo| wayland::wayland_key_combo(combo, 1).map(|_| ()),
+                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                    );
+                }
+
+                self.with_x11_action(|conn, _| {
+                    run_hid_submit_sequence(
+                        &self.stop_flag,
+                        focus_bounds,
+                        |pt| {
+                            conn.click_point(
+                                &self.stop_flag,
+                                pt,
+                                MouseButton::Left,
+                                1,
+                                Modifiers::default(),
+                            )
+                            .map(|_| ())
+                        },
+                        |combo| conn.press_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
+                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                    )
+                })
+            },
+            |focus_bounds| {
+                self.capture_batch_focus_if_needed(focus_mode);
+                if self.session.is_wayland() {
                     return run_hid_text_sequence(
                         &self.stop_flag,
                         focus_bounds,
@@ -1612,7 +1651,53 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_text_with<FEditable, FFocused, FFocus, FSettle, FResolve, FHid>(
+fn focus_and_resolve_ref_bounds<FFocused, FFocus, FSettle, FResolve>(
+    rid: &str,
+    entry: atspi::AtSpiRefEntry,
+    focus_mode: FocusMode,
+    stop: &AtomicBool,
+    for_submit: bool,
+    focused_window_id: FFocused,
+    focus_window: FFocus,
+    settle: FSettle,
+    resolve_entry: FResolve,
+) -> Result<Rect, RpcError>
+where
+    FFocused: FnOnce() -> Option<u32>,
+    FFocus: FnOnce(u32) -> Result<(), RpcError>,
+    FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+    FResolve: FnOnce(&str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
+{
+    focus_target_window_if_needed(
+        entry.window_id,
+        focus_mode,
+        stop,
+        focused_window_id,
+        focus_window,
+        settle,
+    )?;
+    let resolved = resolve_entry(rid, entry)?;
+    resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
+        if for_submit {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!(
+                    "set {rid} via AT-SPI SetTextContents, but element {rid} has no visible bounding box to focus for Return submission"
+                ),
+                "Take a fresh snapshot, pick a bounded element, or pass submit=false and send Return separately.",
+            )
+        } else {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("element {rid} has no visible bounding box to focus for text entry"),
+                "Take a fresh snapshot, pick a bounded element, or omit ref_id to type into the currently focused control.",
+            )
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_text_with<FEditable, FFocused, FFocus, FSettle, FResolve, FSubmit, FHid>(
     session: &SessionKind,
     refs: &LinuxRefStore,
     stop: &AtomicBool,
@@ -1627,14 +1712,16 @@ fn set_text_with<FEditable, FFocused, FFocus, FSettle, FResolve, FHid>(
     focus_window: FFocus,
     settle: FSettle,
     resolve_entry: FResolve,
+    submit_return: FSubmit,
     run_hid: FHid,
 ) -> Result<StepExecInfo, RpcError>
 where
-    FEditable: FnOnce(&atspi::AtSpiRefEntry, &str) -> Result<bool, RpcError>,
+    FEditable: FnOnce(&atspi::AtSpiRefEntry, &str, bool) -> Result<bool, RpcError>,
     FFocused: FnOnce() -> Option<u32>,
     FFocus: FnOnce(u32) -> Result<(), RpcError>,
     FSettle: FnOnce(Duration) -> Result<(), RpcError>,
     FResolve: FnOnce(&str, atspi::AtSpiRefEntry) -> Result<ResolvedRef, RpcError>,
+    FSubmit: FnOnce(Rect) -> Result<(), RpcError>,
     FHid: FnOnce(Option<Rect>) -> Result<StepExecInfo, RpcError>,
 {
     // Tier 1: Background AT-SPI2 EditableText.SetTextContents (zero focus steal!).
@@ -1643,20 +1730,65 @@ where
         && matches!(method, TextMethod::Auto | TextMethod::Ax)
     {
         let entry = refs.get(rid)?;
+        // AT-SPI2 has no semantic confirm/submit action, so submit=true always requires HID Return.
+        // Fail closed before mutating text whenever Return input is disallowed.
+        if submit {
+            if focus_mode == FocusMode::Background
+                && !matches!(session, SessionKind::HeadlessXvfb { .. })
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::RequiresFocus,
+                    format!(
+                        "submitting {rid} requires physical Return input on an interactive Linux session"
+                    ),
+                    "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\", run desktopd with --xvfb, or pass submit=false.",
+                ));
+            }
+            if method == TextMethod::Ax {
+                return Err(RpcError::with_next(
+                    ErrorCode::RequiresFocus,
+                    format!(
+                        "submitting {rid} requires Return key input which is unavailable under method=\"ax\""
+                    ),
+                    "Retry with method=\"auto\" to allow Return key submission, or pass submit=false.",
+                ));
+            }
+        }
         let try_editable = !entry.bus_name.is_empty()
             && !entry.object_path.is_empty()
-            && entry.actions.contains(&ElementAction::SetValue)
-            && !submit
-            && replace;
+            && entry.actions.contains(&ElementAction::SetValue);
         if try_editable {
-            match set_editable_text(&entry, text) {
+            check_stop_flag(stop)?;
+            match set_editable_text(&entry, text, replace) {
                 Ok(true) => {
+                    if !submit {
+                        return Ok(StepExecInfo {
+                            detail: format!(
+                                "AT-SPI SetTextContents on {rid} ({} chars)",
+                                text.chars().count()
+                            ),
+                            used_background: true,
+                        });
+                    }
+                    check_stop_flag(stop)?;
+                    let bounds = focus_and_resolve_ref_bounds(
+                        rid,
+                        entry,
+                        focus_mode,
+                        stop,
+                        true,
+                        focused_window_id,
+                        focus_window,
+                        settle,
+                        resolve_entry,
+                    )?;
+                    submit_return(bounds)?;
                     return Ok(StepExecInfo {
                         detail: format!(
-                            "AT-SPI SetTextContents on {rid} ({} chars)",
+                            "AT-SPI SetTextContents + Return on {rid} ({} chars)",
                             text.chars().count()
                         ),
-                        used_background: true,
+                        used_background: false,
                     });
                 }
                 Ok(false) => {}
@@ -1698,23 +1830,17 @@ where
             Some(entry) => entry,
             None => refs.get(rid)?,
         };
-        focus_target_window_if_needed(
-            entry.window_id,
+        Some(focus_and_resolve_ref_bounds(
+            rid,
+            entry,
             focus_mode,
             stop,
+            false,
             focused_window_id,
             focus_window,
             settle,
-        )?;
-        let resolved = resolve_entry(rid, entry)?;
-        let bounds = resolved.bounds.filter(|r| !r.is_empty()).ok_or_else(|| {
-            RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("element {rid} has no visible bounding box to focus for text entry"),
-                "Take a fresh snapshot, pick a bounded element, or omit ref_id to type into the currently focused control.",
-            )
-        })?;
-        Some(bounds)
+            resolve_entry,
+        )?)
     } else {
         None
     };
@@ -1765,6 +1891,28 @@ where
     Ok(StepExecInfo {
         detail,
         used_background: false,
+    })
+}
+
+fn run_hid_submit_sequence<FClick, FKey, FSettle>(
+    stop: &AtomicBool,
+    focus_bounds: Rect,
+    click_focus: FClick,
+    send_key: FKey,
+    settle: FSettle,
+) -> Result<(), RpcError>
+where
+    FClick: FnOnce(Point) -> Result<(), RpcError>,
+    FKey: FnOnce(KeyCombo) -> Result<(), RpcError>,
+    FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+{
+    check_stop_flag(stop)?;
+    click_focus(focus_bounds.center())?;
+    settle(HID_CLICK_FOCUS_SETTLE)?;
+    check_stop_flag(stop)?;
+    send_key(KeyCombo {
+        key: KeyCode::Return,
+        modifiers: Modifiers::default(),
     })
 }
 
@@ -3232,17 +3380,19 @@ mod x11_cache_tests {
         );
         refs.insert("s1", entries);
 
-        // 1. AT-SPI2 ref moves after snapshot: Auto fallback (SetTextContents -> Ok(false), or
-        //    replace=false / submit=true), Type, and Paste all refresh live bounds for HID focus.
+        // 1. AT-SPI2 ref moves after snapshot: Auto fallback (SetTextContents -> Ok(false) for
+        //    replace=true, replace=false, and submit=true), Type, and Paste all refresh live
+        //    bounds for HID focus.
         let stop = AtomicBool::new(false);
         for (method, replace, submit, expect_editable_attempt) in [
             (TextMethod::Auto, true, false, true),
-            (TextMethod::Auto, false, false, false),
-            (TextMethod::Auto, true, true, false),
+            (TextMethod::Auto, false, false, true),
+            (TextMethod::Auto, true, true, true),
             (TextMethod::Type, true, false, false),
             (TextMethod::Paste, true, false, false),
         ] {
             let mut editable_called = false;
+            let mut editable_replace = None;
             let mut focus_click_pt = None;
             let info = set_text_with(
                 &session,
@@ -3254,8 +3404,9 @@ mod x11_cache_tests {
                 submit,
                 method,
                 FocusMode::Auto,
-                |_, _| {
+                |_, _, rep| {
                     editable_called = true;
+                    editable_replace = Some(rep);
                     Ok(false)
                 },
                 || Some(1),
@@ -3269,6 +3420,11 @@ mod x11_cache_tests {
                         || async { Some(vec![ENABLED | SENSITIVE, 0]) },
                         || async { Some(moved) },
                     ))
+                },
+                |_| {
+                    unreachable!(
+                        "Ok(false) SetTextContents must fall back to HID, not submit_return"
+                    )
                 },
                 |focus_bounds| {
                     run_hid_text_sequence(
@@ -3294,6 +3450,9 @@ mod x11_cache_tests {
             .unwrap();
             assert!(!info.used_background);
             assert_eq!(editable_called, expect_editable_attempt);
+            if expect_editable_attempt {
+                assert_eq!(editable_replace, Some(replace));
+            }
             assert_eq!(
                 focus_click_pt,
                 Some(moved.center()),
@@ -3314,7 +3473,7 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Auto,
-            |_, _| unreachable!("type method skips SetTextContents"),
+            |_, _, _| unreachable!("type method skips SetTextContents"),
             || Some(1),
             |_| unreachable!("already focused"),
             |_| unreachable!("already focused"),
@@ -3327,6 +3486,7 @@ mod x11_cache_tests {
                     || async { Some(wayland_live_local) },
                 ))
             },
+            |_| unreachable!("type method skips submit_return"),
             |focus_bounds| {
                 focused_bounds = focus_bounds;
                 Ok(StepExecInfo {
@@ -3352,7 +3512,7 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Auto,
-            |_, _| unreachable!("type method skips SetTextContents"),
+            |_, _, _| unreachable!("type method skips SetTextContents"),
             || Some(1),
             |_| unreachable!("already focused"),
             |_| unreachable!("already focused"),
@@ -3365,6 +3525,7 @@ mod x11_cache_tests {
                     || async { None },
                 ))
             },
+            |_| unreachable!("type method skips submit_return"),
             |focus_bounds| {
                 focused_bounds = focus_bounds;
                 Ok(StepExecInfo {
@@ -3388,7 +3549,7 @@ mod x11_cache_tests {
                 false,
                 TextMethod::Auto,
                 FocusMode::Auto,
-                |_, _| Ok(false),
+                |_, _, _| Ok(false),
                 || Some(1),
                 |_| unreachable!("already focused"),
                 |_| unreachable!("already focused"),
@@ -3401,6 +3562,7 @@ mod x11_cache_tests {
                         || async { Some(moved) },
                     ))
                 },
+                |_| unreachable!("stale ref must not invoke submit_return"),
                 |_| unreachable!("stale ref must not invoke HID text entry"),
             )
             .unwrap_err();
@@ -3420,7 +3582,7 @@ mod x11_cache_tests {
             false,
             TextMethod::Paste,
             FocusMode::Auto,
-            |_, _| unreachable!("paste method skips SetTextContents"),
+            |_, _, _| unreachable!("paste method skips SetTextContents"),
             || Some(1),
             |_| unreachable!("already focused"),
             |_| unreachable!("already focused"),
@@ -3433,6 +3595,7 @@ mod x11_cache_tests {
                     || async { Some(moved) },
                 ))
             },
+            |_| unreachable!("timed-out GetState must not invoke submit_return"),
             |_| unreachable!("timed-out GetState must not invoke HID text entry"),
         )
         .unwrap_err();
@@ -3449,7 +3612,7 @@ mod x11_cache_tests {
             false,
             TextMethod::Paste,
             FocusMode::Auto,
-            |_, _| unreachable!("paste method skips SetTextContents"),
+            |_, _, _| unreachable!("paste method skips SetTextContents"),
             || Some(1),
             |_| unreachable!("already focused"),
             |_| unreachable!("already focused"),
@@ -3462,6 +3625,7 @@ mod x11_cache_tests {
                     std::future::pending::<Option<Rect>>,
                 ))
             },
+            |_| unreachable!("timed-out GetExtents must not invoke submit_return"),
             |_| unreachable!("timed-out GetExtents must not invoke HID text entry"),
         )
         .unwrap_err();
@@ -3479,11 +3643,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Auto,
             FocusMode::Auto,
-            |_, _| Ok(true),
+            |_, _, _| Ok(true),
             || unreachable!("background SetTextContents success must not query focused window"),
             |_| unreachable!("background SetTextContents success must not focus window"),
             |_| unreachable!("background SetTextContents success must not sleep"),
             |_, _| unreachable!("background SetTextContents success must not probe live bounds"),
+            |_| unreachable!("background SetTextContents success must not invoke submit_return"),
             |_| unreachable!("background SetTextContents success must not invoke HID entry"),
         )
         .unwrap();
@@ -3502,11 +3667,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Auto,
             FocusMode::Auto,
-            |_, _| unreachable!("fallback ref has no AT-SPI handle"),
+            |_, _, _| unreachable!("fallback ref has no AT-SPI handle"),
             || Some(1),
             |_| unreachable!("already focused"),
             |_| unreachable!("already focused"),
             atspi::resolve_entry,
+            |_| unreachable!("fallback ref must not invoke submit_return"),
             |focus_bounds| {
                 fallback_bounds = focus_bounds;
                 Ok(StepExecInfo {
@@ -3529,11 +3695,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Auto,
-            |_, _| unreachable!("ref-less set_text skips SetTextContents"),
+            |_, _, _| unreachable!("ref-less set_text skips SetTextContents"),
             || unreachable!("ref-less set_text must not query focused window"),
             |_| unreachable!("ref-less set_text must not focus window"),
             |_| unreachable!("ref-less set_text must not sleep"),
             |_, _| unreachable!("ref-less set_text must not resolve refs"),
+            |_| unreachable!("ref-less set_text must not invoke submit_return"),
             |focus_bounds| {
                 none_bounds = focus_bounds;
                 Ok(StepExecInfo {
@@ -3895,7 +4062,7 @@ mod x11_cache_tests {
                 false,
                 method,
                 focus_mode,
-                |_, _| {
+                |_, _, _| {
                     events.borrow_mut().push("set_editable_text".to_string());
                     Ok(false)
                 },
@@ -3916,6 +4083,7 @@ mod x11_cache_tests {
                     events.borrow_mut().push("resolve".to_string());
                     resolve_ok(rid, entry)
                 },
+                |_| unreachable!("submit=false must not invoke submit_return"),
                 |focus_bounds| {
                     let center = focus_bounds.expect("bounds").center();
                     events
@@ -3959,11 +4127,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Auto,
             FocusMode::Auto,
-            |_, _| Ok(false),
+            |_, _, _| Ok(false),
             || Some(7),
             |_| unreachable!("already-focused window must not call focus_window"),
             |_| unreachable!("already-focused window must not sleep"),
             resolve_ok,
+            |_| unreachable!("submit=false must not invoke submit_return"),
             |focus_bounds| {
                 assert_eq!(focus_bounds, Some(bounds));
                 hid_called = true;
@@ -3988,11 +4157,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Auto,
-            |_, _| unreachable!("type skips SetTextContents"),
+            |_, _, _| unreachable!("type skips SetTextContents"),
             || unreachable!("None window_id must not query focused window"),
             |_| unreachable!("None window_id must not call focus_window"),
             |_| unreachable!("None window_id must not sleep"),
             resolve_ok,
+            |_| unreachable!("submit=false must not invoke submit_return"),
             |_| {
                 hid_no_win = true;
                 Ok(StepExecInfo {
@@ -4016,11 +4186,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Auto,
             FocusMode::Auto,
-            |_, _| Ok(true),
+            |_, _, _| Ok(true),
             || unreachable!("semantic SetTextContents must not query focused window"),
             |_| unreachable!("semantic SetTextContents must not call focus_window"),
             |_| unreachable!("semantic SetTextContents must not sleep"),
             |_, _| unreachable!("semantic SetTextContents must not resolve bounds"),
+            |_| unreachable!("semantic SetTextContents with submit=false must not submit_return"),
             |_| unreachable!("semantic SetTextContents must not run HID"),
         )
         .unwrap();
@@ -4046,11 +4217,12 @@ mod x11_cache_tests {
                     false,
                     method,
                     FocusMode::Background,
-                    |_, _| Ok(false),
+                    |_, _, _| Ok(false),
                     || unreachable!("Background RequiresFocus must not query focused window"),
                     |_| unreachable!("Background RequiresFocus must not call focus_window"),
                     |_| unreachable!("Background RequiresFocus must not sleep"),
                     |_, _| unreachable!("Background RequiresFocus must not resolve bounds"),
+                    |_| unreachable!("Background RequiresFocus must not submit_return"),
                     |_| unreachable!("Background RequiresFocus must not run HID"),
                 )
                 .unwrap_err();
@@ -4067,11 +4239,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Ax,
             FocusMode::Auto,
-            |_, _| Ok(false),
+            |_, _, _| Ok(false),
             || unreachable!("method=ax failure must not query focused window"),
             |_| unreachable!("method=ax failure must not call focus_window"),
             |_| unreachable!("method=ax failure must not sleep"),
             |_, _| unreachable!("method=ax failure must not resolve bounds"),
+            |_| unreachable!("method=ax failure must not submit_return"),
             |_| unreachable!("method=ax failure must not run HID"),
         )
         .unwrap_err();
@@ -4089,11 +4262,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Background,
-            |_, _| unreachable!("type skips SetTextContents"),
+            |_, _, _| unreachable!("type skips SetTextContents"),
             || unreachable!("FocusMode::Background must not query focused window"),
             |_| unreachable!("FocusMode::Background must not call focus_window"),
             |_| unreachable!("FocusMode::Background must not sleep"),
             resolve_ok,
+            |_| unreachable!("submit=false must not invoke submit_return"),
             |_| {
                 xvfb_hid = true;
                 Ok(StepExecInfo {
@@ -4118,11 +4292,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Auto,
-            |_, _| unreachable!("type skips SetTextContents"),
+            |_, _, _| unreachable!("type skips SetTextContents"),
             || unreachable!("stop_flag must abort before querying focused window"),
             |_| unreachable!("stop_flag must abort before focus_window"),
             |_| unreachable!("stop_flag must abort before settle"),
             |_, _| unreachable!("stop_flag must abort before resolve"),
+            |_| unreachable!("stop_flag must abort before submit_return"),
             |_| unreachable!("stop_flag must abort before HID"),
         )
         .unwrap_err();
@@ -4138,11 +4313,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Type,
             FocusMode::Auto,
-            |_, _| unreachable!("type skips SetTextContents"),
+            |_, _, _| unreachable!("type skips SetTextContents"),
             || Some(99),
             |_| Ok(()),
             |_| Err(RpcError::new(ErrorCode::StoppedByUser, "aborted")),
             |_, _| unreachable!("settle abort must stop before resolve"),
+            |_| unreachable!("settle abort must stop before submit_return"),
             |_| unreachable!("settle abort must stop before HID"),
         )
         .unwrap_err();
@@ -4159,11 +4335,12 @@ mod x11_cache_tests {
             false,
             TextMethod::Paste,
             FocusMode::Auto,
-            |_, _| unreachable!("paste skips SetTextContents"),
+            |_, _, _| unreachable!("paste skips SetTextContents"),
             || None,
             |_| Err(RpcError::new(ErrorCode::BackendError, "no X11 display")),
             |_| unreachable!("failed best-effort focus_window must not sleep"),
             resolve_ok,
+            |_| unreachable!("submit=false must not invoke submit_return"),
             |_| {
                 hid_after_focus_err = true;
                 Ok(StepExecInfo {
@@ -4463,7 +4640,7 @@ mod x11_cache_tests {
                 false,
                 TextMethod::Auto,
                 FocusMode::Auto,
-                |_, _| {
+                |_, _, _| {
                     unreachable!(
                         "ref {rid} lacks ElementAction::SetValue and must skip SetTextContents"
                     )
@@ -4472,6 +4649,7 @@ mod x11_cache_tests {
                 |_| unreachable!("already focused"),
                 |_| unreachable!("already focused"),
                 resolve_ok,
+                |_| unreachable!("submit=false must not invoke submit_return"),
                 |focus_bounds| {
                     hid_bounds = focus_bounds;
                     Ok(StepExecInfo {
@@ -4498,7 +4676,7 @@ mod x11_cache_tests {
                     false,
                     method,
                     focus_mode,
-                    |_, _| {
+                    |_, _, _| {
                         unreachable!(
                             "ref {rid} lacks ElementAction::SetValue and must skip SetTextContents"
                         )
@@ -4507,6 +4685,7 @@ mod x11_cache_tests {
                     |_| unreachable!("RequiresFocus must not focus window"),
                     |_| unreachable!("RequiresFocus must not settle"),
                     |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                    |_| unreachable!("RequiresFocus must not invoke submit_return"),
                     |_| unreachable!("RequiresFocus must not run HID"),
                 )
                 .unwrap_err();
@@ -4550,11 +4729,12 @@ mod x11_cache_tests {
                     false,
                     method,
                     focus_mode,
-                    |_, _| Err(make_err()),
+                    |_, _, _| Err(make_err()),
                     || unreachable!("{expected_code:?} must not query focused window"),
                     |_| unreachable!("{expected_code:?} must not focus window"),
                     |_| unreachable!("{expected_code:?} must not settle"),
                     |_, _| unreachable!("{expected_code:?} must not resolve bounds"),
+                    |_| unreachable!("{expected_code:?} must not invoke submit_return"),
                     |_| unreachable!("{expected_code:?} must not run HID"),
                 )
                 .unwrap_err();
@@ -4581,7 +4761,7 @@ mod x11_cache_tests {
             false,
             TextMethod::Auto,
             FocusMode::Auto,
-            |_, _| {
+            |_, _, _| {
                 Err(RpcError::new(
                     ErrorCode::BackendError,
                     "SetTextContents failed",
@@ -4591,6 +4771,7 @@ mod x11_cache_tests {
             |_| unreachable!("already focused"),
             |_| unreachable!("already focused"),
             resolve_ok,
+            |_| unreachable!("submit=false must not invoke submit_return"),
             |_| {
                 hid_after_err = true;
                 Ok(StepExecInfo {
@@ -4617,7 +4798,7 @@ mod x11_cache_tests {
                 false,
                 method,
                 focus_mode,
-                |_, _| {
+                |_, _, _| {
                     Err(RpcError::new(
                         ErrorCode::BackendError,
                         "SetTextContents failed",
@@ -4627,11 +4808,587 @@ mod x11_cache_tests {
                 |_| unreachable!("RequiresFocus must not focus window"),
                 |_| unreachable!("RequiresFocus must not settle"),
                 |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                |_| unreachable!("RequiresFocus must not invoke submit_return"),
                 |_| unreachable!("RequiresFocus must not run HID"),
             )
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::RequiresFocus);
         }
+    }
+
+    #[test]
+    fn set_text_with_supports_background_append_and_fail_closed_semantic_submit() {
+        let x11 = SessionKind::X11 {
+            display: ":99998".into(),
+        };
+        let wayland = SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        };
+        let xvfb = SessionKind::HeadlessXvfb {
+            display: ":99998".into(),
+        };
+        let stop = AtomicBool::new(false);
+        let bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let moved = Rect {
+            x: 300.0,
+            y: 400.0,
+            width: 120.0,
+            height: 40.0,
+        };
+        let refs = LinuxRefStore::new();
+        let mut entries = std::collections::HashMap::new();
+        let mut editable = make_test_ref_entry(
+            "@e1",
+            ":1.42",
+            "/org/a11y/atspi/accessible/1",
+            Some(bounds),
+            None,
+        );
+        editable.window_id = Some(7);
+        editable.actions = vec![ElementAction::SetValue];
+        entries.insert("@e1".into(), editable);
+        refs.insert("s_append_submit", entries);
+
+        let resolve_moved = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(moved),
+                actions: entry.actions,
+            })
+        };
+
+        // 1. replace=false, submit=false succeeds in zero-focus background mode and method="ax"
+        //    across X11, Wayland, and HeadlessXvfb without querying/focusing windows, resolving
+        //    bounds, submitting Return, or invoking HID.
+        for (sess, method, focus_mode) in [
+            (&x11, TextMethod::Auto, FocusMode::Background),
+            (&wayland, TextMethod::Auto, FocusMode::Background),
+            (&x11, TextMethod::Ax, FocusMode::Background),
+            (&x11, TextMethod::Ax, FocusMode::Auto),
+            (&xvfb, TextMethod::Ax, FocusMode::Background),
+            (&x11, TextMethod::Auto, FocusMode::Auto),
+        ] {
+            let mut seen_replace = None;
+            let info = set_text_with(
+                sess,
+                &refs,
+                &stop,
+                Some("@e1"),
+                " appended",
+                false,
+                false,
+                method,
+                focus_mode,
+                |_, txt, replace| {
+                    assert_eq!(txt, " appended");
+                    seen_replace = Some(replace);
+                    Ok(true)
+                },
+                || unreachable!("background append must not query focused window"),
+                |_| unreachable!("background append must not focus window"),
+                |_| unreachable!("background append must not settle"),
+                |_, _| unreachable!("background append must not resolve bounds"),
+                |_| unreachable!("submit=false must not submit_return"),
+                |_| unreachable!("background append must not run HID"),
+            )
+            .unwrap();
+            assert!(info.used_background);
+            assert_eq!(seen_replace, Some(false));
+        }
+
+        // 2. replace=false when Text.GetText is unavailable (set_editable_text -> Ok(false)):
+        //    returns RequiresFocus under Background/Ax, and falls back to HID under Auto/Auto.
+        for (method, focus_mode) in [
+            (TextMethod::Auto, FocusMode::Background),
+            (TextMethod::Ax, FocusMode::Auto),
+            (TextMethod::Ax, FocusMode::Background),
+        ] {
+            let err = set_text_with(
+                &x11,
+                &refs,
+                &stop,
+                Some("@e1"),
+                " appended",
+                false,
+                false,
+                method,
+                focus_mode,
+                |_, _, replace| {
+                    assert!(!replace);
+                    Ok(false)
+                },
+                || unreachable!("RequiresFocus must not query focused window"),
+                |_| unreachable!("RequiresFocus must not focus window"),
+                |_| unreachable!("RequiresFocus must not settle"),
+                |_, _| unreachable!("RequiresFocus must not resolve bounds"),
+                |_| unreachable!("RequiresFocus must not submit_return"),
+                |_| unreachable!("RequiresFocus must not run HID"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RequiresFocus);
+        }
+
+        let mut hid_fallback_bounds = None;
+        let info = set_text_with(
+            &x11,
+            &refs,
+            &stop,
+            Some("@e1"),
+            " appended",
+            false,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _, replace| {
+                assert!(!replace);
+                Ok(false)
+            },
+            || Some(7),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
+            resolve_moved,
+            |_| unreachable!("submit=false must not submit_return"),
+            |focus_bounds| {
+                hid_fallback_bounds = focus_bounds;
+                Ok(StepExecInfo {
+                    detail: "typed".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(!info.used_background);
+        assert_eq!(hid_fallback_bounds, Some(moved));
+
+        // 3. submit=true fails closed BEFORE calling set_editable_text (never mutates text!)
+        //    under interactive FocusMode::Background (X11/Wayland) and under TextMethod::Ax
+        //    (including HeadlessXvfb and Auto/Foreground modes).
+        for (sess, method, focus_mode, replace) in [
+            (&x11, TextMethod::Auto, FocusMode::Background, true),
+            (&x11, TextMethod::Auto, FocusMode::Background, false),
+            (&wayland, TextMethod::Auto, FocusMode::Background, true),
+            (&wayland, TextMethod::Auto, FocusMode::Background, false),
+            (&x11, TextMethod::Ax, FocusMode::Background, true),
+            (&x11, TextMethod::Ax, FocusMode::Auto, true),
+            (&x11, TextMethod::Ax, FocusMode::Foreground, false),
+            (&wayland, TextMethod::Ax, FocusMode::Auto, true),
+            (&xvfb, TextMethod::Ax, FocusMode::Background, true),
+            (&xvfb, TextMethod::Ax, FocusMode::Auto, false),
+        ] {
+            let err = set_text_with(
+                sess,
+                &refs,
+                &stop,
+                Some("@e1"),
+                "hello",
+                replace,
+                true,
+                method,
+                focus_mode,
+                |_, _, _| unreachable!("submit=true must fail closed before mutating text"),
+                || unreachable!("fail-closed submit must not query focused window"),
+                |_| unreachable!("fail-closed submit must not focus window"),
+                |_| unreachable!("fail-closed submit must not settle"),
+                |_, _| unreachable!("fail-closed submit must not resolve bounds"),
+                |_| unreachable!("fail-closed submit must not submit_return"),
+                |_| unreachable!("fail-closed submit must not run HID"),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RequiresFocus,
+                "sess={sess:?} method={method:?} focus_mode={focus_mode:?} replace={replace}"
+            );
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        }
+
+        // 4. submit=true under TextMethod::Auto with interactive Auto/Foreground writes via
+        //    SetTextContents first, then focuses window (capturing Auto batch focus), resolves
+        //    live bounds, clicks center, and sends Return WITHOUT Ctrl+A or clipboard/typing.
+        for (sess, focus_mode, replace) in [
+            (&x11, FocusMode::Auto, true),
+            (&x11, FocusMode::Auto, false),
+            (&wayland, FocusMode::Foreground, true),
+            (&wayland, FocusMode::Foreground, false),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let info = set_text_with(
+                sess,
+                &refs,
+                &stop,
+                Some("@e1"),
+                "hello\n世界",
+                replace,
+                true,
+                TextMethod::Auto,
+                focus_mode,
+                |_, txt, rep| {
+                    assert_eq!(txt, "hello\n世界");
+                    assert_eq!(rep, replace);
+                    events.borrow_mut().push(format!("set_editable({rep})"));
+                    Ok(true)
+                },
+                || {
+                    events.borrow_mut().push("focused_check".to_string());
+                    Some(99)
+                },
+                |wid| {
+                    events.borrow_mut().push(format!("focus({wid})"));
+                    Ok(())
+                },
+                |dur| {
+                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                    events.borrow_mut().push("settle".to_string());
+                    Ok(())
+                },
+                |rid, entry| {
+                    events.borrow_mut().push("resolve".to_string());
+                    resolve_moved(rid, entry)
+                },
+                |focus_bounds| {
+                    run_hid_submit_sequence(
+                        &stop,
+                        focus_bounds,
+                        |pt| {
+                            events
+                                .borrow_mut()
+                                .push(format!("click({:.0},{:.0})", pt.x, pt.y));
+                            Ok(())
+                        },
+                        |combo| {
+                            assert_eq!(combo.key, KeyCode::Return);
+                            assert!(combo.modifiers.is_empty());
+                            events.borrow_mut().push("key(Return)".to_string());
+                            Ok(())
+                        },
+                        |dur| {
+                            assert_eq!(dur, HID_CLICK_FOCUS_SETTLE);
+                            Ok(())
+                        },
+                    )
+                },
+                |_| unreachable!("SetTextContents+Return must not invoke full HID paste/typing"),
+            )
+            .unwrap();
+            assert!(!info.used_background);
+            assert!(info.detail.contains("AT-SPI SetTextContents + Return"));
+            assert_eq!(
+                events.into_inner(),
+                vec![
+                    format!("set_editable({replace})"),
+                    "focused_check".to_string(),
+                    "focus(7)".to_string(),
+                    "settle".to_string(),
+                    "resolve".to_string(),
+                    "click(360,420)".to_string(),
+                    "key(Return)".to_string(),
+                ],
+                "sess={sess:?} focus_mode={focus_mode:?} replace={replace}"
+            );
+        }
+
+        // 5. HeadlessXvfb under TextMethod::Auto + FocusMode::Background allows SetTextContents
+        //    + Return (skipping window focus/settle while still resolving live bounds and sending
+        //    click + Return without Ctrl+A or clipboard/typing).
+        let events = std::cell::RefCell::new(Vec::new());
+        let info = set_text_with(
+            &xvfb,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "xvfb submit",
+            false,
+            true,
+            TextMethod::Auto,
+            FocusMode::Background,
+            |_, _, rep| {
+                assert!(!rep);
+                events.borrow_mut().push("set_editable(false)".to_string());
+                Ok(true)
+            },
+            || unreachable!("FocusMode::Background must not query focused window"),
+            |_| unreachable!("FocusMode::Background must not focus window"),
+            |_| unreachable!("FocusMode::Background must not settle"),
+            |rid, entry| {
+                events.borrow_mut().push("resolve".to_string());
+                resolve_moved(rid, entry)
+            },
+            |focus_bounds| {
+                run_hid_submit_sequence(
+                    &stop,
+                    focus_bounds,
+                    |pt| {
+                        events
+                            .borrow_mut()
+                            .push(format!("click({:.0},{:.0})", pt.x, pt.y));
+                        Ok(())
+                    },
+                    |combo| {
+                        assert_eq!(combo.key, KeyCode::Return);
+                        events.borrow_mut().push("key(Return)".to_string());
+                        Ok(())
+                    },
+                    |dur| {
+                        assert_eq!(dur, HID_CLICK_FOCUS_SETTLE);
+                        Ok(())
+                    },
+                )
+            },
+            |_| unreachable!("SetTextContents+Return must not invoke full HID paste/typing"),
+        )
+        .unwrap();
+        assert!(!info.used_background);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "set_editable(false)".to_string(),
+                "resolve".to_string(),
+                "click(360,420)".to_string(),
+                "key(Return)".to_string(),
+            ]
+        );
+
+        // 6. Auto batch focus capture: SetTextContents+Return captures Auto batch focus both when
+        //    borrowing window focus and when the window is already focused (via submit_return),
+        //    while zero-focus append and fail-closed submit do NOT capture batch focus.
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+
+        let pt = Point { x: 10.0, y: 20.0 };
+        let prev = SavedFocusWindow::X11(42);
+        let other = SavedFocusWindow::X11(7);
+        for (already_focused, label) in [
+            (false, "submit borrows window focus"),
+            (
+                true,
+                "submit borrows click+Return focus on already-focused window",
+            ),
+        ] {
+            let backend = backend_with_session(x11.clone());
+            let ops = FakeBatchFocusOps::new(
+                Some(pt),
+                Some(prev.clone()),
+                Some(other.clone()),
+                vec![prev.clone()],
+            );
+            {
+                let _guard = begin_action_batch_with_ops(
+                    &backend.batch_focus,
+                    FocusMode::Auto,
+                    Arc::clone(&backend.stop_flag),
+                    Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+                )
+                .unwrap();
+
+                // Zero-focus append does not capture batch focus.
+                set_text_with(
+                    &x11,
+                    &refs,
+                    &backend.stop_flag,
+                    Some("@e1"),
+                    "bg",
+                    false,
+                    false,
+                    TextMethod::Auto,
+                    FocusMode::Auto,
+                    |_, _, _| Ok(true),
+                    || unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _| unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                assert!(
+                    ops.events().is_empty(),
+                    "{label}: bg append must not capture"
+                );
+
+                // Semantic SetTextContents + Return captures batch focus exactly once.
+                set_text_with(
+                    &x11,
+                    &refs,
+                    &backend.stop_flag,
+                    Some("@e1"),
+                    "go",
+                    true,
+                    true,
+                    TextMethod::Auto,
+                    FocusMode::Auto,
+                    |_, _, _| Ok(true),
+                    || if already_focused { Some(7) } else { Some(42) },
+                    |_| {
+                        backend.capture_batch_focus_if_needed(FocusMode::Auto);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                    resolve_moved,
+                    |_| {
+                        backend.capture_batch_focus_if_needed(FocusMode::Auto);
+                        Ok(())
+                    },
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                assert_eq!(
+                    ops.events(),
+                    vec![FakeEvent::Capture],
+                    "{label}: SetTextContents+Return must capture batch focus once"
+                );
+            }
+            assert_eq!(
+                ops.events(),
+                vec![
+                    FakeEvent::Capture,
+                    FakeEvent::RestoreCursor(pt),
+                    FakeEvent::ActiveWindow,
+                    FakeEvent::WindowExists(prev.clone()),
+                    FakeEvent::FocusWindow(prev.clone()),
+                ],
+                "{label}: Drop must restore prior focus and cursor"
+            );
+        }
+
+        // 7. Timeout / StoppedByUser during replace=false or submit=true propagate without HID,
+        //    and errors during submit focus/resolve/return after SetTextContents succeeded never
+        //    fall back to run_hid (avoiding double text entry).
+        for (code, replace, submit) in [
+            (ErrorCode::Timeout, false, false),
+            (ErrorCode::StoppedByUser, false, false),
+            (ErrorCode::Timeout, true, true),
+            (ErrorCode::StoppedByUser, false, true),
+        ] {
+            let err = set_text_with(
+                &x11,
+                &refs,
+                &stop,
+                Some("@e1"),
+                "hello",
+                replace,
+                submit,
+                TextMethod::Auto,
+                FocusMode::Auto,
+                |_, _, _| Err(RpcError::new(code, "atspi error")),
+                || unreachable!("{code:?} must not query focused window"),
+                |_| unreachable!("{code:?} must not focus window"),
+                |_| unreachable!("{code:?} must not settle"),
+                |_, _| unreachable!("{code:?} must not resolve bounds"),
+                |_| unreachable!("{code:?} must not submit_return"),
+                |_| unreachable!("{code:?} must not run HID"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, code);
+        }
+
+        let err = set_text_with(
+            &x11,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            true,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _, _| Ok(true),
+            || Some(7),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
+            |_, _| Err(RpcError::new(ErrorCode::StaleRef, "ref vanished")),
+            |_| unreachable!("StaleRef must stop before submit_return"),
+            |_| unreachable!("post-SetTextContents error must not fall back to HID"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+
+        // Missing/empty bounds after SetTextContents+submit returns NotFound without running HID.
+        let err = set_text_with(
+            &x11,
+            &refs,
+            &stop,
+            Some("@e1"),
+            "hello",
+            true,
+            true,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _, _| Ok(true),
+            || Some(7),
+            |_| unreachable!("already focused"),
+            |_| unreachable!("already focused"),
+            |rid, entry| {
+                Ok(ResolvedRef {
+                    ref_id: rid.to_string(),
+                    app: entry.app,
+                    window_id: entry.window_id,
+                    bounds: None,
+                    actions: entry.actions,
+                })
+            },
+            |_| unreachable!("missing bounds must stop before submit_return"),
+            |_| unreachable!("post-SetTextContents error must not fall back to HID"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        // Latched stop_flag aborts before SetTextContents mutates text.
+        let stopped = AtomicBool::new(true);
+        let err = set_text_with(
+            &x11,
+            &refs,
+            &stopped,
+            Some("@e1"),
+            "hello",
+            false,
+            false,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            |_, _, _| unreachable!("stop_flag must abort before SetTextContents"),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // run_hid_submit_sequence aborts between click and Return when stop_flag flips.
+        let mid_stop = AtomicBool::new(false);
+        let err = run_hid_submit_sequence(
+            &mid_stop,
+            moved,
+            |pt| {
+                assert_eq!(pt, moved.center());
+                mid_stop.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| unreachable!("stop_flag flipped during click must abort before Return"),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // run_hid_submit_sequence also propagates settle aborts before sending Return.
+        let err = run_hid_submit_sequence(
+            &stop,
+            moved,
+            |_| Ok(()),
+            |_| unreachable!("settle abort must stop before Return"),
+            |_| Err(RpcError::new(ErrorCode::StoppedByUser, "aborted")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
     }
 
     #[test]
