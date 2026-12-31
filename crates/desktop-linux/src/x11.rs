@@ -34,6 +34,8 @@ use crate::subprocess::{
 };
 
 const X11_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
+const X11_PRE_PASTE_SETTLE: Duration = Duration::from_millis(20);
+const X11_POST_PASTE_SETTLE: Duration = Duration::from_millis(45);
 
 const XK_SHIFT_L: u32 = 0xffe1;
 const XK_CONTROL_L: u32 = 0xffe3;
@@ -1025,7 +1027,7 @@ impl X11Session {
         Ok(typed)
     }
 
-    /// Save clipboard, write `text` via `xclip`/`xsel`, send `Ctrl+V`, and restore previous clipboard.
+    /// Save clipboard, write `text` via `xclip`/`xsel`, send `Ctrl+V`, and restore or clear clipboard.
     pub fn paste_text_via_clipboard(
         &self,
         stop_flag: &AtomicBool,
@@ -1033,23 +1035,15 @@ impl X11Session {
         xauth_path: Option<&Path>,
         text: &str,
     ) -> Result<(), RpcError> {
-        check_stopped(stop_flag)?;
-        let prev = read_x11_clipboard(display, xauth_path).ok();
-        write_x11_clipboard(display, xauth_path, text)?;
-        std::thread::sleep(Duration::from_millis(20));
-        let paste_combo = KeyCombo {
-            key: desktop_proto::KeyCode::V,
-            modifiers: Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        };
-        let res = self.press_key_combo(stop_flag, paste_combo, 1);
-        std::thread::sleep(Duration::from_millis(45));
-        if let Some(old) = prev {
-            let _ = write_x11_clipboard(display, xauth_path, &old);
-        }
-        res.map(|_| ())
+        paste_text_via_clipboard_with(
+            stop_flag,
+            text,
+            || read_x11_clipboard(display, xauth_path).ok(),
+            |val| write_x11_clipboard(display, xauth_path, val),
+            || clear_x11_clipboard(display, xauth_path),
+            |combo| self.press_key_combo(stop_flag, combo, 1).map(|_| ()),
+            |dur| crate::wayland::sleep_abortable(stop_flag, dur),
+        )
     }
 
     // ---- Internal helpers ----
@@ -1496,6 +1490,121 @@ fn write_x11_clipboard_with(
     ))
 }
 
+struct ClipboardClearTool<'a> {
+    bin: &'a OsStr,
+    args: &'a [&'a str],
+    stdin: Option<&'a [u8]>,
+}
+
+/// Clear X11 clipboard contents using `xsel -cb` or empty-stdin `xclip -i -selection clipboard`.
+pub fn clear_x11_clipboard(display: &str, xauth_path: Option<&Path>) -> Result<(), RpcError> {
+    clear_x11_clipboard_with(
+        display,
+        xauth_path,
+        &[
+            ClipboardClearTool {
+                bin: OsStr::new("xsel"),
+                args: &["-cb"],
+                stdin: None,
+            },
+            ClipboardClearTool {
+                bin: OsStr::new("xclip"),
+                args: &["-i", "-selection", "clipboard"],
+                stdin: Some(b"".as_slice()),
+            },
+        ],
+        X11_CLIPBOARD_TIMEOUT,
+    )
+}
+
+fn clear_x11_clipboard_with(
+    display: &str,
+    xauth_path: Option<&Path>,
+    tools: &[ClipboardClearTool<'_>],
+    timeout: Duration,
+) -> Result<(), RpcError> {
+    let mut last_timeout: Option<RpcError> = None;
+    for tool in tools {
+        let mut cmd = Command::new(tool.bin);
+        cmd.args(tool.args).env("DISPLAY", display);
+        if let Some(auth) = xauth_path {
+            cmd.env("XAUTHORITY", auth);
+        }
+        // Preserve Stdio::null() on stdout/stderr so xclip's forked selection-owner child
+        // does not hold captured pipes open after the parent exits.
+        match run_command_with_timeout(cmd, tool.stdin, OutputMode::Null, timeout) {
+            Ok(out) if out.status.success() && out.stdin_error.is_none() => {
+                return Ok(());
+            }
+            Err(SubprocessError::TimedOut {
+                timeout: elapsed,
+                pid,
+            }) => {
+                let tool_name = tool.bin.to_string_lossy();
+                tracing::warn!(
+                    tool = %tool_name,
+                    pid,
+                    timeout_ms = elapsed.as_millis(),
+                    "X11 clipboard clear helper timed out"
+                );
+                last_timeout = Some(timeout_rpc_error(
+                    &tool_name,
+                    elapsed,
+                    "The X11 server or clipboard helper did not respond in time; verify DISPLAY is responsive and retry.",
+                ));
+            }
+            Ok(_) | Err(SubprocessError::Spawn(_) | SubprocessError::Wait(_)) => {}
+        }
+    }
+    if let Some(timeout_err) = last_timeout {
+        return Err(timeout_err);
+    }
+    Err(RpcError::with_next(
+        ErrorCode::BackendError,
+        "unable to clear X11 clipboard (neither xsel nor xclip succeeded)",
+        "Install xsel or xclip (`sudo apt install xclip`).",
+    ))
+}
+
+fn paste_text_via_clipboard_with<FRead, FWrite, FClear, FPaste, FSettle>(
+    stop_flag: &AtomicBool,
+    text: &str,
+    read_clip: FRead,
+    mut write_clip: FWrite,
+    clear_clip: FClear,
+    send_paste_combo: FPaste,
+    mut settle: FSettle,
+) -> Result<(), RpcError>
+where
+    FRead: FnOnce() -> Option<String>,
+    FWrite: FnMut(&str) -> Result<(), RpcError>,
+    FClear: FnOnce() -> Result<(), RpcError>,
+    FPaste: FnOnce(KeyCombo) -> Result<(), RpcError>,
+    FSettle: FnMut(Duration) -> Result<(), RpcError>,
+{
+    check_stopped(stop_flag)?;
+    let prev = read_clip();
+    write_clip(text)?;
+    let paste_res = (|| -> Result<(), RpcError> {
+        settle(X11_PRE_PASTE_SETTLE)?;
+        send_paste_combo(KeyCombo {
+            key: desktop_proto::KeyCode::V,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        })?;
+        settle(X11_POST_PASTE_SETTLE)?;
+        Ok(())
+    })();
+    if let Some(old) = prev {
+        let _ = write_clip(&old);
+    } else {
+        let _ = clear_clip();
+    }
+    paste_res
+}
+
 struct X11Keymap {
     map: HashMap<u32, (u8, bool)>,
 }
@@ -1898,5 +2007,314 @@ mod tests {
         .expect_err("write timeout without working fallback should return Timeout");
         assert_eq!(err.code, ErrorCode::Timeout);
         assert!(err.next.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn x11_clear_clipboard_passes_env_bounds_timeouts_and_falls_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xauth = dir.path().join("xauth.cookie");
+        let clear_out = dir.path().join("clear.out");
+        let bg_pid_file = dir.path().join("clear.bg.pid");
+
+        let xsel_ok = write_executable_script(
+            dir.path(),
+            "xsel-clear-ok",
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s|%s' \"$DISPLAY\" \"$XAUTHORITY\" \"$*\" > '{}'\n",
+                clear_out.display()
+            ),
+        );
+        let xclip_empty_ok = write_executable_script(
+            dir.path(),
+            "xclip-clear-ok",
+            &format!(
+                "#!/bin/sh\nprintf '%s|' \"$DISPLAY\" > '{}'\ncat >> '{}'\nsleep 30 </dev/null & echo $! > '{}'\nexit 0\n",
+                clear_out.display(),
+                clear_out.display(),
+                bg_pid_file.display()
+            ),
+        );
+        let clear_fail = write_executable_script(dir.path(), "clear-fail", "#!/bin/sh\nexit 1\n");
+        let clear_slow =
+            write_executable_script(dir.path(), "clear-slow", "#!/bin/sh\nexec sleep 60\n");
+
+        // 1. Primary xsel-style clear passes DISPLAY + XAUTHORITY and args without stdin.
+        clear_x11_clipboard_with(
+            ":99",
+            Some(&xauth),
+            &[ClipboardClearTool {
+                bin: xsel_ok.as_os_str(),
+                args: &["-cb"],
+                stdin: None,
+            }],
+            Duration::from_secs(2),
+        )
+        .expect("xsel clear ok");
+        assert_eq!(
+            std::fs::read_to_string(&clear_out).expect("read clear out"),
+            format!(":99|{}|-cb", xauth.display())
+        );
+
+        // 2. Empty-stdin xclip clear passes DISPLAY + empty stdin and does not hang on a forked
+        //    selection-owner child.
+        let start = std::time::Instant::now();
+        clear_x11_clipboard_with(
+            ":42",
+            None,
+            &[ClipboardClearTool {
+                bin: xclip_empty_ok.as_os_str(),
+                args: &["-i", "-selection", "clipboard"],
+                stdin: Some(b"".as_slice()),
+            }],
+            Duration::from_secs(3),
+        )
+        .expect("xclip empty-stdin clear ok");
+        if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
+            let trimmed = bg_pid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("kill").args(["-9", trimmed]).status();
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(&clear_out).expect("read xclip clear out"),
+            ":42|"
+        );
+
+        // 3. Primary tool timeout falls through cleanly to working fallback tool.
+        let start = std::time::Instant::now();
+        clear_x11_clipboard_with(
+            ":43",
+            None,
+            &[
+                ClipboardClearTool {
+                    bin: clear_slow.as_os_str(),
+                    args: &["-cb"],
+                    stdin: None,
+                },
+                ClipboardClearTool {
+                    bin: xclip_empty_ok.as_os_str(),
+                    args: &["-i", "-selection", "clipboard"],
+                    stdin: Some(b"".as_slice()),
+                },
+            ],
+            Duration::from_millis(300),
+        )
+        .expect("xclip empty-stdin fallback after xsel timeout");
+        if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
+            let trimmed = bg_pid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("kill").args(["-9", trimmed]).status();
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(&clear_out).expect("read xclip fallback clear out"),
+            ":43|"
+        );
+
+        // 4. Timeout with no working fallback maps to ErrorCode::Timeout with actionable next.
+        let err = clear_x11_clipboard_with(
+            ":42",
+            None,
+            &[
+                ClipboardClearTool {
+                    bin: clear_slow.as_os_str(),
+                    args: &["-cb"],
+                    stdin: None,
+                },
+                ClipboardClearTool {
+                    bin: clear_fail.as_os_str(),
+                    args: &["-i", "-selection", "clipboard"],
+                    stdin: Some(b"".as_slice()),
+                },
+            ],
+            Duration::from_millis(120),
+        )
+        .expect_err("clear timeout without working fallback should return Timeout");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.is_some());
+
+        // 5. All tools failing non-zero without timeout returns BackendError with actionable next.
+        let err = clear_x11_clipboard_with(
+            ":42",
+            None,
+            &[ClipboardClearTool {
+                bin: clear_fail.as_os_str(),
+                args: &["-cb"],
+                stdin: None,
+            }],
+            Duration::from_secs(2),
+        )
+        .expect_err("clear non-zero failure should return BackendError");
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(err.next.is_some());
+    }
+
+    #[test]
+    fn x11_paste_saves_pastes_restores_clears_and_honors_stop_flag() {
+        let stop = AtomicBool::new(false);
+        let log = std::cell::RefCell::new(Vec::new());
+
+        // 1. Happy path with prior clipboard: reads, writes, settles 20ms, Ctrl+V, settles 45ms,
+        //    and restores prior clipboard without calling clear.
+        paste_text_via_clipboard_with(
+            &stop,
+            "hello café",
+            || {
+                log.borrow_mut().push("read".into());
+                Some("previous".into())
+            },
+            |s| {
+                log.borrow_mut().push(format!("write({s})"));
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("clear".into());
+                Ok(())
+            },
+            |combo| {
+                assert_eq!(combo.key, desktop_proto::KeyCode::V);
+                assert!(combo.modifiers.ctrl);
+                log.borrow_mut().push("ctrl+v".into());
+                Ok(())
+            },
+            |dur| {
+                log.borrow_mut()
+                    .push(format!("sleep({}ms)", dur.as_millis()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                "read",
+                "write(hello café)",
+                "sleep(20ms)",
+                "ctrl+v",
+                "sleep(45ms)",
+                "write(previous)",
+            ]
+        );
+
+        // 2. Empty/absent prior clipboard clears pasted text instead of leaking it on clipboard.
+        let mut cleared = false;
+        paste_text_via_clipboard_with(
+            &stop,
+            "s3cr3t",
+            || None,
+            |_| Ok(()),
+            || {
+                cleared = true;
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(cleared);
+
+        // 3. Ctrl+V error still restores prior clipboard when Some and skips post-paste settle.
+        let writes = std::cell::RefCell::new(Vec::new());
+        let mut settle_calls = 0usize;
+        let err = paste_text_via_clipboard_with(
+            &stop,
+            "new",
+            || Some("orig".into()),
+            |s| {
+                writes.borrow_mut().push(s.to_string());
+                Ok(())
+            },
+            || unreachable!("should restore previous text, not clear"),
+            |_| Err(RpcError::new(ErrorCode::BackendError, "xtest failed")),
+            |_| {
+                settle_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert_eq!(settle_calls, 1);
+        assert_eq!(writes.into_inner(), vec!["new", "orig"]);
+
+        // 4. Ctrl+V error still clears clipboard when prior clipboard was absent (None).
+        let mut cleared_on_err = false;
+        let err = paste_text_via_clipboard_with(
+            &stop,
+            "secret-on-err",
+            || None,
+            |_| Ok(()),
+            || {
+                cleared_on_err = true;
+                Ok(())
+            },
+            |_| Err(RpcError::new(ErrorCode::BackendError, "xtest failed")),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+        assert!(cleared_on_err);
+
+        // 5. Stop latched before paste never touches clipboard or sleeps.
+        let stopped = AtomicBool::new(true);
+        let err = paste_text_via_clipboard_with(
+            &stopped,
+            "new",
+            || unreachable!("must not read clipboard when stopped"),
+            |_| unreachable!("must not write clipboard when stopped"),
+            || unreachable!("must not clear clipboard when stopped"),
+            |_| unreachable!("must not send Ctrl+V when stopped"),
+            |_| unreachable!("must not sleep when stopped"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 6. Stop latched during pre-paste settle aborts before Ctrl+V and restores prior value
+        //    using real sleep_abortable.
+        let pre_stop = AtomicBool::new(false);
+        let pre_writes = std::cell::RefCell::new(Vec::new());
+        let err = paste_text_via_clipboard_with(
+            &pre_stop,
+            "new",
+            || Some("orig".into()),
+            |s| {
+                pre_writes.borrow_mut().push(s.to_string());
+                if s == "new" {
+                    pre_stop.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+            || unreachable!("should restore previous text, not clear"),
+            |_| unreachable!("must not send Ctrl+V after pre-paste stop"),
+            |dur| crate::wayland::sleep_abortable(&pre_stop, dur),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert_eq!(pre_writes.into_inner(), vec!["new", "orig"]);
+
+        // 7. Stop latched during post-paste settle aborts and still clears empty prior clipboard
+        //    using real sleep_abortable.
+        let post_stop = AtomicBool::new(false);
+        let mut post_cleared = false;
+        let err = paste_text_via_clipboard_with(
+            &post_stop,
+            "secret-post-stop",
+            || None,
+            |_| Ok(()),
+            || {
+                post_cleared = true;
+                Ok(())
+            },
+            |_| {
+                post_stop.store(true, Ordering::Release);
+                Ok(())
+            },
+            |dur| crate::wayland::sleep_abortable(&post_stop, dur),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(post_cleared);
     }
 }
