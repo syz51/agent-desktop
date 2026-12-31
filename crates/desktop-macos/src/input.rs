@@ -664,10 +664,34 @@ fn click_point_raw(
 pub fn hover_point(
     stop: &AtomicBool,
     paused: &AtomicBool,
+    batch: Option<&BatchFocusHandle>,
     point: Point,
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
     require_accessibility()?;
+    hover_point_with(stop, paused, batch, point, focus_mode, |pt| {
+        let src = event_source()?;
+        let ev = make_mouse(
+            &src,
+            K_CG_EVENT_MOUSE_MOVED,
+            CGPoint { x: pt.x, y: pt.y },
+            K_CG_MOUSE_BUTTON_LEFT,
+        )?;
+        post_event(ev, Modifiers::default(), stop, paused)
+    })
+}
+
+fn hover_point_with<FPostMove>(
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    batch: Option<&BatchFocusHandle>,
+    point: Point,
+    focus_mode: FocusMode,
+    post_move: FPostMove,
+) -> Result<StepExecInfo, RpcError>
+where
+    FPostMove: FnOnce(Point) -> Result<(), RpcError>,
+{
     if focus_mode == FocusMode::Background {
         return Err(RpcError::with_next(
             ErrorCode::RequiresFocus,
@@ -675,17 +699,8 @@ pub fn hover_point(
             "Retry with focus_mode=\"auto\" or focus_mode=\"foreground\".",
         ));
     }
-    let src = event_source()?;
-    let ev = make_mouse(
-        &src,
-        K_CG_EVENT_MOUSE_MOVED,
-        CGPoint {
-            x: point.x,
-            y: point.y,
-        },
-        K_CG_MOUSE_BUTTON_LEFT,
-    )?;
-    post_event(ev, Modifiers::default(), stop, paused)?;
+    let _guard = FocusRestoreGuard::enter(None, focus_mode, stop, paused, batch);
+    post_move(point)?;
     Ok(StepExecInfo {
         detail: format!("hovered ({:.0}, {:.0})", point.x, point.y),
         used_background: false,
@@ -1514,12 +1529,16 @@ fn type_unicode_chunks(stop: &AtomicBool, paused: &AtomicBool, text: &str) -> Re
 pub fn press_key_combo(
     stop: &AtomicBool,
     paused: &AtomicBool,
+    batch: Option<&BatchFocusHandle>,
     combo: KeyCombo,
     repeat: u8,
     focus_mode: FocusMode,
 ) -> Result<StepExecInfo, RpcError> {
     require_accessibility()?;
     press_key_combo_with(
+        stop,
+        paused,
+        batch,
         combo,
         repeat,
         focus_mode,
@@ -1549,7 +1568,11 @@ pub fn press_key_combo(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn press_key_combo_with<FPid, FPostPid, FPostRaw>(
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    batch: Option<&BatchFocusHandle>,
     combo: KeyCombo,
     repeat: u8,
     focus_mode: FocusMode,
@@ -1578,6 +1601,7 @@ where
             used_background: true,
         });
     }
+    let _guard = FocusRestoreGuard::enter(None, focus_mode, stop, paused, batch);
     post_raw()?;
     Ok(StepExecInfo {
         detail: format!("pressed {:?} x{repeat}", combo.key),
@@ -1644,7 +1668,7 @@ mod tests {
         let paused = AtomicBool::new(false);
         let pt = Point { x: 100.0, y: 100.0 };
 
-        let hover_err = hover_point(&stop, &paused, pt, FocusMode::Background).unwrap_err();
+        let hover_err = hover_point(&stop, &paused, None, pt, FocusMode::Background).unwrap_err();
         assert!(matches!(
             hover_err.code,
             ErrorCode::RequiresFocus | ErrorCode::PermissionDenied
@@ -1725,6 +1749,8 @@ mod tests {
 
     #[test]
     fn background_press_key_combo_requires_focus_when_frontmost_pid_is_none() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let combo = KeyCombo {
             key: KeyCode::Return,
             modifiers: Modifiers::default(),
@@ -1736,6 +1762,9 @@ mod tests {
             let mut posted_pid = None;
             let mut posted_raw = false;
             let err = press_key_combo_with(
+                &stop,
+                &paused,
+                None,
                 combo,
                 1,
                 FocusMode::Background,
@@ -1759,6 +1788,9 @@ mod tests {
         let mut posted_pid = None;
         let mut posted_raw = false;
         let info = press_key_combo_with(
+            &stop,
+            &paused,
+            None,
             combo,
             2,
             FocusMode::Background,
@@ -1777,9 +1809,22 @@ mod tests {
         assert_eq!(posted_pid, Some(4242));
         assert!(!posted_raw);
 
-        // Auto / Foreground modes use raw global HID and do not query frontmost_pid eagerly.
+        // Auto / Foreground modes use raw global HID and do not query frontmost_pid via the
+        // background hook. Scope Auto in a batch and discard_restore so the unit test never
+        // emits live cursor-restore HID events.
+        let handle = new_batch_focus_handle();
+        let mut batch_guard = begin_action_batch(
+            &handle,
+            FocusMode::Auto,
+            Arc::clone(&stop),
+            Arc::clone(&paused),
+        )
+        .unwrap();
         let mut pid_queried = false;
         let auto_info = press_key_combo_with(
+            &stop,
+            &paused,
+            Some(&handle),
             combo,
             1,
             FocusMode::Auto,
@@ -1797,6 +1842,247 @@ mod tests {
         assert!(!auto_info.used_background);
         assert!(!pid_queried);
         assert!(posted_raw);
+        batch_guard.discard_restore();
+    }
+
+    #[test]
+    fn auto_hover_point_captures_batch_focus_without_clobbering_background_or_foreground() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let handle = new_batch_focus_handle();
+        let mut batch_guard = begin_action_batch(
+            &handle,
+            FocusMode::Auto,
+            Arc::clone(&stop),
+            Arc::clone(&paused),
+        )
+        .expect("Auto batch guard");
+        let pt = Point { x: 120.0, y: 240.0 };
+
+        // Background mode fails closed before touching batch focus or posting pointer movement.
+        let mut moved = false;
+        let bg_err = hover_point_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            pt,
+            FocusMode::Background,
+            |_| {
+                moved = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bg_err.code, ErrorCode::RequiresFocus);
+        assert!(!moved);
+        assert!(
+            !handle.lock().unwrap().as_ref().unwrap().saved,
+            "Background hover must not capture Auto batch focus"
+        );
+
+        // Foreground mode moves the pointer without capturing Auto batch focus.
+        let mut moved_pt = None;
+        let fg_info = hover_point_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            pt,
+            FocusMode::Foreground,
+            |p| {
+                moved_pt = Some(p);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!fg_info.used_background);
+        assert_eq!(moved_pt, Some(pt));
+        assert!(
+            !handle.lock().unwrap().as_ref().unwrap().saved,
+            "Foreground hover must not capture Auto batch focus"
+        );
+
+        // Auto mode captures batch focus/cursor BEFORE posting the hover move.
+        let mut saved_before_move = false;
+        let auto_info =
+            hover_point_with(&stop, &paused, Some(&handle), pt, FocusMode::Auto, |_| {
+                saved_before_move = handle.lock().unwrap().as_ref().unwrap().saved;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!auto_info.used_background);
+        assert!(
+            saved_before_move,
+            "Auto hover must capture BatchFocusState before posting MOUSE_MOVED"
+        );
+        {
+            let st = handle.lock().unwrap();
+            let bs = st.as_ref().unwrap();
+            assert!(bs.saved);
+            if current_cursor_location().is_some() {
+                assert!(bs.prev_cursor.is_some());
+            }
+            if windows::frontmost_pid().is_some() {
+                assert!(bs.prev_pid.is_some());
+            }
+        }
+
+        // Subsequent Auto hover preserves previously captured prev_pid / prev_cursor.
+        {
+            let mut st = handle.lock().unwrap();
+            let bs = st.as_mut().unwrap();
+            bs.prev_pid = Some(77777);
+            bs.prev_cursor = Some(CGPoint { x: 11.0, y: 22.0 });
+        }
+        hover_point_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            Point { x: 300.0, y: 400.0 },
+            FocusMode::Auto,
+            |_| Ok(()),
+        )
+        .unwrap();
+        {
+            let st = handle.lock().unwrap();
+            let bs = st.as_ref().unwrap();
+            assert_eq!(bs.prev_pid, Some(77777));
+            let saved_pt = bs.prev_cursor.expect("saved cursor preserved");
+            assert_eq!((saved_pt.x, saved_pt.y), (11.0, 22.0));
+        }
+
+        batch_guard.discard_restore();
+    }
+
+    #[test]
+    fn auto_press_key_combo_captures_batch_focus_without_clobbering_background_or_foreground() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let handle = new_batch_focus_handle();
+        let mut batch_guard = begin_action_batch(
+            &handle,
+            FocusMode::Auto,
+            Arc::clone(&stop),
+            Arc::clone(&paused),
+        )
+        .expect("Auto batch guard");
+        let combo = KeyCombo {
+            key: KeyCode::Tab,
+            modifiers: Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        };
+
+        // Background mode uses CGEventPostToPid and leaves Auto batch state untouched.
+        let mut posted_pid = None;
+        let bg_info = press_key_combo_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            combo,
+            1,
+            FocusMode::Background,
+            || Some(4242),
+            |pid| {
+                posted_pid = Some(pid);
+                Ok(())
+            },
+            || unreachable!("background key must not post raw HID"),
+        )
+        .unwrap();
+        assert!(bg_info.used_background);
+        assert_eq!(posted_pid, Some(4242));
+        assert!(
+            !handle.lock().unwrap().as_ref().unwrap().saved,
+            "Background key must not capture Auto batch focus"
+        );
+
+        // Foreground mode posts raw HID without capturing Auto batch focus.
+        let mut fg_posted_raw = false;
+        let fg_info = press_key_combo_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            combo,
+            1,
+            FocusMode::Foreground,
+            || unreachable!("foreground key must not query background PID"),
+            |_| unreachable!("foreground key must not use CGEventPostToPid"),
+            || {
+                fg_posted_raw = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!fg_info.used_background);
+        assert!(fg_posted_raw);
+        assert!(
+            !handle.lock().unwrap().as_ref().unwrap().saved,
+            "Foreground key must not capture Auto batch focus"
+        );
+
+        // Auto mode captures batch focus/cursor BEFORE posting a focus-changing key combo.
+        let mut saved_before_key = false;
+        let auto_info = press_key_combo_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            combo,
+            1,
+            FocusMode::Auto,
+            || unreachable!("auto key must not use background frontmost_pid hook"),
+            |_| unreachable!("auto key must not use CGEventPostToPid"),
+            || {
+                saved_before_key = handle.lock().unwrap().as_ref().unwrap().saved;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!auto_info.used_background);
+        assert!(
+            saved_before_key,
+            "Auto key must capture BatchFocusState before posting key combo"
+        );
+        {
+            let st = handle.lock().unwrap();
+            let bs = st.as_ref().unwrap();
+            assert!(bs.saved);
+            if current_cursor_location().is_some() {
+                assert!(bs.prev_cursor.is_some());
+            }
+            if windows::frontmost_pid().is_some() {
+                assert!(bs.prev_pid.is_some());
+            }
+        }
+
+        // Subsequent Auto key step preserves previously captured prev_pid / prev_cursor.
+        {
+            let mut st = handle.lock().unwrap();
+            let bs = st.as_mut().unwrap();
+            bs.prev_pid = Some(88888);
+            bs.prev_cursor = Some(CGPoint { x: 33.0, y: 44.0 });
+        }
+        press_key_combo_with(
+            &stop,
+            &paused,
+            Some(&handle),
+            combo,
+            1,
+            FocusMode::Auto,
+            || unreachable!("auto key must not use background frontmost_pid hook"),
+            |_| unreachable!("auto key must not use CGEventPostToPid"),
+            || Ok(()),
+        )
+        .unwrap();
+        {
+            let st = handle.lock().unwrap();
+            let bs = st.as_ref().unwrap();
+            assert_eq!(bs.prev_pid, Some(88888));
+            let saved_pt = bs.prev_cursor.expect("saved cursor preserved");
+            assert_eq!((saved_pt.x, saved_pt.y), (33.0, 44.0));
+        }
+
+        batch_guard.discard_restore();
     }
 
     #[test]

@@ -517,7 +517,13 @@ mod macos_backend {
             point: Point,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::hover_point(&self.stop_flag, &self.pause_flag, point, focus_mode)
+            input::hover_point(
+                &self.stop_flag,
+                &self.pause_flag,
+                Some(&self.batch_focus),
+                point,
+                focus_mode,
+            )
         }
 
         fn drag(
@@ -604,7 +610,14 @@ mod macos_backend {
             repeat: u8,
             focus_mode: FocusMode,
         ) -> Result<StepExecInfo, RpcError> {
-            input::press_key_combo(&self.stop_flag, &self.pause_flag, combo, repeat, focus_mode)
+            input::press_key_combo(
+                &self.stop_flag,
+                &self.pause_flag,
+                Some(&self.batch_focus),
+                combo,
+                repeat,
+                focus_mode,
+            )
         }
 
         fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {
