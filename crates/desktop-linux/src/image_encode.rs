@@ -1,6 +1,9 @@
+use std::fmt::Write as _;
 use std::io::Cursor;
 
-use desktop_core::{AnnotateBox, RawFrame, RawScreenshot, draw_annotations_rgba};
+use desktop_core::{
+    AnnotateBox, RawFrame, RawScreenshot, VisualSample, VisualSource, draw_annotations_rgba,
+};
 use desktop_proto::{
     DEFAULT_JPEG_QUALITY, ErrorCode, ImageFormat, Rect, RpcError, fit_screenshot_for,
 };
@@ -8,6 +11,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder as _, RgbaImage};
+use sha2::{Digest, Sha256};
 
 /// Pixel layout parameters for an X11 `ZPixmap` buffer.
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +82,39 @@ pub struct LinuxRawFrame {
     pub width: u32,
     pub height: u32,
     pub display_bounds: Rect,
+}
+
+impl LinuxRawFrame {
+    /// Compute a lightweight [`VisualSample`] directly from the raw RGBA8 buffer without resizing
+    /// or JPEG/PNG encoding, falling back to a 16-hex-char SHA-256 digest of the raw RGBA bytes
+    /// only when `visual_sig` cannot be formed (frames smaller than 8x8 pixels).
+    #[must_use]
+    pub fn into_visual_sample(self) -> VisualSample {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let visual_sig = width.checked_mul(4).and_then(|bpr| {
+            desktop_core::visual_signature_from_pixels(&self.rgba, width, height, bpr, false)
+        });
+        let sha = if visual_sig.is_none() {
+            let digest = Sha256::digest(&self.rgba);
+            let mut hex = String::with_capacity(16);
+            for b in &digest[..8] {
+                let _ = write!(hex, "{b:02x}");
+            }
+            Some(hex)
+        } else {
+            None
+        };
+        VisualSample {
+            sha,
+            visual_sig,
+            source: VisualSource::OneShot,
+            bounds: self
+                .display_bounds
+                .is_finite()
+                .then_some(self.display_bounds),
+        }
+    }
 }
 
 impl RawFrame for LinuxRawFrame {
@@ -340,5 +377,214 @@ mod tests {
         assert_eq!((dw, dh), (1280, 800));
         let off = (80 * 1280 + 128) * 4;
         assert_eq!(&decoded[off..off + 4], &[255, 68, 58, 255]);
+    }
+
+    #[test]
+    fn into_visual_sample_computes_signature_and_detects_localized_change() {
+        let w = 64u32;
+        let h = 64u32;
+        let bounds = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 64.0,
+            height: 64.0,
+        };
+        let base_rgba = [24u8, 32, 40, 255].repeat((w * h) as usize);
+
+        let expected_sig = desktop_core::visual_signature_from_pixels(
+            &base_rgba,
+            w as usize,
+            h as usize,
+            (w as usize) * 4,
+            false,
+        )
+        .unwrap();
+
+        let sample_a = LinuxRawFrame {
+            rgba: base_rgba.clone(),
+            width: w,
+            height: h,
+            display_bounds: bounds,
+        }
+        .into_visual_sample();
+        let sample_b = LinuxRawFrame {
+            rgba: base_rgba.clone(),
+            width: w,
+            height: h,
+            display_bounds: bounds,
+        }
+        .into_visual_sample();
+
+        assert_eq!(sample_a.visual_sig, Some(expected_sig));
+        assert_eq!(sample_a.sha, None);
+        assert_eq!(sample_a.source, VisualSource::OneShot);
+        assert_eq!(sample_a.bounds, Some(bounds));
+        assert_eq!(
+            desktop_core::max_visual_delta(
+                &sample_a.visual_sig.unwrap(),
+                &sample_b.visual_sig.unwrap()
+            ),
+            0
+        );
+
+        // Mutate a localized 8x8 tile (tile (1, 1): x in 8..16, y in 8..16).
+        let mut changed_rgba = base_rgba;
+        for y in 8..16usize {
+            for x in 8..16usize {
+                let off = (y * (w as usize) + x) * 4;
+                changed_rgba[off..off + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+        }
+        let sample_changed = LinuxRawFrame {
+            rgba: changed_rgba,
+            width: w,
+            height: h,
+            display_bounds: bounds,
+        }
+        .into_visual_sample();
+
+        assert_eq!(sample_changed.sha, None);
+        assert_eq!(sample_changed.source, VisualSource::OneShot);
+        let sig_a = sample_a.visual_sig.unwrap();
+        let sig_changed = sample_changed.visual_sig.unwrap();
+        let delta = desktop_core::max_visual_delta(&sig_a, &sig_changed);
+        assert!(
+            delta >= desktop_core::frame_ring::DEFAULT_VISUAL_DIFF_THRESHOLD,
+            "localized tile change should exceed threshold, got delta={delta}"
+        );
+        // Untouched tile (0, 0) stays identical while tile (1, 1) reflects the bright patch.
+        assert_eq!(sig_a[0], sig_changed[0]);
+        assert_ne!(sig_a[9], sig_changed[9]);
+    }
+
+    #[test]
+    fn into_visual_sample_falls_back_to_sha_for_small_frames() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        let rgba_a = [10u8, 20, 30, 255].repeat(4 * 4);
+        let mut rgba_b = rgba_a.clone();
+        rgba_b[0] = 200;
+
+        let sample_a1 = LinuxRawFrame {
+            rgba: rgba_a.clone(),
+            width: 4,
+            height: 4,
+            display_bounds: bounds,
+        }
+        .into_visual_sample();
+        let sample_a2 = LinuxRawFrame {
+            rgba: rgba_a.clone(),
+            width: 4,
+            height: 4,
+            display_bounds: bounds,
+        }
+        .into_visual_sample();
+        let sample_b = LinuxRawFrame {
+            rgba: rgba_b,
+            width: 4,
+            height: 4,
+            display_bounds: bounds,
+        }
+        .into_visual_sample();
+
+        assert_eq!(sample_a1.visual_sig, None);
+        assert_eq!(sample_a1.source, VisualSource::OneShot);
+        assert_eq!(sample_a1.bounds, Some(bounds));
+
+        let sha_a = sample_a1.sha.as_deref().expect("small frame must set sha");
+        assert_eq!(sha_a.len(), 16);
+        assert!(
+            sha_a
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "sha should be 16 lowercase hex chars, got {sha_a:?}"
+        );
+        let digest = Sha256::digest(&rgba_a);
+        let mut expected_hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            let _ = write!(expected_hex, "{b:02x}");
+        }
+        assert_eq!(sha_a, expected_hex);
+        assert_eq!(sample_a1.sha, sample_a2.sha);
+        assert_ne!(sample_a1.sha, sample_b.sha);
+
+        // One dimension < 8 (e.g. 8x4) also falls back to SHA-256.
+        let strip = LinuxRawFrame {
+            rgba: [5u8, 15, 25, 255].repeat(8 * 4),
+            width: 8,
+            height: 4,
+            display_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 4.0,
+            },
+        }
+        .into_visual_sample();
+        assert_eq!(strip.visual_sig, None);
+        assert_eq!(strip.sha.as_deref().map(str::len), Some(16));
+    }
+
+    #[test]
+    fn into_visual_sample_gates_non_finite_display_bounds() {
+        let rgba = [128u8, 128, 128, 255].repeat(16 * 16);
+        let finite = Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 16.0,
+            height: 16.0,
+        };
+        let ok_sample = LinuxRawFrame {
+            rgba: rgba.clone(),
+            width: 16,
+            height: 16,
+            display_bounds: finite,
+        }
+        .into_visual_sample();
+        assert_eq!(ok_sample.bounds, Some(finite));
+
+        for bad in [
+            Rect {
+                x: f64::NAN,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            Rect {
+                x: 0.0,
+                y: f64::INFINITY,
+                width: 16.0,
+                height: 16.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::NEG_INFINITY,
+                height: 16.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: f64::NAN,
+            },
+        ] {
+            let sample = LinuxRawFrame {
+                rgba: rgba.clone(),
+                width: 16,
+                height: 16,
+                display_bounds: bad,
+            }
+            .into_visual_sample();
+            assert!(sample.visual_sig.is_some());
+            assert_eq!(
+                sample.bounds, None,
+                "non-finite bounds {bad:?} must be None"
+            );
+        }
     }
 }

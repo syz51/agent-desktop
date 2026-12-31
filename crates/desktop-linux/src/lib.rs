@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use desktop_core::{
     ActionBatchGuard, AnnotateBox, PlatformBackend, RawFrame, RawScreenshot, ResolvedRef,
-    StepExecInfo,
+    StepExecInfo, VisualSample,
 };
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ErrorCode, FocusMode, ImageFormat, KeyCode, KeyCombo,
@@ -407,6 +407,24 @@ fn display_scale_for_window(displays: &[DisplayInfo], win: Option<&WindowInfo>) 
 }
 
 impl LinuxBackend {
+    fn capture_raw_linux_frame(
+        &self,
+        target: &ScreenshotTarget,
+        focus_mode: FocusMode,
+    ) -> Result<image_encode::LinuxRawFrame, RpcError> {
+        if self.session.is_wayland() {
+            let plan = if hyprland::is_hyprland() {
+                Some(hyprland::resolve_grim_capture_plan_for_mode(
+                    target, focus_mode,
+                )?)
+            } else {
+                None
+            };
+            return wayland::capture_wayland_raw_with_plan(target, plan.as_ref());
+        }
+        self.with_x11_read(|conn, _| conn.capture_raw(target, focus_mode))
+    }
+
     fn snapshot_inner(
         &self,
         params: &SnapshotParams,
@@ -851,19 +869,16 @@ impl PlatformBackend for LinuxBackend {
         if focus_mode == FocusMode::Foreground {
             return Ok(None);
         }
-        if self.session.is_wayland() {
-            let plan = if hyprland::is_hyprland() {
-                Some(hyprland::resolve_grim_capture_plan_for_mode(
-                    target, focus_mode,
-                )?)
-            } else {
-                None
-            };
-            return wayland::capture_wayland_raw_with_plan(target, plan.as_ref())
-                .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>));
-        }
-        self.with_x11_read(|conn, _| conn.capture_raw(target, focus_mode))
+        self.capture_raw_linux_frame(target, focus_mode)
             .map(|frame| Some(Box::new(frame) as Box<dyn RawFrame>))
+    }
+
+    fn capture_visual_signature(
+        &self,
+        target: &ScreenshotTarget,
+    ) -> Result<VisualSample, RpcError> {
+        self.capture_raw_linux_frame(target, FocusMode::Background)
+            .map(image_encode::LinuxRawFrame::into_visual_sample)
     }
 
     fn click_ref(
