@@ -2198,8 +2198,51 @@ where
     .await
 }
 
+async fn set_editable_text_with_mode<FRead, ReadFut, FWrite, WriteFut>(
+    timeout: Duration,
+    text: &str,
+    replace: bool,
+    fetch_current: FRead,
+    set_contents: FWrite,
+) -> Result<bool, RpcError>
+where
+    FRead: FnOnce() -> ReadFut,
+    ReadFut: std::future::Future<Output = Result<Option<String>, RpcError>>,
+    FWrite: FnOnce(String) -> WriteFut,
+    WriteFut: std::future::Future<Output = Result<bool, RpcError>>,
+{
+    let target_text = if replace {
+        text.to_string()
+    } else {
+        let current = run_with_timeout(
+            timeout,
+            "Text.GetText",
+            "The target application did not respond to AT-SPI2 Text.GetText while appending; check if it is hung, or retry with method=\"paste\" or method=\"type\".",
+            fetch_current(),
+        )
+        .await?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if current.is_empty() {
+            text.to_string()
+        } else {
+            format!("{current}{text}")
+        }
+    };
+    set_editable_text_with(timeout, || set_contents(target_text)).await
+}
+
 /// Perform zero-focus background text entry via AT-SPI2 `EditableText.SetTextContents`.
-pub fn set_editable_text(entry: &AtSpiRefEntry, text: &str) -> Result<bool, RpcError> {
+///
+/// When `replace` is `false`, reads existing contents via `org.a11y.atspi.Text.GetText(0, -1)`
+/// within [`ATSPI_CALL_TIMEOUT`] and writes `"{current}{text}"`; returns `Ok(false)` without
+/// overwriting if `Text.GetText` is unavailable.
+pub fn set_editable_text(
+    entry: &AtSpiRefEntry,
+    text: &str,
+    replace: bool,
+) -> Result<bool, RpcError> {
     if entry.bus_name.is_empty() || entry.object_path.is_empty() {
         return Ok(false);
     }
@@ -2208,25 +2251,30 @@ pub fn set_editable_text(entry: &AtSpiRefEntry, text: &str) -> Result<bool, RpcE
     let text_owned = text.to_string();
     block_on_dbus(async move {
         let conn = connect_atspi_bus().await?;
-        set_editable_text_with(ATSPI_CALL_TIMEOUT, || async {
-            let proxy = uncached_proxy(
-                &conn,
-                bus.as_str(),
-                path.as_str(),
-                "org.a11y.atspi.EditableText",
-            )
-            .await?;
-            proxy
-                .call("SetTextContents", &(text_owned,))
-                .await
-                .map_err(|e| {
-                    evict_closed_atspi_conn(&conn);
-                    RpcError::new(
-                        ErrorCode::BackendError,
-                        format!("SetTextContents failed: {e}"),
-                    )
-                })
-        })
+        let conn_ref = &conn;
+        let bus_ref = bus.as_str();
+        let path_ref = path.as_str();
+        set_editable_text_with_mode(
+            ATSPI_CALL_TIMEOUT,
+            &text_owned,
+            replace,
+            || async move { Ok(get_full_text(conn_ref, bus_ref, path_ref).await) },
+            |contents| async move {
+                let proxy =
+                    uncached_proxy(conn_ref, bus_ref, path_ref, "org.a11y.atspi.EditableText")
+                        .await?;
+                proxy
+                    .call("SetTextContents", &(contents,))
+                    .await
+                    .map_err(|e| {
+                        evict_closed_atspi_conn(conn_ref);
+                        RpcError::new(
+                            ErrorCode::BackendError,
+                            format!("SetTextContents failed: {e}"),
+                        )
+                    })
+            },
+        )
         .await
     })
 }
@@ -6041,6 +6089,162 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res.text, "hello");
+    }
+
+    #[tokio::test]
+    async fn set_editable_text_with_mode_handles_replace_append_missing_text_and_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let short = Duration::from_millis(30);
+        let ok_timeout = Duration::from_secs(1);
+
+        // 1. replace=true skips Text.GetText completely and writes verbatim text.
+        let mut written = None;
+        let ok = set_editable_text_with_mode(
+            ok_timeout,
+            "fresh\nvalue 🚀",
+            true,
+            || async { unreachable!("replace=true must not read Text.GetText") },
+            |contents| {
+                written = Some(contents);
+                async { Ok(true) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert_eq!(written.as_deref(), Some("fresh\nvalue 🚀"));
+
+        // 2. replace=false reads Text.GetText and appends verbatim (including Unicode/multiline).
+        let mut written = None;
+        let ok = set_editable_text_with_mode(
+            ok_timeout,
+            " world\n🌍",
+            false,
+            || async { Ok(Some("hello".to_string())) },
+            |contents| {
+                written = Some(contents);
+                async { Ok(true) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert_eq!(written.as_deref(), Some("hello world\n🌍"));
+
+        // 3. replace=false on an empty field writes the new text directly.
+        let mut written = None;
+        let ok = set_editable_text_with_mode(
+            ok_timeout,
+            "first",
+            false,
+            || async { Ok(Some(String::new())) },
+            |contents| {
+                written = Some(contents);
+                async { Ok(true) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert_eq!(written.as_deref(), Some("first"));
+
+        // 4. replace=false when Text.GetText is unavailable (None) returns Ok(false) without
+        //    calling SetTextContents so existing field contents are never silently overwritten.
+        let write_called = Arc::new(AtomicBool::new(false));
+        let write_called_clone = Arc::clone(&write_called);
+        let ok = set_editable_text_with_mode(
+            ok_timeout,
+            "suffix",
+            false,
+            || async { Ok(None) },
+            |_contents| async move {
+                write_called_clone.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!ok);
+        assert!(
+            !write_called.load(Ordering::SeqCst),
+            "unavailable Text.GetText must never overwrite existing field contents"
+        );
+
+        // 5. Stalled Text.GetText returns ErrorCode::Timeout promptly with Next hint and skips write.
+        let write_called = Arc::new(AtomicBool::new(false));
+        let write_called_clone = Arc::clone(&write_called);
+        let started = Instant::now();
+        let err = set_editable_text_with_mode(
+            short,
+            "suffix",
+            false,
+            std::future::pending::<Result<Option<String>, RpcError>>,
+            |_contents| async move {
+                write_called_clone.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !write_called.load(Ordering::SeqCst),
+            "timed-out Text.GetText must not invoke SetTextContents"
+        );
+
+        // 6. Stalled SetTextContents during append returns ErrorCode::Timeout promptly with Next hint.
+        let started = Instant::now();
+        let err = set_editable_text_with_mode(
+            short,
+            "suffix",
+            false,
+            || async { Ok(Some("prefix ".to_string())) },
+            |contents| {
+                assert_eq!(contents, "prefix suffix");
+                std::future::pending::<Result<bool, RpcError>>()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 7. StoppedByUser and Timeout errors from Text.GetText propagate without writing, and
+        //    from SetTextContents propagate directly.
+        for code in [ErrorCode::Timeout, ErrorCode::StoppedByUser] {
+            let err = set_editable_text_with_mode(
+                ok_timeout,
+                "suffix",
+                false,
+                || async move { Err(RpcError::new(code, "read failed")) },
+                |_| async { unreachable!("read error must not invoke SetTextContents") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, code);
+
+            let err = set_editable_text_with_mode(
+                ok_timeout,
+                "suffix",
+                false,
+                || async { Ok(Some("pre".to_string())) },
+                |_| async move { Err(RpcError::new(code, "write failed")) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, code);
+        }
+
+        // 8. Empty AT-SPI bus/path returns Ok(false) offline for both replace=true and replace=false.
+        let mut fallback_entry = test_live_ref_entry(None, None);
+        fallback_entry.bus_name.clear();
+        assert!(!set_editable_text(&fallback_entry, "abc", true).unwrap());
+        assert!(!set_editable_text(&fallback_entry, "abc", false).unwrap());
     }
 
     #[tokio::test]
