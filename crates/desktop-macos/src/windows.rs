@@ -696,8 +696,16 @@ const MIN_HIT_TEST_DIM: f64 = 2.0;
 /// overlays/tooltips/indicators and must not trigger false occlusion hits.
 const MAX_INTERACTIVE_WINDOW_LAYER: i32 = 101;
 
+/// Result of front-to-back `CGWindowListCopyWindowInfo` hit-testing at a screen point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitTestWindow {
+    pub app: AppInfo,
+    pub window_id: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 struct HitTestEntry {
+    window_id: u32,
     rect: Rect,
     layer: i32,
     alpha: f64,
@@ -727,12 +735,12 @@ fn should_skip_hit_test_app(layer: i32, bundle_id: Option<&str>) -> bool {
     }
 }
 
-fn select_hit_test_app<F>(
+fn select_hit_test_window<F>(
     entries: impl IntoIterator<Item = HitTestEntry>,
     point: Point,
     own_pid: i32,
     mut resolve_app: F,
-) -> Option<AppInfo>
+) -> Option<HitTestWindow>
 where
     F: FnMut(i32) -> Option<AppInfo>,
 {
@@ -744,13 +752,29 @@ where
             if should_skip_hit_test_app(entry.layer, app.bundle_id.as_deref()) {
                 continue;
             }
-            return Some(app);
+            return Some(HitTestWindow {
+                app,
+                window_id: (entry.window_id != 0).then_some(entry.window_id),
+            });
         }
     }
     None
 }
 
-pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
+#[cfg(test)]
+fn select_hit_test_app<F>(
+    entries: impl IntoIterator<Item = HitTestEntry>,
+    point: Point,
+    own_pid: i32,
+    resolve_app: F,
+) -> Option<AppInfo>
+where
+    F: FnMut(i32) -> Option<AppInfo>,
+{
+    select_hit_test_window(entries, point, own_pid, resolve_app).map(|hit| hit.app)
+}
+
+pub fn window_at_point(point: Point) -> Result<Option<HitTestWindow>, RpcError> {
     // SAFETY: CoreGraphics returns an owned CFArray of on-screen windows front-to-back.
     let list_raw = unsafe {
         ffi::CGWindowListCopyWindowInfo(
@@ -759,7 +783,10 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
         )
     };
     let Some(list) = (unsafe { CfOwned::from_owned(list_raw) }) else {
-        return Ok(frontmost_app());
+        return Ok(frontmost_app().map(|app| HitTestWindow {
+            app,
+            window_id: None,
+        }));
     };
     let own_pid = std::process::id() as i32;
     // SAFETY: `list` is a valid CFArrayRef owned by `CfOwned`.
@@ -796,6 +823,10 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
             return None;
         }
         // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
+        let window_id = unsafe { cf_to_i64(cf_dict_get(dict, "kCGWindowNumber")) }
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        // SAFETY: `dict` is a non-null CFDictionaryRef element from CoreGraphics.
         let bounds_dict = unsafe { cf_dict_get(dict, "kCGWindowBounds") };
         let mut cg_rect = CGRect::default();
         // SAFETY: `bounds_dict` is checked non-null before passing to CoreGraphics.
@@ -805,6 +836,7 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
             return None;
         }
         Some(HitTestEntry {
+            window_id,
             rect: Rect {
                 x: cg_rect.origin.x,
                 y: cg_rect.origin.y,
@@ -818,13 +850,22 @@ pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
         })
     });
     let mut pid_apps: HashMap<i32, Option<AppInfo>> = HashMap::new();
-    let hit = select_hit_test_app(entries, point, own_pid, |pid| {
+    let hit = select_hit_test_window(entries, point, own_pid, |pid| {
         pid_apps
             .entry(pid)
             .or_insert_with(|| running_app_for_pid(pid))
             .clone()
     });
-    Ok(hit.or_else(frontmost_app))
+    Ok(hit.or_else(|| {
+        frontmost_app().map(|app| HitTestWindow {
+            app,
+            window_id: None,
+        })
+    }))
+}
+
+pub fn app_at_point(point: Point) -> Result<Option<AppInfo>, RpcError> {
+    Ok(window_at_point(point)?.map(|hit| hit.app))
 }
 
 /// Bundle ID for macOS Notification Center (`layer=23` banners often reported as a full-display
@@ -1284,6 +1325,7 @@ mod tests {
         let entries = vec![
             // Own AgentDesktop Stop pill at NSStatusWindowLevel (25).
             HitTestEntry {
+                window_id: 1,
                 rect: full,
                 layer: 25,
                 alpha: 1.0,
@@ -1294,6 +1336,7 @@ mod tests {
             // interactive non-zero layers (layer 24, exercising `SYSTEM_OVERLAY_BUNDLES`) and at
             // screensaver level (layer 1000).
             HitTestEntry {
+                window_id: 2,
                 rect: full,
                 layer: 24,
                 alpha: 1.0,
@@ -1301,6 +1344,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 3,
                 rect: full,
                 layer: 1000,
                 alpha: 1.0,
@@ -1309,6 +1353,7 @@ mod tests {
             },
             // Invisible full-screen Notification Center overlay at non-zero layer.
             HitTestEntry {
+                window_id: 4,
                 rect: full,
                 layer: 20,
                 alpha: 1.0,
@@ -1317,6 +1362,7 @@ mod tests {
             },
             // Dock backdrop at both layer 20 and layer 0, plus WindowManager and Wallpaper overlays.
             HitTestEntry {
+                window_id: 5,
                 rect: full,
                 layer: 20,
                 alpha: 1.0,
@@ -1324,6 +1370,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 6,
                 rect: full,
                 layer: 0,
                 alpha: 1.0,
@@ -1331,6 +1378,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 7,
                 rect: full,
                 layer: 19,
                 alpha: 1.0,
@@ -1338,6 +1386,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 8,
                 rect: full,
                 layer: 25,
                 alpha: 1.0,
@@ -1346,6 +1395,7 @@ mod tests {
             },
             // Transparent helper window.
             HitTestEntry {
+                window_id: 9,
                 rect: full,
                 layer: 0,
                 alpha: 0.0,
@@ -1354,6 +1404,7 @@ mod tests {
             },
             // Real browser window underneath.
             HitTestEntry {
+                window_id: 10,
                 rect: browser_rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1394,6 +1445,7 @@ mod tests {
 
         // Negative-layer desktop widget should be skipped (returns None when no normal window matches).
         let widget_only = vec![HitTestEntry {
+            window_id: 1,
             rect,
             layer: -2_147_483_601,
             alpha: 1.0,
@@ -1411,6 +1463,7 @@ mod tests {
         // confirm_apps / scoped session policies protect it.
         let with_control_center = vec![
             HitTestEntry {
+                window_id: 2,
                 rect,
                 layer: 25,
                 alpha: 1.0,
@@ -1418,6 +1471,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 3,
                 rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1440,6 +1494,7 @@ mod tests {
         // detected so deny_apps / confirm_apps / session app scope protect it.
         let with_floating = vec![
             HitTestEntry {
+                window_id: 4,
                 rect,
                 layer: 3,
                 alpha: 1.0,
@@ -1447,6 +1502,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 5,
                 rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1464,6 +1520,7 @@ mod tests {
 
         // App popup menu (kCGPopUpMenuWindowLevel = 101) is also preserved.
         let with_popup = vec![HitTestEntry {
+            window_id: 6,
             rect,
             layer: 101,
             alpha: 1.0,
@@ -1484,6 +1541,7 @@ mod tests {
         apps_with_sc.insert(14, mock_app("截屏", "com.apple.screencaptureui", 14));
         let with_sc_layer0 = vec![
             HitTestEntry {
+                window_id: 7,
                 rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1491,6 +1549,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 8,
                 rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1541,6 +1600,7 @@ mod tests {
         let entries = vec![
             // Chrome window marked offscreen despite appearing in CGWindowList.
             HitTestEntry {
+                window_id: 1,
                 rect: t3_rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1549,6 +1609,7 @@ mod tests {
             },
             // Chrome near-zero alpha fade/tracking helper window.
             HitTestEntry {
+                window_id: 2,
                 rect: t3_rect,
                 layer: 3,
                 alpha: 0.005,
@@ -1557,6 +1618,7 @@ mod tests {
             },
             // Chrome 1x1 sentinel helper window at target point.
             HitTestEntry {
+                window_id: 3,
                 rect: Rect {
                     x: 618.0,
                     y: 1027.0,
@@ -1570,6 +1632,7 @@ mod tests {
             },
             // Chrome 2px sliver edge helper window.
             HitTestEntry {
+                window_id: 4,
                 rect: Rect {
                     x: 500.0,
                     y: 1026.0,
@@ -1583,6 +1646,7 @@ mod tests {
             },
             // Chrome non-occluding tooltip (`kCGHelpWindowLevel = 200`), overlay (102), and drag ghost (500).
             HitTestEntry {
+                window_id: 5,
                 rect: t3_rect,
                 layer: 200,
                 alpha: 1.0,
@@ -1590,6 +1654,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 6,
                 rect: t3_rect,
                 layer: 102,
                 alpha: 1.0,
@@ -1597,6 +1662,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 7,
                 rect: t3_rect,
                 layer: 500,
                 alpha: 1.0,
@@ -1605,6 +1671,7 @@ mod tests {
             },
             // macOS click-through HUD, input-source cursor badge, and Universal Control overlays.
             HitTestEntry {
+                window_id: 8,
                 rect: t3_rect,
                 layer: 25,
                 alpha: 1.0,
@@ -1612,6 +1679,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 9,
                 rect: t3_rect,
                 layer: 25,
                 alpha: 1.0,
@@ -1619,6 +1687,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 10,
                 rect: t3_rect,
                 layer: 25,
                 alpha: 1.0,
@@ -1627,6 +1696,7 @@ mod tests {
             },
             // Focused T3 Code window underneath.
             HitTestEntry {
+                window_id: 11,
                 rect: t3_rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1635,6 +1705,7 @@ mod tests {
             },
             // Background Chrome window behind T3 Code.
             HitTestEntry {
+                window_id: 12,
                 rect: t3_rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1652,6 +1723,7 @@ mod tests {
         // Translucent real floating window (alpha 0.5, 100x40, layer 3) is NOT skipped.
         let real_translucent = vec![
             HitTestEntry {
+                window_id: 13,
                 rect: Rect {
                     x: 560.0,
                     y: 1000.0,
@@ -1664,6 +1736,7 @@ mod tests {
                 on_screen: true,
             },
             HitTestEntry {
+                window_id: 14,
                 rect: t3_rect,
                 layer: 0,
                 alpha: 1.0,
@@ -1680,6 +1753,115 @@ mod tests {
                 .and_then(|a| a.bundle_id.as_deref()),
             Some("com.google.Chrome")
         );
+    }
+
+    #[test]
+    fn select_hit_test_window_distinguishes_same_pid_sibling_windows_and_preserves_filters() {
+        let apps: HashMap<i32, AppInfo> = HashMap::from([
+            (40, mock_app("Google Chrome", "com.google.Chrome", 40)),
+            (
+                10,
+                mock_app("Notification Center", "com.apple.notificationcenterui", 10),
+            ),
+        ]);
+        let front_sibling = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let back_sibling = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let entries = vec![
+            // Non-occluding system overlay and offscreen/transparent helper windows are skipped.
+            HitTestEntry {
+                window_id: 901,
+                rect: back_sibling,
+                layer: 20,
+                alpha: 1.0,
+                pid: 10,
+                on_screen: true,
+            },
+            HitTestEntry {
+                window_id: 902,
+                rect: back_sibling,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: false,
+            },
+            HitTestEntry {
+                window_id: 903,
+                rect: back_sibling,
+                layer: 3,
+                alpha: 0.005,
+                pid: 40,
+                on_screen: true,
+            },
+            // Front sibling window of PID 40.
+            HitTestEntry {
+                window_id: 202,
+                rect: front_sibling,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+            // Back sibling window of the same PID 40.
+            HitTestEntry {
+                window_id: 101,
+                rect: back_sibling,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            },
+        ];
+
+        // Inside the overlapping region, the front sibling window ID wins.
+        let overlap_hit =
+            select_hit_test_window(entries.clone(), Point { x: 400.0, y: 300.0 }, 999, |pid| {
+                apps.get(&pid).cloned()
+            })
+            .expect("should hit front sibling");
+        assert_eq!(overlap_hit.app.pid, Some(40));
+        assert_eq!(overlap_hit.window_id, Some(202));
+
+        // Outside the front sibling, the back sibling window ID is returned.
+        let back_hit = select_hit_test_window(
+            entries,
+            Point {
+                x: 1100.0,
+                y: 750.0,
+            },
+            999,
+            |pid| apps.get(&pid).cloned(),
+        )
+        .expect("should hit back sibling");
+        assert_eq!(back_hit.app.pid, Some(40));
+        assert_eq!(back_hit.window_id, Some(101));
+
+        // Missing/zero kCGWindowNumber preserves app hit-testing with window_id = None.
+        let zero_wid_hit = select_hit_test_window(
+            vec![HitTestEntry {
+                window_id: 0,
+                rect: front_sibling,
+                layer: 0,
+                alpha: 1.0,
+                pid: 40,
+                on_screen: true,
+            }],
+            Point { x: 400.0, y: 300.0 },
+            999,
+            |pid| apps.get(&pid).cloned(),
+        )
+        .expect("zero window_id should still match app");
+        assert_eq!(zero_wid_hit.app.pid, Some(40));
+        assert_eq!(zero_wid_hit.window_id, None);
     }
 
     #[test]
