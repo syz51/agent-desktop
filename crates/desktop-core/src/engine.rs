@@ -1018,6 +1018,7 @@ impl DesktopEngine {
             | RpcMethod::ReadText(_)
             | RpcMethod::Menu(_)
             | RpcMethod::Wait(_)
+            | RpcMethod::Overlay(_)
             | RpcMethod::Resume => {
                 self.resolve_isolated_scope_for_request(client_id, session_id)?
             }
@@ -1347,7 +1348,9 @@ impl DesktopEngine {
                     screenshot: screenshot.map(Box::new),
                 })
             }
-            RpcMethod::Overlay(params) => self.handle_overlay(params, caller, rpc_start),
+            RpcMethod::Overlay(params) => {
+                self.handle_overlay(params, client_id, session_id, caller, rpc_start)
+            }
             RpcMethod::SetExcludedWindows(params) => {
                 self.handle_set_excluded_windows(client_id, params)
             }
@@ -1721,6 +1724,8 @@ impl DesktopEngine {
     fn handle_overlay(
         &self,
         params: OverlayParams,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
         caller: Option<&str>,
         rpc_start: Instant,
     ) -> Result<RpcResult, RpcError> {
@@ -1729,9 +1734,22 @@ impl DesktopEngine {
 
         let elapsed_ms = rpc_start.elapsed().as_millis() as u64;
         if elapsed_ms >= SLOW_RPC_AUDIT_MS {
+            let inferred_sid = if session_id.is_none() {
+                current_isolated_session_id().or_else(|| {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.phase
+                        .active_lease()
+                        .filter(|l| client_id.is_some() && l.client_id == client_id)
+                        .map(|l| l.info.session_id.clone())
+                })
+            } else {
+                None
+            };
+            let audit_sid = session_id.or(inferred_sid.as_deref());
             let detail = format!("{active} active (clear={})", params.clear);
             self.audit.record(AuditEvent {
                 caller,
+                session_id: audit_sid,
                 rpc: Some("overlay"),
                 detail: Some(&detail),
                 duration_ms: Some(elapsed_ms),
@@ -15067,5 +15085,533 @@ mod tests {
         assert_eq!(stopped_a.code, ErrorCode::StoppedByUser);
 
         drop(sub_a_disp);
+    }
+
+    #[test]
+    fn isolated_overlay_scopes_ref_resolution_renews_ttl_and_isolates_ref_stores() {
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.supports_isolated_outputs = true;
+            st.lru_refs = Some(crate::SnapshotRefLru::default());
+        }
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(dir.path().join("policy.toml")),
+            AuditLog::new(&dir.path().join("state")),
+        );
+
+        let RpcResult::Session {
+            lease: primary_lease,
+            ..
+        } = engine
+            .handle(
+                Some(10),
+                None,
+                Some("primary-user"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected primary Session");
+        };
+
+        let RpcResult::Session { lease: lease_a, .. } = engine
+            .handle(
+                Some(101),
+                None,
+                Some("worker-a"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-overlay-a".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session A");
+        };
+        let RpcResult::Session { lease: lease_b, .. } = engine
+            .handle(
+                Some(102),
+                None,
+                Some("worker-b"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-overlay-b".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session B");
+        };
+
+        // Populate shared/primary ref store with 3 snapshots (@e1..@e9).
+        let mut primary_snaps = Vec::new();
+        for _ in 0..3 {
+            let RpcResult::Snapshot(snap) = engine
+                .handle(
+                    Some(10),
+                    Some(&primary_lease.session_id),
+                    Some("primary-user"),
+                    RpcMethod::Snapshot(SnapshotParams::default()),
+                )
+                .unwrap()
+            else {
+                panic!("expected primary Snapshot");
+            };
+            primary_snaps.push(*snap);
+        }
+
+        // Populate isolated session A with 1 snapshot (@e1..@e3).
+        let RpcResult::Snapshot(snap_a) = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot A");
+        };
+
+        // Populate isolated session B with 2 snapshots (@e1..@e6).
+        let mut snaps_b = Vec::new();
+        for _ in 0..2 {
+            let RpcResult::Snapshot(snap) = engine
+                .handle(
+                    Some(102),
+                    Some(&lease_b.session_id),
+                    Some("worker-b"),
+                    RpcMethod::Snapshot(SnapshotParams::default()),
+                )
+                .unwrap()
+            else {
+                panic!("expected Snapshot B");
+            };
+            snaps_b.push(*snap);
+        }
+
+        let save_a_node = &snap_a.root.children[1];
+        let save_a_ref = save_a_node.ref_id.clone();
+        let save_a_bounds = save_a_node.bounds.expect("save_a bounds");
+        let primary_first_save_bounds = primary_snaps[0].root.children[1].bounds.unwrap();
+        let b_only_ref = snaps_b[1].root.children[1].ref_id.clone();
+        let primary_only_node = &primary_snaps[2].root.children[1];
+        let primary_only_ref = primary_only_node.ref_id.clone();
+        let primary_only_bounds = primary_only_node.bounds.expect("primary_only bounds");
+        assert_ne!(
+            save_a_bounds, primary_first_save_bounds,
+            "isolated A and primary bounds must be distinct so ref resolution target is observable"
+        );
+
+        // Standalone Overlay with explicit session_id resolves isolated session A's own ref.
+        let RpcResult::Overlay { active, ids, .. } = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("iso-a-explicit".into()),
+                        target: OverlayTarget::Ref {
+                            ref_id: save_a_ref.clone(),
+                        },
+                        style: OverlayStyle::Box,
+                        label: Some("A".into()),
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Overlay result");
+        };
+        assert_eq!(active, 1);
+        assert_eq!(ids, vec!["iso-a-explicit"]);
+        let rendered = backend
+            .state
+            .lock()
+            .unwrap()
+            .active_overlay_annotations
+            .clone();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0].geometry,
+            ResolvedOverlayGeometry::Rect(save_a_bounds)
+        );
+
+        // Standalone Overlay bound via client_id (without explicit session_id) also resolves A's ref.
+        let RpcResult::Overlay { active, .. } = engine
+            .handle(
+                Some(101),
+                None,
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("iso-a-client-bound".into()),
+                        target: OverlayTarget::Ref {
+                            ref_id: save_a_ref.clone(),
+                        },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Overlay result");
+        };
+        assert_eq!(active, 1);
+        let rendered = backend
+            .state
+            .lock()
+            .unwrap()
+            .active_overlay_annotations
+            .clone();
+        assert_eq!(
+            rendered[0].geometry,
+            ResolvedOverlayGeometry::Rect(save_a_bounds)
+        );
+
+        // Isolated session A cannot resolve sibling isolated session B's ref.
+        let sibling_err = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("should-fail-sibling".into()),
+                        target: OverlayTarget::Ref { ref_id: b_only_ref },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(sibling_err.code, ErrorCode::StaleRef);
+
+        // Isolated session A cannot resolve the shared/primary session's ref.
+        let shared_err = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("should-fail-shared".into()),
+                        target: OverlayTarget::Ref {
+                            ref_id: primary_only_ref.clone(),
+                        },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(shared_err.code, ErrorCode::StaleRef);
+
+        // Existing overlay remains intact after failed cross-session ref resolution.
+        let rendered = backend
+            .state
+            .lock()
+            .unwrap()
+            .active_overlay_annotations
+            .clone();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].id, "iso-a-client-bound");
+
+        // Standalone Overlay renews the isolated session's lease TTL.
+        clock.advance(Duration::minutes(5));
+        engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("iso-a-renew".into()),
+                        target: OverlayTarget::Ref { ref_id: save_a_ref },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+            )
+            .unwrap();
+        let RpcResult::Status(status) = engine.handle(None, None, None, RpcMethod::Status).unwrap()
+        else {
+            panic!("expected Status");
+        };
+        let renewed_a = status
+            .isolated_sessions
+            .iter()
+            .find(|l| l.session_id == lease_a.session_id)
+            .expect("isolated session A still active");
+        assert!(
+            renewed_a.expires_at > lease_a.expires_at,
+            "standalone Overlay must renew isolated session TTL"
+        );
+
+        // Primary (non-isolated) standalone Overlay still resolves from the shared ref store.
+        engine
+            .handle(
+                Some(10),
+                Some(&primary_lease.session_id),
+                Some("primary-user"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("primary-ref".into()),
+                        target: OverlayTarget::Ref {
+                            ref_id: primary_only_ref,
+                        },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+            )
+            .unwrap();
+        let rendered = backend
+            .state
+            .lock()
+            .unwrap()
+            .active_overlay_annotations
+            .clone();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0].geometry,
+            ResolvedOverlayGeometry::Rect(primary_only_bounds)
+        );
+    }
+
+    #[test]
+    fn isolated_overlay_guards_expired_and_stopped_sessions_and_audits_session_id() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.supports_isolated_outputs = true;
+            st.lru_refs = Some(crate::SnapshotRefLru::default());
+        }
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(dir.path().join("policy.toml")),
+            AuditLog::new(&state_dir),
+        );
+
+        let RpcResult::Session { lease: lease_a, .. } = engine
+            .handle(
+                Some(101),
+                None,
+                Some("worker-a"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-audit-a".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session A");
+        };
+
+        let RpcResult::Snapshot(snap_a) = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot A");
+        };
+        let save_a_ref = snap_a.root.children[1].ref_id.clone();
+
+        // Slow-RPC audit entries record session_id for both explicit and client-bound isolated calls.
+        let slow_start = Instant::now()
+            .checked_sub(StdDuration::from_millis(SLOW_RPC_AUDIT_MS + 10))
+            .expect("monotonic clock past 260ms");
+        engine
+            .handle_inner(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("slow-explicit".into()),
+                        target: OverlayTarget::Ref {
+                            ref_id: save_a_ref.clone(),
+                        },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+                slow_start,
+            )
+            .unwrap();
+        engine
+            .handle_inner(
+                Some(101),
+                None,
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("slow-client-bound".into()),
+                        target: OverlayTarget::Ref {
+                            ref_id: save_a_ref.clone(),
+                        },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: true,
+                }),
+                slow_start,
+            )
+            .unwrap();
+
+        let audit_path = state_dir.join("events.jsonl");
+        let log_text = std::fs::read_to_string(&audit_path).expect("audit log written");
+        let overlay_events: Vec<serde_json::Value> = log_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|v: &serde_json::Value| v["event"] == "overlay" && v["rpc"] == "overlay")
+            .collect();
+        assert_eq!(overlay_events.len(), 2);
+        for ev in &overlay_events {
+            assert_eq!(
+                ev["session_id"].as_str(),
+                Some(lease_a.session_id.as_str()),
+                "slow overlay audit event must record session_id: {ev}"
+            );
+            assert!(
+                ev["duration_ms"].as_u64().unwrap_or(0) >= SLOW_RPC_AUDIT_MS,
+                "expected duration_ms >= SLOW_RPC_AUDIT_MS: {ev}"
+            );
+        }
+
+        // Expired isolated session returns NotFound for standalone Overlay (both Ref and clear-only).
+        clock.advance(Duration::minutes(11));
+        let expired_ref_err = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("after-expire".into()),
+                        target: OverlayTarget::Ref { ref_id: save_a_ref },
+                        style: OverlayStyle::Box,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(expired_ref_err.code, ErrorCode::NotFound);
+
+        let expired_clear_err = engine
+            .handle(
+                Some(101),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![],
+                    clear: true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(expired_clear_err.code, ErrorCode::NotFound);
+
+        // Stopped isolated session returns StoppedByUser for standalone Overlay.
+        let RpcResult::Session {
+            lease: stopped_lease,
+            ..
+        } = engine
+            .handle(
+                Some(201),
+                None,
+                Some("worker-stop"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    output_name: Some("AD-stop-overlay".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session to stop");
+        };
+        assert!(engine.trigger_stop(Some("owner")));
+        let stopped_err = engine
+            .handle(
+                Some(201),
+                Some(&stopped_lease.session_id),
+                Some("worker-stop"),
+                RpcMethod::Overlay(OverlayParams {
+                    items: vec![desktop_proto::OverlayItem {
+                        id: Some("after-stop".into()),
+                        target: OverlayTarget::Point { x: 10.0, y: 10.0 },
+                        style: OverlayStyle::Pointer,
+                        label: None,
+                        color: None,
+                        ttl_ms: None,
+                        sticky: false,
+                        dismissible: false,
+                    }],
+                    clear: false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
     }
 }
