@@ -117,11 +117,30 @@ struct IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle> {
 impl LinuxBackend {
     /// Connect to an existing X11/Wayland session or launch a managed headless `Xvfb` server.
     pub fn connect(config: LinuxConfig) -> Result<Self, RpcError> {
+        Self::connect_with(
+            config,
+            detect_session,
+            hyprland::is_hyprland,
+            hyprland::sweep_orphaned_headless_outputs,
+        )
+    }
+
+    fn connect_with<FDetect, FIsHypr, FSweep>(
+        config: LinuxConfig,
+        detect: FDetect,
+        is_hyprland: FIsHypr,
+        sweep_orphans: FSweep,
+    ) -> Result<Self, RpcError>
+    where
+        FDetect: FnOnce(Option<&str>) -> Option<SessionKind>,
+        FIsHypr: FnOnce() -> bool,
+        FSweep: FnOnce() -> Result<Vec<String>, RpcError>,
+    {
         let (session, managed_xvfb) = if config.xvfb {
             let xvfb = ManagedXvfb::start(&config.xvfb_config)?;
             let display = xvfb.display().to_string();
             (SessionKind::HeadlessXvfb { display }, Some(xvfb))
-        } else if let Some(detected) = detect_session(config.display.as_deref()) {
+        } else if let Some(detected) = detect(config.display.as_deref()) {
             (detected, None)
         } else {
             return Err(RpcError::with_next(
@@ -141,6 +160,27 @@ impl LinuxBackend {
         } else {
             None
         };
+
+        // Best-effort cleanup of orphaned daemon-created AD-* headless outputs left behind if a
+        // previous desktopd process exited ungracefully (SIGKILL, OOM kill, crash).
+        if session.is_wayland() && is_hyprland() {
+            match sweep_orphans() {
+                Ok(removed) if !removed.is_empty() => {
+                    tracing::info!(
+                        count = removed.len(),
+                        outputs = ?removed,
+                        "swept orphaned Hyprland headless outputs on startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "best-effort startup sweep of orphaned Hyprland headless outputs failed"
+                    );
+                }
+            }
+        }
 
         tracing::info!(session = ?session, "initialized LinuxBackend");
         Ok(Self {
@@ -8771,6 +8811,61 @@ mod x11_cache_tests {
             )
             .unwrap();
         assert_eq!(saw_unscoped, Some(owner_pt));
+    }
+
+    #[test]
+    fn connect_sweeps_orphaned_hyprland_outputs_best_effort_without_failing_startup() {
+        let wayland_session = || {
+            Some(SessionKind::Wayland {
+                wayland_display: "wayland-1".into(),
+                xwayland_display: None,
+            })
+        };
+
+        // 1. Wayland + Hyprland invokes the orphan sweep once and succeeds.
+        let swept = std::cell::Cell::new(0usize);
+        let backend = LinuxBackend::connect_with(
+            LinuxConfig::default(),
+            |_| wayland_session(),
+            || true,
+            || {
+                swept.set(swept.get() + 1);
+                Ok(vec!["AD-a1b2c3d4".into()])
+            },
+        )
+        .expect("connect should succeed after sweeping orphaned outputs");
+        assert_eq!(swept.get(), 1);
+        assert!(backend.session_kind().is_wayland());
+
+        // 2. Sweep errors (hyprctl failure or timeout) are logged best-effort without failing startup.
+        for err in [
+            RpcError::new(ErrorCode::BackendError, "hyprctl exited with status 1"),
+            RpcError::new(ErrorCode::Timeout, "hyprctl timed out"),
+        ] {
+            let called = std::cell::Cell::new(0usize);
+            let backend = LinuxBackend::connect_with(
+                LinuxConfig::default(),
+                |_| wayland_session(),
+                || true,
+                || {
+                    called.set(called.get() + 1);
+                    Err(err.clone())
+                },
+            )
+            .expect("connect must not fail when hyprctl orphan sweep errors");
+            assert_eq!(called.get(), 1);
+            assert!(backend.session_kind().is_wayland());
+        }
+
+        // 3. Non-Hyprland Wayland sessions never invoke the Hyprland orphan sweep.
+        let backend = LinuxBackend::connect_with(
+            LinuxConfig::default(),
+            |_| wayland_session(),
+            || false,
+            || panic!("orphan sweep must not run outside Hyprland"),
+        )
+        .expect("connect should succeed on non-Hyprland Wayland");
+        assert!(backend.session_kind().is_wayland());
     }
 }
 

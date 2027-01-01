@@ -50,6 +50,12 @@ pub struct HyprMonitor {
     pub id: i64,
     pub name: String,
     #[serde(default)]
+    pub make: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub width: u32,
     #[serde(default)]
     pub height: u32,
@@ -186,6 +192,55 @@ impl HyprMonitor {
         self.solitary_blocked_by
             .iter()
             .any(|s| s.eq_ignore_ascii_case("LOCK"))
+    }
+
+    /// Return `true` when Hyprland monitor metadata confirms this is a virtual headless output
+    /// rather than a physical monitor with hardware EDID.
+    ///
+    /// - Physical monitors report non-empty EDID `make`, `model`, or hardware `description`
+    ///   strings and always return `false`.
+    /// - Headless outputs either carry `"headless"` in `description`/`make`/`model` (wlroots /
+    ///   explicitly tagged backends) without conflicting EDID fields, or report all three
+    ///   `make`/`model`/`description` fields present with empty (or output-name-only) strings
+    ///   (Aquamarine headless outputs).
+    /// - Monitors with missing metadata (`make`, `model`, and `description` all `None`) return
+    ///   `false` so unknown outputs are never removed conservatively.
+    #[must_use]
+    pub fn is_headless_output(&self) -> bool {
+        let make = self.make.as_deref().map(str::trim);
+        let model = self.model.as_deref().map(str::trim);
+        let description = self.description.as_deref().map(str::trim);
+
+        let contains_headless = |s: &str| s.to_ascii_lowercase().contains("headless");
+        let is_non_headless_edid =
+            |field: Option<&str>| field.is_some_and(|s| !s.is_empty() && !contains_headless(s));
+
+        if is_non_headless_edid(make) || is_non_headless_edid(model) {
+            return false;
+        }
+        if let Some(desc) = description
+            && !desc.is_empty()
+            && !contains_headless(desc)
+            && !desc.eq_ignore_ascii_case(&self.name)
+        {
+            return false;
+        }
+
+        let explicit_headless = [make, model, description]
+            .into_iter()
+            .flatten()
+            .any(contains_headless);
+        let all_metadata_present = make.is_some() && model.is_some() && description.is_some();
+
+        explicit_headless || all_metadata_present
+    }
+
+    /// Return `true` when this monitor is an orphaned daemon-created headless output: its name
+    /// matches [`default_session_output_name`] (`AD-<8alnum>` or `AD-session`) and its monitor
+    /// metadata confirms it is a virtual headless output.
+    #[must_use]
+    pub fn is_orphaned_daemon_headless_output(&self) -> bool {
+        is_daemon_session_output_name(&self.name) && self.is_headless_output()
     }
 }
 
@@ -1121,6 +1176,70 @@ pub fn default_session_output_name(session_id: &str) -> String {
     }
 }
 
+/// Return `true` when `name` matches the daemon's [`default_session_output_name`] pattern:
+/// either `"AD-session"` or `"AD-<8 ASCII alphanumeric chars>"` (e.g. `"AD-a1b2c3d4"`).
+#[must_use]
+pub fn is_daemon_session_output_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("AD-") else {
+        return false;
+    };
+    suffix == "session" || (suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Best-effort startup sweep removing orphaned daemon-created Hyprland headless outputs left
+/// behind after an ungraceful daemon exit (`SIGKILL`, OOM kill, abort, or crash).
+///
+/// Only outputs matching [`HyprMonitor::is_orphaned_daemon_headless_output`] (`AD-<8alnum>` or
+/// `AD-session` with confirmed headless metadata) are removed; physical monitors and user-created
+/// outputs such as `HEADLESS-1` are never touched. Individual removal errors are logged as
+/// warnings and skipped without failing the sweep.
+pub fn sweep_orphaned_headless_outputs() -> Result<Vec<String>, RpcError> {
+    sweep_orphaned_headless_outputs_with(monitors, remove_headless_output)
+}
+
+/// Injectable variant of [`sweep_orphaned_headless_outputs`] for offline unit testing.
+pub fn sweep_orphaned_headless_outputs_with<FMons, FRemove>(
+    mut fetch_monitors: FMons,
+    mut remove_output: FRemove,
+) -> Result<Vec<String>, RpcError>
+where
+    FMons: FnMut() -> Result<Vec<HyprMonitor>, RpcError>,
+    FRemove: FnMut(&str) -> Result<(), RpcError>,
+{
+    let mons = fetch_monitors()?;
+    let mut removed = Vec::new();
+    for mon in mons {
+        if !mon.is_orphaned_daemon_headless_output() {
+            continue;
+        }
+        match remove_output(&mon.name) {
+            Ok(()) => {
+                tracing::info!(
+                    output = %mon.name,
+                    "removed orphaned Hyprland headless output on startup"
+                );
+                removed.push(mon.name);
+            }
+            Err(err) if err.code == ErrorCode::Timeout => {
+                tracing::warn!(
+                    output = %mon.name,
+                    error = %err,
+                    "stopping orphaned Hyprland headless output sweep after hyprctl timeout"
+                );
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    output = %mon.name,
+                    error = %err,
+                    "failed to remove orphaned Hyprland headless output on startup"
+                );
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn hyprctl_output_missing_reply(reply: &str) -> bool {
     let lower = reply.trim().to_ascii_lowercase();
     lower.contains("no such")
@@ -1931,6 +2050,9 @@ mod tests {
         let hidpi = HyprMonitor {
             id: 0,
             name: "eDP-1".into(),
+            make: None,
+            model: None,
+            description: None,
             width: 2880,
             height: 1800,
             x: 100,
@@ -1958,6 +2080,9 @@ mod tests {
         let locked = HyprMonitor {
             id: 0,
             name: "eDP-1".into(),
+            make: None,
+            model: None,
+            description: None,
             width: 2880,
             height: 1800,
             x: 0,
@@ -1978,6 +2103,9 @@ mod tests {
         let asleep = HyprMonitor {
             id: 0,
             name: "eDP-1".into(),
+            make: None,
+            model: None,
+            description: None,
             width: 2880,
             height: 1800,
             x: 0,
@@ -2071,6 +2199,9 @@ mod tests {
             HyprMonitor {
                 id: 0,
                 name: "DP-1".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 1920,
                 height: 1080,
                 x: 0,
@@ -2089,6 +2220,9 @@ mod tests {
             HyprMonitor {
                 id: 1,
                 name: "HEADLESS-1".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 1920,
                 height: 1080,
                 x: 1920,
@@ -2150,6 +2284,9 @@ mod tests {
             HyprMonitor {
                 id: 0,
                 name: "DP-1".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 1920,
                 height: 1080,
                 x: 0,
@@ -2168,6 +2305,9 @@ mod tests {
             HyprMonitor {
                 id: 1,
                 name: "HEADLESS-1".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 3840,
                 height: 2160,
                 x: 1920,
@@ -3285,6 +3425,9 @@ mod tests {
         let new_mon = HyprMonitor {
             id: 2,
             name: "AD-worker1".into(),
+            make: None,
+            model: None,
+            description: None,
             width: 1920,
             height: 1080,
             x: 1920,
@@ -3480,6 +3623,9 @@ mod tests {
             HyprMonitor {
                 id: 0,
                 name: "HEADLESS-1".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 1920,
                 height: 1080,
                 x: 0,
@@ -3498,6 +3644,9 @@ mod tests {
             HyprMonitor {
                 id: 10,
                 name: "AD-workerA".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 1920,
                 height: 1080,
                 x: 1920,
@@ -3516,6 +3665,9 @@ mod tests {
             HyprMonitor {
                 id: 11,
                 name: "AD-workerB".into(),
+                make: None,
+                model: None,
+                description: None,
                 width: 1920,
                 height: 1080,
                 x: 3840,
@@ -3705,6 +3857,9 @@ mod tests {
             HyprMonitor {
                 id: 0,
                 name: "HEADLESS-1".into(),
+                make: None,
+                model: None,
+                description: None,
                 x: 0,
                 y: 0,
                 width: 1920,
@@ -3723,6 +3878,9 @@ mod tests {
             HyprMonitor {
                 id: 2,
                 name: "AD-worker-b".into(),
+                make: None,
+                model: None,
+                description: None,
                 x: 3840,
                 y: 0,
                 width: 1920,
@@ -3955,6 +4113,274 @@ mod tests {
         };
         let err = confine_point_to_output_bounds("click", Point { x: 1920.0, y: 0.0 }, &out, empty)
             .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+    }
+
+    #[test]
+    fn identifies_orphaned_daemon_headless_outputs_and_preserves_physical_and_user_outputs() {
+        // 1. Name pattern matches default_session_output_name outputs strictly.
+        assert!(is_daemon_session_output_name(&default_session_output_name(
+            "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+        )));
+        assert!(is_daemon_session_output_name(&default_session_output_name(
+            "---"
+        )));
+        assert!(is_daemon_session_output_name("AD-a1b2c3d4"));
+        assert!(is_daemon_session_output_name("AD-A1B2C3D4"));
+        assert!(is_daemon_session_output_name("AD-session"));
+
+        for non_daemon in [
+            "HEADLESS-1",
+            "eDP-1",
+            "DP-1",
+            "HDMI-A-1",
+            "AD-",
+            "AD-short",
+            "AD-worker-1",
+            "AD-123456789",
+            "ad-a1b2c3d4",
+            "AD-Session",
+            "AD-a1b2c3d!",
+        ] {
+            assert!(
+                !is_daemon_session_output_name(non_daemon),
+                "unexpected match for {non_daemon:?}"
+            );
+        }
+
+        // 2. Metadata confirmation via parsed `hyprctl monitors -j` payloads.
+        let json = r#"[
+          {
+            "id": 0,
+            "name": "eDP-1",
+            "make": "BOE",
+            "model": "0x0893",
+            "description": "BOE 0x0893",
+            "width": 2880,
+            "height": 1800
+          },
+          {
+            "id": 1,
+            "name": "HEADLESS-1",
+            "make": "",
+            "model": "",
+            "description": "",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 2,
+            "name": "AD-a1b2c3d4",
+            "make": "",
+            "model": "",
+            "description": "",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 3,
+            "name": "AD-deadbeef",
+            "make": "",
+            "model": "",
+            "description": "Headless output 3",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 4,
+            "name": "AD-session",
+            "make": "Headless",
+            "model": "Headless",
+            "description": "Headless output AD-session",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 5,
+            "name": "AD-cafe1234",
+            "make": "",
+            "model": "",
+            "description": "AD-cafe1234",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 6,
+            "name": "AD-11111111",
+            "make": "Dell Inc.",
+            "model": "DELL U2720Q",
+            "description": "Dell Inc. DELL U2720Q #1234",
+            "width": 3840,
+            "height": 2160
+          },
+          {
+            "id": 7,
+            "name": "AD-22222222",
+            "make": "",
+            "model": "",
+            "description": "Samsung Display",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 8,
+            "name": "AD-33333333",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 9,
+            "name": "AD-worker-1",
+            "make": "",
+            "model": "",
+            "description": "Headless output 9",
+            "width": 1920,
+            "height": 1080
+          }
+        ]"#;
+        let mons = parse_monitors_json(json).unwrap();
+        let by_name = |name: &str| mons.iter().find(|m| m.name == name).unwrap();
+
+        // Physical monitor and user-created headless outputs are never matched.
+        assert!(!by_name("eDP-1").is_headless_output());
+        assert!(!by_name("eDP-1").is_orphaned_daemon_headless_output());
+        assert!(by_name("HEADLESS-1").is_headless_output());
+        assert!(!by_name("HEADLESS-1").is_orphaned_daemon_headless_output());
+        assert!(by_name("AD-worker-1").is_headless_output());
+        assert!(!by_name("AD-worker-1").is_orphaned_daemon_headless_output());
+
+        // Orphaned daemon AD-* headless outputs with confirmed metadata are matched.
+        for orphan in ["AD-a1b2c3d4", "AD-deadbeef", "AD-session", "AD-cafe1234"] {
+            assert!(
+                by_name(orphan).is_headless_output(),
+                "expected headless: {orphan}"
+            );
+            assert!(
+                by_name(orphan).is_orphaned_daemon_headless_output(),
+                "expected orphan match: {orphan}"
+            );
+        }
+
+        // Physical EDID or missing metadata protects even AD-<8alnum>-named monitors.
+        for protected in ["AD-11111111", "AD-22222222", "AD-33333333"] {
+            assert!(
+                !by_name(protected).is_headless_output(),
+                "must not treat {protected} as headless"
+            );
+            assert!(
+                !by_name(protected).is_orphaned_daemon_headless_output(),
+                "must protect {protected}"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_orphaned_headless_outputs_removes_only_orphaned_ad_outputs_and_is_non_fatal() {
+        let json = r#"[
+          {
+            "id": 0,
+            "name": "eDP-1",
+            "make": "BOE",
+            "model": "0x0893",
+            "description": "BOE 0x0893"
+          },
+          {
+            "id": 1,
+            "name": "HEADLESS-1",
+            "make": "",
+            "model": "",
+            "description": ""
+          },
+          {
+            "id": 2,
+            "name": "AD-a1b2c3d4",
+            "make": "",
+            "model": "",
+            "description": ""
+          },
+          {
+            "id": 3,
+            "name": "AD-deadbeef",
+            "make": "",
+            "model": "",
+            "description": "Headless output 3"
+          },
+          {
+            "id": 4,
+            "name": "AD-session",
+            "make": "",
+            "model": "",
+            "description": ""
+          },
+          {
+            "id": 5,
+            "name": "AD-11111111",
+            "make": "Dell Inc.",
+            "model": "U2720Q",
+            "description": "Dell Inc. U2720Q"
+          }
+        ]"#;
+        let mons = parse_monitors_json(json).unwrap();
+
+        // 1. Happy path removes only the 3 orphaned daemon headless outputs.
+        let mut attempted = Vec::new();
+        let removed = sweep_orphaned_headless_outputs_with(
+            || Ok(mons.clone()),
+            |name| {
+                attempted.push(name.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempted, vec!["AD-a1b2c3d4", "AD-deadbeef", "AD-session"]);
+        assert_eq!(removed, vec!["AD-a1b2c3d4", "AD-deadbeef", "AD-session"]);
+
+        // 2. Individual removal errors are non-fatal and do not block remaining removals.
+        let mut partial_attempted = Vec::new();
+        let partial_removed = sweep_orphaned_headless_outputs_with(
+            || Ok(mons.clone()),
+            |name| {
+                partial_attempted.push(name.to_string());
+                if name == "AD-deadbeef" {
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "hyprctl output remove failed",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            partial_attempted,
+            vec!["AD-a1b2c3d4", "AD-deadbeef", "AD-session"]
+        );
+        assert_eq!(partial_removed, vec!["AD-a1b2c3d4", "AD-session"]);
+
+        // 3. Timeout on removal stops remaining attempts immediately without failing the sweep.
+        let mut timeout_attempted = Vec::new();
+        let timeout_removed = sweep_orphaned_headless_outputs_with(
+            || Ok(mons.clone()),
+            |name| {
+                timeout_attempted.push(name.to_string());
+                if name == "AD-deadbeef" {
+                    Err(RpcError::new(ErrorCode::Timeout, "hyprctl timed out"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(timeout_attempted, vec!["AD-a1b2c3d4", "AD-deadbeef"]);
+        assert_eq!(timeout_removed, vec!["AD-a1b2c3d4"]);
+
+        // 4. Monitor query failure propagates Err without attempting any removals.
+        let err = sweep_orphaned_headless_outputs_with(
+            || Err(RpcError::new(ErrorCode::BackendError, "hyprctl failed")),
+            |_| panic!("remove_output must not run when monitor query fails"),
+        )
+        .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
     }
 }
