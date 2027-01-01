@@ -21,6 +21,7 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 const CLIENT_ID_HEADER: &str = "x-desktop-client-id";
+const SESSION_ID_HEADER: &str = "x-desktop-session-id";
 const META_HEADER: &str = "x-desktop-meta";
 const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
@@ -385,9 +386,15 @@ impl DesktopClient {
 
     async fn subscribe_local_stream(&self, params: StreamParams) -> Result<EventStream, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session_id = self
+            .sessions
+            .lock()
+            .await
+            .get("local")
+            .and_then(Clone::clone);
         let req = RpcRequest {
             id,
-            session_id: None,
+            session_id,
             caller: Some(self.caller.clone()),
             method: RpcMethod::Stream(params),
         };
@@ -450,20 +457,22 @@ impl DesktopClient {
         let client = self.pooled_http(connect_ms).await;
         let deadline = deadline_for(timeout);
         let url = format!("{}/v1/stream", peer.base_url());
+        let session_id = self.sessions.lock().await.get(alias).and_then(Clone::clone);
+        let mut req_builder = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header(CLIENT_ID_HEADER, self.remote_client_id.to_string());
+        if let Some(sid) = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req_builder = req_builder.header(SESSION_ID_HEADER, sid);
+        }
         // Bound only the initial HTTP handshake and any non-2xx error body read with a shared
         // deadline; never attach reqwest `.timeout(...)` to this request so the post-200 OK live
         // NDJSON `EventStream::next_event` body remains unbounded.
-        let resp = match tokio::time::timeout_at(
-            deadline,
-            client
-                .post(&url)
-                .bearer_auth(&token)
-                .header(CLIENT_ID_HEADER, self.remote_client_id.to_string())
-                .json(&params)
-                .send(),
-        )
-        .await
-        {
+        let resp = match tokio::time::timeout_at(deadline, req_builder.json(&params).send()).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(err)) => {
                 return Err(classify_remote_stream_send_error(

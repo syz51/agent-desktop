@@ -587,15 +587,35 @@ impl DesktopEngine {
     /// Validate policy, screen lock, and Screen Recording permission, then open a live
     /// change-gated frame + UI-event subscription without taking the single-writer control lease.
     pub fn subscribe_stream(&self, params: StreamParams) -> Result<StreamSubscription, RpcError> {
+        self.subscribe_stream_for_request(None, None, params)
+    }
+
+    /// Scoped variant of [`Self::subscribe_stream`] that resolves any active per-session isolated
+    /// output from `(client_id, session_id)`, rejects expired or stopped isolated sessions with
+    /// the same semantics as other RPCs, runs Window/App policy checks inside that scope, renews
+    /// the isolated session TTL, and subscribes [`StreamHub`] strictly inside that output scope.
+    pub fn subscribe_stream_for_request(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+        params: StreamParams,
+    ) -> Result<StreamSubscription, RpcError> {
+        let isolated_scope = self.resolve_isolated_scope_for_request(client_id, session_id)?;
         params.validate()?;
         let policy = self.policy.load()?;
         let mut needs_confirm = policy.mode == PolicyMode::Confirm;
         let mut target_label = "the screen".to_string();
+        let is_isolated = isolated_scope.is_some();
         match &params.target {
             ScreenshotTarget::App { app } => {
                 let info = self.find_app_or_synthetic(app)?;
                 target_label = info.name.clone();
-                if check_app_policy(&policy, &info)? {
+                let app_confirm = if is_isolated {
+                    self.check_app_policy_read_only(&info, &policy, false)?
+                } else {
+                    check_app_policy(&policy, &info)?
+                };
+                if app_confirm {
                     needs_confirm = true;
                 }
             }
@@ -604,7 +624,12 @@ impl DesktopEngine {
                 let wins = self.backend.windows(None)?;
                 if let Some(win) = wins.into_iter().find(|w| w.id == *window_id) {
                     target_label = win.app.name.clone();
-                    if check_app_policy(&policy, &win.app)? {
+                    let app_confirm = if is_isolated {
+                        self.check_app_policy_read_only(&win.app, &policy, false)?
+                    } else {
+                        check_app_policy(&policy, &win.app)?
+                    };
+                    if app_confirm {
                         needs_confirm = true;
                     }
                 }
@@ -625,7 +650,8 @@ impl DesktopEngine {
             }
         }
         self.ensure_display_ready(true)?;
-        self.stream_hub.subscribe(params)
+        self.stream_hub
+            .subscribe_with_output(params, current_session_output())
     }
 
     /// Release any lease and external excluded window registrations held by a disconnected client
@@ -745,6 +771,20 @@ impl DesktopEngine {
         caller_override: Option<&str>,
     ) {
         let now = self.clock.now();
+        let close_err = if reason == "stopped_by_user" {
+            stopped_by_user_error()
+        } else {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!(
+                    "isolated session {:?} ended ({reason}) and output {:?} was removed",
+                    session.lease.info.session_id, session.output.name
+                ),
+                "Call session_start with isolated_output=true to create a fresh isolated session.",
+            )
+        };
+        self.stream_hub
+            .close_output_feeds(&session.output.name, close_err);
         if let Err(err) = self.backend.remove_session_output(&session.output) {
             tracing::warn!(
                 session_id = %session.lease.info.session_id,
@@ -14697,6 +14737,354 @@ mod tests {
                 .iter()
                 .any(|n| n == "AD-drop-me")
         );
+    }
+
+    #[tokio::test]
+    async fn subscribe_stream_for_request_scopes_isolated_outputs_policy_ttl_and_rejects_expired_or_stopped()
+     {
+        use desktop_proto::StreamEvent;
+
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(crate::clock::MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(crate::mock::MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+
+        let policy_store = PolicyStore::new(dir.path().join("policy.toml"));
+        policy_store
+            .save(&PolicyConfig {
+                mode: PolicyMode::Open,
+                deny_apps: vec!["SecretApp".into()],
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            policy_store,
+            AuditLog::new(&dir.path().join("state")),
+        );
+
+        // Start two concurrent isolated sessions: A (scoped to ChromeA) and B (unrestricted).
+        let RpcResult::Session { lease: lease_a, .. } = engine
+            .handle(
+                Some(301),
+                None,
+                Some("worker-a"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-stream-a".into()),
+                    apps: Some(vec!["ChromeA".into()]),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session A");
+        };
+        let RpcResult::Session { lease: lease_b, .. } = engine
+            .handle(
+                Some(302),
+                None,
+                Some("worker-b"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-stream-b".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session B");
+        };
+
+        // Open distinct apps in each isolated output.
+        engine
+            .handle(
+                Some(301),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenApp {
+                        app: "ChromeA".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+        // Seed a SecretApp window directly inside AD-stream-b to verify Window target policy check
+        // inspects the isolated output rather than the physical monitor.
+        let win_b_id = {
+            let mut st = backend.state.lock().unwrap();
+            let out_b = st
+                .active_isolated_outputs
+                .get("AD-stream-b")
+                .cloned()
+                .unwrap();
+            let b_bounds = out_b.bounds.unwrap();
+            let wid = 9901u32;
+            st.isolated_output_windows.insert(
+                "AD-stream-b".into(),
+                vec![desktop_proto::WindowInfo {
+                    id: wid,
+                    title: "Secret Vault".into(),
+                    app: AppInfo {
+                        name: "SecretApp".into(),
+                        bundle_id: Some("com.example.secretapp".into()),
+                        pid: Some(9901),
+                        path: None,
+                        running: true,
+                    },
+                    bounds: Rect {
+                        x: b_bounds.x + 10.0,
+                        y: b_bounds.y + 10.0,
+                        width: 600.0,
+                        height: 400.0,
+                    },
+                    layer: 0,
+                    alpha: 1.0,
+                    focused: true,
+                    minimized: false,
+                    on_screen: true,
+                    display_index: Some(0),
+                }],
+            );
+            wid
+        };
+
+        let RpcResult::Windows {
+            windows: wins_a, ..
+        } = engine
+            .handle(
+                Some(301),
+                Some(&lease_a.session_id),
+                Some("worker-a"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Windows A");
+        };
+        assert_eq!(wins_a.len(), 1);
+        let win_a = wins_a[0].clone();
+
+        // 1. Policy checks run inside the isolated output scope:
+        //    - Window target belonging to denied app inside AD-stream-b must be rejected.
+        let denied_win = engine
+            .subscribe_stream_for_request(
+                Some(302),
+                Some(&lease_b.session_id),
+                StreamParams {
+                    target: ScreenshotTarget::Window {
+                        window_id: win_b_id,
+                    },
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .err()
+            .expect("denied app window on isolated output must be rejected");
+        assert_eq!(denied_win.code, ErrorCode::PolicyDenied);
+
+        //    - App target outside session A's scoped_apps must be rejected.
+        let out_of_scope_app = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams {
+                    target: ScreenshotTarget::App {
+                        app: "OtherApp".into(),
+                    },
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .err()
+            .expect("out-of-scope app on isolated session must be rejected");
+        assert_eq!(out_of_scope_app.code, ErrorCode::PolicyDenied);
+
+        // 2. Concurrent Display, Window, and App streams receive frames strictly from their own scope.
+        let mut sub_phys = engine
+            .subscribe_stream(StreamParams {
+                max_fps: 10,
+                include_events: false,
+                heartbeat_ms: Some(0),
+                ..StreamParams::default()
+            })
+            .unwrap();
+        let mut sub_a_disp = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams {
+                    max_fps: 10,
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .unwrap();
+        let mut sub_a_win = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams {
+                    target: ScreenshotTarget::Window {
+                        window_id: win_a.id,
+                    },
+                    max_fps: 10,
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .unwrap();
+        let mut sub_a_app = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams {
+                    target: ScreenshotTarget::App {
+                        app: "ChromeA".into(),
+                    },
+                    max_fps: 10,
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .unwrap();
+        let mut sub_b_disp = engine
+            .subscribe_stream_for_request(
+                Some(302),
+                Some(&lease_b.session_id),
+                StreamParams {
+                    max_fps: 10,
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .unwrap();
+
+        let expect_frame = |ev: StreamEvent| match ev {
+            StreamEvent::Frame(f) => {
+                let bytes = BASE64.decode(f.data_base64.unwrap()).unwrap();
+                (bytes, f.display_bounds)
+            }
+            other => panic!("expected Frame, got {other:?}"),
+        };
+
+        let (phys_bytes, _) = expect_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_phys.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (a_disp_bytes, _) = expect_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_a_disp.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (a_win_bytes, a_win_bounds) = expect_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_a_win.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (a_app_bytes, a_app_bounds) = expect_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_a_app.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (b_disp_bytes, _) = expect_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_b_disp.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        assert_eq!(phys_bytes, b"mock-jpeg-v1");
+        assert_eq!(a_disp_bytes, b"mock-isolated-jpeg:AD-stream-a");
+        assert_eq!(a_win_bytes, b"mock-isolated-jpeg:AD-stream-a");
+        assert_eq!(a_win_bounds, win_a.bounds);
+        assert_eq!(a_app_bytes, b"mock-isolated-jpeg:AD-stream-a");
+        assert_eq!(a_app_bounds, win_a.bounds);
+        assert_eq!(b_disp_bytes, b"mock-isolated-jpeg:AD-stream-b");
+
+        drop(sub_phys);
+        drop(sub_a_win);
+        drop(sub_a_app);
+        drop(sub_b_disp);
+
+        // 3. Subscribing renews isolated session TTL: advance 8m, subscribe A (renews +10m),
+        //    advance 5m -> B expires (13m total) while A remains alive (5m since renewal).
+        clock.advance(Duration::minutes(8));
+        let sub_a_renew = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams {
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .unwrap();
+        drop(sub_a_renew);
+
+        clock.advance(Duration::minutes(5));
+        let expired_b = engine
+            .subscribe_stream_for_request(
+                Some(302),
+                Some(&lease_b.session_id),
+                StreamParams::default(),
+            )
+            .err()
+            .expect("expired isolated session B must be rejected");
+        assert_eq!(expired_b.code, ErrorCode::NotFound);
+
+        // Session A is still alive after TTL renewal.
+        let sub_a_alive = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams {
+                    include_events: false,
+                    heartbeat_ms: Some(0),
+                    ..StreamParams::default()
+                },
+            )
+            .unwrap();
+        drop(sub_a_alive);
+
+        // 4. Stopping isolated session A rejects future stream subscriptions with StoppedByUser
+        //    and notifies existing subscribers with StoppedByUser error.
+        assert!(engine.trigger_stop(Some("owner")));
+        let stop_ev = tokio::time::timeout(StdDuration::from_secs(1), sub_a_disp.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stop_ev,
+            StreamEvent::Error { ref error, .. } if error.code == ErrorCode::StoppedByUser
+        ));
+        let stopped_a = engine
+            .subscribe_stream_for_request(
+                Some(301),
+                Some(&lease_a.session_id),
+                StreamParams::default(),
+            )
+            .err()
+            .expect("stopped isolated session A must be rejected");
+        assert_eq!(stopped_a.code, ErrorCode::StoppedByUser);
+
+        drop(sub_a_disp);
     }
 
     #[test]
