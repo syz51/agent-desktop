@@ -693,7 +693,7 @@ impl X11Session {
                 y,
                 width,
                 height,
-                ..
+                display,
             } => {
                 let screen = self.screen();
                 let req = Rect {
@@ -702,15 +702,13 @@ impl X11Session {
                     width: *width,
                     height: *height,
                 };
-                let (rx, ry, rw, rh, clipped) =
-                    clip_rect_to_screen(req, screen.width_in_pixels, screen.height_in_pixels)
-                        .ok_or_else(|| {
-                            RpcError::with_next(
-                                ErrorCode::InvalidInput,
-                                "requested capture region lies completely outside the X11 screen",
-                                "Pass a region overlapping the active display bounds.",
-                            )
-                        })?;
+                let (rx, ry, rw, rh, clipped) = resolve_x11_region_capture(
+                    &displays,
+                    req,
+                    *display,
+                    screen.width_in_pixels,
+                    screen.height_in_pixels,
+                )?;
                 let rgba = self.grab_drawable_rgba(root, rx, ry, rw, rh)?;
                 Ok(LinuxRawFrame {
                     rgba,
@@ -1328,6 +1326,88 @@ fn connect_with_cookie(
     Ok((conn, screen))
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+    })
+}
+
+/// Validate and resolve an X11 [`ScreenshotTarget::Region`] against active `displays` and the
+/// root X11 screen `[0, screen_w) x [0, screen_h)`.
+pub fn resolve_x11_region_capture(
+    displays: &[DisplayInfo],
+    region: Rect,
+    display: Option<u32>,
+    screen_w: u16,
+    screen_h: u16,
+) -> Result<(i16, i16, u16, u16, Rect), RpcError> {
+    if region.is_empty()
+        || !(region.x + region.width).is_finite()
+        || !(region.y + region.height).is_finite()
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "requested capture region requires finite coordinates and positive width/height",
+            "Pass a region with finite coordinates and positive width and height overlapping an active display.",
+        ));
+    }
+
+    let target_rect = match display {
+        Some(idx) => {
+            let disp = displays.get(idx as usize).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("display {idx} not found ({} active)", displays.len()),
+                    "Call list_windows with include_displays=true to inspect active displays.",
+                )
+            })?;
+            intersect_rect(region, disp.bounds).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    format!("requested capture region does not overlap display {idx}"),
+                    "Pass a region overlapping the target display's bounds, or omit display to capture across the X11 screen.",
+                )
+            })?
+        }
+        None => region,
+    };
+
+    clip_rect_to_screen(target_rect, screen_w, screen_h).ok_or_else(|| {
+        let message = match display {
+            Some(idx) => {
+                format!("requested capture region on display {idx} lies outside the X11 screen")
+            }
+            None => "requested capture region lies completely outside the X11 screen".to_string(),
+        };
+        RpcError::with_next(
+            ErrorCode::InvalidInput,
+            message,
+            "Pass a region overlapping the active display bounds.",
+        )
+    })
+}
+
 /// Intersect a requested rectangle with the root X11 screen `[0, screen_w) x [0, screen_h)`.
 #[must_use]
 pub fn clip_rect_to_screen(
@@ -1335,6 +1415,10 @@ pub fn clip_rect_to_screen(
     screen_w: u16,
     screen_h: u16,
 ) -> Option<(i16, i16, u16, u16, Rect)> {
+    if rect.is_empty() || !(rect.x + rect.width).is_finite() || !(rect.y + rect.height).is_finite()
+    {
+        return None;
+    }
     let sw = i32::from(screen_w);
     let sh = i32::from(screen_h);
     let x0 = (rect.x.round() as i32).clamp(0, sw);
@@ -1798,6 +1882,300 @@ mod tests {
             )
             .is_none()
         );
+
+        // Non-finite or non-positive rectangles -> None
+        for bad in [
+            Rect {
+                x: f64::NAN,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 100.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: -10.0,
+            },
+            Rect {
+                x: f64::MAX,
+                y: 0.0,
+                width: f64::MAX,
+                height: 100.0,
+            },
+        ] {
+            assert!(clip_rect_to_screen(bad, 1280, 800).is_none());
+        }
+    }
+
+    #[test]
+    fn resolve_x11_region_capture_validates_display_and_clips_bounds() {
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                id: 1,
+                main: true,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale: 1.0,
+            },
+            DisplayInfo {
+                index: 1,
+                id: 2,
+                main: false,
+                bounds: Rect {
+                    x: 1920.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale: 1.0,
+            },
+        ];
+
+        // 1. Valid region wholly inside display 1 passes through unchanged.
+        let (x, y, w, h, clipped) = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 2000.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            Some(1),
+            3840,
+            1080,
+        )
+        .unwrap();
+        assert_eq!((x, y, w, h), (2000, 100, 400, 300));
+        assert_eq!(
+            clipped,
+            Rect {
+                x: 2000.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            }
+        );
+
+        // 2. Partial overhang across display 0 and display 1 clips cleanly to display 1.
+        let (x, y, w, h, clipped) = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 1800.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            Some(1),
+            3840,
+            1080,
+        )
+        .unwrap();
+        assert_eq!((x, y, w, h), (1920, 100, 280, 300));
+        assert_eq!(
+            clipped,
+            Rect {
+                x: 1920.0,
+                y: 100.0,
+                width: 280.0,
+                height: 300.0,
+            }
+        );
+
+        // 3. Partial overhang on display 0 clips to display 0 and root screen.
+        let (x, y, w, h, clipped) = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: -50.0,
+                y: 900.0,
+                width: 200.0,
+                height: 300.0,
+            },
+            Some(0),
+            3840,
+            1080,
+        )
+        .unwrap();
+        assert_eq!((x, y, w, h), (0, 900, 150, 180));
+        assert_eq!(
+            clipped,
+            Rect {
+                x: 0.0,
+                y: 900.0,
+                width: 150.0,
+                height: 180.0,
+            }
+        );
+
+        // 4. Out-of-range display index returns NotFound with actionable next.
+        let err = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            Some(99),
+            3840,
+            1080,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains("display 99 not found"));
+        assert!(err.next.is_some());
+
+        // 5. Region wholly on display 0 with display: Some(1) returns InvalidInput.
+        let err = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            Some(1),
+            3840,
+            1080,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.message.contains("does not overlap display 1"));
+        assert!(err.next.is_some());
+
+        // 6. Edge-touching region with zero overlap on display 1 returns InvalidInput.
+        let err = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 1520.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            Some(1),
+            3840,
+            1080,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        // 7. display: None preserves multi-monitor spanning regions and clips to root screen.
+        let (x, y, w, h, clipped) = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 1800.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            None,
+            3840,
+            1080,
+        )
+        .unwrap();
+        assert_eq!((x, y, w, h), (1800, 100, 400, 300));
+        assert_eq!(clipped.width, 400.0);
+
+        // 8. display: None rejects completely off-screen regions with InvalidInput.
+        let err = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 4000.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            None,
+            3840,
+            1080,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.next.is_some());
+
+        // 9. Non-finite and non-positive regions fail fast with InvalidInput (even before display lookup).
+        for bad in [
+            Rect {
+                x: f64::NAN,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            Rect {
+                x: 0.0,
+                y: f64::INFINITY,
+                width: 100.0,
+                height: 100.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 100.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: -5.0,
+            },
+            Rect {
+                x: f64::MAX,
+                y: 0.0,
+                width: f64::MAX,
+                height: 100.0,
+            },
+        ] {
+            let err = resolve_x11_region_capture(&displays, bad, Some(99), 3840, 1080).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "bad rect: {bad:?}");
+        }
+
+        // 10. Sub-pixel overlap that rounds to 0 pixels returns InvalidInput.
+        let err = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 1920.0,
+                y: 100.0,
+                width: 0.3,
+                height: 100.0,
+            },
+            Some(1),
+            3840,
+            1080,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        // 11. Display bounds extending beyond root screen still clip cleanly to root screen.
+        let (x, y, w, h, _) = resolve_x11_region_capture(
+            &displays,
+            Rect {
+                x: 1920.0,
+                y: 100.0,
+                width: 1920.0,
+                height: 300.0,
+            },
+            Some(1),
+            2560,
+            1080,
+        )
+        .unwrap();
+        assert_eq!((x, y, w, h), (1920, 100, 640, 300));
     }
 
     #[test]
