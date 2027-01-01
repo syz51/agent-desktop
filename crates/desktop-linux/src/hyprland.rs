@@ -1399,6 +1399,71 @@ pub fn displays_for_output(output: &SessionOutput) -> Result<Vec<DisplayInfo>, R
     displays_from_monitors_for_output(&mons, output)
 }
 
+/// Query the live logical coordinate bounds of an isolated [`SessionOutput`].
+pub fn output_logical_bounds(output: &SessionOutput) -> Result<Rect, RpcError> {
+    let mons = monitors()?;
+    let mon = resolve_session_monitor(&mons, output)?;
+    Ok(mon.logical_bounds())
+}
+
+/// Validate that a global logical pointer coordinate lies within an isolated [`SessionOutput`]'s
+/// live logical rectangle.
+///
+/// Rejects non-finite or out-of-bounds coordinates with [`ErrorCode::InvalidInput`] and an
+/// actionable `next` hint reporting the output's valid rectangle. For valid in-bounds fractional
+/// coordinates whose integer rounding would spill onto an adjacent monitor edge (for example
+/// `max_x - 0.5` from HiDPI `screenshot_to_global`), clamps by less than 1 logical pixel so
+/// integer cursor dispatch (`hyprctl movecursor`) stays inside the isolated output.
+pub fn confine_point_to_output_bounds(
+    op: &str,
+    point: Point,
+    output: &SessionOutput,
+    bounds: Rect,
+) -> Result<Point, RpcError> {
+    if bounds.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!("session output {:?} has empty logical bounds", output.name),
+            "Inspect active displays with list_windows(include_displays=true) or restart the isolated session.",
+        ));
+    }
+    if !bounds.contains(point) {
+        let max_x = bounds.x + bounds.width;
+        let max_y = bounds.y + bounds.height;
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "{op} coordinate ({}, {}) is outside isolated output {:?} bounds [{}, {}) x [{}, {})",
+                point.x, point.y, output.name, bounds.x, max_x, bounds.y, max_y
+            ),
+            format!(
+                "Use coordinates inside [{}, {}) x [{}, {}) for output {:?}, pass display=0 with display-local coordinates, take a fresh screenshot, or use an @eN ref.",
+                bounds.x, max_x, bounds.y, max_y, output.name
+            ),
+        ));
+    }
+    let max_x = bounds.x + bounds.width;
+    let max_y = bounds.y + bounds.height;
+    let clamped_x = if point.x.round() >= max_x {
+        (max_x.ceil() - 1.0).max(bounds.x)
+    } else if point.x.round() < bounds.x {
+        bounds.x.ceil().min(max_x - 1.0).max(bounds.x)
+    } else {
+        point.x
+    };
+    let clamped_y = if point.y.round() >= max_y {
+        (max_y.ceil() - 1.0).max(bounds.y)
+    } else if point.y.round() < bounds.y {
+        bounds.y.ceil().min(max_y - 1.0).max(bounds.y)
+    } else {
+        point.y
+    };
+    Ok(Point {
+        x: clamped_x,
+        y: clamped_y,
+    })
+}
+
 /// Filter Hyprland clients strictly to windows placed on `output`'s monitor, returning
 /// session-scoped `WindowInfo` (with `display_index: Some(0)`) and address mappings.
 pub fn windows_from_clients_for_output(
@@ -3771,5 +3836,125 @@ mod tests {
         assert!(!used_bg);
         assert_eq!(moved.id, wid_b);
         assert_eq!(moved.display_index, Some(0));
+    }
+
+    #[test]
+    fn confine_point_to_output_bounds_validates_bounds_and_clamps_rounding_edge() {
+        let out = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: None,
+        };
+        let bounds = Rect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+
+        // Interior, origin, and max integer pixels pass unchanged.
+        assert_eq!(
+            confine_point_to_output_bounds("click", Point { x: 1920.0, y: 0.0 }, &out, bounds)
+                .unwrap(),
+            Point { x: 1920.0, y: 0.0 }
+        );
+        assert_eq!(
+            confine_point_to_output_bounds(
+                "click",
+                Point {
+                    x: 2500.0,
+                    y: 540.0
+                },
+                &out,
+                bounds
+            )
+            .unwrap(),
+            Point {
+                x: 2500.0,
+                y: 540.0
+            }
+        );
+        assert_eq!(
+            confine_point_to_output_bounds(
+                "click",
+                Point {
+                    x: 3839.0,
+                    y: 1079.0
+                },
+                &out,
+                bounds
+            )
+            .unwrap(),
+            Point {
+                x: 3839.0,
+                y: 1079.0
+            }
+        );
+
+        // In-bounds fractional edge coordinates clamp so `round()` never spills onto x=3840/y=1080.
+        assert_eq!(
+            confine_point_to_output_bounds(
+                "click",
+                Point {
+                    x: 3839.6,
+                    y: 1079.5
+                },
+                &out,
+                bounds
+            )
+            .unwrap(),
+            Point {
+                x: 3839.0,
+                y: 1079.0
+            }
+        );
+
+        // Out-of-bounds and non-finite points fail with InvalidInput + actionable bounds hint.
+        for bad in [
+            Point { x: 500.0, y: 500.0 },
+            Point {
+                x: 1919.9,
+                y: 500.0,
+            },
+            Point {
+                x: 3840.0,
+                y: 500.0,
+            },
+            Point { x: 2000.0, y: -0.1 },
+            Point {
+                x: 2000.0,
+                y: 1080.0,
+            },
+            Point {
+                x: f64::NAN,
+                y: 500.0,
+            },
+            Point {
+                x: 2000.0,
+                y: f64::INFINITY,
+            },
+        ] {
+            let err = confine_point_to_output_bounds("hover", bad, &out, bounds).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "bad point: {bad:?}");
+            assert!(err.message.contains("AD-worker-b"));
+            assert!(err.message.contains("[1920, 3840) x [0, 1080)"));
+            let next = err.next.as_deref().unwrap_or_default();
+            assert!(next.contains("[1920, 3840) x [0, 1080)"));
+            assert!(next.contains("AD-worker-b"));
+        }
+
+        // Empty monitor bounds fail with BackendError.
+        let empty = Rect {
+            x: 1920.0,
+            y: 0.0,
+            width: 0.0,
+            height: 1080.0,
+        };
+        let err = confine_point_to_output_bounds("click", Point { x: 1920.0, y: 0.0 }, &out, empty)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
     }
 }
