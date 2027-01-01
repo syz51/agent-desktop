@@ -30,6 +30,7 @@ const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const REMOTE_CLIENT_MASK: u64 = 1u64 << 63;
 
 pub const CLIENT_ID_HEADER: &str = "x-desktop-client-id";
+pub const SESSION_ID_HEADER: &str = "x-desktop-session-id";
 pub const META_HEADER: &str = "x-desktop-meta";
 
 #[derive(Debug, Deserialize)]
@@ -309,6 +310,15 @@ fn parse_client_id(headers: &HeaderMap) -> Option<u64> {
         .map(|id| id | REMOTE_CLIENT_MASK)
 }
 
+fn parse_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(SESSION_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 async fn handle_health(
     State(state): State<Arc<RemoteState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -451,22 +461,26 @@ async fn handle_stream(
     Json(params): Json<StreamParams>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     verify_auth(&state, peer, &headers).await?;
+    let client_id = parse_client_id(&headers);
+    let session_id = parse_session_id(&headers);
     let engine = Arc::clone(&state.engine);
-    let sub = tokio::task::spawn_blocking(move || engine.subscribe_stream(params))
-        .await
-        .map_err(|join_err| {
-            let err = RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}"));
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::to_value(err).unwrap_or_else(|_| json!({"error": "panic"}))),
-            )
-        })?
-        .map_err(|err| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::to_value(err).unwrap_or_else(|_| json!({"error": "rpc error"}))),
-            )
-        })?;
+    let sub = tokio::task::spawn_blocking(move || {
+        engine.subscribe_stream_for_request(client_id, session_id.as_deref(), params)
+    })
+    .await
+    .map_err(|join_err| {
+        let err = RpcError::new(ErrorCode::Internal, format!("worker panic: {join_err}"));
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::to_value(err).unwrap_or_else(|_| json!({"error": "panic"}))),
+        )
+    })?
+    .map_err(|err| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::to_value(err).unwrap_or_else(|_| json!({"error": "rpc error"}))),
+        )
+    })?;
 
     // Periodically emit an empty NDJSON keepalive line (`\n`, ignored by NDJSON clients) when
     // completely idle so Hyper detects dropped HTTP/1.1 connections promptly even if the caller
@@ -956,5 +970,215 @@ mod tests {
             cancel_resp.into_result().unwrap_err().code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[tokio::test]
+    async fn http_stream_scopes_by_headers_preserves_body_compat_and_rejects_expired_or_stopped() {
+        use desktop_core::clock::MockClock;
+        use desktop_proto::{RpcResult, SessionStartParams, StreamEvent};
+        use futures_util::StreamExt as _;
+
+        let short_hash = |bytes: &[u8]| -> String {
+            let digest = Sha256::digest(bytes);
+            digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+
+        let engine = Arc::new(DesktopEngine::new(
+            backend,
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let token = "test-http-stream-token";
+        let state = Arc::new(RemoteState {
+            engine: Arc::clone(&engine),
+            token_hash: Sha256::digest(token.as_bytes()).into(),
+            require_tailscale: false,
+            whois: TailscaleWhoisCache::new(),
+        });
+        let peer: SocketAddr = "127.0.0.1:50010".parse().unwrap();
+
+        let make_headers = |cid: Option<&str>, sid: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
+            if let Some(c) = cid {
+                h.insert(
+                    HeaderName::from_static(CLIENT_ID_HEADER),
+                    HeaderValue::from_str(c).unwrap(),
+                );
+            }
+            if let Some(s) = sid {
+                h.insert(
+                    HeaderName::from_static(SESSION_ID_HEADER),
+                    HeaderValue::from_str(s).unwrap(),
+                );
+            }
+            h
+        };
+
+        let read_first_frame_hash = |resp: Response| async move {
+            let mut data_stream = resp.into_body().into_data_stream();
+            let mut buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let chunk = data_stream.next().await.expect("stream chunk").unwrap();
+                    buf.extend_from_slice(&chunk);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=pos).collect();
+                        let trimmed = String::from_utf8_lossy(&line);
+                        let trimmed = trimmed.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let ev: StreamEvent = serde_json::from_str(trimmed).unwrap();
+                        if let StreamEvent::Frame(f) = ev {
+                            return (f.hash, f.bytes_len);
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+
+        // Start isolated session A via handle_rpc with x-desktop-client-id: 101.
+        let start_a = handle_rpc(
+            State(Arc::clone(&state)),
+            ConnectInfo(peer),
+            make_headers(Some("101"), None),
+            Json(RpcRequest {
+                id: 1,
+                session_id: None,
+                caller: Some("http-worker-a".into()),
+                method: RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-http-a".into()),
+                    ..SessionStartParams::default()
+                }),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let RpcResult::Session { lease: lease_a, .. } = start_a.into_result().unwrap() else {
+            panic!("expected isolated Session A");
+        };
+
+        let stream_params = StreamParams {
+            max_fps: 10,
+            include_events: false,
+            heartbeat_ms: Some(0),
+            ..StreamParams::default()
+        };
+
+        // 1. x-desktop-session-id header routes /v1/stream to AD-http-a (even without client_id).
+        let resp_sid = handle_stream(
+            State(Arc::clone(&state)),
+            ConnectInfo(peer),
+            make_headers(None, Some(&lease_a.session_id)),
+            Json(stream_params.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_sid.status(), StatusCode::OK);
+        assert_eq!(
+            read_first_frame_hash(resp_sid).await,
+            (
+                short_hash(b"mock-isolated-jpeg:AD-http-a"),
+                b"mock-isolated-jpeg:AD-http-a".len()
+            )
+        );
+
+        // 2. x-desktop-client-id alone also resolves AD-http-a when session header is omitted.
+        let resp_cid = handle_stream(
+            State(Arc::clone(&state)),
+            ConnectInfo(peer),
+            make_headers(Some("101"), None),
+            Json(stream_params.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_cid.status(), StatusCode::OK);
+        assert_eq!(
+            read_first_frame_hash(resp_cid).await,
+            (
+                short_hash(b"mock-isolated-jpeg:AD-http-a"),
+                b"mock-isolated-jpeg:AD-http-a".len()
+            )
+        );
+
+        // 3. Backward-compatible caller with neither header streams physical display with unchanged body.
+        let resp_phys = handle_stream(
+            State(Arc::clone(&state)),
+            ConnectInfo(peer),
+            make_headers(None, None),
+            Json(stream_params.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_phys.status(), StatusCode::OK);
+        assert_eq!(
+            read_first_frame_hash(resp_phys).await,
+            (short_hash(b"mock-jpeg-v1"), b"mock-jpeg-v1".len())
+        );
+
+        // 4. Expired isolated session returns 422 NotFound RpcError.
+        clock.advance(chrono::Duration::minutes(11));
+        let (status, Json(err_val)) = handle_stream(
+            State(Arc::clone(&state)),
+            ConnectInfo(peer),
+            make_headers(Some("101"), Some(&lease_a.session_id)),
+            Json(stream_params.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let expired_err: RpcError = serde_json::from_value(err_val).unwrap();
+        assert_eq!(expired_err.code, ErrorCode::NotFound);
+
+        // 5. Stopped isolated session returns 422 StoppedByUser RpcError.
+        let start_b = handle_rpc(
+            State(Arc::clone(&state)),
+            ConnectInfo(peer),
+            make_headers(Some("102"), None),
+            Json(RpcRequest {
+                id: 2,
+                session_id: None,
+                caller: Some("http-worker-b".into()),
+                method: RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-http-b".into()),
+                    ..SessionStartParams::default()
+                }),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let RpcResult::Session { lease: lease_b, .. } = start_b.into_result().unwrap() else {
+            panic!("expected isolated Session B");
+        };
+        assert!(engine.trigger_stop(Some("owner")));
+
+        let (status, Json(err_val)) = handle_stream(
+            State(state),
+            ConnectInfo(peer),
+            make_headers(Some("102"), Some(&lease_b.session_id)),
+            Json(stream_params),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let stopped_err: RpcError = serde_json::from_value(err_val).unwrap();
+        assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
     }
 }

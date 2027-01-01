@@ -186,12 +186,19 @@ async fn handle_connection(
         match serde_json::from_str::<RpcRequest>(trimmed) {
             Ok(RpcRequest {
                 id,
+                session_id,
                 method: RpcMethod::Stream(params),
                 ..
             }) => {
                 let eng = Arc::clone(&engine);
-                let sub_res =
-                    tokio::task::spawn_blocking(move || eng.subscribe_stream(params)).await;
+                let sub_res = tokio::task::spawn_blocking(move || {
+                    let sid = session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    eng.subscribe_stream_for_request(Some(client_id), sid, params)
+                })
+                .await;
                 let mut sub = match sub_res {
                     Ok(Ok(sub)) => sub,
                     Ok(Err(err)) => {
@@ -1317,6 +1324,233 @@ mod tests {
             "UDS EOF must tear down active stream subscriber promptly"
         );
 
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn uds_stream_scopes_by_session_id_and_client_id_and_rejects_expired_or_stopped() {
+        use desktop_core::clock::MockClock;
+        use desktop_proto::{SessionStartParams, StreamEvent, StreamParams};
+        use sha2::{Digest as _, Sha256};
+
+        let short_hash = |bytes: &[u8]| -> String {
+            let digest = Sha256::digest(bytes);
+            digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("desktopd.sock");
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+
+        let engine = Arc::new(DesktopEngine::new(
+            backend,
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(tmp.path()),
+        ));
+
+        let (tx, rx) = watch::channel(false);
+        let server_sock = sock.clone();
+        let server_engine = Arc::clone(&engine);
+        let server_task =
+            tokio::spawn(async move { serve_uds(server_sock, server_engine, rx).await });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Start isolated session A on control socket A.
+        let mut ctrl_a = UnixStream::connect(&sock).await.unwrap();
+        let start_a = send_rpc(
+            &mut ctrl_a,
+            &RpcRequest {
+                id: 1,
+                session_id: None,
+                caller: Some("worker-a".into()),
+                method: RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-uds-a".into()),
+                    ..SessionStartParams::default()
+                }),
+            },
+        )
+        .await;
+        let RpcResult::Session { lease: lease_a, .. } = start_a.into_result().unwrap() else {
+            panic!("expected Session A");
+        };
+
+        // 1. Separate UDS connection resolves isolated session A via explicit req.session_id.
+        let stream_a = UnixStream::connect(&sock).await.unwrap();
+        let (ra, mut wa) = stream_a.into_split();
+        let mut req_a = serde_json::to_vec(&RpcRequest {
+            id: 2,
+            session_id: Some(lease_a.session_id.clone()),
+            caller: Some("worker-a-stream".into()),
+            method: RpcMethod::Stream(StreamParams {
+                max_fps: 10,
+                include_events: false,
+                heartbeat_ms: Some(0),
+                ..StreamParams::default()
+            }),
+        })
+        .unwrap();
+        req_a.push(b'\n');
+        wa.write_all(&req_a).await.unwrap();
+        wa.flush().await.unwrap();
+
+        let mut reader_a = BufReader::new(ra);
+        let mut line = String::new();
+        reader_a.read_line(&mut line).await.unwrap();
+        let resp_a: RpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            resp_a.into_result().unwrap(),
+            RpcResult::StreamStarted { .. }
+        ));
+
+        line.clear();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader_a.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ev_a: StreamEvent = serde_json::from_str(&line).unwrap();
+        match ev_a {
+            StreamEvent::Frame(f) => {
+                assert_eq!(f.hash, short_hash(b"mock-isolated-jpeg:AD-uds-a"));
+                assert_eq!(f.bytes_len, b"mock-isolated-jpeg:AD-uds-a".len());
+            }
+            other => panic!("expected Frame from AD-uds-a, got {other:?}"),
+        }
+        drop((wa, reader_a));
+
+        // 2. Same UDS connection resolves isolated session B via client_id even when session_id is None.
+        let mut conn_b = UnixStream::connect(&sock).await.unwrap();
+        let start_b = send_rpc(
+            &mut conn_b,
+            &RpcRequest {
+                id: 3,
+                session_id: None,
+                caller: Some("worker-b".into()),
+                method: RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-uds-b".into()),
+                    ..SessionStartParams::default()
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(
+            start_b.into_result().unwrap(),
+            RpcResult::Session { .. }
+        ));
+
+        let (rb, mut wb) = conn_b.into_split();
+        let mut req_b = serde_json::to_vec(&RpcRequest {
+            id: 4,
+            session_id: None,
+            caller: Some("worker-b".into()),
+            method: RpcMethod::Stream(StreamParams {
+                max_fps: 10,
+                include_events: false,
+                heartbeat_ms: Some(0),
+                ..StreamParams::default()
+            }),
+        })
+        .unwrap();
+        req_b.push(b'\n');
+        wb.write_all(&req_b).await.unwrap();
+        wb.flush().await.unwrap();
+
+        let mut reader_b = BufReader::new(rb);
+        line.clear();
+        reader_b.read_line(&mut line).await.unwrap();
+        let resp_b: RpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            resp_b.into_result().unwrap(),
+            RpcResult::StreamStarted { .. }
+        ));
+
+        line.clear();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader_b.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ev_b: StreamEvent = serde_json::from_str(&line).unwrap();
+        match ev_b {
+            StreamEvent::Frame(f) => {
+                assert_eq!(f.hash, short_hash(b"mock-isolated-jpeg:AD-uds-b"));
+                assert_eq!(f.bytes_len, b"mock-isolated-jpeg:AD-uds-b".len());
+            }
+            other => panic!("expected Frame from AD-uds-b, got {other:?}"),
+        }
+        drop((wb, reader_b));
+
+        // 3. Expired isolated session A is rejected on UDS Stream with NotFound.
+        clock.advance(chrono::Duration::minutes(11));
+        let mut stale_conn = UnixStream::connect(&sock).await.unwrap();
+        let stale_resp = send_rpc(
+            &mut stale_conn,
+            &RpcRequest {
+                id: 5,
+                session_id: Some(lease_a.session_id.clone()),
+                caller: Some("worker-a-stale".into()),
+                method: RpcMethod::Stream(StreamParams::default()),
+            },
+        )
+        .await;
+        assert_eq!(
+            stale_resp.into_result().unwrap_err().code,
+            ErrorCode::NotFound
+        );
+
+        // 4. Stopped isolated session C is rejected on UDS Stream with StoppedByUser.
+        let mut ctrl_c = UnixStream::connect(&sock).await.unwrap();
+        let start_c = send_rpc(
+            &mut ctrl_c,
+            &RpcRequest {
+                id: 6,
+                session_id: None,
+                caller: Some("worker-c".into()),
+                method: RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-uds-c".into()),
+                    ..SessionStartParams::default()
+                }),
+            },
+        )
+        .await;
+        let RpcResult::Session { lease: lease_c, .. } = start_c.into_result().unwrap() else {
+            panic!("expected Session C");
+        };
+        assert!(engine.trigger_stop(Some("owner")));
+
+        let stopped_resp = send_rpc(
+            &mut stale_conn,
+            &RpcRequest {
+                id: 7,
+                session_id: Some(lease_c.session_id),
+                caller: Some("worker-c-stopped".into()),
+                method: RpcMethod::Stream(StreamParams::default()),
+            },
+        )
+        .await;
+        assert_eq!(
+            stopped_resp.into_result().unwrap_err().code,
+            ErrorCode::StoppedByUser
+        );
+
+        drop((ctrl_a, ctrl_c, stale_conn));
         let _ = tx.send(true);
         let _ = server_task.await;
     }

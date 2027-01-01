@@ -13,7 +13,10 @@ use desktop_proto::{
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch};
 
-use crate::backend::{PlatformBackend, RawScreenshot};
+use crate::backend::{
+    PlatformBackend, RawScreenshot, SessionOutput, current_session_output,
+    enter_session_output_scope,
+};
 use crate::clock::Clock;
 use crate::frame_ring::{FrameKey, max_visual_delta};
 
@@ -399,14 +402,26 @@ impl FrameGate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NativeFeedKey {
+    output_name: Option<String>,
+    frame_key: FrameKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PolledFeedKey {
+    output_name: Option<String>,
     frame_key: FrameKey,
     format_tag: u8,
     focus_tag: u8,
 }
 
 impl PolledFeedKey {
-    fn new(frame_key: FrameKey, format: ImageFormat, focus_mode: FocusMode) -> Self {
+    fn new(
+        output_name: Option<String>,
+        frame_key: FrameKey,
+        format: ImageFormat,
+        focus_mode: FocusMode,
+    ) -> Self {
         let format_tag = match format {
             ImageFormat::Jpeg => 0,
             ImageFormat::Png => 1,
@@ -417,6 +432,7 @@ impl PolledFeedKey {
             FocusMode::Foreground => 2,
         };
         Self {
+            output_name,
             frame_key,
             format_tag,
             focus_tag,
@@ -426,7 +442,7 @@ impl PolledFeedKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FeedSlotKey {
-    Native(FrameKey, u64),
+    Native(NativeFeedKey, u64),
     Polled(PolledFeedKey, u64),
 }
 
@@ -465,7 +481,7 @@ impl Drop for WindowWatcher {
 
 #[derive(Default)]
 struct FeedRegistry {
-    native: HashMap<FrameKey, FeedEntry>,
+    native: HashMap<NativeFeedKey, FeedEntry>,
     polled: HashMap<PolledFeedKey, FeedEntry>,
     watcher_subscribers: usize,
     watcher: Option<WindowWatcher>,
@@ -589,10 +605,41 @@ impl StreamHub {
         });
     }
 
-    /// Subscribe to live change-gated frames and optional UI events for `params`.
+    /// Mark all live feeds scoped to `output_name` closed and stop any polled capture threads
+    /// for that output so removed isolated outputs stop polling immediately and cannot be reused
+    /// by future sessions that recreate the same output name.
+    pub fn close_output_feeds(&self, output_name: &str, err: RpcError) {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, entry) in &reg.native {
+            if key.output_name.as_deref() == Some(output_name) && !entry.sink.is_dead() {
+                entry.sink.mark_closed(err.clone());
+            }
+        }
+        for (key, entry) in &reg.polled {
+            if key.output_name.as_deref() == Some(output_name) && !entry.sink.is_dead() {
+                if let FeedDriver::Polled(ref poller) = entry.driver {
+                    poller.stop.store(true, Ordering::Release);
+                }
+                entry.sink.mark_closed(err.clone());
+            }
+        }
+    }
+
+    /// Subscribe to live change-gated frames and optional UI events for `params`, inheriting
+    /// the caller thread's active [`SessionOutput`] scope (if any).
     pub fn subscribe(
         self: &Arc<Self>,
         params: StreamParams,
+    ) -> Result<StreamSubscription, RpcError> {
+        self.subscribe_with_output(params, current_session_output())
+    }
+
+    /// Subscribe to live change-gated frames and optional UI events for `params`, explicitly
+    /// scoped to `session_output` (or the shared physical display when `None`).
+    pub fn subscribe_with_output(
+        self: &Arc<Self>,
+        params: StreamParams,
+        session_output: Option<SessionOutput>,
     ) -> Result<StreamSubscription, RpcError> {
         params.validate()?;
         if *self.shutdown_tx.borrow() {
@@ -603,21 +650,27 @@ impl StreamHub {
         }
 
         let subscriber_id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        let output_name = session_output.as_ref().map(|o| o.name.clone());
         let frame_key = FrameKey::from_target(&params.target);
-        let polled_key = PolledFeedKey::new(frame_key.clone(), params.format, params.focus_mode);
+        let native_key = NativeFeedKey {
+            output_name: output_name.clone(),
+            frame_key: frame_key.clone(),
+        };
+        let polled_key =
+            PolledFeedKey::new(output_name, frame_key, params.format, params.focus_mode);
 
         // Fast path: reuse a live, healthy feed for this target without touching FFI.
         // Dead native feeds (e.g. after an external SCStream stop or async start failure) are
         // never reused so re-subscribing immediately starts a fresh stream.
         let existing = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = reg.native.get_mut(&frame_key)
+            if let Some(entry) = reg.native.get_mut(&native_key)
                 && !entry.sink.is_dead()
             {
                 let fid = entry.feed_id;
                 entry.subscriber_fps.insert(subscriber_id, params.max_fps);
                 Some((
-                    FeedSlotKey::Native(frame_key.clone(), fid),
+                    FeedSlotKey::Native(native_key.clone(), fid),
                     entry.sink.subscribe_frames(),
                     entry.sink.subscribe_errors(),
                 ))
@@ -644,19 +697,22 @@ impl StreamHub {
         } else {
             // Start backend stream outside the registry lock so FFI never blocks other subscribers.
             let sink = LiveFrameSink::new();
-            let native_handle =
+            let native_handle = {
+                let _output_scope = enter_session_output_scope(session_output.clone());
                 self.backend
-                    .start_live_stream(&params.target, params.max_fps, sink.clone())?;
+                    .start_live_stream(&params.target, params.max_fps, sink.clone())?
+            };
             let feed_id = self.next_feed_id.fetch_add(1, Ordering::Relaxed);
 
             let (slot_key, driver) = if let Some(handle) = native_handle {
                 (
-                    FeedSlotKey::Native(frame_key.clone(), feed_id),
+                    FeedSlotKey::Native(native_key.clone(), feed_id),
                     FeedDriver::Native { _handle: handle },
                 )
             } else {
                 let poller = spawn_polled_feed(
                     Arc::clone(&self.backend),
+                    session_output,
                     params.target.clone(),
                     params.format,
                     params.focus_mode,
@@ -752,7 +808,13 @@ impl StreamHub {
             if needs_watcher {
                 // Capture the initial focused window synchronously before returning from
                 // `subscribe()` so immediate post-subscribe focus changes are never missed.
-                let initial = observe_focused_window(self.backend.as_ref());
+                // WindowWatcher observes the global desktop on its own unscoped thread, so
+                // capture the baseline unscoped to match it even when an isolated session
+                // happens to be the first subscriber.
+                let initial = {
+                    let _unscoped = enter_session_output_scope(None);
+                    observe_focused_window(self.backend.as_ref())
+                };
                 let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                 if reg.watcher.is_none() && reg.watcher_subscribers > 0 {
                     reg.watcher = Some(spawn_window_watcher(
@@ -1116,6 +1178,7 @@ impl Drop for StreamSubscription {
 
 fn spawn_polled_feed(
     backend: Arc<dyn PlatformBackend>,
+    session_output: Option<SessionOutput>,
     target: ScreenshotTarget,
     format: ImageFormat,
     focus_mode: FocusMode,
@@ -1130,6 +1193,7 @@ fn spawn_polled_feed(
     let _ = std::thread::Builder::new()
         .name("desktop-stream-poller".into())
         .spawn(move || {
+            let _output_scope = enter_session_output_scope(session_output);
             let mut last_err_msg: Option<String> = None;
             while !stop_thread.load(Ordering::Acquire) {
                 let iter_start = std::time::Instant::now();
@@ -1627,5 +1691,170 @@ mod tests {
             matches!(ev2, StreamEvent::Frame(ref f) if f.seq == 1),
             "expected recovered Frame #1 without stale error replay, got {ev2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_hub_separates_polled_feeds_by_output_name_and_captures_inside_session_output_scope()
+     {
+        let backend = Arc::new(MockBackend::new());
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+        let out_a = backend
+            .create_session_output("sess-a", Some("AD-worker-a"))
+            .unwrap();
+        let out_b = backend
+            .create_session_output("sess-b", Some("AD-worker-b"))
+            .unwrap();
+
+        let hub = StreamHub::new(backend.clone(), Arc::new(SystemClock));
+        let params = StreamParams {
+            max_fps: 10,
+            include_events: false,
+            heartbeat_ms: Some(0),
+            ..StreamParams::default()
+        };
+
+        let mut sub_phys = hub.subscribe_with_output(params.clone(), None).unwrap();
+        let mut sub_a1 = hub
+            .subscribe_with_output(params.clone(), Some(out_a.clone()))
+            .unwrap();
+        let mut sub_a2 = hub
+            .subscribe_with_output(params.clone(), Some(out_a.clone()))
+            .unwrap();
+        let mut sub_b = hub
+            .subscribe_with_output(params.clone(), Some(out_b.clone()))
+            .unwrap();
+
+        // Physical, AD-worker-a (shared by sub_a1 + sub_a2), and AD-worker-b must have 3 separate feeds.
+        assert_eq!(hub.active_subscribers(), 4);
+        assert_eq!(hub.active_feed_count(), 3);
+
+        let decode_frame = |ev: StreamEvent| match ev {
+            StreamEvent::Frame(f) => {
+                let raw = BASE64
+                    .decode(f.data_base64.expect("frame must include base64"))
+                    .unwrap();
+                (raw, f.display_bounds)
+            }
+            other => panic!("expected Frame event, got {other:?}"),
+        };
+
+        let (phys_bytes, phys_bounds) = decode_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_phys.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (a1_bytes, a1_bounds) = decode_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_a1.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (a2_bytes, a2_bounds) = decode_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_a2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let (b_bytes, b_bounds) = decode_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_b.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        assert_eq!(phys_bytes, b"mock-jpeg-v1");
+        assert_eq!(phys_bounds.x, 0.0);
+        assert_eq!(a1_bytes, b"mock-isolated-jpeg:AD-worker-a");
+        assert_eq!(a2_bytes, b"mock-isolated-jpeg:AD-worker-a");
+        assert_eq!(a1_bounds, out_a.bounds.unwrap());
+        assert_eq!(a2_bounds, out_a.bounds.unwrap());
+        assert_eq!(b_bytes, b"mock-isolated-jpeg:AD-worker-b");
+        assert_eq!(b_bounds, out_b.bounds.unwrap());
+        assert_ne!(a1_bounds.x, b_bounds.x);
+
+        // Closing AD-worker-a feeds notifies its subscribers with Error without disrupting sibling feeds.
+        hub.close_output_feeds(
+            "AD-worker-a",
+            RpcError::new(ErrorCode::NotFound, "AD-worker-a removed"),
+        );
+        let err_a1 = tokio::time::timeout(StdDuration::from_secs(1), sub_a1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            err_a1,
+            StreamEvent::Error { ref error, .. } if error.code == ErrorCode::NotFound
+        ));
+
+        // Re-subscribing after recreating AD-worker-a starts a fresh healthy feed without reusing the closed one.
+        let mut sub_a_fresh = hub
+            .subscribe_with_output(params, Some(out_a.clone()))
+            .unwrap();
+        let (fresh_bytes, fresh_bounds) = decode_frame(
+            tokio::time::timeout(StdDuration::from_secs(2), sub_a_fresh.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(fresh_bytes, b"mock-isolated-jpeg:AD-worker-a");
+        assert_eq!(fresh_bounds, out_a.bounds.unwrap());
+
+        drop(sub_a1);
+        drop(sub_a2);
+        drop(sub_a_fresh);
+        drop(sub_b);
+        drop(sub_phys);
+        assert_eq!(hub.active_subscribers(), 0);
+        assert_eq!(hub.active_feed_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_hub_separates_native_push_feeds_by_output_name() {
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.use_push_stream = true;
+            st.supports_isolated_outputs = true;
+        }
+        let out_a = backend
+            .create_session_output("sess-a", Some("AD-push-a"))
+            .unwrap();
+        let out_b = backend
+            .create_session_output("sess-b", Some("AD-push-b"))
+            .unwrap();
+
+        let hub = StreamHub::new(backend.clone(), clock);
+        let params = StreamParams {
+            max_fps: 10,
+            include_events: false,
+            heartbeat_ms: Some(0),
+            ..StreamParams::default()
+        };
+
+        let sub_phys = hub.subscribe_with_output(params.clone(), None).unwrap();
+        let sub_a1 = hub
+            .subscribe_with_output(params.clone(), Some(out_a.clone()))
+            .unwrap();
+        let sub_a2 = hub
+            .subscribe_with_output(params.clone(), Some(out_a))
+            .unwrap();
+        let sub_b = hub.subscribe_with_output(params, Some(out_b)).unwrap();
+
+        assert_eq!(hub.active_subscribers(), 4);
+        assert_eq!(hub.active_feed_count(), 3);
+        assert_eq!(backend.state.lock().unwrap().live_stream_starts, 3);
+        assert_eq!(backend.state.lock().unwrap().active_live_streams, 3);
+
+        drop(sub_a1);
+        assert_eq!(hub.active_feed_count(), 3);
+        drop(sub_a2);
+        assert_eq!(hub.active_feed_count(), 2);
+        drop(sub_b);
+        assert_eq!(hub.active_feed_count(), 1);
+        drop(sub_phys);
+        assert_eq!(hub.active_feed_count(), 0);
+        assert_eq!(backend.state.lock().unwrap().active_live_streams, 0);
     }
 }
