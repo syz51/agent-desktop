@@ -107,6 +107,13 @@ struct OpenAppHooks<FWindows, FFocus, FExists, FSpawn, FSettle> {
     settle: FSettle,
 }
 
+struct IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle> {
+    list_output_windows: FWindows,
+    global_focused_window_id: FGlobalFocused,
+    focus_window_on_output: FFocus,
+    settle: FSettle,
+}
+
 impl LinuxBackend {
     /// Connect to an existing X11/Wayland session or launch a managed headless `Xvfb` server.
     pub fn connect(config: LinuxConfig) -> Result<Self, RpcError> {
@@ -200,25 +207,38 @@ impl LinuxBackend {
         ensure_hid_allowed_in_focus_mode(&self.session, op, focus_mode)
     }
 
-    fn focused_window_id(&self) -> Option<u32> {
+    fn global_focused_window_id_with<FX11, FHypr>(
+        &self,
+        is_hyprland: bool,
+        x11_active: FX11,
+        hypr_global_focused: FHypr,
+    ) -> Option<u32>
+    where
+        FX11: FnOnce() -> Option<u32>,
+        FHypr: FnOnce() -> Option<u32>,
+    {
         if !self.session.is_wayland() {
-            return self
-                .with_x11_read(|conn, _| Ok(conn.active_window_id()))
-                .ok()
-                .flatten();
+            return x11_active();
         }
-        if hyprland::is_hyprland() {
-            if let Some(out) = current_session_output() {
-                return hyprland::focused_window_for_output(&out)
+        if is_hyprland {
+            // Always query true global Hyprland focus (never the per-output fallback window
+            // from `focused_window_for_output`) so `focus_target_window_if_needed` raises and
+            // focuses unfocused windows on an isolated output before ref HID fallback or submit.
+            return hypr_global_focused();
+        }
+        x11_active()
+    }
+
+    fn focused_window_id(&self) -> Option<u32> {
+        self.global_focused_window_id_with(
+            hyprland::is_hyprland(),
+            || {
+                self.with_x11_read(|conn, _| Ok(conn.active_window_id()))
                     .ok()
                     .flatten()
-                    .map(|w| w.id);
-            }
-            return hyprland::focused_window_id();
-        }
-        self.with_x11_read(|conn, _| Ok(conn.active_window_id()))
-            .ok()
-            .flatten()
+            },
+            hyprland::focused_window_id,
+        )
     }
 
     fn focused_window(&self) -> Result<Option<WindowInfo>, RpcError> {
@@ -247,6 +267,172 @@ impl LinuxBackend {
         self.with_x11_action(|conn, _| conn.focus_window(window_id))
     }
 
+    fn confine_isolated_point_with<FBounds>(
+        &self,
+        op: &str,
+        point: Point,
+        is_hyprland: bool,
+        output_bounds: FBounds,
+    ) -> Result<Point, RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+    {
+        if !(self.session.is_wayland() && is_hyprland) {
+            return Ok(point);
+        }
+        let Some(out) = current_session_output() else {
+            return Ok(point);
+        };
+        let bounds = output_bounds(&out)?;
+        hyprland::confine_point_to_output_bounds(op, point, &out, bounds)
+    }
+
+    fn confine_isolated_point_pair_with<FBounds>(
+        &self,
+        op_a: &str,
+        a: Point,
+        op_b: &str,
+        b: Point,
+        is_hyprland: bool,
+        output_bounds: FBounds,
+    ) -> Result<(Point, Point), RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+    {
+        if !(self.session.is_wayland() && is_hyprland) {
+            return Ok((a, b));
+        }
+        let Some(out) = current_session_output() else {
+            return Ok((a, b));
+        };
+        let bounds = output_bounds(&out)?;
+        let a = hyprland::confine_point_to_output_bounds(op_a, a, &out, bounds)?;
+        let b = hyprland::confine_point_to_output_bounds(op_b, b, &out, bounds)?;
+        Ok((a, b))
+    }
+
+    fn ensure_isolated_keyboard_focus_with<FWindows, FGlobalFocused, FFocus, FSettle>(
+        &self,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        hooks: IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle>,
+    ) -> Result<(), RpcError>
+    where
+        FWindows: FnOnce(&SessionOutput) -> Result<Vec<WindowInfo>, RpcError>,
+        FGlobalFocused: FnOnce() -> Option<u32>,
+        FFocus: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
+        FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+    {
+        if !(self.session.is_wayland() && is_hyprland) {
+            return Ok(());
+        }
+        let Some(out) = current_session_output() else {
+            return Ok(());
+        };
+        check_stop_flag(&self.stop_flag)?;
+        let wins = (hooks.list_output_windows)(&out)?;
+        let Some(target) = hyprland::select_focused_window_on_output(&wins) else {
+            return Err(RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("no window is open on session output {:?}", out.name),
+                "Launch an application in this isolated session with act(open_app) or call list_windows.",
+            ));
+        };
+        let global_focused = (hooks.global_focused_window_id)();
+        if global_focused.is_some_and(|fid| wins.iter().any(|w| w.id == fid)) {
+            return Ok(());
+        }
+        self.capture_batch_focus_if_needed(focus_mode);
+        (hooks.focus_window_on_output)(target.id, &out)?;
+        (hooks.settle)(REF_FOCUS_SETTLE_DELAY)?;
+        check_stop_flag(&self.stop_flag)
+    }
+
+    fn click_point_with<FBounds, FDispatch>(
+        &self,
+        point: Point,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        output_bounds: FBounds,
+        dispatch: FDispatch,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FDispatch: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+    {
+        self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
+        check_stop_flag(&self.stop_flag)?;
+        let point = self.confine_isolated_point_with("click", point, is_hyprland, output_bounds)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        dispatch(point)
+    }
+
+    fn hover_point_with<FBounds, FDispatch>(
+        &self,
+        point: Point,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        output_bounds: FBounds,
+        dispatch: FDispatch,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FDispatch: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+    {
+        self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
+        check_stop_flag(&self.stop_flag)?;
+        let point = self.confine_isolated_point_with("hover", point, is_hyprland, output_bounds)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        dispatch(point)
+    }
+
+    fn drag_with<FBounds, FDispatch>(
+        &self,
+        from: Point,
+        to: Point,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        output_bounds: FBounds,
+        dispatch: FDispatch,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FDispatch: FnOnce(Point, Point) -> Result<StepExecInfo, RpcError>,
+    {
+        self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
+        check_stop_flag(&self.stop_flag)?;
+        let (from, to) = self.confine_isolated_point_pair_with(
+            "drag (from)",
+            from,
+            "drag (to)",
+            to,
+            is_hyprland,
+            output_bounds,
+        )?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        dispatch(from, to)
+    }
+
+    fn scroll_with<FBounds, FDispatch>(
+        &self,
+        point: Point,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        output_bounds: FBounds,
+        dispatch: FDispatch,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FDispatch: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+    {
+        self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
+        check_stop_flag(&self.stop_flag)?;
+        let point =
+            self.confine_isolated_point_with("scroll", point, is_hyprland, output_bounds)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        dispatch(point)
+    }
+
     fn click_point_unlocked(
         &self,
         point: Point,
@@ -255,14 +441,20 @@ impl LinuxBackend {
         mods: Modifiers,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
-        self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() {
-            return wayland::wayland_click_point(&self.stop_flag, point, button, count, mods);
-        }
-        self.with_x11_action(|conn, _| {
-            conn.click_point(&self.stop_flag, point, button, count, mods)
-        })
+        self.click_point_with(
+            point,
+            focus_mode,
+            hyprland::is_hyprland(),
+            hyprland::output_logical_bounds,
+            |pt| {
+                if self.session.is_wayland() {
+                    return wayland::wayland_click_point(&self.stop_flag, pt, button, count, mods);
+                }
+                self.with_x11_action(|conn, _| {
+                    conn.click_point(&self.stop_flag, pt, button, count, mods)
+                })
+            },
+        )
     }
 
     fn scroll_unlocked(
@@ -272,12 +464,18 @@ impl LinuxBackend {
         amount: u32,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
-        self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() {
-            return wayland::wayland_scroll(&self.stop_flag, point, direction, amount);
-        }
-        self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, point, direction, amount))
+        self.scroll_with(
+            point,
+            focus_mode,
+            hyprland::is_hyprland(),
+            hyprland::output_logical_bounds,
+            |pt| {
+                if self.session.is_wayland() {
+                    return wayland::wayland_scroll(&self.stop_flag, pt, direction, amount);
+                }
+                self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, pt, direction, amount))
+            },
+        )
     }
 
     fn require_x11_display(&self) -> Result<&str, RpcError> {
@@ -406,6 +604,28 @@ impl LinuxBackend {
         })
     }
 
+    fn key_with_isolated_focus<FWindows, FGlobalFocused, FFocus, FSettle, FDispatch>(
+        &self,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        hooks: IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle>,
+        dispatch: FDispatch,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FWindows: FnOnce(&SessionOutput) -> Result<Vec<WindowInfo>, RpcError>,
+        FGlobalFocused: FnOnce() -> Option<u32>,
+        FFocus: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
+        FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+        FDispatch: FnOnce() -> Result<StepExecInfo, RpcError>,
+    {
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
+        self.ensure_isolated_keyboard_focus_with(focus_mode, is_hyprland, hooks)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        dispatch()
+    }
+
+    #[cfg(test)]
     fn key_with<FDispatch>(
         &self,
         focus_mode: FocusMode,
@@ -414,9 +634,52 @@ impl LinuxBackend {
     where
         FDispatch: FnOnce() -> Result<StepExecInfo, RpcError>,
     {
-        self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
+        self.key_with_isolated_focus(
+            focus_mode,
+            false,
+            IsolatedKeyboardFocusHooks {
+                list_output_windows: |_: &SessionOutput| Ok(Vec::new()),
+                global_focused_window_id: || None,
+                focus_window_on_output: |_: u32, _: &SessionOutput| {
+                    unreachable!("non-Hyprland test helper")
+                },
+                settle: |_| Ok(()),
+            },
+            dispatch,
+        )
+    }
+
+    fn run_set_text_hid_with<FWindows, FGlobalFocused, FFocus, FSettle, FBounds, FRun>(
+        &self,
+        focus_bounds: Option<Rect>,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        kb_hooks: IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle>,
+        output_bounds: FBounds,
+        run: FRun,
+    ) -> Result<StepExecInfo, RpcError>
+    where
+        FWindows: FnOnce(&SessionOutput) -> Result<Vec<WindowInfo>, RpcError>,
+        FGlobalFocused: FnOnce() -> Option<u32>,
+        FFocus: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
+        FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FRun: FnOnce(Option<Point>) -> Result<StepExecInfo, RpcError>,
+    {
+        if focus_bounds.is_none() {
+            self.ensure_isolated_keyboard_focus_with(focus_mode, is_hyprland, kb_hooks)?;
+        }
+        let confined_click_pt = match focus_bounds {
+            Some(bounds) => Some(self.confine_isolated_point_with(
+                "set_text",
+                bounds.center(),
+                is_hyprland,
+                output_bounds,
+            )?),
+            None => None,
+        };
         self.capture_batch_focus_if_needed(focus_mode);
-        dispatch()
+        run(confined_click_pt)
     }
 
     fn open_url_with(&self, launcher: &str, url: &str, background: bool) -> Result<(), RpcError> {
@@ -1320,7 +1583,10 @@ impl PlatformBackend for LinuxBackend {
             click_mode,
             focus_mode,
             atspi::do_action,
-            || self.focused_window_id(),
+            || {
+                acquire_seat();
+                self.focused_window_id()
+            },
             |wid| {
                 acquire_seat();
                 self.capture_batch_focus_if_needed(focus_mode);
@@ -1349,12 +1615,18 @@ impl PlatformBackend for LinuxBackend {
 
     fn hover_point(&self, point: Point, focus_mode: FocusMode) -> Result<StepExecInfo, RpcError> {
         let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
-        self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() {
-            return wayland::wayland_hover_point(&self.stop_flag, point);
-        }
-        self.with_x11_action(|conn, _| conn.hover_point(&self.stop_flag, point))
+        self.hover_point_with(
+            point,
+            focus_mode,
+            hyprland::is_hyprland(),
+            hyprland::output_logical_bounds,
+            |pt| {
+                if self.session.is_wayland() {
+                    return wayland::wayland_hover_point(&self.stop_flag, pt);
+                }
+                self.with_x11_action(|conn, _| conn.hover_point(&self.stop_flag, pt))
+            },
+        )
     }
 
     fn drag(
@@ -1365,12 +1637,19 @@ impl PlatformBackend for LinuxBackend {
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
         let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
-        self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() {
-            return wayland::wayland_drag(&self.stop_flag, from, to, mods);
-        }
-        self.with_x11_action(|conn, _| conn.drag(&self.stop_flag, from, to, mods))
+        self.drag_with(
+            from,
+            to,
+            focus_mode,
+            hyprland::is_hyprland(),
+            hyprland::output_logical_bounds,
+            |from_pt, to_pt| {
+                if self.session.is_wayland() {
+                    return wayland::wayland_drag(&self.stop_flag, from_pt, to_pt, mods);
+                }
+                self.with_x11_action(|conn, _| conn.drag(&self.stop_flag, from_pt, to_pt, mods))
+            },
+        )
     }
 
     fn scroll(
@@ -1405,7 +1684,10 @@ impl PlatformBackend for LinuxBackend {
             ref_id,
             focus_mode,
             ScrollRefHooks {
-                focused_window_id: || self.focused_window_id(),
+                focused_window_id: || {
+                    acquire_seat();
+                    self.focused_window_id()
+                },
                 focus_window: |wid| {
                     acquire_seat();
                     self.capture_batch_focus_if_needed(focus_mode);
@@ -1448,7 +1730,10 @@ impl PlatformBackend for LinuxBackend {
             method,
             focus_mode,
             atspi::set_editable_text,
-            || self.focused_window_id(),
+            || {
+                acquire_seat();
+                self.focused_window_id()
+            },
             |wid| {
                 acquire_seat();
                 self.capture_batch_focus_if_needed(focus_mode);
@@ -1458,15 +1743,21 @@ impl PlatformBackend for LinuxBackend {
             atspi::resolve_entry,
             |focus_bounds| {
                 acquire_seat();
-                self.capture_batch_focus_if_needed(focus_mode);
                 if self.session.is_wayland() {
+                    let click_pt = self.confine_isolated_point_with(
+                        "set_text",
+                        focus_bounds.center(),
+                        hyprland::is_hyprland(),
+                        hyprland::output_logical_bounds,
+                    )?;
+                    self.capture_batch_focus_if_needed(focus_mode);
                     return run_hid_submit_sequence(
                         &self.stop_flag,
                         focus_bounds,
-                        |pt| {
+                        |_| {
                             wayland::wayland_click_point(
                                 &self.stop_flag,
-                                pt,
+                                click_pt,
                                 MouseButton::Left,
                                 1,
                                 Modifiers::default(),
@@ -1478,6 +1769,7 @@ impl PlatformBackend for LinuxBackend {
                     );
                 }
 
+                self.capture_batch_focus_if_needed(focus_mode);
                 self.with_x11_action(|conn, _| {
                     run_hid_submit_sequence(
                         &self.stop_flag,
@@ -1499,59 +1791,85 @@ impl PlatformBackend for LinuxBackend {
             },
             |focus_bounds| {
                 acquire_seat();
-                self.capture_batch_focus_if_needed(focus_mode);
-                if self.session.is_wayland() {
-                    return run_hid_text_sequence(
-                        &self.stop_flag,
-                        focus_bounds,
-                        replace,
-                        submit,
-                        |pt| {
-                            wayland::wayland_click_point(
-                                &self.stop_flag,
-                                pt,
-                                MouseButton::Left,
-                                1,
-                                Modifiers::default(),
-                            )?;
-                            Ok(())
+                self.run_set_text_hid_with(
+                    focus_bounds,
+                    focus_mode,
+                    hyprland::is_hyprland(),
+                    IsolatedKeyboardFocusHooks {
+                        list_output_windows: |out: &SessionOutput| {
+                            hyprland::windows_for_output(out, None)
                         },
-                        |combo| wayland::wayland_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
-                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
-                        || wayland::wayland_enter_text(&self.stop_flag, text, method),
-                    );
-                }
+                        global_focused_window_id: hyprland::focused_window_id,
+                        focus_window_on_output: hyprland::focus_window_on_output,
+                        settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                    },
+                    hyprland::output_logical_bounds,
+                    |confined_click_pt| {
+                        if self.session.is_wayland() {
+                            return run_hid_text_sequence(
+                                &self.stop_flag,
+                                focus_bounds,
+                                replace,
+                                submit,
+                                |pt| {
+                                    let target_pt = confined_click_pt.unwrap_or(pt);
+                                    wayland::wayland_click_point(
+                                        &self.stop_flag,
+                                        target_pt,
+                                        MouseButton::Left,
+                                        1,
+                                        Modifiers::default(),
+                                    )?;
+                                    Ok(())
+                                },
+                                |combo| {
+                                    wayland::wayland_key_combo(&self.stop_flag, combo, 1)
+                                        .map(|_| ())
+                                },
+                                |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                                || wayland::wayland_enter_text(&self.stop_flag, text, method),
+                            );
+                        }
 
-                let xauth = self.xauth_path();
-                self.with_x11_action(|conn, dpy| {
-                    run_hid_text_sequence(
-                        &self.stop_flag,
-                        focus_bounds,
-                        replace,
-                        submit,
-                        |pt| {
-                            conn.click_point(
+                        let xauth = self.xauth_path();
+                        self.with_x11_action(|conn, dpy| {
+                            run_hid_text_sequence(
                                 &self.stop_flag,
-                                pt,
-                                MouseButton::Left,
-                                1,
-                                Modifiers::default(),
+                                focus_bounds,
+                                replace,
+                                submit,
+                                |pt| {
+                                    conn.click_point(
+                                        &self.stop_flag,
+                                        pt,
+                                        MouseButton::Left,
+                                        1,
+                                        Modifiers::default(),
+                                    )
+                                    .map(|_| ())
+                                },
+                                |combo| conn.press_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
+                                |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                                || {
+                                    x11_enter_text_with(
+                                        &self.stop_flag,
+                                        text,
+                                        method,
+                                        || conn.type_text(&self.stop_flag, text),
+                                        || {
+                                            conn.paste_text_via_clipboard(
+                                                &self.stop_flag,
+                                                dpy,
+                                                xauth,
+                                                text,
+                                            )
+                                        },
+                                    )
+                                },
                             )
-                            .map(|_| ())
-                        },
-                        |combo| conn.press_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
-                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
-                        || {
-                            x11_enter_text_with(
-                                &self.stop_flag,
-                                text,
-                                method,
-                                || conn.type_text(&self.stop_flag, text),
-                                || conn.paste_text_via_clipboard(&self.stop_flag, dpy, xauth, text),
-                            )
-                        },
-                    )
-                })
+                        })
+                    },
+                )
             },
         )
     }
@@ -1562,13 +1880,22 @@ impl PlatformBackend for LinuxBackend {
         repeat: u8,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.key_with(focus_mode, || {
-            if self.session.is_wayland() {
-                return wayland::wayland_key_combo(&self.stop_flag, combo, repeat);
-            }
-            self.with_x11_action(|conn, _| conn.press_key_combo(&self.stop_flag, combo, repeat))
-        })
+        self.key_with_isolated_focus(
+            focus_mode,
+            hyprland::is_hyprland(),
+            IsolatedKeyboardFocusHooks {
+                list_output_windows: |out: &SessionOutput| hyprland::windows_for_output(out, None),
+                global_focused_window_id: hyprland::focused_window_id,
+                focus_window_on_output: hyprland::focus_window_on_output,
+                settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+            },
+            || {
+                if self.session.is_wayland() {
+                    return wayland::wayland_key_combo(&self.stop_flag, combo, repeat);
+                }
+                self.with_x11_action(|conn, _| conn.press_key_combo(&self.stop_flag, combo, repeat))
+            },
+        )
     }
 
     fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {
@@ -1879,6 +2206,7 @@ where
     match focus_window(wid) {
         Ok(()) => settle(REF_FOCUS_SETTLE_DELAY),
         Err(err) if err.code == ErrorCode::StoppedByUser => Err(err),
+        Err(err) if current_session_output().is_some() => Err(err),
         Err(err) => {
             tracing::debug!(
                 window_id = wid,
@@ -7481,6 +7809,968 @@ mod x11_cache_tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound);
         assert!(err.message.contains("AD-worker-b"));
+    }
+
+    #[test]
+    fn isolated_output_ref_hid_focuses_unfocused_window_using_global_hyprland_focus() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: Some(Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+        let bounds = Rect {
+            x: 3900.0,
+            y: 120.0,
+            width: 160.0,
+            height: 40.0,
+        };
+        let wid_owner = 101;
+        let wid_worker_b = 202;
+
+        let backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let mut entries = std::collections::HashMap::new();
+        let mut ref_entry = make_test_ref_entry(
+            "@e1",
+            ":1.99",
+            "/org/a11y/atspi/accessible/1",
+            Some(bounds),
+            None,
+        );
+        ref_entry.window_id = Some(wid_worker_b);
+        ref_entry.actions = vec![ElementAction::SetValue];
+        entries.insert("@e1".into(), ref_entry);
+
+        let _scope = enter_session_output_scope(Some(out_b));
+        backend.refs.insert("s_iso", entries);
+
+        // Even while inside an isolated output scope, `global_focused_window_id_with` returns the
+        // true global Hyprland focus (owner window or None), never an output-local fallback.
+        assert_eq!(
+            backend.global_focused_window_id_with(
+                true,
+                || unreachable!("Hyprland path must not query X11"),
+                || Some(wid_owner),
+            ),
+            Some(wid_owner)
+        );
+        assert_eq!(
+            backend.global_focused_window_id_with(
+                true,
+                || unreachable!("Hyprland path must not query X11"),
+                || None,
+            ),
+            None
+        );
+
+        let resolve_ok = |rid: &str, entry: atspi::AtSpiRefEntry| {
+            Ok(ResolvedRef {
+                ref_id: rid.to_string(),
+                app: entry.app,
+                window_id: entry.window_id,
+                bounds: Some(bounds),
+                actions: entry.actions,
+            })
+        };
+
+        let owner_pt = Point { x: 400.0, y: 300.0 };
+        let prev = SavedFocusWindow::Hyprland("0x101".into());
+        let worker_addr = SavedFocusWindow::Hyprland("0x202".into());
+
+        // 1. click_ref HID fallback: global focus on owner forces focus_window(wid_worker_b)
+        //    with batch-focus capture + settle before click.
+        let ops = FakeBatchFocusOps::new(
+            Some(owner_pt),
+            Some(prev.clone()),
+            Some(worker_addr.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            let events = std::cell::RefCell::new(Vec::<String>::new());
+            click_ref_with(
+                &backend.refs,
+                &backend.stop_flag,
+                "@e1",
+                MouseButton::Left,
+                1,
+                Modifiers::default(),
+                ClickMode::Pointer,
+                FocusMode::Auto,
+                |_| Ok(false),
+                || {
+                    backend.global_focused_window_id_with(
+                        true,
+                        || unreachable!(),
+                        || Some(wid_owner),
+                    )
+                },
+                |wid| {
+                    backend.capture_batch_focus_if_needed(FocusMode::Auto);
+                    assert_eq!(ops.events(), vec![FakeEvent::Capture]);
+                    events.borrow_mut().push(format!("focus({wid})"));
+                    Ok(())
+                },
+                |dur| {
+                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                    events.borrow_mut().push("settle".into());
+                    Ok(())
+                },
+                resolve_ok,
+                |pt| {
+                    events
+                        .borrow_mut()
+                        .push(format!("click({:.0},{:.0})", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "clicked".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                events.into_inner(),
+                vec!["focus(202)", "settle", "click(3980,140)"]
+            );
+        }
+        assert_eq!(
+            ops.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(owner_pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev.clone()),
+            ]
+        );
+
+        // 2. scroll_ref: global focus on owner forces focus_window(wid_worker_b) + settle before scroll.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        scroll_ref_with(
+            &backend.session,
+            &backend.refs,
+            &backend.stop_flag,
+            "@e1",
+            FocusMode::Auto,
+            ScrollRefHooks {
+                focused_window_id: || {
+                    backend.global_focused_window_id_with(true, || unreachable!(), || None)
+                },
+                focus_window: |wid| {
+                    events.borrow_mut().push(format!("focus({wid})"));
+                    Ok(())
+                },
+                settle: |dur| {
+                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                    events.borrow_mut().push("settle".into());
+                    Ok(())
+                },
+                resolve_entry: resolve_ok,
+                scroll_point: |pt: Point| {
+                    events
+                        .borrow_mut()
+                        .push(format!("scroll({:.0},{:.0})", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            vec!["focus(202)", "settle", "scroll(3980,140)"]
+        );
+
+        // 3. set_text: both AT-SPI SetTextContents + submit=true Return submission AND HID fallback
+        //    focus wid_worker_b when global focus is on owner, and skip when global focus == wid_worker_b.
+        for (label, editable_ok, submit) in [
+            ("semantic_submit", true, true),
+            ("hid_fallback", false, false),
+        ] {
+            let events = std::cell::RefCell::new(Vec::<String>::new());
+            set_text_with(
+                &backend.session,
+                &backend.refs,
+                &backend.stop_flag,
+                Some("@e1"),
+                "hello",
+                true,
+                submit,
+                TextMethod::Auto,
+                FocusMode::Auto,
+                |_, _, _| Ok(editable_ok),
+                || {
+                    backend.global_focused_window_id_with(
+                        true,
+                        || unreachable!(),
+                        || Some(wid_owner),
+                    )
+                },
+                |wid| {
+                    events.borrow_mut().push(format!("focus({wid})"));
+                    Ok(())
+                },
+                |dur| {
+                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                    events.borrow_mut().push("settle".into());
+                    Ok(())
+                },
+                resolve_ok,
+                |_| {
+                    events.borrow_mut().push("submit_return".into());
+                    Ok(())
+                },
+                |_| {
+                    events.borrow_mut().push("hid_text".into());
+                    Ok(StepExecInfo {
+                        detail: "typed".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+            let expected_tail = if editable_ok {
+                "submit_return"
+            } else {
+                "hid_text"
+            };
+            assert_eq!(
+                events.into_inner(),
+                vec!["focus(202)", "settle", expected_tail],
+                "case {label}"
+            );
+        }
+
+        // 4. When global focus is already on wid_worker_b, redundant focus & settle are skipped.
+        let mut clicked = false;
+        click_ref_with(
+            &backend.refs,
+            &backend.stop_flag,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| Ok(false),
+            || {
+                backend.global_focused_window_id_with(
+                    true,
+                    || unreachable!(),
+                    || Some(wid_worker_b),
+                )
+            },
+            |_| unreachable!("already globally focused window must not call focus_window"),
+            |_| unreachable!("already globally focused window must not sleep"),
+            resolve_ok,
+            |_| {
+                clicked = true;
+                Ok(StepExecInfo {
+                    detail: "clicked".into(),
+                    used_background: false,
+                })
+            },
+        )
+        .unwrap();
+        assert!(clicked);
+
+        // 5. Inside an isolated output, focus_window errors fail closed instead of leaking HID input.
+        let err = click_ref_with(
+            &backend.refs,
+            &backend.stop_flag,
+            "@e1",
+            MouseButton::Left,
+            1,
+            Modifiers::default(),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            |_| Ok(false),
+            || Some(wid_owner),
+            |_| {
+                Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    "window w202 is not on session output \"AD-worker-b\"",
+                    "Call list_windows inside this isolated session.",
+                ))
+            },
+            |_| unreachable!("failed focus must not settle"),
+            |_, _| unreachable!("failed isolated focus must fail closed before resolve"),
+            |_| unreachable!("failed isolated focus must fail closed before click"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn isolated_key_and_untargeted_set_text_focus_output_under_seat_lock_and_reject_empty_output() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: Some(Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+        let mk_win = |id: u32, focused: bool| WindowInfo {
+            id,
+            title: format!("Worker B Win {id}"),
+            app: AppInfo {
+                name: "chromium".into(),
+                bundle_id: Some("chromium".into()),
+                pid: Some(2002),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 3850.0,
+                y: 20.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let wid_owner = 101;
+        let wid_b1 = 202;
+        let wid_b2 = 203;
+        let owner_pt = Point { x: 200.0, y: 150.0 };
+        let prev = SavedFocusWindow::Hyprland("0x101".into());
+        let worker_addr = SavedFocusWindow::Hyprland("0x202".into());
+
+        let backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let _scope = enter_session_output_scope(Some(out_b));
+
+        // 1. Isolated key on an empty output returns NotFound without capturing batch focus or dispatching.
+        let ops_empty = FakeBatchFocusOps::new(
+            Some(owner_pt),
+            Some(prev.clone()),
+            Some(worker_addr.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_empty) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            let err = backend
+                .key_with_isolated_focus(
+                    FocusMode::Auto,
+                    true,
+                    IsolatedKeyboardFocusHooks {
+                        list_output_windows: |out: &SessionOutput| {
+                            assert_eq!(out.name, "AD-worker-b");
+                            assert!(
+                                backend.seat_lock.try_lock().is_err(),
+                                "seat_lock must be held during isolated key check"
+                            );
+                            Ok(Vec::new())
+                        },
+                        global_focused_window_id: || {
+                            unreachable!("empty output must fail before querying global focus")
+                        },
+                        focus_window_on_output: |_: u32, _: &SessionOutput| {
+                            unreachable!("empty output must not focus any window")
+                        },
+                        settle: |_| unreachable!("empty output must not settle"),
+                    },
+                    || unreachable!("empty output must not dispatch key"),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotFound);
+            assert!(err.message.contains("AD-worker-b"));
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+            assert!(
+                ops_empty.events().is_empty(),
+                "NotFound must not capture batch focus"
+            );
+        }
+        assert!(ops_empty.events().is_empty());
+
+        // 2. Isolated key when global focus is on owner: captures batch focus BEFORE focusing
+        //    output window under seat_lock, settles, dispatches, and restores owner on Drop.
+        let ops_key = FakeBatchFocusOps::new(
+            Some(owner_pt),
+            Some(prev.clone()),
+            Some(worker_addr.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_key) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            let events = std::cell::RefCell::new(Vec::<String>::new());
+            let info = backend
+                .key_with_isolated_focus(
+                    FocusMode::Auto,
+                    true,
+                    IsolatedKeyboardFocusHooks {
+                        list_output_windows: |_: &SessionOutput| Ok(vec![mk_win(wid_b1, false)]),
+                        global_focused_window_id: || Some(wid_owner),
+                        focus_window_on_output: |wid: u32, out: &SessionOutput| {
+                            assert_eq!(wid, wid_b1);
+                            assert_eq!(out.name, "AD-worker-b");
+                            assert!(
+                                backend.seat_lock.try_lock().is_err(),
+                                "focus_window_on_output must run under seat_lock"
+                            );
+                            assert_eq!(
+                                ops_key.events(),
+                                vec![FakeEvent::Capture],
+                                "batch focus must be captured before focusing isolated window"
+                            );
+                            events.borrow_mut().push(format!("focus({wid})"));
+                            Ok(mk_win(wid, true))
+                        },
+                        settle: |dur| {
+                            assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                            events.borrow_mut().push("settle".into());
+                            Ok(())
+                        },
+                    },
+                    || {
+                        assert!(
+                            backend.seat_lock.try_lock().is_err(),
+                            "key dispatch must run under seat_lock"
+                        );
+                        events.borrow_mut().push("dispatch_key".into());
+                        Ok(StepExecInfo {
+                            detail: "key sent".into(),
+                            used_background: false,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(info.detail, "key sent");
+            assert_eq!(
+                events.into_inner(),
+                vec!["focus(202)", "settle", "dispatch_key"]
+            );
+
+            // Second key when global focus is already on another window of the same isolated
+            // output skips focus_window_on_output and settle.
+            let mut dispatched_second = false;
+            backend
+                .key_with_isolated_focus(
+                    FocusMode::Auto,
+                    true,
+                    IsolatedKeyboardFocusHooks {
+                        list_output_windows: |_: &SessionOutput| {
+                            Ok(vec![mk_win(wid_b1, false), mk_win(wid_b2, true)])
+                        },
+                        global_focused_window_id: || Some(wid_b2),
+                        focus_window_on_output: |_: u32, _: &SessionOutput| {
+                            unreachable!("already focused on output must skip refocus")
+                        },
+                        settle: |_| unreachable!("already focused on output must skip settle"),
+                    },
+                    || {
+                        dispatched_second = true;
+                        Ok(StepExecInfo {
+                            detail: "key 2".into(),
+                            used_background: false,
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(dispatched_second);
+        }
+        assert_eq!(
+            ops_key.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(owner_pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev.clone()),
+            ]
+        );
+
+        // 3. Isolated set_text(ref_id=None): returns NotFound when output has no windows, and
+        //    focuses output window under seat_lock with batch-focus capture when global focus is
+        //    elsewhere.
+        let ops_text = FakeBatchFocusOps::new(
+            Some(owner_pt),
+            Some(prev.clone()),
+            Some(worker_addr),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_text) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            // 3a. Empty isolated output -> NotFound before batch-focus capture or text entry.
+            {
+                let seat_empty = std::cell::RefCell::new(None);
+                let err = set_text_with(
+                    &backend.session,
+                    &backend.refs,
+                    &backend.stop_flag,
+                    None,
+                    "hello",
+                    false,
+                    false,
+                    TextMethod::Type,
+                    FocusMode::Auto,
+                    |_, _, _| unreachable!(),
+                    || unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _| unreachable!(),
+                    |_| unreachable!(),
+                    |focus_bounds| {
+                        *seat_empty.borrow_mut() =
+                            Some(backend.seat_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                        backend.run_set_text_hid_with(
+                            focus_bounds,
+                            FocusMode::Auto,
+                            true,
+                            IsolatedKeyboardFocusHooks {
+                                list_output_windows: |_: &SessionOutput| Ok(Vec::new()),
+                                global_focused_window_id: || unreachable!(),
+                                focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                                settle: |_| unreachable!(),
+                            },
+                            |_| unreachable!(),
+                            |_| unreachable!("empty output must not enter text"),
+                        )
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::NotFound);
+                assert!(err.message.contains("AD-worker-b"));
+                assert!(ops_text.events().is_empty());
+            }
+
+            // 3b. Global focus on owner -> acquires seat_lock, captures batch focus, focuses
+            //     isolated window, settles, then runs text entry.
+            {
+                let events = std::cell::RefCell::new(Vec::<String>::new());
+                let seat_text = std::cell::RefCell::new(None);
+                let info = set_text_with(
+                    &backend.session,
+                    &backend.refs,
+                    &backend.stop_flag,
+                    None,
+                    "hello",
+                    false,
+                    false,
+                    TextMethod::Type,
+                    FocusMode::Auto,
+                    |_, _, _| unreachable!(),
+                    || unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _| unreachable!(),
+                    |_| unreachable!(),
+                    |focus_bounds| {
+                        assert!(focus_bounds.is_none());
+                        *seat_text.borrow_mut() =
+                            Some(backend.seat_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                        backend.run_set_text_hid_with(
+                            focus_bounds,
+                            FocusMode::Auto,
+                            true,
+                            IsolatedKeyboardFocusHooks {
+                                list_output_windows: |_: &SessionOutput| {
+                                    Ok(vec![mk_win(wid_b1, false)])
+                                },
+                                global_focused_window_id: || Some(wid_owner),
+                                focus_window_on_output: |wid: u32, out: &SessionOutput| {
+                                    assert_eq!(wid, wid_b1);
+                                    assert_eq!(out.name, "AD-worker-b");
+                                    assert!(
+                                        backend.seat_lock.try_lock().is_err(),
+                                        "set_text(ref_id=None) focus must run under seat_lock"
+                                    );
+                                    assert_eq!(
+                                        ops_text.events(),
+                                        vec![FakeEvent::Capture],
+                                        "batch focus must capture before focusing isolated window"
+                                    );
+                                    events.borrow_mut().push(format!("focus({wid})"));
+                                    Ok(mk_win(wid, true))
+                                },
+                                settle: |dur| {
+                                    assert_eq!(dur, REF_FOCUS_SETTLE_DELAY);
+                                    events.borrow_mut().push("settle".into());
+                                    Ok(())
+                                },
+                            },
+                            |_| unreachable!("ref_id=None has no pointer click bounds"),
+                            |click_pt| {
+                                assert!(click_pt.is_none());
+                                assert!(
+                                    backend.seat_lock.try_lock().is_err(),
+                                    "set_text(ref_id=None) dispatch must run under seat_lock"
+                                );
+                                events.borrow_mut().push("enter_text".into());
+                                Ok(StepExecInfo {
+                                    detail: "typed".into(),
+                                    used_background: false,
+                                })
+                            },
+                        )
+                    },
+                )
+                .unwrap();
+                assert_eq!(info.detail, "typed");
+                assert_eq!(
+                    events.into_inner(),
+                    vec!["focus(202)", "settle", "enter_text"]
+                );
+            }
+        }
+        assert_eq!(
+            ops_text.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(owner_pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev),
+            ]
+        );
+    }
+
+    #[test]
+    fn isolated_pointer_actions_reject_out_of_bounds_coordinates_with_bounds_hint() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let live_bounds = Rect {
+            x: 3840.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: Some(live_bounds),
+        };
+        let owner_pt = Point { x: 500.0, y: 400.0 };
+        let sibling_pt = Point {
+            x: 2000.0,
+            y: 400.0,
+        };
+        let edge_oob_pt = Point {
+            x: 5760.0,
+            y: 400.0,
+        };
+        let inside_a = Point {
+            x: 4000.0,
+            y: 300.0,
+        };
+        let inside_b = Point {
+            x: 5759.6,
+            y: 1079.6,
+        };
+
+        let backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let prev = SavedFocusWindow::Hyprland("0x101".into());
+        let other = SavedFocusWindow::Hyprland("0x202".into());
+
+        // 1. Out-of-bounds coordinates are rejected across click, hover, drag (from & to), and
+        //    scroll with InvalidInput + actionable bounds hint, WITHOUT capturing batch focus.
+        let _scope = enter_session_output_scope(Some(out_b));
+        let ops_oob = FakeBatchFocusOps::new(
+            Some(owner_pt),
+            Some(prev.clone()),
+            Some(other.clone()),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_oob) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            let check_oob_err = |label: &str, err: RpcError| {
+                assert_eq!(err.code, ErrorCode::InvalidInput, "{label}: {err}");
+                assert!(
+                    err.message.contains("AD-worker-b"),
+                    "{label}: missing output name in {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains("[3840, 5760) x [0, 1080)"),
+                    "{label}: missing bounds in {}",
+                    err.message
+                );
+                let next = err.next.as_deref().unwrap_or_default();
+                assert!(
+                    next.contains("[3840, 5760) x [0, 1080)"),
+                    "{label}: missing bounds in next hint: {next}"
+                );
+            };
+
+            for pt in [owner_pt, sibling_pt, edge_oob_pt] {
+                check_oob_err(
+                    "click_point",
+                    backend
+                        .click_point_with(
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            |_| Ok(live_bounds),
+                            |_| unreachable!("out-of-bounds click must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                check_oob_err(
+                    "hover_point",
+                    backend
+                        .hover_point_with(
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            |_| Ok(live_bounds),
+                            |_| unreachable!("out-of-bounds hover must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                check_oob_err(
+                    "scroll",
+                    backend
+                        .scroll_with(
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            |_| Ok(live_bounds),
+                            |_| unreachable!("out-of-bounds scroll must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+            }
+
+            // Drag validates both `from` and `to` before capturing or dispatching.
+            let drag_from_err = backend
+                .drag_with(
+                    owner_pt,
+                    inside_a,
+                    FocusMode::Auto,
+                    true,
+                    |_| Ok(live_bounds),
+                    |_, _| unreachable!("out-of-bounds drag(from) must not dispatch"),
+                )
+                .unwrap_err();
+            check_oob_err("drag(from)", drag_from_err);
+
+            let drag_to_err = backend
+                .drag_with(
+                    inside_a,
+                    sibling_pt,
+                    FocusMode::Auto,
+                    true,
+                    |_| Ok(live_bounds),
+                    |_, _| unreachable!("out-of-bounds drag(to) must not dispatch"),
+                )
+                .unwrap_err();
+            check_oob_err("drag(to)", drag_to_err);
+
+            assert!(
+                ops_oob.events().is_empty(),
+                "rejected out-of-bounds pointer calls must not capture batch focus"
+            );
+        }
+        assert!(ops_oob.events().is_empty());
+
+        // 2. In-bounds coordinates succeed, capture batch focus, clamp fractional edge rounding,
+        //    and forward confined points to dispatch.
+        let ops_ok = FakeBatchFocusOps::new(
+            Some(owner_pt),
+            Some(prev.clone()),
+            Some(other),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_ok) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            let mut saw_click = None;
+            backend
+                .click_point_with(
+                    inside_b,
+                    FocusMode::Auto,
+                    true,
+                    |_| Ok(live_bounds),
+                    |pt| {
+                        assert_eq!(ops_ok.events(), vec![FakeEvent::Capture]);
+                        saw_click = Some(pt);
+                        Ok(StepExecInfo {
+                            detail: "clicked".into(),
+                            used_background: false,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                saw_click,
+                Some(Point {
+                    x: 5759.0,
+                    y: 1079.0
+                })
+            );
+
+            let mut saw_hover = None;
+            backend
+                .hover_point_with(
+                    inside_a,
+                    FocusMode::Auto,
+                    true,
+                    |_| Ok(live_bounds),
+                    |pt| {
+                        saw_hover = Some(pt);
+                        Ok(StepExecInfo {
+                            detail: "hovered".into(),
+                            used_background: false,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(saw_hover, Some(inside_a));
+
+            let mut saw_drag = None;
+            backend
+                .drag_with(
+                    inside_a,
+                    inside_b,
+                    FocusMode::Auto,
+                    true,
+                    |_| Ok(live_bounds),
+                    |from, to| {
+                        saw_drag = Some((from, to));
+                        Ok(StepExecInfo {
+                            detail: "dragged".into(),
+                            used_background: false,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                saw_drag,
+                Some((
+                    inside_a,
+                    Point {
+                        x: 5759.0,
+                        y: 1079.0
+                    }
+                ))
+            );
+
+            let mut saw_scroll = None;
+            backend
+                .scroll_with(
+                    inside_a,
+                    FocusMode::Auto,
+                    true,
+                    |_| Ok(live_bounds),
+                    |pt| {
+                        saw_scroll = Some(pt);
+                        Ok(StepExecInfo {
+                            detail: "scrolled".into(),
+                            used_background: false,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(saw_scroll, Some(inside_a));
+        }
+        assert_eq!(
+            ops_ok.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(owner_pt),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(prev.clone()),
+                FakeEvent::FocusWindow(prev),
+            ]
+        );
+
+        // 3. Outside an isolated session scope, coordinates pass through without output lookup.
+        drop(_scope);
+        let mut saw_unscoped = None;
+        backend
+            .click_point_with(
+                owner_pt,
+                FocusMode::Auto,
+                true,
+                |_| unreachable!("non-isolated session must not query isolated output bounds"),
+                |pt| {
+                    saw_unscoped = Some(pt);
+                    Ok(StepExecInfo {
+                        detail: "clicked".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(saw_unscoped, Some(owner_pt));
     }
 }
 
