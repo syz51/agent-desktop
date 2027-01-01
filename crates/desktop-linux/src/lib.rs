@@ -92,7 +92,7 @@ pub struct LinuxBackend {
     hypr_outputs: hyprland::HyprlandOutputRegistry,
     /// Serializes physical seat HID operations across concurrent isolated Hyprland sessions
     /// without blocking semantic AT-SPI2 or capture calls.
-    seat_lock: Mutex<()>,
+    seat_lock: Arc<Mutex<()>>,
     stop_flag: Arc<AtomicBool>,
     batch_focus: BatchFocusHandle,
     refs: LinuxRefStore,
@@ -141,7 +141,7 @@ impl LinuxBackend {
             x11_session: Arc::new(Mutex::new(initial_x11)),
             managed_xvfb,
             hypr_outputs: hyprland::HyprlandOutputRegistry::new(),
-            seat_lock: Mutex::new(()),
+            seat_lock: Arc::new(Mutex::new(())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             batch_focus: new_batch_focus_handle(),
             refs: LinuxRefStore::new(),
@@ -163,7 +163,9 @@ impl LinuxBackend {
                         Arc::clone(&self.x11_session),
                     ))
                 }
-                BatchFocusPlatform::Hyprland => Arc::new(HyprlandBatchFocusOps),
+                BatchFocusPlatform::Hyprland => {
+                    Arc::new(HyprlandBatchFocusOps::new(Arc::clone(&self.seat_lock)))
+                }
             };
         begin_action_batch_with_ops(
             &self.batch_focus,
@@ -777,6 +779,41 @@ impl LinuxBackend {
             redact_passwords,
             wayland_session,
         )
+    }
+
+    fn menu_with<FWindows, FInvoke>(
+        &self,
+        app: &str,
+        path: &[String],
+        is_hyprland: bool,
+        list_windows: FWindows,
+        invoke: FInvoke,
+    ) -> Result<String, RpcError>
+    where
+        FWindows: FnOnce() -> Result<Vec<WindowInfo>, RpcError>,
+        FInvoke: FnOnce(&str, Option<&WindowInfo>, &[String]) -> Result<String, RpcError>,
+    {
+        let isolated_output = if self.session.is_wayland() && is_hyprland {
+            current_session_output()
+        } else {
+            None
+        };
+        let wins = if isolated_output.is_some() {
+            list_windows()?
+        } else {
+            list_windows().unwrap_or_default()
+        };
+        let win_hint = select_target_window(&wins, None, Some(app), None);
+        if let Some(out) = isolated_output
+            && win_hint.is_none()
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("no window for app {app:?} on session output {:?}", out.name),
+                "Launch the application in this isolated session or call list_windows.",
+            ));
+        }
+        invoke(app, win_hint, path)
     }
 }
 
@@ -1535,18 +1572,13 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {
-        if self.session.is_wayland()
-            && hyprland::is_hyprland()
-            && let Some(out) = current_session_output()
-            && self.windows(Some(app))?.is_empty()
-        {
-            return Err(RpcError::with_next(
-                ErrorCode::NotFound,
-                format!("no window for app {app:?} on session output {:?}", out.name),
-                "Launch the application in this isolated session or call list_windows.",
-            ));
-        }
-        atspi::invoke_menu(app, path)
+        self.menu_with(
+            app,
+            path,
+            hyprland::is_hyprland(),
+            || self.windows(None),
+            atspi::invoke_menu_for_window,
+        )
     }
 
     fn read_text(
@@ -2499,7 +2531,7 @@ mod x11_cache_tests {
             x11_session: Arc::new(Mutex::new(None)),
             managed_xvfb: None,
             hypr_outputs: hyprland::HyprlandOutputRegistry::new(),
-            seat_lock: Mutex::new(()),
+            seat_lock: Arc::new(Mutex::new(())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             batch_focus: new_batch_focus_handle(),
             refs,
@@ -6653,9 +6685,9 @@ mod x11_cache_tests {
                 guard.is_some(),
                 "interactive X11 Auto batch must return a BatchFocusGuard"
             );
-            assert!(x11_backend.batch_focus.lock().unwrap().is_some());
+            assert!(x11_backend.batch_focus.has_active_batch_for_current_scope());
         }
-        assert!(x11_backend.batch_focus.lock().unwrap().is_none());
+        assert!(!x11_backend.batch_focus.has_active_batch_for_current_scope());
 
         let xvfb_backend = backend_with_session(SessionKind::HeadlessXvfb {
             display: ":99998".into(),
@@ -6700,9 +6732,17 @@ mod x11_cache_tests {
                 guard.is_some(),
                 "Hyprland Wayland Auto batch must return a BatchFocusGuard"
             );
-            assert!(wayland_backend.batch_focus.lock().unwrap().is_some());
+            assert!(
+                wayland_backend
+                    .batch_focus
+                    .has_active_batch_for_current_scope()
+            );
         }
-        assert!(wayland_backend.batch_focus.lock().unwrap().is_none());
+        assert!(
+            !wayland_backend
+                .batch_focus
+                .has_active_batch_for_current_scope()
+        );
     }
 
     #[test]
@@ -7365,6 +7405,82 @@ mod x11_cache_tests {
             .unwrap();
         assert!(res.is_none());
         assert_eq!(wayland_flag, Some(true));
+    }
+
+    #[test]
+    fn menu_with_passes_output_scoped_window_hint_and_rejects_missing_app_on_isolated_output() {
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: None,
+        };
+        let worker_b_win = WindowInfo {
+            id: 202,
+            title: "Worker B - Chromium".into(),
+            app: AppInfo {
+                name: "Chromium".into(),
+                bundle_id: Some("chromium".into()),
+                pid: Some(2002),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: true,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let menu_path = vec!["File".into(), "New Tab".into()];
+
+        let _scope = enter_session_output_scope(Some(out_b));
+
+        // 1. Passes the matched output-scoped WindowInfo (with PID 2002) into the menu invoker.
+        let res = backend
+            .menu_with(
+                "Chromium",
+                &menu_path,
+                true,
+                || Ok(vec![worker_b_win.clone()]),
+                |app, hint, path| {
+                    assert_eq!(app, "Chromium");
+                    assert_eq!(path, menu_path.as_slice());
+                    let hint = hint.expect("output-scoped window hint must be forwarded");
+                    assert_eq!(hint.id, 202);
+                    assert_eq!(hint.app.pid, Some(2002));
+                    Ok("invoked".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(res, "invoked");
+
+        // 2. Rejects when no window for the requested app exists on the isolated output.
+        let err = backend
+            .menu_with(
+                "Firefox",
+                &menu_path,
+                true,
+                || Ok(vec![worker_b_win]),
+                |_, _, _| unreachable!("missing app on isolated output must not invoke AT-SPI2"),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains("AD-worker-b"));
     }
 }
 

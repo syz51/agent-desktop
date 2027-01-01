@@ -3195,6 +3195,17 @@ where
 
 /// Invoke an application menu item via AT-SPI2 by path (e.g. `["File", "New"]`).
 pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
+    invoke_menu_for_window(app, None, path)
+}
+
+/// Invoke an application menu item via AT-SPI2 by path, optionally scoping the target application
+/// and window with `win_hint` (including its Unix PID so concurrent instances of the same app on
+/// sibling isolated outputs resolve to the exact process).
+pub fn invoke_menu_for_window(
+    app: &str,
+    win_hint: Option<&WindowInfo>,
+    path: &[String],
+) -> Result<String, RpcError> {
     if path.is_empty() {
         return Err(RpcError::new(
             ErrorCode::InvalidInput,
@@ -3202,11 +3213,12 @@ pub fn invoke_menu(app: &str, path: &[String]) -> Result<String, RpcError> {
         ));
     }
     let app_owned = app.to_string();
+    let win_hint_owned = win_hint.cloned();
     let path_owned = path.to_vec();
     block_on_dbus(async move {
         let conn = connect_atspi_bus().await?;
         let Some((bus, root_path, _, _, _)) =
-            find_atspi_target(&conn, Some(&app_owned), None).await?
+            find_atspi_target(&conn, Some(&app_owned), win_hint_owned.as_ref()).await?
         else {
             return Err(RpcError::with_next(
                 ErrorCode::NotFound,
@@ -3485,6 +3497,8 @@ async fn find_atspi_target_with<
     RootFut,
     FAppName,
     AppNameFut,
+    FAppPid,
+    AppPidFut,
     FAppWindows,
     AppWindowsFut,
     FWindowProbe,
@@ -3496,6 +3510,7 @@ async fn find_atspi_target_with<
     app_name_timeout: Duration,
     fetch_root_apps: FRoot,
     mut fetch_app_name: FAppName,
+    mut fetch_app_pid: FAppPid,
     fetch_app_windows: FAppWindows,
     probe_window: FWindowProbe,
 ) -> Result<Option<(String, String, AppInfo, Option<String>, Option<u32>)>, RpcError>
@@ -3504,6 +3519,8 @@ where
     RootFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
     FAppName: FnMut(String, String) -> AppNameFut,
     AppNameFut: std::future::Future<Output = Option<String>>,
+    FAppPid: FnMut(String) -> AppPidFut,
+    AppPidFut: std::future::Future<Output = Option<u32>>,
     FAppWindows: FnOnce(String, String) -> AppWindowsFut,
     AppWindowsFut: std::future::Future<Output = Option<Vec<(String, String)>>>,
     FWindowProbe: FnMut(String, String, bool) -> WindowProbeFut,
@@ -3535,64 +3552,108 @@ where
         ));
     }
 
-    // Fetch all registered AT-SPI2 app names concurrently with a tight per-app timeout so a
-    // single hung or suspended desktop app cannot stall discovery for zbus's 25 s default timeout.
+    let hint_matches_filter = |hint: &WindowInfo, explicit: &str| {
+        hint.app.matches_query(explicit)
+            || match_atspi_app_name(&hint.app.name, explicit).is_some()
+            || hint
+                .app
+                .bundle_id
+                .as_deref()
+                .is_some_and(|bid| match_atspi_app_name(bid, explicit).is_some())
+    };
+    let target_pid = win_hint.and_then(|hint| {
+        let pid = hint.app.pid?;
+        match app_filter {
+            Some(explicit) if !hint_matches_filter(hint, explicit) => None,
+            _ => Some(pid),
+        }
+    });
+
+    // Fetch all registered AT-SPI2 app names (and Unix PIDs when `win_hint.app.pid` is known)
+    // concurrently with a tight per-app timeout so a single hung or suspended desktop app cannot
+    // stall discovery for zbus's 25 s default timeout.
     let name_futs: Vec<_> = apps
         .iter()
         .map(|(bus, path)| {
-            let fut = fetch_app_name(bus.clone(), path.clone());
+            let name_fut = fetch_app_name(bus.clone(), path.clone());
+            let pid_fut = target_pid.map(|_| fetch_app_pid(bus.clone()));
             let bus = bus.clone();
             let path = path.clone();
             async move {
-                tokio::time::timeout(app_name_timeout, fut)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|name| (bus, path, name))
+                let (name_opt, pid_opt) = match pid_fut {
+                    Some(pf) => tokio::join!(
+                        async {
+                            tokio::time::timeout(app_name_timeout, name_fut)
+                                .await
+                                .ok()
+                                .flatten()
+                        },
+                        async {
+                            tokio::time::timeout(app_name_timeout, pf)
+                                .await
+                                .ok()
+                                .flatten()
+                        },
+                    ),
+                    None => (
+                        tokio::time::timeout(app_name_timeout, name_fut)
+                            .await
+                            .ok()
+                            .flatten(),
+                        None,
+                    ),
+                };
+                name_opt.map(|name| (bus, path, name, pid_opt))
             }
         })
         .collect();
-    let named_apps: Vec<Option<(String, String, String)>> = join_all(name_futs).await;
+    let named_apps = join_all(name_futs).await;
 
-    let mut chosen: Option<(AppMatchRank, String, String, String)> = None;
-    for (bus, path, name) in named_apps.into_iter().flatten() {
-        if let Some(explicit) = app_filter {
-            let rank = match_atspi_app_name(&name, explicit).or_else(|| {
+    let mut chosen: Option<(bool, Option<AppMatchRank>, String, String, String)> = None;
+    for (bus, path, name, app_pid) in named_apps.into_iter().flatten() {
+        let pid_matched = target_pid.is_some_and(|want| app_pid == Some(want));
+        let name_rank = if let Some(explicit) = app_filter {
+            match_atspi_app_name(&name, explicit).or_else(|| {
                 win_hint
-                    .filter(|w| w.app.matches_query(explicit))
+                    .filter(|w| hint_matches_filter(w, explicit))
                     .map(|w| w.app.name.as_str())
                     .and_then(|hint_name| match_atspi_app_name(&name, hint_name))
-            });
-            if let Some(rank) = rank {
-                let better = chosen
-                    .as_ref()
-                    .is_none_or(|(best_rank, _, _, _)| rank > *best_rank);
-                if better {
-                    chosen = Some((rank, bus, path, name));
-                    if rank == AppMatchRank::Exact {
-                        break;
-                    }
-                }
-            }
+            })
         } else if let Some(hint) = win_hint {
-            if let Some(rank) = match_atspi_app_name(&name, &hint.app.name) {
-                let better = chosen
-                    .as_ref()
-                    .is_none_or(|(best_rank, _, _, _)| rank > *best_rank);
-                if better {
-                    chosen = Some((rank, bus, path, name));
-                    if rank == AppMatchRank::Exact {
-                        break;
-                    }
-                }
-            }
+            match_atspi_app_name(&name, &hint.app.name).or_else(|| {
+                hint.app
+                    .bundle_id
+                    .as_deref()
+                    .and_then(|bid| match_atspi_app_name(&name, bid))
+            })
         } else if !name.is_empty() {
-            chosen = Some((AppMatchRank::Exact, bus, path, name));
-            break;
+            Some(AppMatchRank::Exact)
+        } else {
+            None
+        };
+
+        if !pid_matched && name_rank.is_none() {
+            continue;
+        }
+
+        let candidate_score = (pid_matched, name_rank);
+        let better = chosen
+            .as_ref()
+            .is_none_or(|(best_pid, best_rank, _, _, _)| candidate_score > (*best_pid, *best_rank));
+        if better {
+            chosen = Some((pid_matched, name_rank, bus, path, name));
+            let exact_done = if target_pid.is_some() {
+                pid_matched && name_rank == Some(AppMatchRank::Exact)
+            } else {
+                name_rank == Some(AppMatchRank::Exact)
+            };
+            if exact_done {
+                break;
+            }
         }
     }
 
-    let Some((_, app_bus, app_path, app_name)) = chosen else {
+    let Some((_, _, app_bus, app_path, app_name)) = chosen else {
         if let Some(explicit) = app_filter {
             return Err(RpcError::with_next(
                 ErrorCode::NotFound,
@@ -3674,6 +3735,26 @@ async fn find_atspi_target(
                 .await
                 .ok()?;
             Some(p.get_property("Name").await.unwrap_or_default())
+        },
+        |bus| async move {
+            let dbus_proxy = uncached_proxy(
+                conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await
+            .ok()?;
+            match dbus_proxy
+                .call::<_, _, u32>("GetConnectionUnixProcessID", &(bus.as_str(),))
+                .await
+            {
+                Ok(pid) => Some(pid),
+                Err(_) => {
+                    evict_closed_atspi_conn(conn);
+                    None
+                }
+            }
         },
         |app_bus, app_path| async move {
             let app_proxy = uncached_proxy(conn, &app_bus, &app_path, "org.a11y.atspi.Accessible")
@@ -5630,6 +5711,7 @@ mod tests {
             short,
             std::future::pending::<Option<Vec<(String, String)>>>,
             |_bus, _path| async { Some("Editor".to_string()) },
+            |_bus| async { None },
             |_bus, _path| async { None },
             |_bus, _path, _include_state| async { (None, None) },
         )
@@ -5648,6 +5730,7 @@ mod tests {
             Duration::from_millis(200),
             || async { Some(vec![("bus.ed".to_string(), "/app/ed".to_string())]) },
             |_bus, _path| async { Some("Editor".to_string()) },
+            |_bus| async { None },
             |_bus, _path| std::future::pending::<Option<Vec<(String, String)>>>(),
             |_bus, _path, _include_state| async { (None, None) },
         )
@@ -5667,6 +5750,7 @@ mod tests {
             Duration::from_millis(200),
             || async { Some(vec![("bus.ed".to_string(), "/app/ed".to_string())]) },
             |_bus, _path| async { Some("Editor".to_string()) },
+            |_bus| async { None },
             |bus, _path| async move {
                 Some(vec![
                     (bus.clone(), "/win/0".to_string()),
@@ -5708,6 +5792,7 @@ mod tests {
                     Some("Notes".to_string())
                 }
             },
+            |_bus| async { None },
             |bus, _path| async move { Some(vec![(bus, "/win/1".to_string())]) },
             |_bus, _path, include_state| async move {
                 assert!(
@@ -5757,6 +5842,7 @@ mod tests {
             Duration::from_secs(1),
             || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
             |_, _| async { Some("Google Chrome".into()) },
+            |_| async { Some(2001) },
             |bus, _| async move {
                 Some(vec![
                     (bus.clone(), "/win/0".into()),
@@ -5811,6 +5897,7 @@ mod tests {
             Duration::from_secs(1),
             || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
             |_, _| async { Some("Google Chrome".into()) },
+            |_| async { Some(2001) },
             |bus, _| async move {
                 Some(vec![
                     (bus.clone(), "/win/0".into()),
@@ -5843,6 +5930,7 @@ mod tests {
             Duration::from_secs(1),
             || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
             |_, _| async { Some("Google Chrome".into()) },
+            |_| async { Some(2001) },
             |bus, _| async move {
                 Some(vec![
                     (bus.clone(), "/win/0".into()),
@@ -5878,6 +5966,7 @@ mod tests {
                 Duration::from_secs(1),
                 || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
                 |_, _| async { Some("Google Chrome".into()) },
+                |_| async { Some(2001) },
                 |bus, _| async move {
                     Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
                 },
@@ -5904,6 +5993,7 @@ mod tests {
                 Duration::from_secs(1),
                 || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
                 |_, _| async { Some("Google Chrome".into()) },
+                |_| async { Some(2001) },
                 |bus, _| async move {
                     Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
                 },
@@ -5939,6 +6029,7 @@ mod tests {
                 Duration::from_secs(1),
                 || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
                 |_, _| async { Some("Google Chrome".into()) },
+                |_| async { Some(2001) },
                 |bus, _| async move {
                     Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
                 },
@@ -5968,6 +6059,7 @@ mod tests {
                 Duration::from_secs(1),
                 || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
                 |_, _| async { Some("Google Chrome".into()) },
+                |_| async { Some(2001) },
                 |bus, _| async move {
                     Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
                 },
@@ -5993,6 +6085,7 @@ mod tests {
                 Duration::from_secs(1),
                 || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
                 |_, _| async { Some("Google Chrome".into()) },
+                |_| async { Some(2001) },
                 |bus, _| async move {
                     Some(vec![(bus.clone(), "/win/0".into()), (bus, "/win/1".into())])
                 },
@@ -6021,6 +6114,7 @@ mod tests {
             Duration::from_secs(1),
             || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
             |_, _| async { Some("Google Chrome".into()) },
+            |_| async { Some(2001) },
             |bus, _| async move { Some(vec![(bus, "/win/only".into())]) },
             |_, _, include_state| {
                 let count = Arc::clone(&single_probes_clone);
@@ -6050,6 +6144,7 @@ mod tests {
             Duration::from_secs(1),
             || async { Some(vec![("bus.chrome".into(), "/app/chrome".into())]) },
             |_, _| async { Some("Google Chrome".into()) },
+            |_| async { Some(2001) },
             |_, _| async { Some(Vec::new()) },
             |_, _, _| {
                 let count = Arc::clone(&zero_probes_clone);
@@ -6067,6 +6162,146 @@ mod tests {
         assert_eq!(wtitle, None);
         assert_eq!(wid, Some(28));
         assert_eq!(zero_probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn find_atspi_target_with_prefers_matching_pid_among_same_name_apps() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Two concurrent isolated workers both run Chromium (same AT-SPI2 app name) with
+        // distinct Unix PIDs; Worker A (pid 1001) appears first in the AT-SPI2 registry.
+        let worker_b_hint = make_window(77, "Chromium", 2002);
+        let (bus, path, app, wtitle, wid) = find_atspi_target_with(
+            Some("Chromium"),
+            Some(&worker_b_hint),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async {
+                Some(vec![
+                    ("bus.worker1".into(), "/app/1".into()),
+                    ("bus.worker2".into(), "/app/2".into()),
+                ])
+            },
+            |_, _| async { Some("Chromium".into()) },
+            |bus| async move {
+                match bus.as_str() {
+                    "bus.worker1" => Some(1001),
+                    "bus.worker2" => Some(2002),
+                    _ => None,
+                }
+            },
+            |bus, _| async move { Some(vec![(bus, "/win/0".into())]) },
+            |bus, _, _| async move { (Some(format!("Window on {bus}")), None) },
+        )
+        .await
+        .unwrap()
+        .expect("must select worker 2 by matching PID");
+        assert_eq!(bus, "bus.worker2");
+        assert_eq!(path, "/win/0");
+        assert_eq!(app.pid, Some(2002));
+        assert_eq!(wtitle.as_deref(), Some("Window on bus.worker2"));
+        assert_eq!(wid, Some(77));
+
+        // Same isolation when `app_filter` is None (focused/window-hinted snapshot/read_text).
+        let (bus, _, _, _, _) = find_atspi_target_with(
+            None,
+            Some(&worker_b_hint),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async {
+                Some(vec![
+                    ("bus.worker1".into(), "/app/1".into()),
+                    ("bus.worker2".into(), "/app/2".into()),
+                ])
+            },
+            |_, _| async { Some("Chromium".into()) },
+            |bus| async move {
+                match bus.as_str() {
+                    "bus.worker1" => Some(1001),
+                    "bus.worker2" => Some(2002),
+                    _ => None,
+                }
+            },
+            |bus, _| async move { Some(vec![(bus, "/win/0".into())]) },
+            |_, _, _| async { (Some("Tab".into()), None) },
+        )
+        .await
+        .unwrap()
+        .expect("window-hinted lookup must select worker 2 by PID");
+        assert_eq!(bus, "bus.worker2");
+
+        // PID match also wins when AT-SPI2 app name differs from Hyprland class (e.g. Electron).
+        let code_hint = make_window(88, "code", 3003);
+        let (bus, _, _, _, _) = find_atspi_target_with(
+            None,
+            Some(&code_hint),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async {
+                Some(vec![
+                    ("bus.other".into(), "/app/1".into()),
+                    ("bus.code".into(), "/app/2".into()),
+                ])
+            },
+            |_, _| async { Some("Electron".into()) },
+            |bus| async move {
+                match bus.as_str() {
+                    "bus.other" => Some(1111),
+                    "bus.code" => Some(3003),
+                    _ => None,
+                }
+            },
+            |bus, _| async move { Some(vec![(bus, "/win/0".into())]) },
+            |_, _, _| async { (Some("Editor".into()), None) },
+        )
+        .await
+        .unwrap()
+        .expect("PID match should succeed even when AT-SPI2 name differs from class");
+        assert_eq!(bus, "bus.code");
+
+        // Graceful fallback to name match when GetConnectionUnixProcessID is unavailable (None).
+        let (bus, _, _, _, _) = find_atspi_target_with(
+            Some("Chromium"),
+            Some(&worker_b_hint),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.only".into(), "/app/1".into())]) },
+            |_, _| async { Some("Chromium".into()) },
+            |_| async { None },
+            |bus, _| async move { Some(vec![(bus, "/win/0".into())]) },
+            |_, _, _| async { (Some("Tab".into()), None) },
+        )
+        .await
+        .unwrap()
+        .expect("should fall back to name match when PID lookup returns None");
+        assert_eq!(bus, "bus.only");
+
+        // No PID lookups are issued when win_hint is None.
+        let pid_calls = Arc::new(AtomicUsize::new(0));
+        let pid_calls_clone = Arc::clone(&pid_calls);
+        let (bus, _, _, _, _) = find_atspi_target_with(
+            Some("Chromium"),
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || async { Some(vec![("bus.only".into(), "/app/1".into())]) },
+            |_, _| async { Some("Chromium".into()) },
+            |_| {
+                let c = Arc::clone(&pid_calls_clone);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Some(1001)
+                }
+            },
+            |bus, _| async move { Some(vec![(bus, "/win/0".into())]) },
+            |_, _, _| async { (Some("Tab".into()), None) },
+        )
+        .await
+        .unwrap()
+        .expect("name lookup without win_hint should resolve");
+        assert_eq!(bus, "bus.only");
+        assert_eq!(pid_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

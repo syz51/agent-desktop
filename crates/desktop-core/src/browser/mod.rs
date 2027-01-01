@@ -13,7 +13,7 @@ pub mod ws;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use crate::browser::security::{
 };
 use crate::kill_switch::PauseReason;
 use crate::policy::PolicyStore;
-use crate::ref_store::SnapshotRefLru;
+use crate::ref_store::{DEFAULT_REF_SNAPSHOT_CAPACITY, SnapshotRefLru};
 use crate::stream_hub::{LiveFrameSink, LiveStreamHandle};
 use crate::tree::find_in_snapshot;
 
@@ -110,6 +110,72 @@ impl PoolEntry {
     }
 }
 
+/// Thread-safe LRU store for CDP `@bN` browser refs, scoped by the active per-session isolated
+/// output (`current_session_output()`) with a shared monotonic `@bN` allocator so concurrent
+/// workers on distinct outputs never evict or cross-resolve each other's browser refs.
+struct BrowserRefStore {
+    capacity: usize,
+    next_ref_seq: AtomicUsize,
+    scopes: Mutex<HashMap<Option<String>, SnapshotRefLru<CdpRefEntry>>>,
+}
+
+impl BrowserRefStore {
+    fn new() -> Self {
+        Self::with_capacity(DEFAULT_REF_SNAPSHOT_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            next_ref_seq: AtomicUsize::new(1),
+            scopes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn current_scope_key() -> Option<String> {
+        crate::backend::current_session_output().map(|o| o.name)
+    }
+
+    fn alloc_ref_start(&self, count: usize) -> usize {
+        let n = count.max(1);
+        self.next_ref_seq.fetch_add(n, Ordering::Relaxed)
+    }
+
+    fn insert(&self, snapshot_id: impl Into<String>, entries: HashMap<String, CdpRefEntry>) {
+        let key = Self::current_scope_key();
+        let cap = self.capacity;
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes
+            .entry(key)
+            .or_insert_with(|| SnapshotRefLru::with_capacity(cap))
+            .insert(snapshot_id, entries);
+    }
+
+    fn alias_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
+        let key = Self::current_scope_key();
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lru) = scopes.get_mut(&key) {
+            lru.alias_refs(snapshot_id, aliases);
+        }
+    }
+
+    fn get(&self, ref_id: &str) -> Option<CdpRefEntry> {
+        let key = Self::current_scope_key();
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes
+            .get_mut(&key)
+            .and_then(|lru| lru.get(ref_id))
+            .cloned()
+    }
+
+    fn remove_scope(&self, output_name: &str) {
+        self.scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&Some(output_name.to_string()));
+    }
+}
+
 /// Decorator implementing [`PlatformBackend`] that transparently routes eligible Chromium
 /// browser windows through a local loopback CDP fast lane (`@bN` refs) and falls back cleanly
 /// to the inner OS Accessibility backend everywhere else.
@@ -117,7 +183,7 @@ pub struct BrowserFastLaneBackend {
     inner: Arc<dyn PlatformBackend>,
     policy: PolicyStore,
     home_dir: Option<PathBuf>,
-    refs: Mutex<SnapshotRefLru<CdpRefEntry>>,
+    refs: BrowserRefStore,
     next_snapshot_seq: AtomicU64,
     /// Per-endpoint mutexes so dialing one browser (e.g. waiting for a human to click Allow on
     /// Chromium M144+'s consent dialog) never stalls policy teardown or other browser endpoints.
@@ -141,7 +207,7 @@ impl BrowserFastLaneBackend {
             inner,
             policy,
             home_dir,
-            refs: Mutex::new(SnapshotRefLru::new()),
+            refs: BrowserRefStore::new(),
             next_snapshot_seq: AtomicU64::new(1),
             pool: Mutex::new(HashMap::new()),
         }
@@ -371,10 +437,7 @@ impl BrowserFastLaneBackend {
                     if ephemeral {
                         1
                     } else {
-                        self.refs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .alloc_ref_start(count)
+                        self.refs.alloc_ref_start(count)
                     }
                 },
             )
@@ -383,10 +446,7 @@ impl BrowserFastLaneBackend {
         match result {
             Ok((snap, ref_map)) => {
                 if !ephemeral && !ref_map.is_empty() {
-                    self.refs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(snap.snapshot_id.clone(), ref_map);
+                    self.refs.insert(snap.snapshot_id.clone(), ref_map);
                 }
                 Ok(Some(snap))
             }
@@ -408,18 +468,13 @@ impl BrowserFastLaneBackend {
     }
 
     fn lookup_browser_ref(&self, ref_id: &str) -> Result<CdpRefEntry, RpcError> {
-        self.refs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(ref_id)
-            .cloned()
-            .ok_or_else(|| {
-                RpcError::with_next(
-                    ErrorCode::StaleRef,
-                    format!("{ref_id} is no longer in the browser ref store"),
-                    "Take a fresh snapshot or find to get current element refs.",
-                )
-            })
+        self.refs.get(ref_id).ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::StaleRef,
+                format!("{ref_id} is no longer in the browser ref store"),
+                "Take a fresh snapshot or find to get current element refs.",
+            )
+        })
     }
 
     fn check_not_stopped(&self) -> Result<(), RpcError> {
@@ -476,6 +531,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
         &self,
         output: &crate::backend::SessionOutput,
     ) -> Result<(), RpcError> {
+        self.refs.remove_scope(&output.name);
         self.inner.remove_session_output(output)
     }
     fn set_overlay(&self, text: Option<&str>) {
@@ -625,10 +681,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
 
     fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
         if is_browser_snapshot_id(snapshot_id) {
-            self.refs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .alias_refs(snapshot_id, aliases);
+            self.refs.alias_refs(snapshot_id, aliases);
         } else {
             self.inner.alias_snapshot_refs(snapshot_id, aliases);
         }
@@ -698,12 +751,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
                 None,
                 effective_redact,
                 snapshot_id.clone(),
-                |count| {
-                    self.refs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .alloc_ref_start(count)
-                },
+                |count| self.refs.alloc_ref_start(count),
             )
         });
 
@@ -723,10 +771,7 @@ impl PlatformBackend for BrowserFastLaneBackend {
                         })
                         .collect();
                     if !matched_refs.is_empty() {
-                        self.refs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(snap.snapshot_id.clone(), matched_refs);
+                        self.refs.insert(snap.snapshot_id.clone(), matched_refs);
                     }
                 }
                 Ok(Some(FastFindResult {
@@ -2922,6 +2967,155 @@ mod tests {
             let entry_b = pool.get(&ep_b.pool_key()).unwrap().lock().unwrap();
             assert_eq!(entry_b.consecutive_consent_failures, 0);
             assert_eq!(entry_b.backoff_until, None);
+        }
+    }
+
+    #[test]
+    fn browser_fast_lane_scopes_refs_per_session_output_and_clears_on_remove() {
+        use crate::backend::{SessionOutput, enter_session_output_scope};
+
+        let server = MockCdpServer::start("https://app.example.com/board", "Project Board");
+        let home = TempDir::new().unwrap();
+        let devtools_dir = home
+            .path()
+            .join("Library/Application Support/net.imput.helium");
+        std::fs::create_dir_all(&devtools_dir).unwrap();
+        std::fs::write(
+            devtools_dir.join("DevToolsActivePort"),
+            format!("{}\n/devtools/browser/test-session\n", server.port),
+        )
+        .unwrap();
+
+        let make_output = |name: &str, idx: i64| SessionOutput {
+            name: name.to_string(),
+            monitor_id: Some(idx),
+            display_index: Some(0),
+            workspace_id: Some(idx),
+            workspace_name: Some(idx.to_string()),
+            bounds: None,
+        };
+        let outputs: Vec<SessionOutput> = (1..=4)
+            .map(|i| make_output(&format!("AD-worker-{i}"), i))
+            .collect();
+
+        let mock = Arc::new(MockBackend::new());
+        {
+            let mut st = mock.state.lock().unwrap();
+            for (idx, out) in outputs.iter().enumerate() {
+                let wid = 501 + idx as u32;
+                let helium_app = AppInfo {
+                    name: "Helium".into(),
+                    bundle_id: Some("net.imput.helium".into()),
+                    pid: Some(9086 + idx as u32),
+                    path: Some("/Applications/Helium.app".into()),
+                    running: true,
+                };
+                st.isolated_output_windows.insert(
+                    out.name.clone(),
+                    vec![WindowInfo {
+                        id: wid,
+                        title: "Project Board - Helium".into(),
+                        app: helium_app,
+                        bounds: Rect {
+                            x: 100.0 + (idx as f64) * 1920.0,
+                            y: 50.0,
+                            width: 1200.0,
+                            height: 800.0,
+                        },
+                        layer: 0,
+                        alpha: 1.0,
+                        focused: true,
+                        minimized: false,
+                        on_screen: true,
+                        display_index: Some(0),
+                    }],
+                );
+            }
+        }
+
+        let mut cfg = PolicyConfig::default();
+        cfg.browser.enabled = true;
+        let policy_store = PolicyStore::new(home.path().join("policy.toml"));
+        policy_store.save(&cfg).unwrap();
+
+        let fast_lane = BrowserFastLaneBackend::with_home_dir(
+            mock,
+            policy_store,
+            Some(home.path().to_path_buf()),
+        );
+
+        // Take snapshots across 4 distinct isolated outputs (exceeding per-scope LRU capacity 3).
+        let mut submit_refs = Vec::new();
+        let mut snapshot_ids = Vec::new();
+        for (idx, out) in outputs.iter().enumerate() {
+            let _scope = enter_session_output_scope(Some(out.clone()));
+            let snap_params = SnapshotParams {
+                app: Some("Helium".into()),
+                window_id: Some(501 + idx as u32),
+                root_ref: None,
+                max_depth: Some(12),
+                max_nodes: Some(200),
+                focus_mode: FocusMode::Background,
+                include_bounds: false,
+            };
+            let snap = fast_lane.snapshot(&snap_params, true).unwrap();
+            assert!(is_browser_snapshot_id(&snap.snapshot_id));
+            let submit = find_in_snapshot(&snap, "Submit", Some("button"), 1);
+            assert_eq!(submit.len(), 1);
+            assert!(is_browser_ref(&submit[0].ref_id));
+            submit_refs.push(submit[0].ref_id.clone());
+            snapshot_ids.push(snap.snapshot_id);
+        }
+
+        // All 4 outputs received unique monotonic @bN refs (no collisions).
+        let unique: std::collections::HashSet<&String> = submit_refs.iter().collect();
+        assert_eq!(unique.len(), 4);
+
+        // Taking snapshots in outputs 2, 3, 4 did NOT evict output 1's @bN refs.
+        {
+            let _scope = enter_session_output_scope(Some(outputs[0].clone()));
+            let resolved = fast_lane.resolve_ref(&submit_refs[0]).unwrap();
+            assert_eq!(resolved.ref_id, submit_refs[0]);
+            // Aliasing in output 1 stays visible in output 1 only.
+            fast_lane.alias_snapshot_refs(
+                &snapshot_ids[0],
+                &[("@b9999".to_string(), submit_refs[0].clone())],
+            );
+            assert!(fast_lane.resolve_ref("@b9999").is_ok());
+        }
+
+        // Output 2 cannot resolve or click Output 1's @bN ref or alias (strict isolation).
+        {
+            let _scope = enter_session_output_scope(Some(outputs[1].clone()));
+            let err = fast_lane.resolve_ref(&submit_refs[0]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+            let alias_err = fast_lane.resolve_ref("@b9999").unwrap_err();
+            assert_eq!(alias_err.code, ErrorCode::StaleRef);
+            let click_err = fast_lane
+                .click_ref(
+                    &submit_refs[0],
+                    MouseButton::Left,
+                    1,
+                    Modifiers::default(),
+                    ClickMode::Auto,
+                    FocusMode::Background,
+                )
+                .unwrap_err();
+            assert_eq!(click_err.code, ErrorCode::StaleRef);
+            // Output 2's own ref still resolves cleanly.
+            assert!(fast_lane.resolve_ref(&submit_refs[1]).is_ok());
+        }
+
+        // Removing output 1 clears its @bN ref scope without affecting output 2.
+        fast_lane.remove_session_output(&outputs[0]).unwrap();
+        {
+            let _scope = enter_session_output_scope(Some(outputs[0].clone()));
+            let err = fast_lane.resolve_ref(&submit_refs[0]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleRef);
+        }
+        {
+            let _scope = enter_session_output_scope(Some(outputs[1].clone()));
+            assert!(fast_lane.resolve_ref(&submit_refs[1]).is_ok());
         }
     }
 }

@@ -759,11 +759,14 @@ pub fn focus_window_address(addr: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
+fn focus_window_with<FQuery>(window_id: u32, query_windows: FQuery) -> Result<WindowInfo, RpcError>
+where
+    FQuery: FnOnce() -> Result<Vec<WindowInfo>, RpcError>,
+{
     let addr = lookup_window_address(window_id)?;
     focus_window_address(&addr)?;
 
-    let wins = windows(None)?;
+    let wins = query_windows()?;
     wins.into_iter().find(|w| w.id == window_id).ok_or_else(|| {
         RpcError::with_next(
             ErrorCode::NotFound,
@@ -773,12 +776,16 @@ pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
     })
 }
 
-pub fn move_window(
+pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
+    focus_window_with(window_id, || windows(None))
+}
+
+fn move_window_dispatch(
     window_id: u32,
     position: Option<Point>,
     size: Option<(f64, f64)>,
     focus_mode: FocusMode,
-) -> Result<(WindowInfo, bool), RpcError> {
+) -> Result<(), RpcError> {
     if focus_mode == FocusMode::Background {
         return Err(RpcError::with_next(
             ErrorCode::RequiresFocus,
@@ -813,7 +820,16 @@ pub fn move_window(
         let classic = format!("exact {wi} {hi},address:{addr}");
         dispatch_lua_or_classic(&lua, &["resizewindowpixel", &classic])?;
     }
+    Ok(())
+}
 
+pub fn move_window(
+    window_id: u32,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    focus_mode: FocusMode,
+) -> Result<(WindowInfo, bool), RpcError> {
+    move_window_dispatch(window_id, position, size, focus_mode)?;
     let wins = windows(None)?;
     let updated = wins
         .into_iter()
@@ -1458,13 +1474,17 @@ pub fn focused_window_for_output(output: &SessionOutput) -> Result<Option<Window
     Ok(select_focused_window_on_output(&wins))
 }
 
-/// Focus `window_id` only after verifying it belongs to `output` so an isolated session can
-/// never steal or raise a window owned by another session.
-pub fn focus_window_on_output(
+fn focus_window_on_output_with<FQuery, FDispatch>(
     window_id: u32,
     output: &SessionOutput,
-) -> Result<WindowInfo, RpcError> {
-    let wins = windows_for_output(output, None)?;
+    mut query_output_windows: FQuery,
+    dispatch_focus: FDispatch,
+) -> Result<WindowInfo, RpcError>
+where
+    FQuery: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FDispatch: FnOnce(u32) -> Result<(), RpcError>,
+{
+    let wins = query_output_windows()?;
     if !wins.iter().any(|w| w.id == window_id) {
         return Err(RpcError::with_next(
             ErrorCode::NotFound,
@@ -1475,10 +1495,76 @@ pub fn focus_window_on_output(
             "Call list_windows inside this isolated session to inspect its windows.",
         ));
     }
-    focus_window(window_id)
+    dispatch_focus(window_id)?;
+    let updated = query_output_windows()?;
+    updated
+        .into_iter()
+        .find(|w| w.id == window_id)
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("window w{window_id} disappeared after focus"),
+                "Call list_windows inside this isolated session to inspect its windows.",
+            )
+        })
 }
 
-/// Move/resize `window_id` only after verifying it belongs to `output`.
+/// Focus `window_id` only after verifying it belongs to `output` so an isolated session can
+/// never steal or raise a window owned by another session, and return session-scoped
+/// [`WindowInfo`] (with `display_index: Some(0)`).
+pub fn focus_window_on_output(
+    window_id: u32,
+    output: &SessionOutput,
+) -> Result<WindowInfo, RpcError> {
+    focus_window_on_output_with(
+        window_id,
+        output,
+        || windows_for_output(output, None),
+        |wid| {
+            let addr = lookup_window_address(wid)?;
+            focus_window_address(&addr)
+        },
+    )
+}
+
+fn move_window_on_output_with<FQuery, FDispatch>(
+    window_id: u32,
+    output: &SessionOutput,
+    mut query_output_windows: FQuery,
+    dispatch_move: FDispatch,
+) -> Result<(WindowInfo, bool), RpcError>
+where
+    FQuery: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FDispatch: FnOnce(u32) -> Result<(), RpcError>,
+{
+    let wins = query_output_windows()?;
+    if !wins.iter().any(|w| w.id == window_id) {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!(
+                "window w{window_id} is not on session output {:?}",
+                output.name
+            ),
+            "Call list_windows inside this isolated session to inspect its windows.",
+        ));
+    }
+    dispatch_move(window_id)?;
+    let updated = query_output_windows()?;
+    let win = updated
+        .into_iter()
+        .find(|w| w.id == window_id)
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("window w{window_id} closed during move_window"),
+                "Call list_windows inside this isolated session to inspect its windows.",
+            )
+        })?;
+    Ok((win, false))
+}
+
+/// Move/resize `window_id` only after verifying it belongs to `output`, returning session-scoped
+/// [`WindowInfo`] (with `display_index: Some(0)`).
 pub fn move_window_on_output(
     window_id: u32,
     output: &SessionOutput,
@@ -1486,18 +1572,12 @@ pub fn move_window_on_output(
     size: Option<(f64, f64)>,
     focus_mode: FocusMode,
 ) -> Result<(WindowInfo, bool), RpcError> {
-    let wins = windows_for_output(output, None)?;
-    if !wins.iter().any(|w| w.id == window_id) {
-        return Err(RpcError::with_next(
-            ErrorCode::NotFound,
-            format!(
-                "window w{window_id} is not on session output {:?}",
-                output.name
-            ),
-            "Call list_windows inside this isolated session to inspect its windows.",
-        ));
-    }
-    move_window(window_id, position, size, focus_mode)
+    move_window_on_output_with(
+        window_id,
+        output,
+        || windows_for_output(output, None),
+        |wid| move_window_dispatch(wid, position, size, focus_mode),
+    )
 }
 
 /// Resolve a `grim` capture plan restricted strictly to an isolated [`SessionOutput`].
@@ -3552,5 +3632,144 @@ mod tests {
                 .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn focus_and_move_window_on_output_return_session_scoped_display_index() {
+        let monitors = vec![
+            HyprMonitor {
+                id: 0,
+                name: "HEADLESS-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 1,
+                    name: "1".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+            HyprMonitor {
+                id: 2,
+                name: "AD-worker-b".into(),
+                x: 3840,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 11,
+                    name: "11".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+        ];
+        let clients = vec![
+            HyprClient {
+                address: "0xaaa1".into(),
+                mapped: true,
+                hidden: false,
+                at: [10, 10],
+                size: [800, 600],
+                workspace: HyprWorkspaceRef {
+                    id: 1,
+                    name: "1".into(),
+                },
+                floating: false,
+                pinned: false,
+                focus_history_id: 1,
+                monitor: 0,
+                class: "chromium".into(),
+                initial_class: "chromium".into(),
+                title: "Main Chromium".into(),
+                pid: 1001,
+            },
+            HyprClient {
+                address: "0xbbb2".into(),
+                mapped: true,
+                hidden: false,
+                at: [3850, 20],
+                size: [1000, 700],
+                workspace: HyprWorkspaceRef {
+                    id: 11,
+                    name: "11".into(),
+                },
+                floating: false,
+                pinned: false,
+                focus_history_id: 0,
+                monitor: 2,
+                class: "chromium".into(),
+                initial_class: "chromium".into(),
+                title: "Worker B Chromium".into(),
+                pid: 2002,
+            },
+        ];
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: Some(Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+
+        let wid_a = window_id_from_address("0xaaa1");
+        let wid_b = window_id_from_address("0xbbb2");
+
+        // Sanity check: global query reports display_index = Some(1) for monitor index 1.
+        let (global_wins, _) = windows_from_clients(&clients, &monitors, Some("0xbbb2"), None);
+        assert_eq!(
+            global_wins
+                .iter()
+                .find(|w| w.id == wid_b)
+                .unwrap()
+                .display_index,
+            Some(1)
+        );
+
+        let query_out_b = || {
+            windows_from_clients_for_output(&clients, &monitors, &out_b, Some("0xbbb2"), None)
+                .map(|(wins, _)| wins)
+        };
+
+        // Focus rejects sibling window and returns display_index: Some(0) for own window.
+        let err = focus_window_on_output_with(wid_a, &out_b, query_out_b, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        let focused = focus_window_on_output_with(wid_b, &out_b, query_out_b, |wid| {
+            assert_eq!(wid, wid_b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(focused.id, wid_b);
+        assert_eq!(focused.display_index, Some(0));
+
+        // Move rejects sibling window and returns display_index: Some(0) for own window.
+        let err = move_window_on_output_with(wid_a, &out_b, query_out_b, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        let (moved, used_bg) = move_window_on_output_with(wid_b, &out_b, query_out_b, |wid| {
+            assert_eq!(wid, wid_b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!used_bg);
+        assert_eq!(moved.id, wid_b);
+        assert_eq!(moved.display_index, Some(0));
     }
 }
