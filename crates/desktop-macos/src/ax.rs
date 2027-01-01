@@ -1419,20 +1419,49 @@ pub fn inspect_focused_text_target() -> FocusedTextTarget {
     }
 }
 
-pub fn raise_window_by_title(pid: i32, title: &str) -> bool {
-    if pid <= 0 {
+fn raise_window_for_info_with<W>(
+    candidates: Vec<W>,
+    target_title: &str,
+    target_bounds: Rect,
+    title_of: impl FnMut(&W) -> Option<String>,
+    bounds_of: impl FnMut(&W) -> Option<Rect>,
+    mut perform_action: impl FnMut(&W, &str),
+    mut set_bool_true: impl FnMut(&W, &str),
+) -> bool {
+    let Some(win) =
+        pick_ax_window_for_info_with(candidates, target_title, target_bounds, title_of, bounds_of)
+    else {
         return false;
-    }
+    };
+    perform_action(&win, "AXRaise");
+    set_bool_true(&win, "AXMain");
+    true
+}
+
+pub fn raise_window_for_info(win: &WindowInfo) -> bool {
+    let Some(pid) = win
+        .app
+        .pid
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
+        return false;
+    };
     let app = AxElement::application(pid);
-    for win in app.element_array_attr("AXWindows") {
-        let win_title = win.string_attr("AXTitle").unwrap_or_default();
-        if title.is_empty() || win_title == title {
-            let _ = win.perform_action("AXRaise");
-            let _ = win.set_bool_true("AXMain");
-            return true;
-        }
-    }
-    false
+    app.set_timeout(0.5);
+    raise_window_for_info_with(
+        app_ax_windows_with_timeout(&app),
+        &win.title,
+        win.bounds,
+        |w| w.string_attr("AXTitle"),
+        AxElement::bounds_once,
+        |w, action| {
+            let _ = w.perform_action(action);
+        },
+        |w, attr| {
+            let _ = w.set_bool_true(attr);
+        },
+    )
 }
 
 /// Raise and make main the macOS window matching `window_id` via Accessibility (`AXRaise` +
@@ -3041,16 +3070,20 @@ fn ax_elements_equal(a: &AxElement, b: &AxElement) -> bool {
     unsafe { ffi::CFEqual(a.as_raw().cast(), b.as_raw().cast()) != 0 }
 }
 
-fn pick_ax_window_for_info(app_el: &AxElement, win: &WindowInfo) -> Option<AxElement> {
+fn app_ax_windows_with_timeout(app_el: &AxElement) -> Vec<AxElement> {
     let candidates = app_el.element_array_attr("AXWindows");
+    for candidate in &candidates {
+        candidate.set_timeout(0.5);
+    }
+    candidates
+}
+
+fn pick_ax_window_for_info(app_el: &AxElement, win: &WindowInfo) -> Option<AxElement> {
     pick_ax_window_for_info_with(
-        candidates,
+        app_ax_windows_with_timeout(app_el),
         &win.title,
         win.bounds,
-        |w| {
-            w.set_timeout(0.5);
-            w.string_attr("AXTitle")
-        },
+        |w| w.string_attr("AXTitle"),
         AxElement::bounds_once,
     )
 }
@@ -4412,6 +4445,218 @@ mod tests {
             |w| w.bounds,
         );
         assert!(non_finite.is_none());
+    }
+
+    #[test]
+    fn raise_window_for_info_disambiguates_duplicate_empty_drifted_and_fails_closed() {
+        #[derive(Clone, Debug)]
+        struct FakeWin {
+            id: &'static str,
+            title: Option<&'static str>,
+            bounds: Option<Rect>,
+        }
+
+        let r_first = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let r_second = Rect {
+            x: 900.0,
+            y: 120.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let r_second_near = Rect {
+            x: 902.0,
+            y: 121.0,
+            width: 800.0,
+            height: 600.0,
+        };
+
+        // 1. Duplicate titles disambiguate by closest bounds and raise only the target window.
+        let ops = std::cell::RefCell::new(Vec::new());
+        let raised = raise_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "tab-1",
+                    title: Some("New Tab"),
+                    bounds: Some(r_first),
+                },
+                FakeWin {
+                    id: "tab-2",
+                    title: Some("New Tab"),
+                    bounds: Some(r_second),
+                },
+            ],
+            "New Tab",
+            r_second_near,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(raised);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("tab-2", "AXRaise".to_string()),
+                ("tab-2", "AXMain".to_string()),
+            ]
+        );
+
+        // 2. Empty CGWindow title matches by bounds instead of blindly raising the first window.
+        ops.borrow_mut().clear();
+        let raised_empty = raise_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "front",
+                    title: Some("Front Window"),
+                    bounds: Some(r_first),
+                },
+                FakeWin {
+                    id: "secondary",
+                    title: Some("Secondary Window"),
+                    bounds: Some(r_second),
+                },
+            ],
+            "",
+            r_second_near,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(raised_empty);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("secondary", "AXRaise".to_string()),
+                ("secondary", "AXMain".to_string()),
+            ]
+        );
+
+        // 3. Drifted title between CGWindowList and AXTitle falls back to bounded bounds match.
+        ops.borrow_mut().clear();
+        let raised_drifted = raise_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "compose",
+                    title: Some("Compose"),
+                    bounds: Some(r_first),
+                },
+                FakeWin {
+                    id: "inbox",
+                    title: Some("Inbox (3) - Mail"),
+                    bounds: Some(r_second),
+                },
+            ],
+            "Inbox (2) - Mail",
+            r_second_near,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(raised_drifted);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("inbox", "AXRaise".to_string()),
+                ("inbox", "AXMain".to_string()),
+            ]
+        );
+
+        // 4. Fail-closed: mismatched title and out-of-tolerance bounds must invoke no AX actions.
+        ops.borrow_mut().clear();
+        let far_target = Rect {
+            x: 2400.0,
+            y: 900.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let raised_mismatch = raise_window_for_info_with(
+            vec![
+                FakeWin {
+                    id: "win-1",
+                    title: Some("Other"),
+                    bounds: Some(r_first),
+                },
+                FakeWin {
+                    id: "win-2",
+                    title: Some("Another"),
+                    bounds: Some(r_second),
+                },
+            ],
+            "Missing",
+            far_target,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(!raised_mismatch);
+        assert!(ops.borrow().is_empty());
+
+        // 5. Fail-closed: empty title with out-of-tolerance bounds invokes no AX actions.
+        let raised_empty_far = raise_window_for_info_with(
+            vec![FakeWin {
+                id: "win-1",
+                title: Some("Front"),
+                bounds: Some(r_first),
+            }],
+            "",
+            far_target,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(!raised_empty_far);
+        assert!(ops.borrow().is_empty());
+
+        // 6. Fail-closed: non-finite target bounds without exact title match invokes no AX actions.
+        let raised_non_finite = raise_window_for_info_with(
+            vec![FakeWin {
+                id: "win-1",
+                title: Some("Front"),
+                bounds: Some(r_first),
+            }],
+            "",
+            Rect {
+                x: f64::NAN,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(!raised_non_finite);
+        assert!(ops.borrow().is_empty());
+
+        // 7. Fail-closed: empty candidate list invokes no AX actions.
+        let raised_empty_candidates = raise_window_for_info_with(
+            Vec::<FakeWin>::new(),
+            "New Tab",
+            r_first,
+            |w| w.title.map(str::to_string),
+            |w| w.bounds,
+            |w, action| ops.borrow_mut().push((w.id, action.to_string())),
+            |w, attr| ops.borrow_mut().push((w.id, attr.to_string())),
+        );
+        assert!(!raised_empty_candidates);
+        assert!(ops.borrow().is_empty());
+
+        // 8. Missing or non-positive PID returns false immediately without touching AX APIs.
+        let mut no_pid = make_window(1, 100, "New Tab", r_first, false);
+        no_pid.app.pid = None;
+        assert!(!raise_window_for_info(&no_pid));
+        no_pid.app.pid = Some(0);
+        assert!(!raise_window_for_info(&no_pid));
     }
 
     fn make_window(id: u32, pid: u32, title: &str, bounds: Rect, focused: bool) -> WindowInfo {

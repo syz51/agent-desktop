@@ -1169,7 +1169,7 @@ pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
     if let Some(pid) = win.app.pid {
         activate_pid(pid as i32);
     }
-    let _ = crate::ax::raise_window_by_title(win.app.pid.unwrap_or(0) as i32, &win.title);
+    let _ = crate::ax::raise_window_for_info(&win);
     Ok(win)
 }
 
