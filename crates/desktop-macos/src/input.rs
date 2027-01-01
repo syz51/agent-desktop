@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use desktop_core::{ActionBatchGuard, StepExecInfo};
 use desktop_proto::{
-    ClickMode, ElementAction, ErrorCode, FocusMode, KeyCode, KeyCombo, Modifiers, MouseButton,
-    Point, RpcError, ScrollDirection, TextMethod,
+    AppInfo, ClickMode, ElementAction, ErrorCode, FocusMode, KeyCode, KeyCombo, Modifiers,
+    MouseButton, Point, Rect, RpcError, ScrollDirection, TextMethod,
 };
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
@@ -75,6 +75,7 @@ fn check_interrupt(stop: &AtomicBool, paused: &AtomicBool) -> Result<(), RpcErro
 }
 
 const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(150);
+const WINDOW_RAISE_SETTLE_DELAY: Duration = Duration::from_millis(25);
 const STOP_POLL_SLICE: Duration = Duration::from_millis(20);
 
 fn sleep_abortable(stop: &AtomicBool, paused: &AtomicBool, dur: Duration) -> Result<(), RpcError> {
@@ -398,6 +399,136 @@ impl Drop for FocusRestoreGuard<'_> {
     }
 }
 
+fn raise_ref_window(
+    live: &crate::ax::LiveRef,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+) -> Result<bool, RpcError> {
+    let app_query = live
+        .app
+        .bundle_id
+        .as_deref()
+        .or_else(|| (!live.app.name.trim().is_empty()).then_some(live.app.name.as_str()));
+    raise_ref_window_with(
+        live.window_id,
+        || check_interrupt(stop, paused),
+        || {
+            let win = live
+                .element
+                .element_attr("AXWindow")
+                .or_else(|| (live.role == "window").then(|| live.element.clone()))?;
+            let raised = win.perform_action("AXRaise").is_ok();
+            let mained = win.set_bool_true("AXMain").is_ok();
+            Some(raised || mained)
+        },
+        |wid| crate::ax::raise_window_by_id(wid, app_query),
+        || sleep_abortable(stop, paused, WINDOW_RAISE_SETTLE_DELAY),
+    )
+}
+
+fn raise_ref_window_with<FInterrupt, FRaiseAx, FRaiseById, FSettle>(
+    window_id: Option<u32>,
+    mut check_interrupt_fn: FInterrupt,
+    raise_ax_window: FRaiseAx,
+    raise_by_window_id: FRaiseById,
+    settle: FSettle,
+) -> Result<bool, RpcError>
+where
+    FInterrupt: FnMut() -> Result<(), RpcError>,
+    FRaiseAx: FnOnce() -> Option<bool>,
+    FRaiseById: FnOnce(u32) -> bool,
+    FSettle: FnOnce() -> Result<(), RpcError>,
+{
+    check_interrupt_fn()?;
+    let raised = match raise_ax_window() {
+        Some(true) => true,
+        Some(false) | None => window_id.is_some_and(raise_by_window_id),
+    };
+    if raised {
+        settle()?;
+    }
+    Ok(raised)
+}
+
+struct ClickRefHooks<FWrapper, FSemantic, FBounds, FEnter, FRaise, FClick> {
+    try_wrapper_press: FWrapper,
+    try_semantic_press: FSemantic,
+    bounds: FBounds,
+    enter_focus: FEnter,
+    raise_window: FRaise,
+    click_point: FClick,
+}
+
+fn click_ref_with<G, FWrapper, FSemantic, FBounds, FEnter, FRaise, FClick>(
+    ref_id: &str,
+    app_name: &str,
+    target_pid: Option<i32>,
+    click_mode: ClickMode,
+    focus_mode: FocusMode,
+    hooks: ClickRefHooks<FWrapper, FSemantic, FBounds, FEnter, FRaise, FClick>,
+) -> Result<StepExecInfo, RpcError>
+where
+    FWrapper: FnOnce() -> bool,
+    FSemantic: FnOnce() -> Option<bool>,
+    FBounds: FnOnce() -> Option<Rect>,
+    FEnter: FnOnce(Option<i32>) -> G,
+    FRaise: FnOnce() -> Result<bool, RpcError>,
+    FClick: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+{
+    // Tier 1a: Under `ClickMode::Auto`, if a wrapper container (e.g. `group "Copy ..."`) wraps a
+    // single direct interactive control (like an unlabeled icon `AXButton`), delegate AXPress to
+    // that child BEFORE calling AXPress on the container itself (Chromium often advertises a no-op
+    // AXPress on wrapper `AXGroup`s).
+    if (hooks.try_wrapper_press)() {
+        return Ok(StepExecInfo {
+            detail: format!(
+                "pressed clickable child of {ref_id} in {app_name} via AXPress (background)"
+            ),
+            used_background: true,
+        });
+    }
+
+    // Tier 1b: Zero-focus semantic AXPress (fastest, zero cursor warp, works in background).
+    if let Some(pressed) = (hooks.try_semantic_press)() {
+        if pressed {
+            return Ok(StepExecInfo {
+                detail: format!("pressed {ref_id} in {app_name} via AXPress (background)"),
+                used_background: true,
+            });
+        }
+        if click_mode == ClickMode::Semantic {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                format!("AXPress failed on {ref_id}"),
+                "Retry with mode=\"auto\" or mode=\"pointer\".",
+            ));
+        }
+    }
+
+    if focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            format!("{ref_id} in {app_name} requires foreground pointer input"),
+            "Retry with focus_mode=\"auto\" (brief focus-and-restore) or focus_mode=\"foreground\".",
+        ));
+    }
+
+    let bounds = (hooks.bounds)().ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::StaleRef,
+            format!("{ref_id} has no visible bounding box"),
+            "Take a fresh snapshot.",
+        )
+    })?;
+    let _guard = (hooks.enter_focus)(target_pid);
+    (hooks.raise_window)()?;
+    let info = (hooks.click_point)(bounds.center())?;
+    Ok(StepExecInfo {
+        detail: format!("clicked {ref_id} in {app_name} ({})", info.detail),
+        used_background: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn click_ref(
     refs: &AxRefStore,
@@ -414,29 +545,11 @@ pub fn click_ref(
     require_accessibility()?;
     check_interrupt(stop, paused)?;
     let live = refs.get(ref_id)?;
-
-    // Tier 1a: Under `ClickMode::Auto`, if a wrapper container (e.g. `group "Copy ..."`) wraps a
-    // single direct interactive control (like an unlabeled icon `AXButton`), delegate AXPress to
-    // that child BEFORE calling AXPress on the container itself (Chromium often advertises a no-op
-    // AXPress on wrapper `AXGroup`s).
-    if click_mode == ClickMode::Auto
+    let can_delegate_wrapper = click_mode == ClickMode::Auto
         && button == MouseButton::Left
         && count == 1
         && mods.is_empty()
-        && desktop_core::tree::is_label_inheriting_wrapper_role(&live.role)
-        && let Some(child_btn) = find_single_clickable_child(&live.element)
-        && child_btn.perform_action("AXPress").is_ok()
-    {
-        return Ok(StepExecInfo {
-            detail: format!(
-                "pressed clickable child of {ref_id} in {} via AXPress (background)",
-                live.app.name
-            ),
-            used_background: true,
-        });
-    }
-
-    // Tier 1b: Zero-focus semantic AXPress (fastest, zero cursor warp, works in background).
+        && desktop_core::tree::is_label_inheriting_wrapper_role(&live.role);
     // Under `ClickMode::Auto`, skip semantic AXPress on `text`/`heading` leaves (Chromium attaches
     // no-op AXPress to static text inside React dropdowns) so pointer click dispatches cleanly.
     let skip_text_semantic = should_skip_direct_semantic_press(click_mode, &live.role);
@@ -447,55 +560,27 @@ pub fn click_ref(
         && mods.is_empty()
         && live.actions.contains(&ElementAction::Press);
 
-    if can_semantic {
-        if live.element.perform_action("AXPress").is_ok() {
-            return Ok(StepExecInfo {
-                detail: format!(
-                    "pressed {ref_id} in {} via AXPress (background)",
-                    live.app.name
-                ),
-                used_background: true,
-            });
-        }
-        if click_mode == ClickMode::Semantic {
-            return Err(RpcError::with_next(
-                ErrorCode::BackendError,
-                format!("AXPress failed on {ref_id}"),
-                "Retry with mode=\"auto\" or mode=\"pointer\".",
-            ));
-        }
-    }
-
-    if focus_mode == FocusMode::Background {
-        return Err(RpcError::with_next(
-            ErrorCode::RequiresFocus,
-            format!(
-                "{ref_id} in {} requires foreground pointer input",
-                live.app.name
-            ),
-            "Retry with focus_mode=\"auto\" (brief focus-and-restore) or focus_mode=\"foreground\".",
-        ));
-    }
-
-    let bounds = live.element.bounds().ok_or_else(|| {
-        RpcError::with_next(
-            ErrorCode::StaleRef,
-            format!("{ref_id} has no visible bounding box"),
-            "Take a fresh snapshot.",
-        )
-    })?;
-    let _guard = FocusRestoreGuard::enter(
+    click_ref_with(
+        ref_id,
+        &live.app.name,
         live.app.pid.map(|p| p as i32),
+        click_mode,
         focus_mode,
-        stop,
-        paused,
-        batch,
-    );
-    let info = click_point_raw(stop, paused, bounds.center(), button, count, mods)?;
-    Ok(StepExecInfo {
-        detail: format!("clicked {ref_id} in {} ({})", live.app.name, info.detail),
-        used_background: false,
-    })
+        ClickRefHooks {
+            try_wrapper_press: || {
+                can_delegate_wrapper
+                    && find_single_clickable_child(&live.element)
+                        .is_some_and(|child_btn| child_btn.perform_action("AXPress").is_ok())
+            },
+            try_semantic_press: || {
+                can_semantic.then(|| live.element.perform_action("AXPress").is_ok())
+            },
+            bounds: || live.element.bounds(),
+            enter_focus: |pid| FocusRestoreGuard::enter(pid, focus_mode, stop, paused, batch),
+            raise_window: || raise_ref_window(&live, stop, paused),
+            click_point: |pt| click_point_raw(stop, paused, pt, button, count, mods),
+        },
+    )
 }
 
 fn should_skip_direct_semantic_press(click_mode: ClickMode, role: &str) -> bool {
@@ -793,6 +878,94 @@ pub fn drag(
     })
 }
 
+fn is_scroll_target_occluded(
+    top: Option<&windows::HitTestWindow>,
+    target_pid: Option<u32>,
+    target_window_id: Option<u32>,
+) -> bool {
+    top.is_some_and(|top| {
+        top.app.pid != target_pid
+            || matches!(
+                (top.window_id, target_window_id),
+                (Some(top_wid), Some(target_wid)) if top_wid != target_wid
+            )
+    })
+}
+
+struct ScrollRefHooks<FAx, FBounds, FTop, FEnter, FRaise, FScroll> {
+    try_ax_scroll: FAx,
+    bounds: FBounds,
+    window_at_point: FTop,
+    enter_focus: FEnter,
+    raise_window: FRaise,
+    scroll_point: FScroll,
+}
+
+fn scroll_ref_with<G, FAx, FBounds, FTop, FEnter, FRaise, FScroll>(
+    ref_id: &str,
+    live_app: &AppInfo,
+    live_window_id: Option<u32>,
+    direction: ScrollDirection,
+    focus_mode: FocusMode,
+    hooks: ScrollRefHooks<FAx, FBounds, FTop, FEnter, FRaise, FScroll>,
+) -> Result<StepExecInfo, RpcError>
+where
+    FAx: FnOnce() -> bool,
+    FBounds: FnOnce() -> Option<Rect>,
+    FTop: FnOnce(Point) -> Option<windows::HitTestWindow>,
+    FEnter: FnOnce(Option<i32>) -> G,
+    FRaise: FnOnce() -> Result<bool, RpcError>,
+    FScroll: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+{
+    // Tier 1: Zero-focus, zero-cursor background AX scroll via ancestor AXScrollArea scrollbar.
+    if (hooks.try_ax_scroll)() {
+        return Ok(StepExecInfo {
+            detail: format!(
+                "scrolled {ref_id} {direction:?} in {} via AXScrollBar (background)",
+                live_app.name
+            ),
+            used_background: true,
+        });
+    }
+
+    if focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            format!(
+                "{ref_id} in {} does not expose a writable AXScrollBar for background scrolling",
+                live_app.name
+            ),
+            "Retry with focus_mode=\"auto\" (cursor-restoring scroll) or focus_mode=\"foreground\".",
+        ));
+    }
+
+    let bounds = (hooks.bounds)().ok_or_else(|| {
+        RpcError::with_next(
+            ErrorCode::StaleRef,
+            format!("{ref_id} has no visible bounding box"),
+            "Take a fresh snapshot.",
+        )
+    })?;
+    let center = bounds.center();
+    // macOS delivers wheel events to unfocused visible windows without activating them; only
+    // temporarily activate `live.app.pid` and raise `live`'s window if another window (from
+    // another app OR a same-PID sibling window) currently occludes `center`, or if Foreground
+    // mode was requested.
+    let top = (hooks.window_at_point)(center);
+    let occluded = is_scroll_target_occluded(top.as_ref(), live_app.pid, live_window_id);
+    let needs_raise = occluded || focus_mode == FocusMode::Foreground;
+    let target_pid = if needs_raise {
+        live_app.pid.map(|p| p as i32)
+    } else {
+        None
+    };
+    let _guard = (hooks.enter_focus)(target_pid);
+    if needs_raise {
+        (hooks.raise_window)()?;
+    }
+    (hooks.scroll_point)(center)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn scroll_ref(
     refs: &AxRefStore,
@@ -807,50 +980,21 @@ pub fn scroll_ref(
     require_accessibility()?;
     check_interrupt(stop, paused)?;
     let live = refs.get(ref_id)?;
-
-    // Tier 1: Zero-focus, zero-cursor background AX scroll via ancestor AXScrollArea scrollbar.
-    if try_ax_scroll(&live.element, direction, amount) {
-        return Ok(StepExecInfo {
-            detail: format!(
-                "scrolled {ref_id} {direction:?} in {} via AXScrollBar (background)",
-                live.app.name
-            ),
-            used_background: true,
-        });
-    }
-
-    if focus_mode == FocusMode::Background {
-        return Err(RpcError::with_next(
-            ErrorCode::RequiresFocus,
-            format!(
-                "{ref_id} in {} does not expose a writable AXScrollBar for background scrolling",
-                live.app.name
-            ),
-            "Retry with focus_mode=\"auto\" (cursor-restoring scroll) or focus_mode=\"foreground\".",
-        ));
-    }
-
-    let bounds = live.element.bounds().ok_or_else(|| {
-        RpcError::with_next(
-            ErrorCode::StaleRef,
-            format!("{ref_id} has no visible bounding box"),
-            "Take a fresh snapshot.",
-        )
-    })?;
-    let center = bounds.center();
-    // macOS delivers wheel events to unfocused visible windows without activating them; only
-    // temporarily activate `live.app.pid` if another window currently occludes `center`.
-    let occluded = windows::app_at_point(center)
-        .ok()
-        .flatten()
-        .is_some_and(|top| top.pid != live.app.pid);
-    let target_pid = if occluded || focus_mode == FocusMode::Foreground {
-        live.app.pid.map(|p| p as i32)
-    } else {
-        None
-    };
-    let _guard = FocusRestoreGuard::enter(target_pid, focus_mode, stop, paused, batch);
-    scroll_point_raw(stop, paused, center, direction, amount)
+    scroll_ref_with(
+        ref_id,
+        &live.app,
+        live.window_id,
+        direction,
+        focus_mode,
+        ScrollRefHooks {
+            try_ax_scroll: || try_ax_scroll(&live.element, direction, amount),
+            bounds: || live.element.bounds(),
+            window_at_point: |pt| windows::window_at_point(pt).ok().flatten(),
+            enter_focus: |pid| FocusRestoreGuard::enter(pid, focus_mode, stop, paused, batch),
+            raise_window: || raise_ref_window(&live, stop, paused),
+            scroll_point: |pt| scroll_point_raw(stop, paused, pt, direction, amount),
+        },
+    )
 }
 
 /// Try adjusting an element's own or nearest ancestor `AXScrollArea`'s `AXVerticalScrollBar` /
@@ -1059,6 +1203,117 @@ where
     }))
 }
 
+struct FocusRefForKeyHooks<FEnter, FRaise, FSetFocus, FIsFocused, FBounds, FClick, FSleep> {
+    enter_focus: FEnter,
+    raise_window: FRaise,
+    set_ax_focused: FSetFocus,
+    is_ax_focused: FIsFocused,
+    bounds: FBounds,
+    click_point: FClick,
+    sleep_after_click: FSleep,
+}
+
+fn focus_ref_for_key_input_with<G, FEnter, FRaise, FSetFocus, FIsFocused, FBounds, FClick, FSleep>(
+    target_pid: Option<i32>,
+    has_ref: bool,
+    hooks: FocusRefForKeyHooks<FEnter, FRaise, FSetFocus, FIsFocused, FBounds, FClick, FSleep>,
+) -> Result<G, RpcError>
+where
+    FEnter: FnOnce(Option<i32>) -> G,
+    FRaise: FnOnce() -> Result<bool, RpcError>,
+    FSetFocus: FnMut(),
+    FIsFocused: FnOnce() -> bool,
+    FBounds: FnOnce() -> Option<Rect>,
+    FClick: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
+    FSleep: FnOnce() -> Result<(), RpcError>,
+{
+    let mut set_ax_focused = hooks.set_ax_focused;
+    if has_ref {
+        set_ax_focused();
+    }
+    let guard = (hooks.enter_focus)(target_pid);
+    if has_ref {
+        (hooks.raise_window)()?;
+        set_ax_focused();
+        if !(hooks.is_ax_focused)()
+            && let Some(bounds) = (hooks.bounds)().filter(|r| !r.is_empty())
+        {
+            (hooks.click_point)(bounds.center())?;
+            (hooks.sleep_after_click)()?;
+        }
+    }
+    Ok(guard)
+}
+
+fn focus_ref_for_key_input<'a>(
+    target_live: Option<&crate::ax::LiveRef>,
+    focus_mode: FocusMode,
+    stop: &'a AtomicBool,
+    paused: &'a AtomicBool,
+    batch: Option<&BatchFocusHandle>,
+) -> Result<FocusRestoreGuard<'a>, RpcError> {
+    let target_pid = target_live.and_then(|live| live.app.pid.map(|p| p as i32));
+    focus_ref_for_key_input_with(
+        target_pid,
+        target_live.is_some(),
+        FocusRefForKeyHooks {
+            enter_focus: |pid| FocusRestoreGuard::enter(pid, focus_mode, stop, paused, batch),
+            raise_window: || match target_live {
+                Some(live) => raise_ref_window(live, stop, paused),
+                None => Ok(false),
+            },
+            set_ax_focused: || {
+                if let Some(live) = target_live {
+                    let _ = live.element.set_bool_true("AXFocused");
+                }
+            },
+            is_ax_focused: || {
+                target_live
+                    .and_then(|live| live.element.bool_attr("AXFocused"))
+                    .unwrap_or(false)
+            },
+            bounds: || target_live.and_then(|live| live.element.bounds()),
+            click_point: |pt| {
+                click_point_raw(stop, paused, pt, MouseButton::Left, 1, Modifiers::default())
+            },
+            sleep_after_click: || sleep_abortable(stop, paused, Duration::from_millis(20)),
+        },
+    )
+}
+
+struct PointerSetTextHooks<FFocus, FSelectAll, FEnterText, FSubmit> {
+    focus_target: FFocus,
+    select_all: FSelectAll,
+    enter_text: FEnterText,
+    submit_return: FSubmit,
+}
+
+fn run_pointer_set_text_with<G, FFocus, FSelectAll, FEnterText, FSubmit>(
+    char_count: usize,
+    replace: bool,
+    submit: bool,
+    hooks: PointerSetTextHooks<FFocus, FSelectAll, FEnterText, FSubmit>,
+) -> Result<StepExecInfo, RpcError>
+where
+    FFocus: FnOnce() -> Result<G, RpcError>,
+    FSelectAll: FnOnce() -> Result<(), RpcError>,
+    FEnterText: FnOnce() -> Result<&'static str, RpcError>,
+    FSubmit: FnOnce() -> Result<(), RpcError>,
+{
+    let _guard = (hooks.focus_target)()?;
+    if replace {
+        (hooks.select_all)()?;
+    }
+    let used_method = (hooks.enter_text)()?;
+    if submit {
+        (hooks.submit_return)()?;
+    }
+    Ok(StepExecInfo {
+        detail: format!("entered {char_count} chars via {used_method}"),
+        used_background: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn set_text(
     refs: &AxRefStore,
@@ -1100,28 +1355,7 @@ pub fn set_text(
             || live.element.perform_action("AXConfirm"),
             || {
                 check_interrupt(stop, paused)?;
-                let _ = live.element.set_bool_true("AXFocused");
-                let _guard = FocusRestoreGuard::enter(
-                    live.app.pid.map(|p| p as i32),
-                    focus_mode,
-                    stop,
-                    paused,
-                    batch,
-                );
-                let _ = live.element.set_bool_true("AXFocused");
-                if !live.element.bool_attr("AXFocused").unwrap_or(false)
-                    && let Some(bounds) = live.element.bounds().filter(|r| !r.is_empty())
-                {
-                    click_point_raw(
-                        stop,
-                        paused,
-                        bounds.center(),
-                        MouseButton::Left,
-                        1,
-                        Modifiers::default(),
-                    )?;
-                    sleep_abortable(stop, paused, Duration::from_millis(20))?;
-                }
+                let _guard = focus_ref_for_key_input(Some(&live), focus_mode, stop, paused, batch)?;
                 sleep_abortable(stop, paused, Duration::from_millis(15))?;
                 press_key_raw(
                     stop,
@@ -1146,89 +1380,66 @@ pub fn set_text(
         ));
     }
 
-    // Focus the target ref if provided.
-    let target_pid = if let Some(rid) = ref_id {
-        let live = refs.get(rid)?;
-        let _ = live.element.set_bool_true("AXFocused");
-        live.app.pid.map(|p| p as i32)
-    } else {
-        None
-    };
-
-    let _guard = FocusRestoreGuard::enter(target_pid, focus_mode, stop, paused, batch);
-
-    if let Some(rid) = ref_id
-        && let Ok(live) = refs.get(rid)
-        && let Some(bounds) = live.element.bounds().filter(|r| !r.is_empty())
-        && !live.element.bool_attr("AXFocused").unwrap_or(false)
-    {
-        let _ = click_point_raw(
-            stop,
-            paused,
-            bounds.center(),
-            MouseButton::Left,
-            1,
-            Modifiers::default(),
-        );
-        sleep_abortable(stop, paused, Duration::from_millis(20))?;
-    }
-
-    if replace {
-        press_key_raw(
-            stop,
-            paused,
-            KeyCombo {
-                key: KeyCode::A,
-                modifiers: Modifiers {
-                    cmd: true,
-                    ..Modifiers::default()
-                },
-            },
-            1,
-        )?;
-        sleep_abortable(stop, paused, Duration::from_millis(15))?;
-    }
-
+    let target_live = ref_id.map(|rid| refs.get(rid)).transpose()?;
     let is_short_ascii =
         text.len() <= 16 && text.is_ascii() && !text.contains('\n') && !text.contains('\r');
 
-    let used_method = match method {
-        TextMethod::Type => {
-            type_unicode_chunks(stop, paused, text)?;
-            "type"
-        }
-        TextMethod::Paste => {
-            paste_with_clipboard_restore(stop, paused, text)?;
-            "paste"
-        }
-        TextMethod::Auto | TextMethod::Ax => {
-            if is_short_ascii {
-                type_unicode_chunks(stop, paused, text)?;
-                "type"
-            } else {
-                paste_with_clipboard_restore(stop, paused, text)?;
-                "paste"
-            }
-        }
-    };
-
-    if submit {
-        sleep_abortable(stop, paused, Duration::from_millis(15))?;
-        press_key_raw(
-            stop,
-            paused,
-            KeyCombo {
-                key: KeyCode::Return,
-                modifiers: Modifiers::default(),
+    run_pointer_set_text_with(
+        text.chars().count(),
+        replace,
+        submit,
+        PointerSetTextHooks {
+            focus_target: || {
+                focus_ref_for_key_input(target_live.as_ref(), focus_mode, stop, paused, batch)
             },
-            1,
-        )?;
-    }
-
-    Ok(StepExecInfo {
-        detail: format!("entered {} chars via {used_method}", text.chars().count()),
-        used_background: false,
-    })
+            select_all: || {
+                press_key_raw(
+                    stop,
+                    paused,
+                    KeyCombo {
+                        key: KeyCode::A,
+                        modifiers: Modifiers {
+                            cmd: true,
+                            ..Modifiers::default()
+                        },
+                    },
+                    1,
+                )?;
+                sleep_abortable(stop, paused, Duration::from_millis(15))
+            },
+            enter_text: || match method {
+                TextMethod::Type => {
+                    type_unicode_chunks(stop, paused, text)?;
+                    Ok("type")
+                }
+                TextMethod::Paste => {
+                    paste_with_clipboard_restore(stop, paused, text)?;
+                    Ok("paste")
+                }
+                TextMethod::Auto | TextMethod::Ax => {
+                    if is_short_ascii {
+                        type_unicode_chunks(stop, paused, text)?;
+                        Ok("type")
+                    } else {
+                        paste_with_clipboard_restore(stop, paused, text)?;
+                        Ok("paste")
+                    }
+                }
+            },
+            submit_return: || {
+                sleep_abortable(stop, paused, Duration::from_millis(15))?;
+                press_key_raw(
+                    stop,
+                    paused,
+                    KeyCombo {
+                        key: KeyCode::Return,
+                        modifiers: Modifiers::default(),
+                    },
+                    1,
+                )
+            },
+        },
+    )
 }
 
 /// Strategy for inserting dictated text directly at the currently focused cursor on macOS.
@@ -2735,5 +2946,658 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn mock_app(name: &str, bundle_id: &str, pid: u32) -> AppInfo {
+        AppInfo {
+            name: name.into(),
+            bundle_id: Some(bundle_id.into()),
+            pid: Some(pid),
+            path: None,
+            running: true,
+        }
+    }
+
+    #[test]
+    fn raise_ref_window_prefers_ax_window_falls_back_to_window_id_and_respects_interrupts() {
+        // 1. Direct AXWindow raise succeeds -> skips window_id fallback and settles once.
+        let mut by_id_called = false;
+        let mut settled = false;
+        let raised = raise_ref_window_with(
+            Some(101),
+            || Ok(()),
+            || Some(true),
+            |_| {
+                by_id_called = true;
+                true
+            },
+            || {
+                settled = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(raised);
+        assert!(!by_id_called);
+        assert!(settled);
+
+        // 2. Missing AXWindow (None) or failed AXRaise+AXMain (Some(false)) falls back to window_id.
+        for ax_res in [None, Some(false)] {
+            let mut fallback_wid = None;
+            let mut settled = false;
+            let raised = raise_ref_window_with(
+                Some(202),
+                || Ok(()),
+                || ax_res,
+                |wid| {
+                    fallback_wid = Some(wid);
+                    true
+                },
+                || {
+                    settled = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(raised);
+            assert_eq!(fallback_wid, Some(202));
+            assert!(settled);
+        }
+
+        // 3. When neither AXWindow nor window_id can raise, returns Ok(false) without settling.
+        let mut settled = false;
+        let not_raised = raise_ref_window_with(
+            Some(303),
+            || Ok(()),
+            || None,
+            |_| false,
+            || {
+                settled = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!not_raised);
+        assert!(!settled);
+
+        // 4. Pre-raise interrupt aborts before touching AXWindow or window_id.
+        let err = raise_ref_window_with(
+            Some(404),
+            || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+            || unreachable!("interrupt must short-circuit before AXWindow"),
+            |_| unreachable!("interrupt must short-circuit before window_id lookup"),
+            || unreachable!("interrupt must short-circuit before settle"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 5. Post-raise settle interrupt propagates PausedByUser.
+        let err = raise_ref_window_with(
+            Some(505),
+            || Ok(()),
+            || Some(true),
+            |_| unreachable!("AXWindow succeeded"),
+            || Err(RpcError::new(ErrorCode::PausedByUser, "paused")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PausedByUser);
+    }
+
+    #[test]
+    fn click_ref_raises_target_window_only_on_pointer_fallback() {
+        let rect = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 80.0,
+            height: 40.0,
+        };
+
+        // 1. Background wrapper AXPress succeeds -> never activates app, raises window, or clicks.
+        let info = click_ref_with(
+            "@e1",
+            "Chrome",
+            Some(40),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            ClickRefHooks {
+                try_wrapper_press: || true,
+                try_semantic_press: || unreachable!("wrapper press already succeeded"),
+                bounds: || unreachable!("background press must not query bounds"),
+                enter_focus: |_| unreachable!("background press must not enter focus"),
+                raise_window: || unreachable!("background press must not raise window"),
+                click_point: |_| unreachable!("background press must not click pointer"),
+            },
+        )
+        .unwrap();
+        assert!(info.used_background);
+
+        // 2. Background direct AXPress succeeds -> never activates app, raises window, or clicks.
+        let info = click_ref_with(
+            "@e2",
+            "Chrome",
+            Some(40),
+            ClickMode::Auto,
+            FocusMode::Auto,
+            ClickRefHooks {
+                try_wrapper_press: || false,
+                try_semantic_press: || Some(true),
+                bounds: || unreachable!("background press must not query bounds"),
+                enter_focus: |_| unreachable!("background press must not enter focus"),
+                raise_window: || unreachable!("background press must not raise window"),
+                click_point: |_| unreachable!("background press must not click pointer"),
+            },
+        )
+        .unwrap();
+        assert!(info.used_background);
+
+        // 3. Pointer fallback activates app -> raises target window -> clicks bounds center.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let info = click_ref_with(
+            "@e3",
+            "Chrome",
+            Some(40),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            ClickRefHooks {
+                try_wrapper_press: || false,
+                try_semantic_press: || None,
+                bounds: || Some(rect),
+                enter_focus: |pid| {
+                    events.borrow_mut().push(format!("enter:{pid:?}"));
+                },
+                raise_window: || {
+                    events.borrow_mut().push("raise".into());
+                    Ok(true)
+                },
+                click_point: |pt: Point| {
+                    events
+                        .borrow_mut()
+                        .push(format!("click:{:.0},{:.0}", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "clicked".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert!(!info.used_background);
+        assert_eq!(
+            *events.borrow(),
+            vec!["enter:Some(40)", "raise", "click:140,220"]
+        );
+
+        // 4. StoppedByUser during raise_window aborts before pointer click.
+        let err = click_ref_with(
+            "@e3",
+            "Chrome",
+            Some(40),
+            ClickMode::Pointer,
+            FocusMode::Auto,
+            ClickRefHooks {
+                try_wrapper_press: || false,
+                try_semantic_press: || None,
+                bounds: || Some(rect),
+                enter_focus: |_| {},
+                raise_window: || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+                click_point: |_| unreachable!("click_point must not run after raise error"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+
+        // 5. FocusMode::Background fails closed without entering focus or raising.
+        let err = click_ref_with(
+            "@e3",
+            "Chrome",
+            Some(40),
+            ClickMode::Pointer,
+            FocusMode::Background,
+            ClickRefHooks {
+                try_wrapper_press: || false,
+                try_semantic_press: || None,
+                bounds: || unreachable!("background mode fails before reading bounds"),
+                enter_focus: |_| unreachable!("background mode must not enter focus"),
+                raise_window: || unreachable!("background mode must not raise window"),
+                click_point: |_| unreachable!("background mode must not click"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RequiresFocus);
+    }
+
+    #[test]
+    fn scroll_ref_detects_same_pid_sibling_occlusion_and_raises_only_when_needed() {
+        let chrome = mock_app("Google Chrome", "com.google.Chrome", 40);
+        let finder = mock_app("Finder", "com.apple.finder", 50);
+        let rect = Rect {
+            x: 200.0,
+            y: 300.0,
+            width: 400.0,
+            height: 200.0,
+        };
+
+        // Direct occlusion helper truth table.
+        let same_window = windows::HitTestWindow {
+            app: chrome.clone(),
+            window_id: Some(101),
+        };
+        let sibling_window = windows::HitTestWindow {
+            app: chrome.clone(),
+            window_id: Some(202),
+        };
+        let same_pid_unknown_wid = windows::HitTestWindow {
+            app: chrome.clone(),
+            window_id: None,
+        };
+        let other_app = windows::HitTestWindow {
+            app: finder,
+            window_id: Some(303),
+        };
+        assert!(!is_scroll_target_occluded(
+            Some(&same_window),
+            Some(40),
+            Some(101)
+        ));
+        assert!(is_scroll_target_occluded(
+            Some(&sibling_window),
+            Some(40),
+            Some(101)
+        ));
+        assert!(is_scroll_target_occluded(
+            Some(&other_app),
+            Some(40),
+            Some(101)
+        ));
+        assert!(!is_scroll_target_occluded(
+            Some(&same_pid_unknown_wid),
+            Some(40),
+            Some(101)
+        ));
+        assert!(!is_scroll_target_occluded(
+            Some(&sibling_window),
+            Some(40),
+            None
+        ));
+        assert!(!is_scroll_target_occluded(None, Some(40), Some(101)));
+
+        // 1. Background AXScrollBar succeeds -> never hit-tests, activates, raises, or scrolls pointer.
+        let bg = scroll_ref_with(
+            "@e4",
+            &chrome,
+            Some(101),
+            ScrollDirection::Down,
+            FocusMode::Auto,
+            ScrollRefHooks {
+                try_ax_scroll: || true,
+                bounds: || unreachable!("background AX scroll must not query bounds"),
+                window_at_point: |_| unreachable!("background AX scroll must not hit-test"),
+                enter_focus: |_| unreachable!("background AX scroll must not enter focus"),
+                raise_window: || unreachable!("background AX scroll must not raise window"),
+                scroll_point: |_| unreachable!("background AX scroll must not post wheel event"),
+            },
+        )
+        .unwrap();
+        assert!(bg.used_background);
+
+        // 2. Auto mode + unoccluded same window -> enters focus with target_pid=None and skips raise.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let unoccluded = scroll_ref_with(
+            "@e4",
+            &chrome,
+            Some(101),
+            ScrollDirection::Down,
+            FocusMode::Auto,
+            ScrollRefHooks {
+                try_ax_scroll: || false,
+                bounds: || Some(rect),
+                window_at_point: |_| Some(same_window.clone()),
+                enter_focus: |pid| {
+                    events.borrow_mut().push(format!("enter:{pid:?}"));
+                },
+                raise_window: || unreachable!("unoccluded Auto scroll must not raise window"),
+                scroll_point: |pt: Point| {
+                    events
+                        .borrow_mut()
+                        .push(format!("scroll:{:.0},{:.0}", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert!(!unoccluded.used_background);
+        assert_eq!(*events.borrow(), vec!["enter:None", "scroll:400,400"]);
+
+        // 3. Auto mode + same-PID sibling window on top -> treated as occluded: activates PID + raises window before scrolling.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        scroll_ref_with(
+            "@e4",
+            &chrome,
+            Some(101),
+            ScrollDirection::Down,
+            FocusMode::Auto,
+            ScrollRefHooks {
+                try_ax_scroll: || false,
+                bounds: || Some(rect),
+                window_at_point: |_| Some(sibling_window.clone()),
+                enter_focus: |pid| {
+                    events.borrow_mut().push(format!("enter:{pid:?}"));
+                },
+                raise_window: || {
+                    events.borrow_mut().push("raise".into());
+                    Ok(true)
+                },
+                scroll_point: |pt: Point| {
+                    events
+                        .borrow_mut()
+                        .push(format!("scroll:{:.0},{:.0}", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec!["enter:Some(40)", "raise", "scroll:400,400"]
+        );
+
+        // 4. Foreground mode + unoccluded window -> activates PID and raises target window before scrolling.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        scroll_ref_with(
+            "@e4",
+            &chrome,
+            Some(101),
+            ScrollDirection::Up,
+            FocusMode::Foreground,
+            ScrollRefHooks {
+                try_ax_scroll: || false,
+                bounds: || Some(rect),
+                window_at_point: |_| Some(same_window),
+                enter_focus: |pid| {
+                    events.borrow_mut().push(format!("enter:{pid:?}"));
+                },
+                raise_window: || {
+                    events.borrow_mut().push("raise".into());
+                    Ok(true)
+                },
+                scroll_point: |pt: Point| {
+                    events
+                        .borrow_mut()
+                        .push(format!("scroll:{:.0},{:.0}", pt.x, pt.y));
+                    Ok(StepExecInfo {
+                        detail: "scrolled".into(),
+                        used_background: false,
+                    })
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec!["enter:Some(40)", "raise", "scroll:400,400"]
+        );
+
+        // 5. StoppedByUser during raise aborts before wheel scroll.
+        let err = scroll_ref_with(
+            "@e4",
+            &chrome,
+            Some(101),
+            ScrollDirection::Down,
+            FocusMode::Auto,
+            ScrollRefHooks {
+                try_ax_scroll: || false,
+                bounds: || Some(rect),
+                window_at_point: |_| Some(sibling_window),
+                enter_focus: |_| {},
+                raise_window: || Err(RpcError::new(ErrorCode::StoppedByUser, "stopped")),
+                scroll_point: |_| unreachable!("scroll must not run after raise error"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+    }
+
+    #[test]
+    fn set_text_pointer_fallback_raises_target_window_and_propagates_click_errors() {
+        let rect = Rect {
+            x: 50.0,
+            y: 60.0,
+            width: 300.0,
+            height: 30.0,
+        };
+
+        // 1. Happy path with unfocused ref: enter_focus -> raise_window -> AXFocused -> click -> Cmd+A -> type -> Return.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let info = run_pointer_set_text_with(
+            5,
+            true,
+            true,
+            PointerSetTextHooks {
+                focus_target: || {
+                    focus_ref_for_key_input_with(
+                        Some(40),
+                        true,
+                        FocusRefForKeyHooks {
+                            enter_focus: |pid| {
+                                events.borrow_mut().push(format!("enter:{pid:?}"));
+                            },
+                            raise_window: || {
+                                events.borrow_mut().push("raise".into());
+                                Ok(true)
+                            },
+                            set_ax_focused: || {
+                                events.borrow_mut().push("set_focused".into());
+                            },
+                            is_ax_focused: || false,
+                            bounds: || Some(rect),
+                            click_point: |pt: Point| {
+                                events
+                                    .borrow_mut()
+                                    .push(format!("click:{:.0},{:.0}", pt.x, pt.y));
+                                Ok(StepExecInfo {
+                                    detail: "clicked".into(),
+                                    used_background: false,
+                                })
+                            },
+                            sleep_after_click: || {
+                                events.borrow_mut().push("sleep_click".into());
+                                Ok(())
+                            },
+                        },
+                    )
+                },
+                select_all: || {
+                    events.borrow_mut().push("cmd_a".into());
+                    Ok(())
+                },
+                enter_text: || {
+                    events.borrow_mut().push("enter_text".into());
+                    Ok("type")
+                },
+                submit_return: || {
+                    events.borrow_mut().push("return".into());
+                    Ok(())
+                },
+            },
+        )
+        .unwrap();
+        assert!(!info.used_background);
+        assert_eq!(info.detail, "entered 5 chars via type");
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "set_focused",
+                "enter:Some(40)",
+                "raise",
+                "set_focused",
+                "click:200,75",
+                "sleep_click",
+                "cmd_a",
+                "enter_text",
+                "return",
+            ]
+        );
+
+        // 2. Propagates StoppedByUser / PausedByUser / BackendError from click_point_raw without
+        // continuing to Cmd+A, text entry, or Return.
+        for code in [
+            ErrorCode::StoppedByUser,
+            ErrorCode::PausedByUser,
+            ErrorCode::BackendError,
+        ] {
+            let err = run_pointer_set_text_with(
+                5,
+                true,
+                true,
+                PointerSetTextHooks {
+                    focus_target: || {
+                        focus_ref_for_key_input_with(
+                            Some(40),
+                            true,
+                            FocusRefForKeyHooks {
+                                enter_focus: |_| {},
+                                raise_window: || Ok(true),
+                                set_ax_focused: || {},
+                                is_ax_focused: || false,
+                                bounds: || Some(rect),
+                                click_point: |_| Err(RpcError::new(code, "click failed")),
+                                sleep_after_click: || {
+                                    unreachable!("sleep_after_click must not run after click error")
+                                },
+                            },
+                        )
+                    },
+                    select_all: || unreachable!("Cmd+A must not run after click error"),
+                    enter_text: || unreachable!("text entry must not run after click error"),
+                    submit_return: || unreachable!("Return must not run after click error"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, code);
+        }
+
+        // 3. When AXFocused becomes true after raising the window, pointer click is skipped while
+        // the window was still raised before Cmd+A / typing.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        run_pointer_set_text_with(
+            3,
+            true,
+            false,
+            PointerSetTextHooks {
+                focus_target: || {
+                    focus_ref_for_key_input_with(
+                        Some(40),
+                        true,
+                        FocusRefForKeyHooks {
+                            enter_focus: |pid| {
+                                events.borrow_mut().push(format!("enter:{pid:?}"));
+                            },
+                            raise_window: || {
+                                events.borrow_mut().push("raise".into());
+                                Ok(true)
+                            },
+                            set_ax_focused: || {},
+                            is_ax_focused: || true,
+                            bounds: || unreachable!("focused control should not query bounds"),
+                            click_point: |_| unreachable!("focused control should not click"),
+                            sleep_after_click: || unreachable!("no click sleep"),
+                        },
+                    )
+                },
+                select_all: || {
+                    events.borrow_mut().push("cmd_a".into());
+                    Ok(())
+                },
+                enter_text: || {
+                    events.borrow_mut().push("enter_text".into());
+                    Ok("type")
+                },
+                submit_return: || unreachable!("submit=false"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec!["enter:Some(40)", "raise", "cmd_a", "enter_text"]
+        );
+
+        // 4. When no ref_id is provided (has_ref = false), enter_focus(None) runs without raising.
+        let mut entered = None;
+        run_pointer_set_text_with(
+            2,
+            false,
+            false,
+            PointerSetTextHooks {
+                focus_target: || {
+                    focus_ref_for_key_input_with(
+                        None,
+                        false,
+                        FocusRefForKeyHooks {
+                            enter_focus: |pid| {
+                                entered = Some(pid);
+                            },
+                            raise_window: || unreachable!("no ref means no window raise"),
+                            set_ax_focused: || unreachable!("no ref means no AXFocused"),
+                            is_ax_focused: || unreachable!("no ref"),
+                            bounds: || unreachable!("no ref"),
+                            click_point: |_| unreachable!("no ref"),
+                            sleep_after_click: || unreachable!("no ref"),
+                        },
+                    )
+                },
+                select_all: || unreachable!("replace=false"),
+                enter_text: || Ok("type"),
+                submit_return: || unreachable!("submit=false"),
+            },
+        )
+        .unwrap();
+        assert_eq!(entered, Some(None));
+
+        // 5. Tier 1 submit=true Return fallback raises the owning window before sending Return,
+        // while background AXSetValue + AXConfirm never enters focus or raises.
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let return_res = try_ax_set_text_with(
+            "@e5",
+            4,
+            true,
+            TextMethod::Auto,
+            FocusMode::Auto,
+            true,
+            false,
+            || Ok(()),
+            || unreachable!("web-engine skips AXConfirm"),
+            || {
+                focus_ref_for_key_input_with(
+                    Some(40),
+                    true,
+                    FocusRefForKeyHooks {
+                        enter_focus: |pid| {
+                            events.borrow_mut().push(format!("enter:{pid:?}"));
+                        },
+                        raise_window: || {
+                            events.borrow_mut().push("raise".into());
+                            Ok(true)
+                        },
+                        set_ax_focused: || {},
+                        is_ax_focused: || true,
+                        bounds: || unreachable!("already focused"),
+                        click_point: |_| unreachable!("already focused"),
+                        sleep_after_click: || unreachable!("already focused"),
+                    },
+                )?;
+                events.borrow_mut().push("return".into());
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("should submit via Return");
+        assert!(!return_res.used_background);
+        assert_eq!(*events.borrow(), vec!["enter:Some(40)", "raise", "return"]);
     }
 }

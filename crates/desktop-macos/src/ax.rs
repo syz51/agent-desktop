@@ -1435,6 +1435,37 @@ pub fn raise_window_by_title(pid: i32, title: &str) -> bool {
     false
 }
 
+/// Raise and make main the macOS window matching `window_id` via Accessibility (`AXRaise` +
+/// `AXMain`), resolving its `AXWindow` from `CGWindowInfo` via [`pick_ax_window_for_info`].
+/// Returns `true` if either `AXRaise` or `AXMain` succeeded.
+pub(crate) fn raise_window_by_id(window_id: u32, app_query: Option<&str>) -> bool {
+    if window_id == 0 {
+        return false;
+    }
+    let find_win = |query: Option<&str>| {
+        windows::windows(query)
+            .ok()
+            .and_then(|all| all.into_iter().find(|w| w.id == window_id))
+    };
+    let Some(win) = app_query
+        .filter(|q| !q.trim().is_empty())
+        .and_then(|q| find_win(Some(q)))
+        .or_else(|| find_win(None))
+    else {
+        return false;
+    };
+    let Some(pid) = win.app.pid.filter(|&p| p > 0) else {
+        return false;
+    };
+    let app_el = AxElement::application(pid as i32);
+    let Some(ax_win) = pick_ax_window_for_info(&app_el, &win) else {
+        return false;
+    };
+    let raised = ax_win.perform_action("AXRaise").is_ok();
+    let mained = ax_win.set_bool_true("AXMain").is_ok();
+    raised || mained
+}
+
 /// Apply `AXPosition` and/or `AXSize` with cross-display macOS WindowServer safeguards:
 /// 1. Shrink first when moving a window that is larger than the requested target size, so macOS
 ///    does not clamp the move back onto the source display.
