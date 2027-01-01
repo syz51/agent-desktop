@@ -1711,18 +1711,101 @@ pub fn focus_window_on_output(
     )
 }
 
+fn confine_window_move_to_output_bounds(
+    current_bounds: Rect,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    output: &SessionOutput,
+    output_bounds: Rect,
+) -> Result<Option<Point>, RpcError> {
+    if output_bounds.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!("session output {:?} has empty logical bounds", output.name),
+            "Inspect active displays with list_windows(include_displays=true) or restart the isolated session.",
+        ));
+    }
+    let max_x = output_bounds.x + output_bounds.width;
+    let max_y = output_bounds.y + output_bounds.height;
+    if let Some((w, h)) = size
+        && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("move_window size ({w}, {h}) must be positive and finite"),
+            format!(
+                "Use positive finite dimensions that keep the window center inside [{}, {}) x [{}, {}) for output {:?}.",
+                output_bounds.x, max_x, output_bounds.y, max_y, output.name
+            ),
+        ));
+    }
+
+    let confined_pos = match position {
+        Some(pos) => Some(confine_point_to_output_bounds(
+            "move_window",
+            pos,
+            output,
+            output_bounds,
+        )?),
+        None => None,
+    };
+
+    let target_rect = Rect {
+        x: confined_pos.map_or(current_bounds.x, |p| p.x),
+        y: confined_pos.map_or(current_bounds.y, |p| p.y),
+        width: size.map_or(current_bounds.width, |(w, _)| w),
+        height: size.map_or(current_bounds.height, |(_, h)| h),
+    };
+    let dispatched_rect = Rect {
+        x: confined_pos.map_or(current_bounds.x, |p| p.x.round()),
+        y: confined_pos.map_or(current_bounds.y, |p| p.y.round()),
+        width: size.map_or(current_bounds.width, |(w, _)| w.round().max(1.0)),
+        height: size.map_or(current_bounds.height, |(_, h)| h.round().max(1.0)),
+    };
+    let center = target_rect.center();
+    let dispatched_center = dispatched_rect.center();
+    if !output_bounds.contains(center) || !output_bounds.contains(dispatched_center) {
+        let reported_center = if !output_bounds.contains(center) {
+            center
+        } else {
+            dispatched_center
+        };
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "move_window target center ({}, {}) is outside isolated output {:?} bounds [{}, {}) x [{}, {})",
+                reported_center.x,
+                reported_center.y,
+                output.name,
+                output_bounds.x,
+                max_x,
+                output_bounds.y,
+                max_y
+            ),
+            format!(
+                "Choose a position and size whose window center stays inside [{}, {}) x [{}, {}) for output {:?}, or pass display=0.",
+                output_bounds.x, max_x, output_bounds.y, max_y, output.name
+            ),
+        ));
+    }
+
+    Ok(confined_pos)
+}
+
 fn move_window_on_output_with<FQuery, FDispatch>(
     window_id: u32,
     output: &SessionOutput,
-    mut query_output_windows: FQuery,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    mut query_output_state: FQuery,
     dispatch_move: FDispatch,
 ) -> Result<(WindowInfo, bool), RpcError>
 where
-    FQuery: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
-    FDispatch: FnOnce(u32) -> Result<(), RpcError>,
+    FQuery: FnMut() -> Result<(Vec<WindowInfo>, Rect), RpcError>,
+    FDispatch: FnOnce(u32, Option<Point>, Option<(f64, f64)>) -> Result<(), RpcError>,
 {
-    let wins = query_output_windows()?;
-    if !wins.iter().any(|w| w.id == window_id) {
+    let (wins, bounds) = query_output_state()?;
+    let Some(win) = wins.into_iter().find(|w| w.id == window_id) else {
         return Err(RpcError::with_next(
             ErrorCode::NotFound,
             format!(
@@ -1731,9 +1814,11 @@ where
             ),
             "Call list_windows inside this isolated session to inspect its windows.",
         ));
-    }
-    dispatch_move(window_id)?;
-    let updated = query_output_windows()?;
+    };
+    let confined_pos =
+        confine_window_move_to_output_bounds(win.bounds, position, size, output, bounds)?;
+    dispatch_move(window_id, confined_pos, size)?;
+    let (updated, _) = query_output_state()?;
     let win = updated
         .into_iter()
         .find(|w| w.id == window_id)
@@ -1747,8 +1832,9 @@ where
     Ok((win, false))
 }
 
-/// Move/resize `window_id` only after verifying it belongs to `output`, returning session-scoped
-/// [`WindowInfo`] (with `display_index: Some(0)`).
+/// Move/resize `window_id` only after verifying it belongs to `output` and that the target
+/// placement stays within `output`'s live logical bounds, returning session-scoped [`WindowInfo`]
+/// (with `display_index: Some(0)`).
 pub fn move_window_on_output(
     window_id: u32,
     output: &SessionOutput,
@@ -1759,8 +1845,20 @@ pub fn move_window_on_output(
     move_window_on_output_with(
         window_id,
         output,
-        || windows_for_output(output, None),
-        |wid| move_window_dispatch(wid, position, size, focus_mode),
+        position,
+        size,
+        || {
+            let (wins, displays) = windows_and_displays_for_output(output, None)?;
+            let bounds = displays.first().map(|d| d.bounds).ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("session output {:?} not found", output.name),
+                    "Call list_windows inside this isolated session to inspect its output.",
+                )
+            })?;
+            Ok((wins, bounds))
+        },
+        |wid, pos, sz| move_window_dispatch(wid, pos, sz, focus_mode),
     )
 }
 
@@ -3969,6 +4067,12 @@ mod tests {
             windows_from_clients_for_output(&clients, &monitors, &out_b, Some("0xbbb2"), None)
                 .map(|(wins, _)| wins)
         };
+        let query_out_b_state = || {
+            let (wins, _) =
+                windows_from_clients_for_output(&clients, &monitors, &out_b, Some("0xbbb2"), None)?;
+            let displays = displays_from_monitors_for_output(&monitors, &out_b)?;
+            Ok((wins, displays[0].bounds))
+        };
 
         // Focus rejects sibling window and returns display_index: Some(0) for own window.
         let err = focus_window_on_output_with(wid_a, &out_b, query_out_b, |_| Ok(())).unwrap_err();
@@ -3983,17 +4087,351 @@ mod tests {
         assert_eq!(focused.display_index, Some(0));
 
         // Move rejects sibling window and returns display_index: Some(0) for own window.
-        let err = move_window_on_output_with(wid_a, &out_b, query_out_b, |_| Ok(())).unwrap_err();
+        let err = move_window_on_output_with(
+            wid_a,
+            &out_b,
+            Some(Point { x: 3900.0, y: 50.0 }),
+            None,
+            query_out_b_state,
+            |_, _, _| panic!("dispatch must not run for sibling window"),
+        )
+        .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound);
 
-        let (moved, used_bg) = move_window_on_output_with(wid_b, &out_b, query_out_b, |wid| {
-            assert_eq!(wid, wid_b);
-            Ok(())
-        })
+        let (moved, used_bg) = move_window_on_output_with(
+            wid_b,
+            &out_b,
+            Some(Point { x: 3900.0, y: 50.0 }),
+            Some((900.0, 600.0)),
+            query_out_b_state,
+            |wid, pos, sz| {
+                assert_eq!(wid, wid_b);
+                assert_eq!(pos, Some(Point { x: 3900.0, y: 50.0 }));
+                assert_eq!(sz, Some((900.0, 600.0)));
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(!used_bg);
         assert_eq!(moved.id, wid_b);
         assert_eq!(moved.display_index, Some(0));
+    }
+
+    #[test]
+    fn move_window_on_output_confines_position_and_target_center_to_output_bounds() {
+        let monitors = vec![
+            HyprMonitor {
+                id: 0,
+                name: "eDP-1".into(),
+                make: None,
+                model: None,
+                description: None,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 1,
+                    name: "1".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+            HyprMonitor {
+                id: 2,
+                name: "AD-worker-b".into(),
+                make: None,
+                model: None,
+                description: None,
+                x: 3840,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 11,
+                    name: "11".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+        ];
+        let clients = vec![HyprClient {
+            address: "0xbbb2".into(),
+            mapped: true,
+            hidden: false,
+            at: [3850, 20],
+            size: [1000, 700],
+            workspace: HyprWorkspaceRef {
+                id: 11,
+                name: "11".into(),
+            },
+            floating: true,
+            pinned: false,
+            focus_history_id: 0,
+            monitor: 2,
+            class: "chromium".into(),
+            initial_class: "chromium".into(),
+            title: "Worker B Chromium".into(),
+            pid: 2002,
+        }];
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: Some(Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+        let wid_b = window_id_from_address("0xbbb2");
+        let query_state = || {
+            let (wins, _) =
+                windows_from_clients_for_output(&clients, &monitors, &out_b, Some("0xbbb2"), None)?;
+            let displays = displays_from_monitors_for_output(&monitors, &out_b)?;
+            Ok((wins, displays[0].bounds))
+        };
+
+        // 1a. In-bounds move + resize succeeds and returns session-scoped WindowInfo.
+        let mut dispatched = Vec::new();
+        let (moved, used_bg) = move_window_on_output_with(
+            wid_b,
+            &out_b,
+            Some(Point {
+                x: 4000.0,
+                y: 120.0,
+            }),
+            Some((1200.0, 800.0)),
+            query_state,
+            |wid, pos, sz| {
+                dispatched.push((wid, pos, sz));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!used_bg);
+        assert_eq!(moved.id, wid_b);
+        assert_eq!(moved.display_index, Some(0));
+        assert_eq!(
+            dispatched,
+            vec![(
+                wid_b,
+                Some(Point {
+                    x: 4000.0,
+                    y: 120.0
+                }),
+                Some((1200.0, 800.0))
+            )]
+        );
+
+        // 1b. In-bounds rounding-edge coordinates clamp via confine_point_to_output_bounds before
+        //     dispatch when the target window center remains inside output bounds.
+        let mut clamped_dispatched = Vec::new();
+        let (clamped_win, _) = move_window_on_output_with(
+            wid_b,
+            &out_b,
+            Some(Point {
+                x: 5759.6,
+                y: 1079.5,
+            }),
+            Some((1.0, 1.0)),
+            query_state,
+            |wid, pos, sz| {
+                clamped_dispatched.push((wid, pos, sz));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped_win.display_index, Some(0));
+        assert_eq!(
+            clamped_dispatched,
+            vec![(
+                wid_b,
+                Some(Point {
+                    x: 5759.0,
+                    y: 1079.0
+                }),
+                Some((1.0, 1.0))
+            )]
+        );
+
+        // 2. Out-of-bounds positions (physical display, sibling output, exact max edge, non-finite)
+        //    are rejected with InvalidInput + actionable bounds hint and zero dispatch calls.
+        for bad_pos in [
+            Point { x: 100.0, y: 100.0 },
+            Point {
+                x: 2500.0,
+                y: 200.0,
+            },
+            Point {
+                x: 5760.0,
+                y: 100.0,
+            },
+            Point {
+                x: 4000.0,
+                y: 1080.0,
+            },
+            Point {
+                x: f64::NAN,
+                y: 100.0,
+            },
+        ] {
+            let mut dispatch_calls = 0usize;
+            let err = move_window_on_output_with(
+                wid_b,
+                &out_b,
+                Some(bad_pos),
+                None,
+                query_state,
+                |_, _, _| {
+                    dispatch_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(dispatch_calls, 0, "must not dispatch for {bad_pos:?}");
+            assert_eq!(err.code, ErrorCode::InvalidInput, "pos: {bad_pos:?}");
+            assert!(err.message.contains("AD-worker-b"));
+            let next = err.next.as_deref().unwrap_or_default();
+            assert!(next.contains("AD-worker-b"), "next: {next}");
+            assert!(next.contains("[3840, 5760) x [0, 1080)"), "next: {next}");
+        }
+
+        // 3. Edge-straddling position+size (or move keeping current size, or rounding-edge center,
+        //    or oversized resize-only) whose target window center spills outside output bounds is
+        //    rejected with InvalidInput + actionable bounds hint and zero dispatch calls.
+        for (pos, size, label) in [
+            (
+                Some(Point { x: 5500.0, y: 20.0 }),
+                Some((800.0, 600.0)),
+                "explicit position+size center past max_x",
+            ),
+            (
+                Some(Point {
+                    x: 4000.0,
+                    y: 900.0,
+                }),
+                Some((600.0, 500.0)),
+                "explicit position+size center past max_y",
+            ),
+            (
+                Some(Point { x: 5500.0, y: 20.0 }),
+                None,
+                "position with current 1000px width spills center past max_x",
+            ),
+            (
+                Some(Point { x: 5259.6, y: 20.0 }),
+                Some((1000.0, 700.0)),
+                "rounded dispatched x=5260 + 500 hits max_x=5760",
+            ),
+            (
+                None,
+                Some((4000.0, 700.0)),
+                "resize-only pushes window center past max_x",
+            ),
+        ] {
+            let mut dispatch_calls = 0usize;
+            let err =
+                move_window_on_output_with(wid_b, &out_b, pos, size, query_state, |_, _, _| {
+                    dispatch_calls += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(dispatch_calls, 0, "must not dispatch for {label}");
+            assert_eq!(err.code, ErrorCode::InvalidInput, "case: {label}");
+            assert!(err.message.contains("AD-worker-b"), "case: {label}");
+            let next = err.next.as_deref().unwrap_or_default();
+            assert!(next.contains("AD-worker-b"), "case: {label}, next: {next}");
+            assert!(
+                next.contains("[3840, 5760) x [0, 1080)"),
+                "case: {label}, next: {next}"
+            );
+        }
+
+        // 4. In-bounds resize-only (`position: None`) succeeds and returns display_index: Some(0).
+        let mut resize_dispatched = Vec::new();
+        let (resized, used_bg) = move_window_on_output_with(
+            wid_b,
+            &out_b,
+            None,
+            Some((1200.0, 800.0)),
+            query_state,
+            |wid, pos, sz| {
+                resize_dispatched.push((wid, pos, sz));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!used_bg);
+        assert_eq!(resized.id, wid_b);
+        assert_eq!(resized.display_index, Some(0));
+        assert_eq!(
+            resize_dispatched,
+            vec![(wid_b, None, Some((1200.0, 800.0)))]
+        );
+
+        // 5. Invalid non-positive / non-finite size and empty output bounds fail without dispatch.
+        for bad_size in [(0.0, 600.0), (-100.0, 600.0), (f64::NAN, 600.0)] {
+            let mut dispatch_calls = 0usize;
+            let err = move_window_on_output_with(
+                wid_b,
+                &out_b,
+                None,
+                Some(bad_size),
+                query_state,
+                |_, _, _| {
+                    dispatch_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(dispatch_calls, 0);
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+
+        let mut empty_dispatch_calls = 0usize;
+        let err = move_window_on_output_with(
+            wid_b,
+            &out_b,
+            None,
+            Some((800.0, 600.0)),
+            || {
+                let (wins, _) = windows_from_clients_for_output(
+                    &clients,
+                    &monitors,
+                    &out_b,
+                    Some("0xbbb2"),
+                    None,
+                )?;
+                Ok((
+                    wins,
+                    Rect {
+                        x: 3840.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 1080.0,
+                    },
+                ))
+            },
+            |_, _, _| {
+                empty_dispatch_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(empty_dispatch_calls, 0);
+        assert_eq!(err.code, ErrorCode::BackendError);
     }
 
     #[test]
