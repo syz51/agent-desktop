@@ -825,8 +825,35 @@ pub fn move_window(
     Ok((updated, false))
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+    })
+}
+
 fn rects_overlap(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    intersect_rect(a, b).is_some()
 }
 
 fn ensure_monitors_capturable(monitors: &[HyprMonitor]) -> Result<(), RpcError> {
@@ -953,32 +980,55 @@ pub fn plan_grim_capture(
             display,
         } => {
             // ScreenshotTarget::Region coordinates are already global logical points across
-            // desktop-proto, macOS, and X11; `display` only selects/validates the target display.
+            // desktop-proto, macOS, and X11; `display` selects/validates and clips to that display.
             let rect = Rect {
                 x: *x,
                 y: *y,
                 width: *width,
                 height: *height,
             };
-            if let Some(idx) = display {
-                let mon = monitors.get(*idx as usize).ok_or_else(|| {
-                    RpcError::with_next(
-                        ErrorCode::NotFound,
-                        format!("display {idx} not found ({} active)", monitors.len()),
-                        "Call list_windows with include_displays=true to inspect active displays.",
-                    )
-                })?;
-                if !mon.dpms_status {
-                    return Err(RpcError::with_next(
-                        ErrorCode::BackendError,
-                        format!("display {idx} ({}) has DPMS off", mon.name),
-                        "Wake the display or capture an awake/headless display instead.",
-                    ));
-                }
+            if rect.is_empty()
+                || !(rect.x + rect.width).is_finite()
+                || !(rect.y + rect.height).is_finite()
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    "requested capture region requires finite coordinates and positive width/height",
+                    "Pass a region with finite coordinates and positive width and height overlapping an active display.",
+                ));
             }
+            let effective = match display {
+                Some(idx) => {
+                    let mon = monitors.get(*idx as usize).ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("display {idx} not found ({} active)", monitors.len()),
+                            "Call list_windows with include_displays=true to inspect active displays.",
+                        )
+                    })?;
+                    if !mon.dpms_status {
+                        return Err(RpcError::with_next(
+                            ErrorCode::BackendError,
+                            format!("display {idx} ({}) has DPMS off", mon.name),
+                            "Wake the display or capture an awake/headless display instead.",
+                        ));
+                    }
+                    intersect_rect(rect, mon.logical_bounds()).ok_or_else(|| {
+                        RpcError::with_next(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "requested capture region does not overlap display {idx} ({})",
+                                mon.name
+                            ),
+                            "Pass a region overlapping the target display's bounds, or omit display to capture across active displays.",
+                        )
+                    })?
+                }
+                None => rect,
+            };
             if let Some(asleep) = monitors
                 .iter()
-                .find(|m| !m.dpms_status && rects_overlap(rect, m.logical_bounds()))
+                .find(|m| !m.dpms_status && rects_overlap(effective, m.logical_bounds()))
             {
                 return Err(RpcError::with_next(
                     ErrorCode::BackendError,
@@ -989,10 +1039,21 @@ pub fn plan_grim_capture(
                     "Wake the display or capture a region wholly on an awake/headless output.",
                 ));
             }
+            if display.is_none()
+                && !awake
+                    .iter()
+                    .any(|m| rects_overlap(effective, m.logical_bounds()))
+            {
+                return Err(RpcError::with_next(
+                    ErrorCode::InvalidInput,
+                    "requested capture region does not overlap any active display",
+                    "Pass a region overlapping an active display's bounds (call list_windows with include_displays=true to inspect displays).",
+                ));
+            }
             Ok(GrimCapturePlan {
                 output: None,
-                region: Some(rect),
-                logical_bounds: rect,
+                region: Some(effective),
+                logical_bounds: effective,
             })
         }
     }
@@ -1415,6 +1476,246 @@ mod tests {
         let err = plan_grim_capture(&ScreenshotTarget::Display { index: None }, &locked, &wins)
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::ScreenLocked);
+    }
+
+    #[test]
+    fn plan_grim_capture_region_validates_clips_and_avoids_dpms_overhang_false_errors() {
+        let multi_mons = vec![
+            HyprMonitor {
+                id: 0,
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                dpms_status: false,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 1,
+                    name: "1".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+            HyprMonitor {
+                id: 1,
+                name: "HEADLESS-1".into(),
+                width: 3840,
+                height: 2160,
+                x: 1920,
+                y: 0,
+                scale: 2.0,
+                transform: 0,
+                focused: true,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 2,
+                    name: "2".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+        ];
+
+        // 1. Partial overhang onto adjacent DPMS-off DP-1 clips cleanly to awake HEADLESS-1
+        //    (logical bounds [1920, 3840) x [0, 1080) at scale=2) without triggering a DPMS error.
+        let clipped_plan = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 1800.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+                display: Some(1),
+            },
+            &multi_mons,
+            &[],
+        )
+        .unwrap();
+        let expected = Rect {
+            x: 1920.0,
+            y: 100.0,
+            width: 280.0,
+            height: 300.0,
+        };
+        assert_eq!(clipped_plan.output, None);
+        assert_eq!(clipped_plan.region, Some(expected));
+        assert_eq!(clipped_plan.logical_bounds, expected);
+
+        // 2. Overhang past the right/bottom edge of HiDPI display 1 clips to logical bounds.
+        let edge_plan = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 3700.0,
+                y: 1000.0,
+                width: 300.0,
+                height: 200.0,
+                display: Some(1),
+            },
+            &multi_mons,
+            &[],
+        )
+        .unwrap();
+        let expected_edge = Rect {
+            x: 3700.0,
+            y: 1000.0,
+            width: 140.0,
+            height: 80.0,
+        };
+        assert_eq!(edge_plan.region, Some(expected_edge));
+        assert_eq!(edge_plan.logical_bounds, expected_edge);
+
+        // 3. Region disjoint from display 1 (even if on another monitor) returns InvalidInput.
+        let disjoint_err = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+                display: Some(1),
+            },
+            &multi_mons,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(disjoint_err.code, ErrorCode::InvalidInput);
+        assert!(disjoint_err.message.contains("does not overlap display 1"));
+        assert!(disjoint_err.next.is_some());
+
+        // 4. Out-of-range display index returns NotFound.
+        let not_found_err = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 2000.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+                display: Some(9),
+            },
+            &multi_mons,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(not_found_err.code, ErrorCode::NotFound);
+
+        // 5. Explicit DPMS-off display returns BackendError.
+        let dpms_err = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+                display: Some(0),
+            },
+            &multi_mons,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(dpms_err.code, ErrorCode::BackendError);
+        assert!(dpms_err.message.contains("DPMS off"));
+
+        // 6. display: None straddling a DPMS-off monitor still fails fast with BackendError.
+        let straddle_dpms_err = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: 1800.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+                display: None,
+            },
+            &multi_mons,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(straddle_dpms_err.code, ErrorCode::BackendError);
+        assert!(straddle_dpms_err.message.contains("DPMS-off"));
+
+        // 7. display: None completely off-screen returns InvalidInput.
+        for offscreen in [
+            Rect {
+                x: 5000.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            Rect {
+                x: -500.0,
+                y: 0.0,
+                width: 500.0,
+                height: 300.0,
+            },
+            Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+            },
+        ] {
+            let err = plan_grim_capture(
+                &ScreenshotTarget::Region {
+                    x: offscreen.x,
+                    y: offscreen.y,
+                    width: offscreen.width,
+                    height: offscreen.height,
+                    display: None,
+                },
+                &multi_mons,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidInput,
+                "offscreen: {offscreen:?}"
+            );
+            assert!(err.next.is_some());
+        }
+
+        // 8. display: None preserves multi-monitor spanning regions across awake monitors.
+        let mut both_awake = multi_mons.clone();
+        both_awake[0].dpms_status = true;
+        let span_rect = Rect {
+            x: 1800.0,
+            y: 100.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let span_plan = plan_grim_capture(
+            &ScreenshotTarget::Region {
+                x: span_rect.x,
+                y: span_rect.y,
+                width: span_rect.width,
+                height: span_rect.height,
+                display: None,
+            },
+            &both_awake,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(span_plan.region, Some(span_rect));
+        assert_eq!(span_plan.logical_bounds, span_rect);
+
+        // 9. Non-finite and non-positive regions fail fast with InvalidInput.
+        for bad in [
+            (f64::NAN, 0.0, 100.0, 100.0),
+            (0.0, f64::NEG_INFINITY, 100.0, 100.0),
+            (2000.0, 100.0, 0.0, 100.0),
+            (2000.0, 100.0, 100.0, -10.0),
+            (f64::MAX, 0.0, f64::MAX, 100.0),
+        ] {
+            let err = plan_grim_capture(
+                &ScreenshotTarget::Region {
+                    x: bad.0,
+                    y: bad.1,
+                    width: bad.2,
+                    height: bad.3,
+                    display: Some(9),
+                },
+                &multi_mons,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "bad: {bad:?}");
+        }
     }
 
     #[test]
