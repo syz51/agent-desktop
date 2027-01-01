@@ -1,14 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use desktop_core::SessionOutput;
 use desktop_proto::{
     AppInfo, DisplayInfo, ErrorCode, FocusMode, Point, Rect, RpcError, ScreenState,
-    ScreenshotTarget, WindowInfo,
+    ScreenshotTarget, WindowInfo, validate_output_name,
 };
 use serde::Deserialize;
 
@@ -20,6 +21,8 @@ use crate::subprocess::{
 
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const FOREGROUND_FOCUS_SETTLE: Duration = Duration::from_millis(40);
+const OUTPUT_POLL_ATTEMPTS: usize = 15;
+const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Stacking layer for normal tiled Hyprland windows (matches `WindowInfo.layer == 0`).
 pub const LAYER_TILED: i32 = 0;
@@ -1084,6 +1087,524 @@ fn ensure_window_capturable(win: &WindowInfo, monitors: &[HyprMonitor]) -> Resul
         ));
     }
     Ok(())
+}
+
+/// Generate a safe, recognizable default Hyprland headless output name from `session_id`
+/// (e.g. `"AD-a1b2c3d4"`).
+#[must_use]
+pub fn default_session_output_name(session_id: &str) -> String {
+    let short: String = session_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    if short.is_empty() {
+        "AD-session".to_string()
+    } else {
+        format!("AD-{short}")
+    }
+}
+
+fn hyprctl_output_missing_reply(reply: &str) -> bool {
+    let lower = reply.trim().to_ascii_lowercase();
+    lower.contains("no such")
+        || lower.contains("not found")
+        || lower.contains("doesn't exist")
+        || lower.contains("does not exist")
+        || lower.contains("unknown output")
+        || lower.contains("invalid output")
+}
+
+/// Create a dynamic Hyprland headless virtual output via `hyprctl output create headless <name>`
+/// and wait briefly until it appears in `hyprctl monitors -j`.
+///
+/// Rolls back with `hyprctl output remove <name>` if creation succeeded but the monitor never
+/// became visible in `monitors -j`.
+pub fn create_headless_output(name: &str) -> Result<HyprMonitor, RpcError> {
+    create_headless_output_with(name, run_hyprctl, monitors, OUTPUT_POLL_ATTEMPTS, || {
+        std::thread::sleep(OUTPUT_POLL_INTERVAL)
+    })
+}
+
+fn create_headless_output_with<FRun, FMons, FSleep>(
+    name: &str,
+    mut run: FRun,
+    mut fetch_monitors: FMons,
+    poll_attempts: usize,
+    mut sleep: FSleep,
+) -> Result<HyprMonitor, RpcError>
+where
+    FRun: FnMut(&[&str]) -> Result<String, RpcError>,
+    FMons: FnMut() -> Result<Vec<HyprMonitor>, RpcError>,
+    FSleep: FnMut(),
+{
+    let valid_name = validate_output_name(name)?;
+    let existing = fetch_monitors()?;
+    if existing
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case(&valid_name))
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::LeaseBusy,
+            format!("Hyprland output {valid_name:?} already exists"),
+            "Pass a distinct output_name or omit it to auto-generate a unique name.",
+        ));
+    }
+
+    let reply = run(&["output", "create", "headless", &valid_name])?;
+    if !hyprctl_reply_is_ok(&reply) {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            format!(
+                "hyprctl output create headless {valid_name} failed: {}",
+                reply.trim()
+            ),
+            "Verify Hyprland supports headless virtual outputs (`hyprctl output create headless <name>`).",
+        ));
+    }
+
+    let attempts = poll_attempts.max(1);
+    for attempt in 0..attempts {
+        match fetch_monitors() {
+            Ok(mons) => {
+                if let Some(mon) = mons
+                    .into_iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(&valid_name))
+                {
+                    return Ok(mon);
+                }
+            }
+            Err(err) if err.code == ErrorCode::Timeout => {
+                let _ = run(&["output", "remove", &valid_name]);
+                return Err(err);
+            }
+            Err(err) if attempt + 1 >= attempts => {
+                let _ = run(&["output", "remove", &valid_name]);
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+        if attempt + 1 < attempts {
+            sleep();
+        }
+    }
+
+    // Best-effort rollback so a slow or failed output registration never leaks an orphan output.
+    let _ = run(&["output", "remove", &valid_name]);
+    Err(RpcError::with_next(
+        ErrorCode::BackendError,
+        format!("Hyprland headless output {valid_name:?} did not appear in `hyprctl monitors -j`"),
+        "Check Hyprland logs and retry session_start.",
+    ))
+}
+
+/// Remove a dynamic Hyprland headless virtual output via `hyprctl output remove <name>`.
+///
+/// Idempotent: succeeds if the output is already absent from Hyprland.
+pub fn remove_headless_output(name: &str) -> Result<(), RpcError> {
+    remove_headless_output_with(name, run_hyprctl, monitors)
+}
+
+fn remove_headless_output_with<FRun, FMons>(
+    name: &str,
+    mut run: FRun,
+    mut fetch_monitors: FMons,
+) -> Result<(), RpcError>
+where
+    FRun: FnMut(&[&str]) -> Result<String, RpcError>,
+    FMons: FnMut() -> Result<Vec<HyprMonitor>, RpcError>,
+{
+    let valid_name = validate_output_name(name)?;
+    match run(&["output", "remove", &valid_name]) {
+        Ok(reply) if hyprctl_reply_is_ok(&reply) || hyprctl_output_missing_reply(&reply) => Ok(()),
+        Ok(reply) => {
+            if fetch_monitors().ok().is_some_and(|mons| {
+                !mons
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&valid_name))
+            }) {
+                return Ok(());
+            }
+            Err(RpcError::new(
+                ErrorCode::BackendError,
+                format!(
+                    "hyprctl output remove {valid_name} failed: {}",
+                    reply.trim()
+                ),
+            ))
+        }
+        Err(err) if err.code == ErrorCode::Timeout => Err(err),
+        Err(err) => {
+            if fetch_monitors().ok().is_some_and(|mons| {
+                !mons
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&valid_name))
+            }) {
+                return Ok(());
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Callback removing a single Hyprland headless output by name (injectable for tests).
+pub type OutputRemover = Arc<dyn Fn(&str) -> Result<(), RpcError> + Send + Sync>;
+
+/// RAII registry of daemon-created Hyprland headless virtual outputs.
+///
+/// Automatically removes every remaining registered output when dropped so crashes, panics, or
+/// backend shutdowns never leave orphan virtual monitors behind in Hyprland.
+pub struct HyprlandOutputRegistry {
+    owned: Mutex<HashSet<String>>,
+    remover: OutputRemover,
+}
+
+impl Default for HyprlandOutputRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HyprlandOutputRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_remover(Arc::new(remove_headless_output))
+    }
+
+    #[must_use]
+    pub fn with_remover(remover: OutputRemover) -> Self {
+        Self {
+            owned: Mutex::new(HashSet::new()),
+            remover,
+        }
+    }
+
+    pub fn register(&self, name: impl Into<String>) {
+        self.owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into());
+    }
+
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Remove a single output from the registry and Hyprland. Idempotent if already removed.
+    pub fn remove(&self, name: &str) -> Result<(), RpcError> {
+        let was_owned = self
+            .owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        if !was_owned {
+            return Ok(());
+        }
+        (self.remover)(name)
+    }
+
+    /// Drain and remove all remaining tracked outputs (best-effort; logs failures without panicking).
+    pub fn remove_all(&self) {
+        let names: Vec<String> = {
+            let mut guard = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for name in names {
+            if let Err(err) = (self.remover)(&name) {
+                tracing::warn!(
+                    output = %name,
+                    error = %err,
+                    "failed to remove Hyprland headless output during registry cleanup"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for HyprlandOutputRegistry {
+    fn drop(&mut self) {
+        self.remove_all();
+    }
+}
+
+/// Resolve the live [`HyprMonitor`] backing an isolated [`SessionOutput`].
+pub fn resolve_session_monitor<'a>(
+    monitors: &'a [HyprMonitor],
+    output: &SessionOutput,
+) -> Result<&'a HyprMonitor, RpcError> {
+    monitors
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(&output.name))
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!(
+                    "session headless output {:?} is no longer present in Hyprland",
+                    output.name
+                ),
+                "Call session_start with isolated_output=true to create a fresh headless output.",
+            )
+        })
+}
+
+/// Build the session-scoped `DisplayInfo` list (`[d0 main]`) for an isolated [`SessionOutput`].
+///
+/// Always exposes the session's dedicated output as `index: 0, main: true` while retaining its
+/// real global compositor `bounds` so sibling output creation/removal never shifts indices.
+pub fn displays_from_monitors_for_output(
+    monitors: &[HyprMonitor],
+    output: &SessionOutput,
+) -> Result<Vec<DisplayInfo>, RpcError> {
+    let mon = resolve_session_monitor(monitors, output)?;
+    let mut displays = displays_from_monitors(std::slice::from_ref(mon));
+    if let Some(d) = displays.first_mut() {
+        d.index = 0;
+        d.main = true;
+    }
+    Ok(displays)
+}
+
+pub fn displays_for_output(output: &SessionOutput) -> Result<Vec<DisplayInfo>, RpcError> {
+    let mons = monitors()?;
+    displays_from_monitors_for_output(&mons, output)
+}
+
+/// Filter Hyprland clients strictly to windows placed on `output`'s monitor, returning
+/// session-scoped `WindowInfo` (with `display_index: Some(0)`) and address mappings.
+pub fn windows_from_clients_for_output(
+    clients: &[HyprClient],
+    monitors: &[HyprMonitor],
+    output: &SessionOutput,
+    active_address: Option<&str>,
+    app_filter: Option<&str>,
+) -> Result<(Vec<WindowInfo>, HashMap<u32, String>), RpcError> {
+    let mon = resolve_session_monitor(monitors, output)?;
+    let filtered: Vec<HyprClient> = clients
+        .iter()
+        .filter(|c| c.monitor == mon.id)
+        .cloned()
+        .collect();
+    Ok(windows_from_clients(
+        &filtered,
+        std::slice::from_ref(mon),
+        active_address,
+        app_filter,
+    ))
+}
+
+pub fn windows_and_displays_for_output(
+    output: &SessionOutput,
+    app_filter: Option<&str>,
+) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError> {
+    let clients_raw = run_hyprctl(&["clients", "-j"])?;
+    let clients = parse_clients_json(&clients_raw)?;
+    let mons = monitors()?;
+    let active_addr = run_hyprctl(&["activewindow", "-j"])
+        .ok()
+        .and_then(|raw| parse_active_window_address(&raw));
+    let (wins, addr_map) = windows_from_clients_for_output(
+        &clients,
+        &mons,
+        output,
+        active_addr.as_deref(),
+        app_filter,
+    )?;
+    if !addr_map.is_empty() {
+        let mut guard = HYPR_WINDOW_ADDRESSES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.extend(addr_map);
+    }
+    let displays = displays_from_monitors_for_output(&mons, output)?;
+    Ok((wins, displays))
+}
+
+pub fn windows_for_output(
+    output: &SessionOutput,
+    app_filter: Option<&str>,
+) -> Result<Vec<WindowInfo>, RpcError> {
+    windows_and_displays_for_output(output, app_filter).map(|(wins, _)| wins)
+}
+
+/// Return the effective active window for an isolated session output: prefers the globally
+/// focused window when it resides on `output`, otherwise returns the top on-screen window on
+/// `output` so concurrent sessions on sibling outputs never hijack each other's default target.
+#[must_use]
+pub fn select_focused_window_on_output(windows: &[WindowInfo]) -> Option<WindowInfo> {
+    windows
+        .iter()
+        .find(|w| w.focused)
+        .or_else(|| windows.iter().find(|w| w.on_screen && !w.minimized))
+        .or_else(|| windows.first())
+        .cloned()
+}
+
+pub fn focused_window_for_output(output: &SessionOutput) -> Result<Option<WindowInfo>, RpcError> {
+    let wins = windows_for_output(output, None)?;
+    Ok(select_focused_window_on_output(&wins))
+}
+
+/// Focus `window_id` only after verifying it belongs to `output` so an isolated session can
+/// never steal or raise a window owned by another session.
+pub fn focus_window_on_output(
+    window_id: u32,
+    output: &SessionOutput,
+) -> Result<WindowInfo, RpcError> {
+    let wins = windows_for_output(output, None)?;
+    if !wins.iter().any(|w| w.id == window_id) {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!(
+                "window w{window_id} is not on session output {:?}",
+                output.name
+            ),
+            "Call list_windows inside this isolated session to inspect its windows.",
+        ));
+    }
+    focus_window(window_id)
+}
+
+/// Move/resize `window_id` only after verifying it belongs to `output`.
+pub fn move_window_on_output(
+    window_id: u32,
+    output: &SessionOutput,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    focus_mode: FocusMode,
+) -> Result<(WindowInfo, bool), RpcError> {
+    let wins = windows_for_output(output, None)?;
+    if !wins.iter().any(|w| w.id == window_id) {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!(
+                "window w{window_id} is not on session output {:?}",
+                output.name
+            ),
+            "Call list_windows inside this isolated session to inspect its windows.",
+        ));
+    }
+    move_window(window_id, position, size, focus_mode)
+}
+
+/// Resolve a `grim` capture plan restricted strictly to an isolated [`SessionOutput`].
+pub fn resolve_grim_capture_plan_for_output(
+    target: &ScreenshotTarget,
+    focus_mode: FocusMode,
+    output: &SessionOutput,
+) -> Result<GrimCapturePlan, RpcError> {
+    let out = output.clone();
+    resolve_grim_capture_plan_with(
+        target,
+        focus_mode,
+        || {
+            let mons = monitors()?;
+            let mon = resolve_session_monitor(&mons, &out)?.clone();
+            Ok(vec![mon])
+        },
+        || windows_for_output(&out, None),
+        |wid| focus_window_on_output(wid, &out),
+        || std::thread::sleep(FOREGROUND_FOCUS_SETTLE),
+    )
+}
+
+/// POSIX single-quote escaping for safe command construction in Hyprland `dispatch exec`.
+#[must_use]
+pub fn shell_quote_posix(arg: &str) -> String {
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Format a Hyprland silent workspace launch rule (`[workspace <id> silent] <quoted-cmd>`).
+#[must_use]
+pub fn build_workspace_exec_rule(workspace_id: i64, program: &str, args: &[&str]) -> String {
+    let mut cmd = shell_quote_posix(program);
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&shell_quote_posix(arg));
+    }
+    format!("[workspace {workspace_id} silent] {cmd}")
+}
+
+/// Launch `program` + `args` silently onto Hyprland workspace `workspace_id` via
+/// `hyprctl -- dispatch exec "[workspace <id> silent] ..."`, ensuring newly mapped windows
+/// appear on the target isolated output without stealing focus on other outputs.
+pub fn launch_on_workspace(
+    workspace_id: i64,
+    program: &str,
+    args: &[&str],
+) -> Result<(), RpcError> {
+    launch_on_workspace_with(workspace_id, program, args, run_hyprctl)
+}
+
+fn launch_on_workspace_with<FRun>(
+    workspace_id: i64,
+    program: &str,
+    args: &[&str],
+    mut run: FRun,
+) -> Result<(), RpcError>
+where
+    FRun: FnMut(&[&str]) -> Result<String, RpcError>,
+{
+    if workspace_id <= 0 {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid Hyprland workspace id {workspace_id}"),
+        ));
+    }
+    if program.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidInput,
+            "program name cannot be empty",
+        ));
+    }
+    let rule = build_workspace_exec_rule(workspace_id, program, args);
+    let reply = run(&["--", "dispatch", "exec", &rule])?;
+    if !hyprctl_reply_is_ok(&reply) {
+        return Err(RpcError::new(
+            ErrorCode::BackendError,
+            format!("hyprctl dispatch exec failed: {}", reply.trim()),
+        ));
+    }
+    Ok(())
+}
+
+/// Launch `program` + `args` silently onto the active workspace of `output`.
+pub fn launch_on_output_workspace(
+    output: &SessionOutput,
+    program: &str,
+    args: &[&str],
+) -> Result<(), RpcError> {
+    let mons = monitors()?;
+    let mon = resolve_session_monitor(&mons, output)?;
+    let ws_id = if mon.active_workspace.id > 0 {
+        mon.active_workspace.id
+    } else {
+        output.workspace_id.unwrap_or(0)
+    };
+    launch_on_workspace(ws_id, program, args)
 }
 
 /// Resolve a live Hyprland `GrimCapturePlan` for `target` without changing focus.
@@ -2611,5 +3132,425 @@ mod tests {
             &clients,
             "0x55d6df410f00"
         ));
+    }
+
+    #[test]
+    fn headless_output_create_polls_rejects_duplicates_and_rolls_back_on_missing_or_timeout() {
+        let base_mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+        let new_mon = HyprMonitor {
+            id: 2,
+            name: "AD-worker1".into(),
+            width: 1920,
+            height: 1080,
+            x: 1920,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            focused: false,
+            dpms_status: true,
+            disabled: false,
+            active_workspace: HyprWorkspaceRef {
+                id: 10,
+                name: "10".into(),
+            },
+            solitary_blocked_by: vec![],
+        };
+
+        // 1. Succeeds when monitor appears on second poll after `output create headless`.
+        let mut cmds = Vec::new();
+        let mut poll_count = 0usize;
+        let mut sleeps = 0usize;
+        let created = create_headless_output_with(
+            "AD-worker1",
+            |args| {
+                cmds.push(args.join(" "));
+                Ok("ok\n".into())
+            },
+            || {
+                poll_count += 1;
+                if poll_count >= 3 {
+                    let mut all = base_mons.clone();
+                    all.push(new_mon.clone());
+                    Ok(all)
+                } else {
+                    Ok(base_mons.clone())
+                }
+            },
+            5,
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(created.name, "AD-worker1");
+        assert_eq!(created.id, 2);
+        assert_eq!(cmds, vec!["output create headless AD-worker1"]);
+        assert_eq!(sleeps, 1);
+
+        // 2. Rejects already-existing output name before invoking `hyprctl output create`.
+        let mut dup_cmds = Vec::new();
+        let dup_err = create_headless_output_with(
+            "headless-1",
+            |args| {
+                dup_cmds.push(args.join(" "));
+                Ok("ok\n".into())
+            },
+            || Ok(base_mons.clone()),
+            3,
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::LeaseBusy);
+        assert!(dup_cmds.is_empty());
+
+        // 3. Rejects unsafe output names without invoking `hyprctl`.
+        let bad_err = create_headless_output_with(
+            "-bad;cmd",
+            |_| panic!("hyprctl must not run for invalid output_name"),
+            || Ok(base_mons.clone()),
+            1,
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(bad_err.code, ErrorCode::InvalidInput);
+
+        // 4. Rolls back with `output remove` if the created output never appears in `monitors -j`.
+        let mut rollback_cmds = Vec::new();
+        let miss_err = create_headless_output_with(
+            "AD-ghost",
+            |args| {
+                rollback_cmds.push(args.join(" "));
+                Ok("ok\n".into())
+            },
+            || Ok(base_mons.clone()),
+            2,
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(miss_err.code, ErrorCode::BackendError);
+        assert_eq!(
+            rollback_cmds,
+            vec!["output create headless AD-ghost", "output remove AD-ghost"]
+        );
+
+        // 5. Rolls back and propagates Timeout if a follow-up `monitors -j` poll times out.
+        let mut to_cmds = Vec::new();
+        let mut to_calls = 0usize;
+        let to_err = create_headless_output_with(
+            "AD-timeout",
+            |args| {
+                to_cmds.push(args.join(" "));
+                Ok("ok\n".into())
+            },
+            || {
+                to_calls += 1;
+                if to_calls == 1 {
+                    Ok(base_mons.clone())
+                } else {
+                    Err(RpcError::new(ErrorCode::Timeout, "hyprctl timed out"))
+                }
+            },
+            3,
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(to_err.code, ErrorCode::Timeout);
+        assert_eq!(
+            to_cmds,
+            vec![
+                "output create headless AD-timeout",
+                "output remove AD-timeout"
+            ]
+        );
+    }
+
+    #[test]
+    fn headless_output_remove_is_idempotent_and_registry_cleans_up_on_drop() {
+        let base_mons = parse_monitors_json(SAMPLE_MONITORS).unwrap();
+
+        // 1. Normal `ok` reply succeeds.
+        let mut cmds = Vec::new();
+        remove_headless_output_with(
+            "AD-w1",
+            |args| {
+                cmds.push(args.join(" "));
+                Ok("ok\n".into())
+            },
+            || Ok(base_mons.clone()),
+        )
+        .unwrap();
+        assert_eq!(cmds, vec!["output remove AD-w1"]);
+
+        // 2. Missing output reply is treated as idempotent success.
+        remove_headless_output_with(
+            "AD-gone",
+            |_| Ok("Output AD-gone not found\n".into()),
+            || Ok(base_mons.clone()),
+        )
+        .unwrap();
+
+        // 3. Non-ok error when output is already absent from `monitors -j` still succeeds.
+        remove_headless_output_with(
+            "AD-already-gone",
+            |_| Err(RpcError::new(ErrorCode::BackendError, "generic error")),
+            || Ok(base_mons.clone()),
+        )
+        .unwrap();
+
+        // 4. Timeout propagates cleanly.
+        let to_err = remove_headless_output_with(
+            "AD-w1",
+            |_| Err(RpcError::new(ErrorCode::Timeout, "timed out")),
+            || Ok(base_mons.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(to_err.code, ErrorCode::Timeout);
+
+        // 5. HyprlandOutputRegistry removes explicitly and cleans remaining entries on Drop.
+        let removed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let removed_ref = Arc::clone(&removed);
+        {
+            let registry = HyprlandOutputRegistry::with_remover(Arc::new(move |name| {
+                removed_ref.lock().unwrap().push(name.to_string());
+                Ok(())
+            }));
+            registry.register("AD-one");
+            registry.register("AD-two");
+            registry.register("AD-three");
+            assert_eq!(registry.len(), 3);
+            assert!(registry.contains("AD-two"));
+
+            registry.remove("AD-two").unwrap();
+            assert!(!registry.contains("AD-two"));
+            // Second remove is a no-op.
+            registry.remove("AD-two").unwrap();
+            assert_eq!(*removed.lock().unwrap(), vec!["AD-two".to_string()]);
+        }
+        let mut all_removed = removed.lock().unwrap().clone();
+        all_removed.sort();
+        assert_eq!(all_removed, vec!["AD-one", "AD-three", "AD-two"]);
+    }
+
+    #[test]
+    fn isolated_output_queries_and_grim_plan_isolate_concurrent_sessions() {
+        let monitors = vec![
+            HyprMonitor {
+                id: 0,
+                name: "HEADLESS-1".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 1,
+                    name: "1".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+            HyprMonitor {
+                id: 10,
+                name: "AD-workerA".into(),
+                width: 1920,
+                height: 1080,
+                x: 1920,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: false,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 10,
+                    name: "10".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+            HyprMonitor {
+                id: 11,
+                name: "AD-workerB".into(),
+                width: 1920,
+                height: 1080,
+                x: 3840,
+                y: 0,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                dpms_status: true,
+                disabled: false,
+                active_workspace: HyprWorkspaceRef {
+                    id: 11,
+                    name: "11".into(),
+                },
+                solitary_blocked_by: vec![],
+            },
+        ];
+        let clients = vec![
+            HyprClient {
+                address: "0xaaa1".into(),
+                mapped: true,
+                hidden: false,
+                at: [1932, 38],
+                size: [1896, 1030],
+                workspace: HyprWorkspaceRef {
+                    id: 10,
+                    name: "10".into(),
+                },
+                monitor: 10,
+                class: "google-chrome".into(),
+                initial_class: "google-chrome".into(),
+                title: "Worker A Browser".into(),
+                pid: 0,
+                floating: false,
+                pinned: false,
+                focus_history_id: 1,
+            },
+            HyprClient {
+                address: "0xbbb1".into(),
+                mapped: true,
+                hidden: false,
+                at: [3852, 38],
+                size: [1896, 1030],
+                workspace: HyprWorkspaceRef {
+                    id: 11,
+                    name: "11".into(),
+                },
+                monitor: 11,
+                class: "google-chrome".into(),
+                initial_class: "google-chrome".into(),
+                title: "Worker B Browser".into(),
+                pid: 0,
+                floating: false,
+                pinned: false,
+                focus_history_id: 0,
+            },
+        ];
+        let out_a = SessionOutput {
+            name: "AD-workerA".into(),
+            monitor_id: Some(10),
+            display_index: Some(0),
+            workspace_id: Some(10),
+            workspace_name: Some("10".into()),
+            bounds: Some(Rect {
+                x: 1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+        let out_b = SessionOutput {
+            name: "AD-workerB".into(),
+            monitor_id: Some(11),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: Some(Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+
+        // Displays are session-scoped (`index: 0, main: true`) with real global bounds.
+        let disp_a = displays_from_monitors_for_output(&monitors, &out_a).unwrap();
+        let disp_b = displays_from_monitors_for_output(&monitors, &out_b).unwrap();
+        assert_eq!(disp_a.len(), 1);
+        assert_eq!(disp_a[0].index, 0);
+        assert!(disp_a[0].main);
+        assert_eq!(disp_a[0].bounds.x, 1920.0);
+        assert_eq!(disp_b[0].index, 0);
+        assert_eq!(disp_b[0].bounds.x, 3840.0);
+
+        // Even while global focus is on Worker B (`0xbbb1`), Worker A sees ONLY its own window
+        // and `select_focused_window_on_output` selects Worker A's Chrome window.
+        let (wins_a, _) =
+            windows_from_clients_for_output(&clients, &monitors, &out_a, Some("0xbbb1"), None)
+                .unwrap();
+        let (wins_b, _) =
+            windows_from_clients_for_output(&clients, &monitors, &out_b, Some("0xbbb1"), None)
+                .unwrap();
+        assert_eq!(wins_a.len(), 1);
+        assert_eq!(wins_a[0].title, "Worker A Browser");
+        assert_eq!(wins_a[0].display_index, Some(0));
+        assert_eq!(
+            select_focused_window_on_output(&wins_a)
+                .as_ref()
+                .map(|w| w.title.as_str()),
+            Some("Worker A Browser")
+        );
+        assert_eq!(wins_b.len(), 1);
+        assert_eq!(wins_b[0].title, "Worker B Browser");
+        assert!(wins_b[0].focused);
+
+        // `grim` capture plans stay strictly on each session's own output and reject sibling displays.
+        let mon_a = resolve_session_monitor(&monitors, &out_a).unwrap().clone();
+        let plan_a = plan_grim_capture(
+            &ScreenshotTarget::Display { index: None },
+            std::slice::from_ref(&mon_a),
+            &wins_a,
+        )
+        .unwrap();
+        assert_eq!(plan_a.output.as_deref(), Some("AD-workerA"));
+        assert_eq!(plan_a.logical_bounds.x, 1920.0);
+
+        let err_sibling = plan_grim_capture(
+            &ScreenshotTarget::Display { index: Some(1) },
+            std::slice::from_ref(&mon_a),
+            &wins_a,
+        )
+        .unwrap_err();
+        assert_eq!(err_sibling.code, ErrorCode::NotFound);
+
+        // Removing AD-workerA never breaks AD-workerB's display index or bounds.
+        let remaining_mons = vec![monitors[0].clone(), monitors[2].clone()];
+        let disp_b_after = displays_from_monitors_for_output(&remaining_mons, &out_b).unwrap();
+        assert_eq!(disp_b_after[0].index, 0);
+        assert_eq!(disp_b_after[0].bounds.x, 3840.0);
+        assert_eq!(
+            displays_from_monitors_for_output(&remaining_mons, &out_a)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn workspace_exec_rule_quotes_safely_and_validates_inputs() {
+        assert_eq!(shell_quote_posix("chromium"), "'chromium'");
+        assert_eq!(
+            shell_quote_posix("https://example.com/a'b$(id)"),
+            "'https://example.com/a'\\''b$(id)'"
+        );
+        assert_eq!(
+            build_workspace_exec_rule(10, "xdg-open", &["https://example.com/q?a=1&b=2"]),
+            "[workspace 10 silent] 'xdg-open' 'https://example.com/q?a=1&b=2'"
+        );
+
+        let mut invoked = Vec::new();
+        launch_on_workspace_with(10, "firefox", &["--new-window"], |args| {
+            invoked.push(args.join(" "));
+            Ok("ok\n".into())
+        })
+        .unwrap();
+        assert_eq!(
+            invoked,
+            vec!["-- dispatch exec [workspace 10 silent] 'firefox' '--new-window'"]
+        );
+
+        assert_eq!(
+            launch_on_workspace_with(0, "firefox", &[], |_| Ok("ok".into()))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            launch_on_workspace_with(10, "   ", &[], |_| Ok("ok".into()))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
     }
 }

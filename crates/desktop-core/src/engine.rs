@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration as StdDuration, Instant};
@@ -26,7 +27,8 @@ use uuid::Uuid;
 use crate::audit::{AuditEvent, AuditLog};
 use crate::backend::{
     OccludingOverlay, PlatformBackend, RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem,
-    SecretPromptCancel,
+    SecretPromptCancel, SessionOutput, SessionOutputScopeGuard, current_session_output,
+    enter_session_output_scope,
 };
 use crate::clock::{Clock, default_lease_ttl};
 use crate::frame_ring::{DEFAULT_WARM_FRAME_TTL_MS, FrameKey, FrameRing};
@@ -46,6 +48,57 @@ const SLOW_RPC_AUDIT_MS: u64 = 250;
 /// during which `PolicyMode::Open` refuses to silently auto-reacquire a new lease for racing calls.
 /// Calling explicit `session_start` always clears this cooldown immediately.
 pub const EXPLICIT_STOP_COOLDOWN_SECS: i64 = 5;
+
+/// Maximum number of concurrent per-session isolated virtual outputs allowed per `desktopd`
+/// instance so runaway callers cannot exhaust compositor outputs.
+pub const MAX_ISOLATED_OUTPUTS: usize = 16;
+
+/// Maximum number of recently expired or stopped isolated session IDs remembered so stale callers
+/// receive a clear error instead of silently falling back onto the shared desktop.
+const MAX_REMEMBERED_TERMINATED_ISOLATED_SESSIONS: usize = 64;
+
+std::thread_local! {
+    static ACTIVE_ISOLATED_SESSION_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn current_isolated_session_id() -> Option<String> {
+    ACTIVE_ISOLATED_SESSION_ID.with(|cell| cell.borrow().clone())
+}
+
+struct IsolatedSessionScopeGuard {
+    _output_guard: SessionOutputScopeGuard,
+    prev_sid: Option<String>,
+}
+
+impl Drop for IsolatedSessionScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_ISOLATED_SESSION_ID.with(|cell| {
+            *cell.borrow_mut() = self.prev_sid.take();
+        });
+    }
+}
+
+fn enter_isolated_session_scope(
+    session_id: String,
+    output: SessionOutput,
+) -> IsolatedSessionScopeGuard {
+    let output_guard = enter_session_output_scope(Some(output));
+    let prev_sid = ACTIVE_ISOLATED_SESSION_ID.with(|cell| cell.replace(Some(session_id)));
+    IsolatedSessionScopeGuard {
+        _output_guard: output_guard,
+        prev_sid,
+    }
+}
+
+fn remember_bounded_id(queue: &mut VecDeque<String>, id: String) {
+    if queue.iter().any(|existing| existing == &id) {
+        return;
+    }
+    if queue.len() >= MAX_REMEMBERED_TERMINATED_ISOLATED_SESSIONS {
+        queue.pop_front();
+    }
+    queue.push_back(id);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionAccess {
@@ -190,8 +243,29 @@ struct ActiveOverlay {
 }
 
 #[derive(Default)]
+struct SessionPerceptionState {
+    last_snapshot: Option<Snapshot>,
+    last_snapshot_id: Option<String>,
+    shots_by_display: HashMap<u32, CachedShot>,
+    last_shot: Option<CachedShot>,
+    last_shot_hash: Option<String>,
+    frame_ring: FrameRing,
+}
+
+struct IsolatedSession {
+    lease: ActiveLease,
+    output: SessionOutput,
+    perception: SessionPerceptionState,
+}
+
+#[derive(Default)]
 struct EngineState {
     phase: SessionPhase,
+    isolated_sessions: HashMap<String, IsolatedSession>,
+    creating_isolated_outputs: HashSet<String>,
+    creating_isolated_count: usize,
+    expired_isolated_sessions: VecDeque<String>,
+    stopped_isolated_sessions: VecDeque<String>,
     last_snapshot: Option<Snapshot>,
     last_snapshot_id: Option<String>,
     shots_by_display: HashMap<u32, CachedShot>,
@@ -202,6 +276,169 @@ struct EngineState {
     next_overlay_seq: u64,
     external_excluded_windows: HashMap<u64, Vec<u32>>,
     pushed_external_excluded_windows: Vec<u32>,
+}
+
+impl EngineState {
+    fn find_isolated_session_id(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(sid) = session_id
+            && self.isolated_sessions.contains_key(sid)
+        {
+            return Some(sid.to_string());
+        }
+        if session_id.is_none()
+            && let Some(cid) = client_id
+        {
+            return self
+                .isolated_sessions
+                .iter()
+                .find(|(_, iso)| iso.lease.client_id == Some(cid))
+                .map(|(sid, _)| sid.clone());
+        }
+        None
+    }
+
+    fn active_lease_for_scope(&self) -> Option<&ActiveLease> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions.get(&iso_sid).map(|iso| &iso.lease)
+        } else {
+            self.phase.active_lease()
+        }
+    }
+
+    fn active_lease_mut_for_scope(&mut self) -> Option<&mut ActiveLease> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions
+                .get_mut(&iso_sid)
+                .map(|iso| &mut iso.lease)
+        } else {
+            self.phase.active_lease_mut()
+        }
+    }
+
+    fn last_snapshot_for_scope(&self) -> Option<&Snapshot> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions
+                .get(&iso_sid)
+                .and_then(|iso| iso.perception.last_snapshot.as_ref())
+        } else {
+            self.last_snapshot.as_ref()
+        }
+    }
+
+    fn last_snapshot_id_for_scope(&self) -> Option<&str> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions
+                .get(&iso_sid)
+                .and_then(|iso| iso.perception.last_snapshot_id.as_deref())
+        } else {
+            self.last_snapshot_id.as_deref()
+        }
+    }
+
+    fn set_snapshot_for_scope(&mut self, snap: Snapshot) {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            if let Some(iso) = self.isolated_sessions.get_mut(&iso_sid) {
+                iso.perception.last_snapshot_id = Some(snap.snapshot_id.clone());
+                iso.perception.last_snapshot = Some(snap);
+            }
+        } else {
+            self.last_snapshot_id = Some(snap.snapshot_id.clone());
+            self.last_snapshot = Some(snap);
+        }
+    }
+
+    fn set_snapshot_id_for_scope(&mut self, snapshot_id: String) {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            if let Some(iso) = self.isolated_sessions.get_mut(&iso_sid) {
+                iso.perception.last_snapshot_id = Some(snapshot_id);
+            }
+        } else {
+            self.last_snapshot_id = Some(snapshot_id);
+        }
+    }
+
+    fn update_last_snapshot_if_matching_for_scope(&mut self, snap: Snapshot) {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            if let Some(iso) = self.isolated_sessions.get_mut(&iso_sid)
+                && iso.perception.last_snapshot_id.as_deref() == Some(snap.snapshot_id.as_str())
+            {
+                iso.perception.last_snapshot = Some(snap);
+            }
+        } else if self.last_snapshot_id.as_deref() == Some(snap.snapshot_id.as_str()) {
+            self.last_snapshot = Some(snap);
+        }
+    }
+
+    fn last_shot_for_scope(&self) -> Option<&CachedShot> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions
+                .get(&iso_sid)
+                .and_then(|iso| iso.perception.last_shot.as_ref())
+        } else {
+            self.last_shot.as_ref()
+        }
+    }
+
+    fn shots_by_display_mut_for_scope(&mut self) -> Option<&mut HashMap<u32, CachedShot>> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions
+                .get_mut(&iso_sid)
+                .map(|iso| &mut iso.perception.shots_by_display)
+        } else {
+            Some(&mut self.shots_by_display)
+        }
+    }
+
+    fn record_shot_for_scope(
+        &mut self,
+        display_idx: Option<u32>,
+        cached_shot: CachedShot,
+        hash: String,
+        sticky_update: Option<ActPostTarget>,
+    ) {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            if let Some(iso) = self.isolated_sessions.get_mut(&iso_sid) {
+                if let Some(idx) = display_idx {
+                    iso.perception
+                        .shots_by_display
+                        .insert(idx, cached_shot.clone());
+                }
+                iso.perception.last_shot = Some(cached_shot);
+                iso.perception.last_shot_hash = Some(hash);
+                iso.lease.sticky_screenshot_target = sticky_update;
+            }
+        } else {
+            if let Some(idx) = display_idx {
+                self.shots_by_display.insert(idx, cached_shot.clone());
+            }
+            self.last_shot = Some(cached_shot);
+            self.last_shot_hash = Some(hash);
+            if let Some(lease) = self.phase.active_lease_mut() {
+                lease.sticky_screenshot_target = sticky_update;
+            }
+        }
+    }
+
+    fn frame_ring_mut_for_scope(&mut self) -> Option<&mut FrameRing> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            self.isolated_sessions
+                .get_mut(&iso_sid)
+                .map(|iso| &mut iso.perception.frame_ring)
+        } else {
+            Some(&mut self.frame_ring)
+        }
+    }
+
+    fn invalidate_all_frame_rings(&mut self, now: DateTime<chrono::Utc>) {
+        self.frame_ring.invalidate_all(now);
+        for iso in self.isolated_sessions.values_mut() {
+            iso.perception.frame_ring.invalidate_all(now);
+        }
+    }
 }
 
 struct ActiveSecretPromptEntry {
@@ -264,10 +501,17 @@ impl DesktopEngine {
         Arc::clone(&self.stream_hub)
     }
 
-    /// Close all active live stream subscriptions, cancel any open secret prompts, and stop
-    /// underlying capture feeds.
+    /// Close all active live stream subscriptions, cancel any open secret prompts, tear down
+    /// any remaining per-session isolated outputs, and stop underlying capture feeds.
     pub fn shutdown_streams(&self) {
         self.cancel_all_secret_prompts();
+        let remaining_isolated: Vec<IsolatedSession> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.isolated_sessions.drain().map(|(_, s)| s).collect()
+        };
+        for iso in remaining_isolated {
+            self.teardown_isolated_session(iso, "shutdown", None);
+        }
         self.stream_hub.shutdown();
         self.backend.release_warm_stream(true);
     }
@@ -385,10 +629,10 @@ impl DesktopEngine {
     }
 
     /// Release any lease and external excluded window registrations held by a disconnected client
-    /// immediately (eliminating stale PID locks and stale companion HUD exclusions).
+    /// immediately (eliminating stale PID locks, dangling isolated outputs, and stale companion HUD exclusions).
     pub fn on_client_disconnect(&self, client_id: u64) {
         let now = self.clock.now();
-        {
+        let disconnected_isolated: Vec<IsolatedSession> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st
                 .phase
@@ -408,6 +652,19 @@ impl DesktopEngine {
                     self.teardown_lease(&lease, "client_disconnect", None);
                 }
             }
+            let matching_sids: Vec<String> = st
+                .isolated_sessions
+                .iter()
+                .filter(|(_, iso)| iso.lease.client_id == Some(client_id))
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            matching_sids
+                .into_iter()
+                .filter_map(|sid| st.isolated_sessions.remove(&sid))
+                .collect()
+        };
+        for iso in disconnected_isolated {
+            self.teardown_isolated_session(iso, "client_disconnect", None);
         }
 
         let _excl_guard = self
@@ -420,7 +677,7 @@ impl DesktopEngine {
                 let union = compute_external_excluded_union(&st.external_excluded_windows);
                 if union != st.pushed_external_excluded_windows {
                     st.pushed_external_excluded_windows = union.clone();
-                    st.frame_ring.invalidate_all(now);
+                    st.invalidate_all_frame_rings(now);
                     Some(union)
                 } else {
                     None
@@ -455,18 +712,80 @@ impl DesktopEngine {
         }
     }
 
-    /// Proactively reap an expired lease when no RPCs are arriving (e.g. an abandoned remote HTTP
-    /// session), releasing display-awake, overlay, and warm `SCStream` resources promptly.
+    fn reap_expired_isolated_sessions(&self) -> usize {
+        let now = self.clock.now();
+        let expired: Vec<IsolatedSession> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let expired_sids: Vec<String> = st
+                .isolated_sessions
+                .iter()
+                .filter(|(_, iso)| now >= iso.lease.info.expires_at)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let mut drained = Vec::with_capacity(expired_sids.len());
+            for sid in expired_sids {
+                if let Some(iso) = st.isolated_sessions.remove(&sid) {
+                    remember_bounded_id(&mut st.expired_isolated_sessions, sid);
+                    drained.push(iso);
+                }
+            }
+            drained
+        };
+        let count = expired.len();
+        for iso in expired {
+            self.teardown_isolated_session(iso, "lease_expired", None);
+        }
+        count
+    }
+
+    fn teardown_isolated_session(
+        &self,
+        session: IsolatedSession,
+        reason: &str,
+        caller_override: Option<&str>,
+    ) {
+        let now = self.clock.now();
+        if let Err(err) = self.backend.remove_session_output(&session.output) {
+            tracing::warn!(
+                session_id = %session.lease.info.session_id,
+                output = %session.output.name,
+                reason,
+                error = %err,
+                "failed to remove per-session isolated output during teardown"
+            );
+        }
+        self.stream_hub.emit_lease_changed(now, None, reason);
+        if reason == "stopped_by_user" {
+            self.stream_hub.emit_stopped_by_user(
+                now,
+                Some(session.lease.info.session_id.clone()),
+                reason,
+            );
+        }
+        let detail = format!("output={}", session.output.name);
+        self.audit.record(AuditEvent {
+            caller: caller_override.or(Some(&session.lease.info.owner)),
+            session_id: Some(&session.lease.info.session_id),
+            detail: Some(&detail),
+            ..AuditEvent::new(now, reason)
+        });
+    }
+
+    /// Proactively reap expired primary and isolated leases when no RPCs are arriving (e.g. an
+    /// abandoned remote HTTP session), releasing display-awake, overlay, isolated outputs, and
+    /// warm `SCStream` resources promptly.
     /// Deliberately leaves non-expired leases with a latched `stop_flag` intact so in-flight
     /// backend steps can abort and the stopped session is guaranteed to receive `StoppedByUser`.
-    /// Returns `true` if an expired lease was torn down.
+    /// Returns `true` if any expired lease was torn down.
     pub fn reap_expired_lease(&self) -> bool {
-        let reaped_lease = {
+        let reaped_primary = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let had_lease = st.phase.is_active();
             self.expire_lease_if_needed(&mut st);
             had_lease && !st.phase.is_active()
         };
+        let reaped_isolated = self.reap_expired_isolated_sessions() > 0;
+        let reaped_lease = reaped_primary || reaped_isolated;
 
         let _ov_guard = self
             .overlay_op_lock
@@ -511,10 +830,17 @@ impl DesktopEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _ = self.backend.take_dismissed_overlay_ids();
-        let stopped_lease = {
+        let (stopped_lease, stopped_isolated) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.active_overlays.clear();
-            if let Some(lease) = st.phase.take_active() {
+            let isolated_pairs: Vec<(String, IsolatedSession)> =
+                st.isolated_sessions.drain().collect();
+            let mut isolated = Vec::with_capacity(isolated_pairs.len());
+            for (sid, iso) in isolated_pairs {
+                remember_bounded_id(&mut st.stopped_isolated_sessions, sid);
+                isolated.push(iso);
+            }
+            let primary = if let Some(lease) = st.phase.take_active() {
                 let _ = self.backend.take_stop_triggered_at();
                 st.phase.enter_cooldown(now, lease.info.session_id.clone());
                 self.teardown_lease(&lease, "stopped_by_user", None);
@@ -525,9 +851,14 @@ impl DesktopEngine {
                 self.backend.release_warm_stream(true);
                 self.backend.stop_flag().store(false, Ordering::Release);
                 None
-            }
+            };
+            (primary, isolated)
         };
         let _ = self.backend.clear_overlay_annotations();
+        let had_isolated = !stopped_isolated.is_empty();
+        for iso in stopped_isolated {
+            self.teardown_isolated_session(iso, "stopped_by_user", caller);
+        }
         if let Some(lease) = stopped_lease {
             self.audit.record(AuditEvent {
                 caller,
@@ -537,7 +868,7 @@ impl DesktopEngine {
             });
             true
         } else {
-            false
+            had_isolated
         }
     }
 
@@ -598,6 +929,38 @@ impl DesktopEngine {
         });
     }
 
+    fn resolve_isolated_scope_for_request(
+        &self,
+        client_id: Option<u64>,
+        session_id: Option<&str>,
+    ) -> Result<Option<IsolatedSessionScopeGuard>, RpcError> {
+        self.reap_expired_isolated_sessions();
+        let now = self.clock.now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(iso_sid) = st.find_isolated_session_id(client_id, session_id)
+            && let Some(iso) = st.isolated_sessions.get_mut(&iso_sid)
+        {
+            iso.lease.info.expires_at = now + default_lease_ttl();
+            let output = iso.output.clone();
+            return Ok(Some(enter_isolated_session_scope(iso_sid, output)));
+        }
+        if let Some(sid) = session_id {
+            if st.stopped_isolated_sessions.iter().any(|s| s == sid) {
+                return Err(stopped_by_user_error());
+            }
+            if st.expired_isolated_sessions.iter().any(|s| s == sid) {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!(
+                        "isolated session {sid:?} expired and its headless output was cleaned up"
+                    ),
+                    "Call session_start with isolated_output=true to create a fresh isolated session.",
+                ));
+            }
+        }
+        Ok(None)
+    }
+
     fn handle_inner(
         &self,
         client_id: Option<u64>,
@@ -606,6 +969,20 @@ impl DesktopEngine {
         method: RpcMethod,
         rpc_start: Instant,
     ) -> Result<RpcResult, RpcError> {
+        let _isolated_scope = match &method {
+            RpcMethod::ListWindows(_)
+            | RpcMethod::Snapshot(_)
+            | RpcMethod::Find(_)
+            | RpcMethod::Screenshot(_)
+            | RpcMethod::Act(_)
+            | RpcMethod::ReadText(_)
+            | RpcMethod::Menu(_)
+            | RpcMethod::Wait(_)
+            | RpcMethod::Resume => {
+                self.resolve_isolated_scope_for_request(client_id, session_id)?
+            }
+            _ => None,
+        };
         match method {
             RpcMethod::Status => self.handle_status(),
             RpcMethod::RequestPermissions => {
@@ -698,7 +1075,7 @@ impl DesktopEngine {
                     self.ensure_app_allowed(&fast.app, &policy)?;
                     {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.last_snapshot_id = Some(fast.snapshot_id.clone());
+                        st.set_snapshot_id_for_scope(fast.snapshot_id.clone());
                     }
                     (
                         fast.snapshot_id,
@@ -875,8 +1252,8 @@ impl DesktopEngine {
                     self.state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .last_snapshot
-                        .clone()
+                        .last_snapshot_for_scope()
+                        .cloned()
                 } else {
                     None
                 };
@@ -891,7 +1268,9 @@ impl DesktopEngine {
                     // directly from RAM without paying a settle stall or cold SCShareableContent.
                     let now = self.clock.now();
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.frame_ring.invalidate_all(now);
+                    if let Some(ring) = st.frame_ring_mut_for_scope() {
+                        ring.invalidate_all(now);
+                    }
                 } else {
                     // Non-visual waits and window moves/resizes invalidate backend caches as well
                     // so SCShareableContent / warm stream geometry refreshes cleanly.
@@ -1147,7 +1526,7 @@ impl DesktopEngine {
             let changed = union != st.pushed_external_excluded_windows;
             if changed {
                 st.pushed_external_excluded_windows = union.clone();
-                st.frame_ring.invalidate_all(now);
+                st.invalidate_all_frame_rings(now);
             }
             (union, changed)
         };
@@ -1329,17 +1708,29 @@ impl DesktopEngine {
 
     fn handle_status(&self) -> Result<RpcResult, RpcError> {
         let policy = self.policy.load()?;
+        self.reap_expired_isolated_sessions();
         let displays = self.backend.displays().map(|d| d.len() as u32).unwrap_or(0);
-        let active_lease = {
+        let (active_lease, isolated_sessions) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             self.expire_lease_if_needed(&mut st);
-            st.phase.active_lease().and_then(|l| {
+            let primary = st.phase.active_lease().and_then(|l| {
                 if l.is_control_armed() && self.backend.stop_flag().load(Ordering::Acquire) {
                     None
                 } else {
                     Some(l.info.clone())
                 }
-            })
+            });
+            let mut isolated: Vec<LeaseInfo> = st
+                .isolated_sessions
+                .values()
+                .map(|s| s.lease.info.clone())
+                .collect();
+            isolated.sort_by(|a, b| {
+                a.acquired_at
+                    .cmp(&b.acquired_at)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            (primary, isolated)
         };
         Ok(RpcResult::Status(HostStatus {
             host: self.backend.host_name(),
@@ -1350,6 +1741,7 @@ impl DesktopEngine {
             policy_mode: policy.mode,
             active_lease,
             displays,
+            isolated_sessions,
         }))
     }
 
@@ -1369,6 +1761,10 @@ impl DesktopEngine {
         caller: Option<&str>,
         params: SessionStartParams,
     ) -> Result<RpcResult, RpcError> {
+        params.validate()?;
+        if params.wants_isolated_output() {
+            return self.handle_session_start_isolated(client_id, caller, params);
+        }
         let policy = self.policy.load()?;
         // Check opt-in deny/confirm rules on explicitly named apps before taking the lease.
         let mut needs_confirm = policy.mode == PolicyMode::Confirm;
@@ -1465,6 +1861,8 @@ impl DesktopEngine {
                     acquired_at: now,
                     expires_at: now + default_lease_ttl(),
                     apps: params.apps.clone(),
+                    output_name: None,
+                    display_index: None,
                 };
                 let active = ActiveLease {
                     info: info.clone(),
@@ -1531,12 +1929,283 @@ impl DesktopEngine {
         })
     }
 
+    fn handle_session_start_isolated(
+        &self,
+        client_id: Option<u64>,
+        caller: Option<&str>,
+        params: SessionStartParams,
+    ) -> Result<RpcResult, RpcError> {
+        let policy = self.policy.load()?;
+        let mut needs_confirm = policy.mode == PolicyMode::Confirm;
+        if let Some(apps) = &params.apps {
+            for query in apps {
+                let app = self.find_app_or_synthetic(query)?;
+                if check_app_policy(&policy, &app)? {
+                    needs_confirm = true;
+                }
+            }
+        }
+        if needs_confirm {
+            let owner = caller.unwrap_or("agent");
+            let app_list = params
+                .apps
+                .as_ref()
+                .map(|a| a.join(", "))
+                .unwrap_or_else(|| "all apps".into());
+            let reason = params
+                .reason
+                .as_deref()
+                .unwrap_or("isolated desktop automation");
+            let ok = self.backend.confirm_dialog(
+                "agent-desktop confirmation",
+                &format!(
+                    "{owner} wants an isolated headless output for {app_list}.\n\nReason: {reason}"
+                ),
+            )?;
+            if !ok {
+                self.audit.record(AuditEvent {
+                    caller,
+                    detail: Some(reason),
+                    rpc: Some("session_start"),
+                    error_code: Some(error_code_label(ErrorCode::PolicyDenied)),
+                    ..AuditEvent::new(self.clock.now(), "session_denied")
+                });
+                return Err(RpcError::with_next(
+                    ErrorCode::PolicyDenied,
+                    "user denied session confirmation",
+                    "Ask the user or switch policy.toml mode to \"open\".",
+                ));
+            }
+        }
+
+        if self.backend.screen_state() == ScreenState::ScreenLocked {
+            return Err(RpcError::with_next(
+                ErrorCode::ScreenLocked,
+                "this machine's screen is locked (loginwindow/ext-session-lock is active)",
+                "Unlock the session before starting an isolated desktop session.",
+            ));
+        }
+
+        let requested_name = match params.output_name.as_deref() {
+            Some(raw) => Some(desktop_proto::validate_output_name(raw)?),
+            None => None,
+        };
+        let requested_key = requested_name.as_deref().map(str::to_ascii_lowercase);
+        let wait_deadline = params
+            .wait_for_lease_ms
+            .map(|ms| Instant::now() + StdDuration::from_millis(ms.min(15_000)));
+
+        // Reserve a slot (and optional explicit output name) before invoking backend subprocesses
+        // so concurrent callers never race past `MAX_ISOLATED_OUTPUTS` or onto the same output name.
+        struct CreateSlotGuard<'a> {
+            engine: &'a DesktopEngine,
+            reserved_key: Option<String>,
+            committed: bool,
+        }
+        impl Drop for CreateSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                let mut st = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.creating_isolated_count = st.creating_isolated_count.saturating_sub(1);
+                if let Some(key) = self.reserved_key.take() {
+                    st.creating_isolated_outputs.remove(&key);
+                }
+            }
+        }
+
+        let mut slot_guard = loop {
+            self.reap_expired_isolated_sessions();
+            let now = self.clock.now();
+            let busy_err = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+                if let Some(cid) = client_id
+                    && let Some(existing_sid) = st
+                        .isolated_sessions
+                        .iter()
+                        .find(|(_, iso)| iso.lease.client_id == Some(cid))
+                        .map(|(sid, _)| sid.clone())
+                {
+                    let existing = st
+                        .isolated_sessions
+                        .get_mut(&existing_sid)
+                        .expect("matched above");
+                    let name_matches = requested_key
+                        .as_deref()
+                        .is_none_or(|rk| existing.output.name.eq_ignore_ascii_case(rk));
+                    if !name_matches {
+                        return Err(RpcError::with_next(
+                            ErrorCode::LeaseBusy,
+                            format!(
+                                "this client already owns isolated output {:?}",
+                                existing.output.name
+                            ),
+                            "Call session_end before starting a new isolated output with a different name.",
+                        ));
+                    }
+                    existing.lease.info.expires_at = now + default_lease_ttl();
+                    existing.lease.info.apps = params.apps.clone();
+                    existing.lease.scoped_apps = params.apps.clone();
+                    let lease = existing.lease.info.clone();
+                    drop(st);
+                    return Ok(RpcResult::Session {
+                        lease,
+                        woke_display: false,
+                    });
+                }
+
+                if let Some(ref rk) = requested_key {
+                    let holder = st
+                        .isolated_sessions
+                        .values()
+                        .find(|iso| iso.output.name.eq_ignore_ascii_case(rk))
+                        .map(|iso| iso.lease.info.owner.clone());
+                    if let Some(owner) = holder {
+                        Some(RpcError::with_next(
+                            ErrorCode::LeaseBusy,
+                            format!(
+                                "isolated output {:?} is already in use by {owner}",
+                                requested_name.as_deref().unwrap_or(rk)
+                            ),
+                            "Omit output_name to auto-allocate a unique output, pass another name, or retry with wait_for_lease_ms.",
+                        ))
+                    } else if st.creating_isolated_outputs.contains(rk) {
+                        Some(RpcError::with_next(
+                            ErrorCode::LeaseBusy,
+                            format!(
+                                "isolated output {:?} is currently being created by another session",
+                                requested_name.as_deref().unwrap_or(rk)
+                            ),
+                            "Omit output_name to auto-allocate a unique output or retry with wait_for_lease_ms.",
+                        ))
+                    } else if st.isolated_sessions.len() + st.creating_isolated_count
+                        >= MAX_ISOLATED_OUTPUTS
+                    {
+                        Some(RpcError::with_next(
+                            ErrorCode::LeaseBusy,
+                            format!(
+                                "maximum concurrent isolated outputs ({MAX_ISOLATED_OUTPUTS}) reached"
+                            ),
+                            "Release an existing isolated session with session_end or retry with wait_for_lease_ms.",
+                        ))
+                    } else {
+                        st.creating_isolated_count += 1;
+                        st.creating_isolated_outputs.insert(rk.clone());
+                        None
+                    }
+                } else if st.isolated_sessions.len() + st.creating_isolated_count
+                    >= MAX_ISOLATED_OUTPUTS
+                {
+                    Some(RpcError::with_next(
+                        ErrorCode::LeaseBusy,
+                        format!(
+                            "maximum concurrent isolated outputs ({MAX_ISOLATED_OUTPUTS}) reached"
+                        ),
+                        "Release an existing isolated session with session_end or retry with wait_for_lease_ms.",
+                    ))
+                } else {
+                    st.creating_isolated_count += 1;
+                    None
+                }
+            };
+
+            if let Some(err) = busy_err {
+                if wait_deadline.is_some_and(|d| Instant::now() < d) {
+                    std::thread::sleep(StdDuration::from_millis(50));
+                    continue;
+                }
+                return Err(err);
+            }
+            break CreateSlotGuard {
+                engine: self,
+                reserved_key: requested_key.clone(),
+                committed: false,
+            };
+        };
+
+        let session_id = Uuid::new_v4().to_string();
+        let output = self
+            .backend
+            .create_session_output(&session_id, requested_name.as_deref())?;
+
+        let now = self.clock.now();
+        let owner = caller.unwrap_or("agent").to_string();
+        let info = LeaseInfo {
+            session_id: session_id.clone(),
+            owner: owner.clone(),
+            acquired_at: now,
+            expires_at: now + default_lease_ttl(),
+            apps: params.apps.clone(),
+            output_name: Some(output.name.clone()),
+            display_index: output.display_index,
+        };
+        let active = ActiveLease {
+            info: info.clone(),
+            client_id,
+            scoped_apps: params.apps.clone(),
+            access: SessionAccess::Control,
+            sticky_screenshot_target: None,
+        };
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.creating_isolated_count = st.creating_isolated_count.saturating_sub(1);
+            if let Some(key) = slot_guard.reserved_key.take() {
+                st.creating_isolated_outputs.remove(&key);
+            }
+            slot_guard.committed = true;
+            st.isolated_sessions.insert(
+                session_id.clone(),
+                IsolatedSession {
+                    lease: active,
+                    output: output.clone(),
+                    perception: SessionPerceptionState::default(),
+                },
+            );
+        }
+
+        self.stream_hub
+            .emit_lease_changed(now, Some(info.clone()), "acquired");
+        let detail = match params.reason.as_deref() {
+            Some(r) if !r.trim().is_empty() => format!("output={} · {r}", output.name),
+            _ => format!("output={}", output.name),
+        };
+        self.audit.record(AuditEvent {
+            caller,
+            session_id: Some(&info.session_id),
+            detail: Some(&detail),
+            rpc: Some("session_start"),
+            ..AuditEvent::new(now, "session_start")
+        });
+
+        Ok(RpcResult::Session {
+            lease: info,
+            woke_display: false,
+        })
+    }
+
     fn handle_session_end(
         &self,
         client_id: Option<u64>,
         session_id: Option<&str>,
         caller: Option<&str>,
     ) -> Result<RpcResult, RpcError> {
+        self.reap_expired_isolated_sessions();
+        let removed_isolated = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.find_isolated_session_id(client_id, session_id)
+                .and_then(|sid| st.isolated_sessions.remove(&sid))
+        };
+        if let Some(iso) = removed_isolated {
+            let output_name = iso.output.name.clone();
+            self.teardown_isolated_session(iso, "session_end", caller);
+            return Ok(RpcResult::Released {
+                message: format!("Isolated session released; output {output_name} removed."),
+            });
+        }
+
         let now = self.clock.now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let matches = st.phase.active_lease().is_some_and(|l| {
@@ -1574,6 +2243,18 @@ impl DesktopEngine {
         session_id: Option<&str>,
         caller: Option<&str>,
     ) -> Result<RpcResult, RpcError> {
+        if let Some(iso_sid) = current_isolated_session_id() {
+            let now = self.clock.now();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(iso) = st.isolated_sessions.get_mut(&iso_sid) {
+                iso.lease.info.expires_at = now + default_lease_ttl();
+                return Ok(RpcResult::Resumed {
+                    was_paused: false,
+                    message: "Isolated session is running (not paused).".into(),
+                });
+            }
+            return Err(stopped_by_user_error());
+        }
         let policy = self.policy.load()?;
         self.backend
             .configure_yield_pause(policy.yield_on_mouse_move, policy.mouse_deadband_px);
@@ -1657,6 +2338,14 @@ impl DesktopEngine {
         policy: &PolicyConfig,
     ) -> Result<Option<String>, RpcError> {
         let now = self.clock.now();
+        if let Some(iso_sid) = current_isolated_session_id() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(iso) = st.isolated_sessions.get_mut(&iso_sid) {
+                iso.lease.info.expires_at = now + default_lease_ttl();
+                return Ok(Some(iso_sid));
+            }
+            return Err(stopped_by_user_error());
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.expire_lease_if_needed(&mut st);
 
@@ -1785,6 +2474,14 @@ impl DesktopEngine {
         busy_next: Option<&str>,
     ) -> Result<Option<String>, RpcError> {
         let now = self.clock.now();
+        if let Some(iso_sid) = current_isolated_session_id() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(iso) = st.isolated_sessions.get_mut(&iso_sid) {
+                iso.lease.info.expires_at = now + default_lease_ttl();
+                return Ok(Some(iso_sid));
+            }
+            return Err(stopped_by_user_error());
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.expire_lease_if_needed(&mut st);
 
@@ -1896,6 +2593,8 @@ impl DesktopEngine {
                 acquired_at: now,
                 expires_at: now + default_lease_ttl(),
                 apps: None,
+                output_name: None,
+                display_index: None,
             };
             let sid = info.session_id.clone();
             let info_for_event = info.clone();
@@ -1974,6 +2673,13 @@ impl DesktopEngine {
     }
 
     fn check_session_not_stopped(&self, active_sid: &str) -> Result<(), RpcError> {
+        if current_isolated_session_id().as_deref() == Some(active_sid) {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.isolated_sessions.contains_key(active_sid) {
+                return Ok(());
+            }
+            return Err(stopped_by_user_error());
+        }
         let now = self.clock.now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &st.phase {
@@ -2006,6 +2712,9 @@ impl DesktopEngine {
 
     fn check_session_not_paused(&self, active_sid: &str) -> Result<(), RpcError> {
         self.check_session_not_stopped(active_sid)?;
+        if current_isolated_session_id().as_deref() == Some(active_sid) {
+            return Ok(());
+        }
         let is_control_lease = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.phase
@@ -2082,7 +2791,7 @@ impl DesktopEngine {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lease) = st.phase.active_lease_mut() {
+        if let Some(lease) = st.active_lease_mut_for_scope() {
             match update {
                 PostTargetUpdate::Keep => {}
                 PostTargetUpdate::Set(target) => lease.sticky_screenshot_target = Some(target),
@@ -2093,8 +2802,7 @@ impl DesktopEngine {
 
     fn sticky_screenshot_target(&self) -> Option<ActPostTarget> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.phase
-            .active_lease()
+        st.active_lease_for_scope()
             .and_then(|l| l.sticky_screenshot_target.clone())
     }
 
@@ -2113,7 +2821,9 @@ impl DesktopEngine {
         let needs_confirm = check_app_policy(policy, app)?;
         // Also honor optional caller-requested app scope in `session_start(apps: [...])`.
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(scope) = st.phase.active_lease().and_then(|l| l.scoped_apps.as_ref())
+        if let Some(scope) = st
+            .active_lease_for_scope()
+            .and_then(|l| l.scoped_apps.as_ref())
             && !scope.iter().any(|rule| app.matches_policy_rule(rule))
         {
             let next = if from_focused_input && !scope.is_empty() {
@@ -2230,8 +2940,7 @@ impl DesktopEngine {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st
-            .phase
-            .active_lease()
+            .active_lease_for_scope()
             .and_then(|l| l.scoped_apps.as_ref())
             .is_some()
         {
@@ -2255,8 +2964,7 @@ impl DesktopEngine {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st
-            .phase
-            .active_lease()
+            .active_lease_for_scope()
             .and_then(|l| l.scoped_apps.as_ref())
             .is_some()
         {
@@ -2319,8 +3027,7 @@ impl DesktopEngine {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st
-            .phase
-            .active_lease()
+            .active_lease_for_scope()
             .and_then(|l| l.scoped_apps.as_ref())
             .is_some()
         {
@@ -2358,8 +3065,7 @@ impl DesktopEngine {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st
-            .phase
-            .active_lease()
+            .active_lease_for_scope()
             .and_then(|l| l.scoped_apps.as_ref())
             .is_some()
         {
@@ -2434,8 +3140,7 @@ impl DesktopEngine {
         sanitize_snapshot_bounds(&mut snap);
         self.ensure_app_allowed_with_options(&snap.app, policy, false, already_confirmed)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_snapshot_id = Some(snap.snapshot_id.clone());
-        st.last_snapshot = Some(snap.clone());
+        st.set_snapshot_for_scope(snap.clone());
         Ok(snap)
     }
 
@@ -2448,8 +3153,7 @@ impl DesktopEngine {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .phase
-            .active_lease()
+            .active_lease_for_scope()
             .and_then(|l| l.scoped_apps.as_ref())
             .is_some()
     }
@@ -2629,7 +3333,12 @@ impl DesktopEngine {
         params: &ScreenshotParams,
     ) -> Result<(ScreenshotResult, Option<Vec<u8>>), RpcError> {
         let rpc_start = Instant::now();
-        let res = self.execute_screenshot_raw(client_id, session_id, caller, params, rpc_start);
+        let res = match self.resolve_isolated_scope_for_request(client_id, session_id) {
+            Ok(_scope) => {
+                self.execute_screenshot_raw(client_id, session_id, caller, params, rpc_start)
+            }
+            Err(err) => Err(err),
+        };
         if let Err(ref err) = res {
             self.record_rpc_error(
                 "screenshot",
@@ -2647,7 +3356,9 @@ impl DesktopEngine {
         let now = self.clock.now();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.frame_ring.invalidate_all(now);
+            if let Some(ring) = st.frame_ring_mut_for_scope() {
+                ring.invalidate_all(now);
+            }
         }
         self.backend.invalidate_caches();
     }
@@ -2703,8 +3414,10 @@ impl DesktopEngine {
             // grab on the scoped worker thread. Foreground mode and unconfirmed pre-capture
             // policy checks stay sequential so focus activation or confirmation completes before
             // capture.
+            let active_output = current_session_output();
             let (snap_res, raw_res) = std::thread::scope(|s| {
-                let frame_handle = s.spawn(|| {
+                let frame_handle = s.spawn(move || {
+                    let _scope = enter_session_output_scope(active_output);
                     self.backend.capture_raw_frame(
                         &params.target,
                         params.format,
@@ -2755,14 +3468,16 @@ impl DesktopEngine {
             let hash = short_sha256(&raw.bytes);
             if is_lease_owner && annotate_boxes.is_empty() {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.frame_ring.record(
-                    self.clock.now(),
-                    frame_key,
-                    params.format,
-                    params.max_width,
-                    raw.clone(),
-                    hash.clone(),
-                );
+                if let Some(ring) = st.frame_ring_mut_for_scope() {
+                    ring.record(
+                        self.clock.now(),
+                        frame_key,
+                        params.format,
+                        params.max_width,
+                        raw.clone(),
+                        hash.clone(),
+                    );
+                }
             }
             (raw, hash)
         } else {
@@ -2774,13 +3489,15 @@ impl DesktopEngine {
                 && effective_focus_mode != FocusMode::Foreground
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.frame_ring.get_fresh(
-                    now,
-                    &frame_key,
-                    params.format,
-                    params.max_width,
-                    DEFAULT_WARM_FRAME_TTL_MS,
-                )
+                st.frame_ring_mut_for_scope().and_then(|ring| {
+                    ring.get_fresh(
+                        now,
+                        &frame_key,
+                        params.format,
+                        params.max_width,
+                        DEFAULT_WARM_FRAME_TTL_MS,
+                    )
+                })
             } else {
                 None
             };
@@ -2798,14 +3515,16 @@ impl DesktopEngine {
                 let hash = short_sha256(&raw.bytes);
                 if is_lease_owner && annotate_boxes.is_empty() {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.frame_ring.record(
-                        self.clock.now(),
-                        frame_key,
-                        params.format,
-                        params.max_width,
-                        raw.clone(),
-                        hash.clone(),
-                    );
+                    if let Some(ring) = st.frame_ring_mut_for_scope() {
+                        ring.record(
+                            self.clock.now(),
+                            frame_key,
+                            params.format,
+                            params.max_width,
+                            raw.clone(),
+                            hash.clone(),
+                        );
+                    }
                 }
                 (raw, hash)
             }
@@ -2880,14 +3599,7 @@ impl DesktopEngine {
                 target_app_query,
                 target_window_id,
             };
-            if let Some(display_idx) = display_shot_idx {
-                st.shots_by_display.insert(display_idx, cached_shot.clone());
-            }
-            st.last_shot = Some(cached_shot);
-            st.last_shot_hash = Some(hash.clone());
-            if let Some(lease) = st.phase.active_lease_mut() {
-                lease.sticky_screenshot_target = sticky_update;
-            }
+            st.record_shot_for_scope(display_shot_idx, cached_shot, hash.clone(), sticky_update);
         }
 
         let annotated_refs = annotate_boxes.into_iter().map(|b| b.ref_id).collect();
@@ -3092,7 +3804,9 @@ impl DesktopEngine {
                     let displays = self.backend.displays()?;
                     let disp = displays.iter().find(|d| d.index == *idx).ok_or_else(|| {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.shots_by_display.remove(idx);
+                        if let Some(shots) = st.shots_by_display_mut_for_scope() {
+                            shots.remove(idx);
+                        }
                         RpcError::with_next(
                             ErrorCode::NotFound,
                             format!("display {idx} not found ({} active)", displays.len()),
@@ -3101,14 +3815,17 @@ impl DesktopEngine {
                     })?;
                     let matching_shot = {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        match st.shots_by_display.get(idx) {
-                            Some(shot) if shot.display_bounds == disp.bounds => Some(shot.clone()),
-                            Some(_) => {
-                                st.shots_by_display.remove(idx);
-                                None
-                            }
-                            None => None,
-                        }
+                        st.shots_by_display_mut_for_scope()
+                            .and_then(|shots| match shots.get(idx) {
+                                Some(shot) if shot.display_bounds == disp.bounds => {
+                                    Some(shot.clone())
+                                }
+                                Some(_) => {
+                                    shots.remove(idx);
+                                    None
+                                }
+                                None => None,
+                            })
                     };
                     if let Some(shot) = matching_shot {
                         let point = screenshot_to_global(
@@ -3133,7 +3850,7 @@ impl DesktopEngine {
                 }
                 let cached_shot = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_shot.clone()
+                    st.last_shot_for_scope().cloned()
                 };
                 if let Some(shot) = cached_shot {
                     let point =
@@ -3391,9 +4108,7 @@ impl DesktopEngine {
                                 .collect();
                             rewrite_snapshot_refs(&mut s, &new_to_old);
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.last_snapshot_id.as_deref() == Some(s.snapshot_id.as_str()) {
-                                st.last_snapshot = Some(s);
-                            }
+                            st.update_last_snapshot_if_matching_for_scope(s);
                         }
                         diff
                     });
@@ -3468,9 +4183,8 @@ impl DesktopEngine {
         if let Some(expected) = &params.expect_snapshot {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let current = st
-                .last_snapshot_id
-                .as_deref()
-                .or_else(|| st.last_snapshot.as_ref().map(|s| s.snapshot_id.as_str()));
+                .last_snapshot_id_for_scope()
+                .or_else(|| st.last_snapshot_for_scope().map(|s| s.snapshot_id.as_str()));
             if current != Some(expected.as_str()) {
                 return Err(RpcError::with_next(
                     ErrorCode::StaleRef,
@@ -3487,8 +4201,8 @@ impl DesktopEngine {
             self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .last_snapshot
-                .clone()
+                .last_snapshot_for_scope()
+                .cloned()
         } else {
             None
         };
@@ -3774,9 +4488,8 @@ impl DesktopEngine {
         if let Some(expected) = &params.expect_snapshot {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let current = st
-                .last_snapshot_id
-                .as_deref()
-                .or_else(|| st.last_snapshot.as_ref().map(|s| s.snapshot_id.as_str()));
+                .last_snapshot_id_for_scope()
+                .or_else(|| st.last_snapshot_for_scope().map(|s| s.snapshot_id.as_str()));
             if current != Some(expected.as_str()) {
                 return Err(RpcError::with_next(
                     ErrorCode::StaleRef,
@@ -5647,7 +6360,7 @@ impl DesktopEngine {
         }
         let (window_scoped, target_app_query, target_window_id) = if display.is_none() {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.last_shot.as_ref().map_or((false, None, None), |s| {
+            st.last_shot_for_scope().map_or((false, None, None), |s| {
                 (
                     s.window_scoped,
                     s.target_app_query.clone(),
@@ -6625,6 +7338,25 @@ fn sanitize_node_bounds(node: &mut desktop_proto::UiNode) {
     node.bounds = node.bounds.filter(Rect::is_finite);
     for child in &mut node.children {
         sanitize_node_bounds(child);
+    }
+}
+
+impl Drop for DesktopEngine {
+    fn drop(&mut self) {
+        let remaining: Vec<IsolatedSession> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.isolated_sessions.drain().map(|(_, s)| s).collect()
+        };
+        for iso in remaining {
+            if let Err(err) = self.backend.remove_session_output(&iso.output) {
+                tracing::warn!(
+                    session_id = %iso.lease.info.session_id,
+                    output = %iso.output.name,
+                    error = %err,
+                    "failed to remove per-session isolated output on engine drop"
+                );
+            }
+        }
     }
 }
 
@@ -11331,7 +12063,7 @@ mod tests {
                     RpcMethod::SessionStart(SessionStartParams {
                         reason: Some("scoped test".into()),
                         apps: Some(vec!["Notes".into()]),
-                        wait_for_lease_ms: None,
+                        ..SessionStartParams::default()
                     }),
                 )
                 .unwrap()
@@ -13545,5 +14277,407 @@ mod tests {
             panic!("expected Screenshot");
         };
         assert_eq!(capped_shot.warnings.len(), MAX_OVERLAY_WARNINGS);
+    }
+
+    #[test]
+    fn isolated_output_lifecycle_concurrent_sessions_and_cleanup_on_end_disconnect_timeout_stop_and_drop()
+     {
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(crate::clock::MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(crate::mock::MockBackend::with_clock(clock.clone()));
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(dir.path().join("policy.toml")),
+            AuditLog::new(&dir.path().join("state")),
+        );
+
+        // 1. Unsupported backend returns actionable BackendError.
+        let unsupported = engine
+            .handle(
+                Some(1),
+                None,
+                Some("worker-1"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(unsupported.code, ErrorCode::BackendError);
+        assert!(unsupported.next.is_some());
+
+        // Enable mock Hyprland isolated output support.
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+
+        // 2. Primary session + 3 concurrent isolated sessions coexist with zero LeaseBusy collisions.
+        let primary_sid = match engine
+            .handle(
+                Some(10),
+                None,
+                Some("primary-user"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        {
+            RpcResult::Session { lease, .. } => {
+                assert_eq!(lease.output_name, None);
+                lease.session_id
+            }
+            other => panic!("expected primary Session, got {other:?}"),
+        };
+
+        let mut iso_sessions = Vec::new();
+        for (cid, name, out_name) in [
+            (101u64, "worker-a", Some("AD-worker-a")),
+            (102u64, "worker-b", Some("AD-worker-b")),
+            (103u64, "worker-c", None),
+        ] {
+            let RpcResult::Session { lease, .. } = engine
+                .handle(
+                    Some(cid),
+                    None,
+                    Some(name),
+                    RpcMethod::SessionStart(SessionStartParams {
+                        isolated_output: true,
+                        output_name: out_name.map(str::to_string),
+                        ..SessionStartParams::default()
+                    }),
+                )
+                .unwrap()
+            else {
+                panic!("expected isolated Session");
+            };
+            assert!(lease.output_name.is_some());
+            assert_eq!(lease.display_index, Some(0));
+            iso_sessions.push((cid, lease.session_id, lease.output_name.unwrap()));
+        }
+
+        // Duplicate explicit output_name from another client is rejected with LeaseBusy.
+        let dup = engine
+            .handle(
+                Some(104),
+                None,
+                Some("worker-dup"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    output_name: Some("AD-worker-a".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(dup.code, ErrorCode::LeaseBusy);
+
+        // Status reports primary lease + all 3 concurrent isolated sessions.
+        let RpcResult::Status(st) = engine.handle(None, None, None, RpcMethod::Status).unwrap()
+        else {
+            panic!("expected Status");
+        };
+        assert_eq!(
+            st.active_lease.as_ref().map(|l| l.session_id.as_str()),
+            Some(primary_sid.as_str())
+        );
+        assert_eq!(st.isolated_sessions.len(), 3);
+
+        // 3. Concurrent sessions open apps, list windows, snapshot, screenshot, and act independently.
+        let (cid_a, sid_a, out_a) = &iso_sessions[0];
+        let (cid_b, sid_b, out_b) = &iso_sessions[1];
+
+        engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenApp {
+                        app: "ChromeA".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+        engine
+            .handle(
+                Some(*cid_b),
+                Some(sid_b),
+                Some("worker-b"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::OpenApp {
+                        app: "ChromeB".into(),
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap();
+
+        let RpcResult::Windows {
+            displays: da,
+            windows: wa,
+        } = engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::ListWindows(ListWindowsParams {
+                    app: None,
+                    include_displays: true,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Windows for A");
+        };
+        let RpcResult::Windows {
+            displays: db,
+            windows: wb,
+        } = engine
+            .handle(
+                Some(*cid_b),
+                Some(sid_b),
+                Some("worker-b"),
+                RpcMethod::ListWindows(ListWindowsParams {
+                    app: None,
+                    include_displays: true,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Windows for B");
+        };
+        assert_eq!(da.len(), 1);
+        assert_eq!(db.len(), 1);
+        assert_ne!(da[0].bounds.x, db[0].bounds.x);
+        assert_eq!(wa.len(), 1);
+        assert_eq!(wa[0].app.name, "ChromeA");
+        assert_eq!(wb.len(), 1);
+        assert_eq!(wb[0].app.name, "ChromeB");
+
+        // Screenshots are isolated per output (no shared FrameRing bleed).
+        let RpcResult::Screenshot(shot_a) = engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Screenshot A");
+        };
+        let RpcResult::Screenshot(shot_b) = engine
+            .handle(
+                Some(*cid_b),
+                Some(sid_b),
+                Some("worker-b"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Screenshot B");
+        };
+        assert_ne!(shot_a.hash, shot_b.hash);
+        assert_ne!(shot_a.display_bounds.x, shot_b.display_bounds.x);
+
+        // Snapshots and @eN refs are isolated per output.
+        let RpcResult::Snapshot(snap_a) = engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot A");
+        };
+        let RpcResult::Snapshot(snap_b) = engine
+            .handle(
+                Some(*cid_b),
+                Some(sid_b),
+                Some("worker-b"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot B");
+        };
+        assert_eq!(snap_a.app.name, "ChromeA");
+        assert_eq!(snap_b.app.name, "ChromeB");
+
+        let save_a = snap_a.root.children[1].ref_id.clone();
+        let act_a = match engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Click {
+                        target: Target::Ref { ref_id: save_a },
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: vec![],
+                        mode: ClickMode::Auto,
+                        confirm: false,
+                    }],
+                    after: PostAction::Diff,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        {
+            RpcResult::Act(r) => *r,
+            other => panic!("expected Act A, got {other:?}"),
+        };
+        assert_eq!(act_a.completed, 1);
+        assert!(act_a.diff.is_some());
+
+        // 4a. Cleanup on explicit SessionEnd removes worker A's output only.
+        let RpcResult::Released { message } = engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::SessionEnd,
+            )
+            .unwrap()
+        else {
+            panic!("expected Released");
+        };
+        assert!(message.contains(out_a));
+        assert!(
+            !backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key(out_a)
+        );
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key(out_b)
+        );
+
+        // 4b. Cleanup on client disconnect removes worker B's output immediately.
+        engine.on_client_disconnect(*cid_b);
+        assert!(
+            !backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key(out_b)
+        );
+
+        // 4c. Cleanup on lease timeout removes worker C's output and rejects stale session_id.
+        let (cid_c, sid_c, out_c) = &iso_sessions[2];
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key(out_c)
+        );
+        clock.advance(Duration::minutes(11));
+        assert!(engine.reap_expired_lease());
+        assert!(
+            !backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key(out_c)
+        );
+        let stale_err = engine
+            .handle(
+                Some(*cid_c),
+                Some(sid_c),
+                Some("worker-c"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::NotFound);
+
+        // 4d. Cleanup on explicit stop removes active isolated sessions and rejects with StoppedByUser.
+        let RpcResult::Session {
+            lease: stopped_lease,
+            ..
+        } = engine
+            .handle(
+                Some(201),
+                None,
+                Some("worker-stop"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    output_name: Some("AD-stop-me".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Session");
+        };
+        assert!(engine.trigger_stop(Some("owner")));
+        assert!(
+            !backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key("AD-stop-me")
+        );
+        let stopped_err = engine
+            .handle(
+                Some(201),
+                Some(&stopped_lease.session_id),
+                Some("worker-stop"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
+
+        // 4e. Cleanup on DesktopEngine Drop removes any still-active isolated outputs.
+        let _drop_lease = engine
+            .handle(
+                Some(202),
+                None,
+                Some("worker-drop"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    output_name: Some("AD-drop-me".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap();
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .contains_key("AD-drop-me")
+        );
+        drop(engine);
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .active_isolated_outputs
+                .is_empty(),
+            "dropping DesktopEngine must remove all remaining isolated outputs"
+        );
+        assert!(
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .removed_isolated_outputs
+                .iter()
+                .any(|n| n == "AD-drop-me")
+        );
     }
 }

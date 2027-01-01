@@ -43,6 +43,7 @@ pub const MAX_SECRET_AGENT_ID_CHARS: usize = 128;
 pub const MAX_SECRET_FIELDS: usize = 8;
 pub const MAX_SECRET_FIELD_NAME_CHARS: usize = 64;
 pub const MAX_SECRET_FIELD_LABEL_CHARS: usize = 128;
+pub const MAX_OUTPUT_NAME_CHARS: usize = 48;
 /// Maximum allowed secret prompt lifetime (24 h + 5 min clock-skew allowance).
 pub const MAX_SECRET_PROMPT_TTL_SECS: i64 = 86_400 + 300;
 /// Key used in `SecretPromptResult.values` when `fields` is omitted or empty.
@@ -503,6 +504,33 @@ pub struct ListWindowsParams {
     pub include_displays: bool,
 }
 
+/// Validate a compositor headless output name (e.g. `"AD-a1b2c3d4"` or `"worker-1"`).
+///
+/// Requires `1..=48` ASCII `[A-Za-z0-9_-]` characters starting with an ASCII alphanumeric
+/// character so the name can never be parsed as a CLI flag or inject shell/Lua syntax.
+pub fn validate_output_name(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_OUTPUT_NAME_CHARS
+        || !trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "output_name {raw:?} must be 1..={MAX_OUTPUT_NAME_CHARS} ASCII [A-Za-z0-9_-] chars starting with a letter or digit"
+            ),
+            "Pass a safe output name such as \"worker-1\" or omit output_name to auto-generate one.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStartParams {
     #[serde(default)]
@@ -511,6 +539,31 @@ pub struct SessionStartParams {
     pub apps: Option<Vec<String>>,
     #[serde(default)]
     pub wait_for_lease_ms: Option<u64>,
+    /// Request a dedicated per-session isolated headless virtual output (Linux/Hyprland:
+    /// `hyprctl output create headless <name>`), allowing concurrent sessions without focus
+    /// or window collisions. Cleaned up automatically on session end, disconnect, or timeout.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isolated_output: bool,
+    /// Optional explicit output name for the isolated headless output (implies
+    /// `isolated_output = true`; auto-generated as `AD-<short>` if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+}
+
+impl SessionStartParams {
+    /// Returns `true` when the caller requested a dedicated per-session isolated output.
+    #[must_use]
+    pub fn wants_isolated_output(&self) -> bool {
+        self.isolated_output || self.output_name.is_some()
+    }
+
+    /// Validate optional isolated output parameters.
+    pub fn validate(&self) -> Result<(), RpcError> {
+        if let Some(name) = self.output_name.as_deref() {
+            validate_output_name(name)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2499,5 +2552,69 @@ mod tests {
             .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn session_start_isolated_output_validation_and_backward_compat() {
+        // Legacy `/v1` JSON without `isolated_output` / `output_name` decodes cleanly.
+        let legacy: SessionStartParams =
+            serde_json::from_str(r#"{"reason":"test","apps":["Firefox"]}"#).unwrap();
+        assert!(!legacy.wants_isolated_output());
+        legacy.validate().unwrap();
+        let legacy_wire = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_wire.contains("isolated_output"));
+        assert!(!legacy_wire.contains("output_name"));
+
+        // Explicit `output_name` implies `wants_isolated_output()`.
+        let named = SessionStartParams {
+            output_name: Some("worker-1".into()),
+            ..SessionStartParams::default()
+        };
+        assert!(named.wants_isolated_output());
+        named.validate().unwrap();
+        assert_eq!(
+            validate_output_name("  AD_worker-2  ").unwrap(),
+            "AD_worker-2"
+        );
+
+        // Reject unsafe or flag-like output names.
+        for bad in [
+            "",
+            "   ",
+            "-flag",
+            "_leading",
+            "has space",
+            "semi;colon",
+            "quote\"bad",
+            "slash/bad",
+            &"a".repeat(MAX_OUTPUT_NAME_CHARS + 1),
+        ] {
+            assert_eq!(
+                validate_output_name(bad).unwrap_err().code,
+                ErrorCode::InvalidInput,
+                "should reject {bad:?}"
+            );
+            let p = SessionStartParams {
+                output_name: Some(bad.into()),
+                ..SessionStartParams::default()
+            };
+            assert_eq!(p.validate().unwrap_err().code, ErrorCode::InvalidInput);
+        }
+
+        // Legacy LeaseInfo / HostStatus JSON without new optional fields decodes cleanly.
+        let lease: LeaseInfo = serde_json::from_str(
+            r#"{
+                "session_id": "s1",
+                "owner": "agent",
+                "acquired_at": "2027-01-01T00:00:00Z",
+                "expires_at": "2027-01-01T00:10:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(lease.output_name, None);
+        assert_eq!(lease.display_index, None);
+        let lease_wire = serde_json::to_string(&lease).unwrap();
+        assert!(!lease_wire.contains("output_name"));
+        assert!(!lease_wire.contains("display_index"));
     }
 }

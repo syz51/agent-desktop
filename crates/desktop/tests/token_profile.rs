@@ -571,6 +571,7 @@ fn offline_mcp_token_budgets_stay_under_ceilings() {
                 policy_mode: PolicyMode::Open,
                 active_lease: None,
                 displays: 2,
+                isolated_sessions: vec![],
             }),
             error: None,
         },

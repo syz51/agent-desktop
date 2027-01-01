@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use desktop_core::menu::{
@@ -165,54 +165,86 @@ pub struct AtSpiRefEntry {
 
 /// Thread-safe LRU store mapping `@eN` element IDs from the most recent snapshots to AT-SPI2
 /// object addresses or X11 fallback refs.
-#[derive(Default)]
+///
+/// Scopes ref LRU windows by the active per-session isolated output (when present) while using a
+/// shared monotonic `@eN` allocator so concurrent sessions on distinct outputs never evict or
+/// cross-resolve each other's `@eN` handles.
 pub struct LinuxRefStore {
-    inner: Mutex<SnapshotRefLru<AtSpiRefEntry>>,
+    capacity: usize,
+    next_ref_seq: AtomicUsize,
+    scopes: Mutex<HashMap<Option<String>, SnapshotRefLru<AtSpiRefEntry>>>,
+}
+
+impl Default for LinuxRefStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinuxRefStore {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(desktop_core::DEFAULT_REF_SNAPSHOT_CAPACITY)
     }
 
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            inner: Mutex::new(SnapshotRefLru::with_capacity(capacity)),
+            capacity: capacity.max(1),
+            next_ref_seq: AtomicUsize::new(1),
+            scopes: Mutex::new(HashMap::new()),
         }
     }
 
+    fn current_scope_key() -> Option<String> {
+        desktop_core::current_session_output().map(|o| o.name)
+    }
+
     pub fn alloc_ref_start(&self, count: usize) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .alloc_ref_start(count)
+        let n = count.max(1);
+        self.next_ref_seq.fetch_add(n, Ordering::Relaxed)
     }
 
     pub fn insert(&self, snapshot_id: impl Into<String>, entries: HashMap<String, AtSpiRefEntry>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let key = Self::current_scope_key();
+        let cap = self.capacity;
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes
+            .entry(key)
+            .or_insert_with(|| SnapshotRefLru::with_capacity(cap))
             .insert(snapshot_id, entries);
     }
 
     pub fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
-        self.inner
+        let key = Self::current_scope_key();
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lru) = scopes.get_mut(&key) {
+            lru.alias_refs(snapshot_id, aliases);
+        }
+    }
+
+    /// Discard all cached `@eN` refs owned by an isolated output when that session ends.
+    pub fn remove_scope(&self, output_name: &str) {
+        self.scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .alias_refs(snapshot_id, aliases);
+            .remove(&Some(output_name.to_string()));
     }
 
     pub fn get(&self, ref_id: &str) -> Result<AtSpiRefEntry, RpcError> {
-        let mut lru = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        lru.get(ref_id).cloned().ok_or_else(|| {
-            RpcError::with_next(
-                ErrorCode::StaleRef,
-                format!("unknown or stale element ref {ref_id:?}"),
-                "Take a fresh snapshot to obtain current @eN element refs.",
-            )
-        })
+        let key = Self::current_scope_key();
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes
+            .get_mut(&key)
+            .and_then(|lru| lru.get(ref_id))
+            .cloned()
+            .ok_or_else(|| {
+                RpcError::with_next(
+                    ErrorCode::StaleRef,
+                    format!("unknown or stale element ref {ref_id:?}"),
+                    "Take a fresh snapshot to obtain current @eN element refs.",
+                )
+            })
     }
 
     /// Return the cached [`ResolvedRef`] without issuing AT-SPI2 D-Bus probes.
@@ -10489,5 +10521,104 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| !n.is_empty())
         );
+    }
+
+    #[test]
+    fn linux_ref_store_isolates_concurrent_session_outputs_without_cross_eviction() {
+        let store = LinuxRefStore::new();
+        let make_output = |name: &str, id: i64| desktop_core::SessionOutput {
+            name: name.into(),
+            monitor_id: Some(id),
+            display_index: Some(0),
+            workspace_id: Some(10 + id),
+            workspace_name: Some(format!("{}", 10 + id)),
+            bounds: Some(Rect {
+                x: 1920.0 * id as f64,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+        let make_entry = |ref_id: &str, app_name: &str, wid: u32| AtSpiRefEntry {
+            ref_id: ref_id.into(),
+            bus_name: format!(":1.{wid}"),
+            object_path: format!("/org/a11y/atspi/accessible/{wid}"),
+            app: AppInfo {
+                name: app_name.into(),
+                bundle_id: None,
+                pid: Some(1000 + wid),
+                path: None,
+                running: true,
+            },
+            window_id: Some(wid),
+            bounds: Some(Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 80.0,
+                height: 28.0,
+            }),
+            actions: vec![ElementAction::Press],
+            is_password: false,
+            wayland_transform: None,
+        };
+
+        // Simulate 4 concurrent isolated workers (exceeding the default 3-slot LRU capacity).
+        let mut refs_by_worker = Vec::new();
+        for idx in 1..=4usize {
+            let out = make_output(&format!("AD-worker-{idx}"), idx as i64);
+            let _guard = desktop_core::enter_session_output_scope(Some(out));
+            let start = store.alloc_ref_start(2);
+            let ref_id = format!("@e{start}");
+            store.insert(
+                format!("snap-w{idx}"),
+                HashMap::from([(
+                    ref_id.clone(),
+                    make_entry(&ref_id, &format!("Browser-{idx}"), idx as u32),
+                )]),
+            );
+            refs_by_worker.push((format!("AD-worker-{idx}"), ref_id));
+        }
+
+        // Every worker's ref remains live (zero cross-eviction) and invisible to other workers.
+        for (idx, (out_name, ref_id)) in refs_by_worker.iter().enumerate() {
+            let _guard = desktop_core::enter_session_output_scope(Some(make_output(
+                out_name,
+                (idx + 1) as i64,
+            )));
+            let entry = store.get(ref_id).expect("own ref must remain valid");
+            assert_eq!(entry.app.name, format!("Browser-{}", idx + 1));
+
+            let (_, other_ref) = &refs_by_worker[(idx + 1) % refs_by_worker.len()];
+            assert_eq!(
+                store.get(other_ref).unwrap_err().code,
+                ErrorCode::StaleRef,
+                "worker must not resolve another session output's ref"
+            );
+        }
+
+        // Primary unscoped session also cannot resolve isolated worker refs.
+        assert_eq!(
+            store.get(&refs_by_worker[0].1).unwrap_err().code,
+            ErrorCode::StaleRef
+        );
+
+        // Removing worker 1's scope drops only worker 1's refs without touching workers 2..4.
+        store.remove_scope("AD-worker-1");
+        {
+            let _guard =
+                desktop_core::enter_session_output_scope(Some(make_output("AD-worker-1", 1)));
+            assert_eq!(
+                store.get(&refs_by_worker[0].1).unwrap_err().code,
+                ErrorCode::StaleRef
+            );
+        }
+        {
+            let _guard =
+                desktop_core::enter_session_output_scope(Some(make_output("AD-worker-2", 2)));
+            assert_eq!(
+                store.get(&refs_by_worker[1].1).unwrap().app.name,
+                "Browser-2"
+            );
+        }
     }
 }

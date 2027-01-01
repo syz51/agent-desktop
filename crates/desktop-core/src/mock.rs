@@ -12,8 +12,8 @@ use desktop_proto::{
 
 use crate::backend::{
     ActionBatchGuard, AnnotateBox, FastFindResult, OccludingOverlay, PlatformBackend, RawFrame,
-    RawScreenshot, ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, StepExecInfo, Timestamp,
-    VisualSample, VisualSource,
+    RawScreenshot, ResolvedOverlayItem, ResolvedRef, SecretPromptCancel, SessionOutput,
+    StepExecInfo, Timestamp, VisualSample, VisualSource, current_session_output,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::kill_switch::{EscKillSwitch, PauseReason, YieldPause};
@@ -183,6 +183,15 @@ pub struct MockState {
     pub batch_drop_count: usize,
     pub batch_flush_count: usize,
     pub batch_discard_count: usize,
+    pub supports_isolated_outputs: bool,
+    pub fail_create_isolated_output: bool,
+    pub next_isolated_monitor_id: i64,
+    pub active_isolated_outputs: std::collections::BTreeMap<String, SessionOutput>,
+    pub created_isolated_outputs: Vec<String>,
+    pub removed_isolated_outputs: Vec<String>,
+    pub isolated_output_windows: std::collections::HashMap<String, Vec<WindowInfo>>,
+    pub isolated_output_refs: std::collections::HashMap<String, crate::SnapshotRefLru<ResolvedRef>>,
+    pub isolated_output_actions: Vec<(Option<String>, String)>,
 }
 
 pub struct MockBackend {
@@ -268,6 +277,7 @@ impl MockBackend {
                 "mock snapshot failure",
             ));
         }
+        let active_output = current_session_output();
         let seq = if store_refs {
             st.snapshot_seq += 1;
             st.snapshot_seq
@@ -279,10 +289,15 @@ impl MockBackend {
         let truncated = st.snapshot_truncated;
         let use_lru = st.lru_refs.is_some();
         let ref_start = if store_refs {
-            st.lru_refs
-                .as_mut()
-                .map(|lru| lru.alloc_ref_start(if gone { 2 } else { 3 }))
-                .unwrap_or(1)
+            if let Some(ref out) = active_output {
+                let lru = st.isolated_output_refs.entry(out.name.clone()).or_default();
+                lru.alloc_ref_start(if gone { 2 } else { 3 })
+            } else {
+                st.lru_refs
+                    .as_mut()
+                    .map(|lru| lru.alloc_ref_start(if gone { 2 } else { 3 }))
+                    .unwrap_or(1)
+            }
         } else {
             1
         };
@@ -298,6 +313,38 @@ impl MockBackend {
                 .ok_or_else(|| {
                     RpcError::new(ErrorCode::NotFound, format!("app {app_q:?} not found"))
                 })?
+        } else if let Some(ref out) = active_output {
+            all_wins.into_iter().next().unwrap_or_else(|| {
+                let bounds = out.bounds.unwrap_or(Rect {
+                    x: 1920.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                });
+                WindowInfo {
+                    id: 1000 + out.monitor_id.unwrap_or(1) as u32,
+                    title: format!("Output {}", out.name),
+                    app: AppInfo {
+                        name: format!("App-{}", out.name),
+                        bundle_id: Some(format!("com.example.{}", out.name.to_ascii_lowercase())),
+                        pid: Some(2000 + out.monitor_id.unwrap_or(1) as u32),
+                        path: None,
+                        running: true,
+                    },
+                    bounds: Rect {
+                        x: bounds.x + 20.0,
+                        y: bounds.y + 20.0,
+                        width: 1200.0,
+                        height: 800.0,
+                    },
+                    layer: 0,
+                    alpha: 1.0,
+                    focused: true,
+                    minimized: false,
+                    on_screen: true,
+                    display_index: Some(0),
+                }
+            })
         } else {
             sample_window()
         };
@@ -359,7 +406,7 @@ impl MockBackend {
         } else {
             "ephemeral".into()
         };
-        if use_lru && store_refs {
+        if (use_lru || active_output.is_some()) && store_refs {
             let mut map = std::collections::HashMap::new();
             map.insert(
                 root_ref.clone(),
@@ -393,7 +440,13 @@ impl MockBackend {
                     },
                 );
             }
-            if let Some(lru) = self.state.lock().unwrap().lru_refs.as_mut() {
+            let mut st = self.state.lock().unwrap();
+            if let Some(ref out) = active_output {
+                st.isolated_output_refs
+                    .entry(out.name.clone())
+                    .or_default()
+                    .insert(snapshot_id.clone(), map);
+            } else if let Some(lru) = st.lru_refs.as_mut() {
                 lru.insert(snapshot_id.clone(), map);
             }
         }
@@ -589,6 +642,14 @@ impl RawFrame for MockRawFrame {
 
 impl MockBackend {
     fn all_windows(&self) -> Vec<WindowInfo> {
+        if let Some(out) = current_session_output() {
+            let st = self.state.lock().unwrap();
+            return st
+                .isolated_output_windows
+                .get(&out.name)
+                .cloned()
+                .unwrap_or_default();
+        }
         let mut wins = vec![sample_window()];
         wins.extend(self.state.lock().unwrap().extra_windows.iter().cloned());
         wins
@@ -600,6 +661,7 @@ impl MockBackend {
         _focus_mode: FocusMode,
         count_raw: bool,
     ) -> Result<MockRawFrame, RpcError> {
+        let active_output = current_session_output();
         let all_wins = self.all_windows();
         let mut st = self.state.lock().unwrap();
         if count_raw {
@@ -611,11 +673,25 @@ impl MockBackend {
                 "mock capture failure",
             ));
         }
-        let bytes = st.screenshot_bytes.clone();
+        let bytes = if let Some(ref out) = active_output {
+            format!("mock-isolated-jpeg:{}", out.name).into_bytes()
+        } else {
+            st.screenshot_bytes.clone()
+        };
         let visual_sig = st.visual_sig;
         let win_capture_size = st.window_capture_size;
         let disp_capture_size = st.display_capture_size;
         drop(st);
+        let default_display_bounds =
+            active_output
+                .as_ref()
+                .and_then(|o| o.bounds)
+                .unwrap_or(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                });
         let (width, height, display_bounds) = match target {
             ScreenshotTarget::Window { window_id } => {
                 let win = all_wins
@@ -629,17 +705,14 @@ impl MockBackend {
                     })?;
                 if let Some((w, h)) = win_capture_size {
                     (w, h, win.bounds)
-                } else {
+                } else if active_output.is_some() {
                     (
-                        1440,
-                        900,
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1440.0,
-                            height: 900.0,
-                        },
+                        win.bounds.width.round().max(1.0) as u32,
+                        win.bounds.height.round().max(1.0) as u32,
+                        win.bounds,
                     )
+                } else {
+                    (1440, 900, default_display_bounds)
                 }
             }
             ScreenshotTarget::App { app } => {
@@ -651,17 +724,14 @@ impl MockBackend {
                 })?;
                 if let Some((w, h)) = win_capture_size {
                     (w, h, win.bounds)
-                } else {
+                } else if active_output.is_some() {
                     (
-                        1440,
-                        900,
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1440.0,
-                            height: 900.0,
-                        },
+                        win.bounds.width.round().max(1.0) as u32,
+                        win.bounds.height.round().max(1.0) as u32,
+                        win.bounds,
                     )
+                } else {
+                    (1440, 900, default_display_bounds)
                 }
             }
             ScreenshotTarget::Region {
@@ -681,17 +751,15 @@ impl MockBackend {
                 },
             ),
             _ => {
-                let (dw, dh) = disp_capture_size.unwrap_or((1440, 900));
-                (
-                    dw,
-                    dh,
-                    Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 1440.0,
-                        height: 900.0,
-                    },
-                )
+                let (dw, dh) = if active_output.is_some() {
+                    (
+                        default_display_bounds.width.round().max(1.0) as u32,
+                        default_display_bounds.height.round().max(1.0) as u32,
+                    )
+                } else {
+                    disp_capture_size.unwrap_or((1440, 900))
+                };
+                (dw, dh, default_display_bounds)
             }
         };
         Ok(MockRawFrame {
@@ -763,6 +831,78 @@ impl PlatformBackend for MockBackend {
 
     fn invalidate_caches(&self) {
         self.state.lock().unwrap().invalidate_caches_count += 1;
+    }
+
+    fn create_session_output(
+        &self,
+        session_id: &str,
+        requested_name: Option<&str>,
+    ) -> Result<SessionOutput, RpcError> {
+        let mut st = self.state.lock().unwrap();
+        if !st.supports_isolated_outputs {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                "per-session isolated headless outputs are only supported on Linux Hyprland sessions",
+                "Omit isolated_output on macOS/X11/Xvfb, or run desktopd inside Hyprland on Linux.",
+            ));
+        }
+        if st.fail_create_isolated_output {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "mock create_session_output failed",
+            ));
+        }
+        let name = match requested_name {
+            Some(raw) => desktop_proto::validate_output_name(raw)?,
+            None => {
+                let short: String = session_id
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .take(8)
+                    .collect();
+                format!("AD-{}", if short.is_empty() { "sess" } else { &short })
+            }
+        };
+        if st
+            .active_isolated_outputs
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&name))
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::LeaseBusy,
+                format!("mock isolated output {name:?} already exists"),
+                "Choose a different output_name or omit it to auto-generate one.",
+            ));
+        }
+        st.next_isolated_monitor_id += 1;
+        let mon_id = st.next_isolated_monitor_id;
+        let bounds = Rect {
+            x: 1920.0 * (mon_id as f64),
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let output = SessionOutput {
+            name: name.clone(),
+            monitor_id: Some(mon_id),
+            display_index: Some(0),
+            workspace_id: Some(100 + mon_id),
+            workspace_name: Some(format!("ws-{mon_id}")),
+            bounds: Some(bounds),
+        };
+        st.active_isolated_outputs
+            .insert(name.clone(), output.clone());
+        st.created_isolated_outputs.push(name);
+        Ok(output)
+    }
+
+    fn remove_session_output(&self, output: &SessionOutput) -> Result<(), RpcError> {
+        let mut st = self.state.lock().unwrap();
+        st.active_isolated_outputs.remove(&output.name);
+        st.isolated_output_windows.remove(&output.name);
+        st.isolated_output_refs.remove(&output.name);
+        st.removed_isolated_outputs.push(output.name.clone());
+        Ok(())
     }
 
     fn set_overlay(&self, text: Option<&str>) {
@@ -901,6 +1041,30 @@ impl PlatformBackend for MockBackend {
     }
 
     fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
+        if let Some(out) = current_session_output() {
+            let st = self.state.lock().unwrap();
+            let live = st.active_isolated_outputs.get(&out.name).ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("mock session output {:?} no longer active", out.name),
+                )
+            })?;
+            let bounds = live.bounds.unwrap_or(Rect {
+                x: 1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            });
+            return Ok(vec![DisplayInfo {
+                index: 0,
+                id: live.monitor_id.unwrap_or(1) as u32,
+                main: true,
+                bounds,
+                pixel_width: bounds.width.round().max(1.0) as u32,
+                pixel_height: bounds.height.round().max(1.0) as u32,
+                scale: 1.0,
+            }]);
+        }
         let mut out = vec![DisplayInfo {
             index: 0,
             id: 1,
@@ -915,7 +1079,25 @@ impl PlatformBackend for MockBackend {
             pixel_height: 1800,
             scale: 2.0,
         }];
-        out.extend(self.state.lock().unwrap().extra_displays.clone());
+        let st = self.state.lock().unwrap();
+        out.extend(st.extra_displays.clone());
+        for iso in st.active_isolated_outputs.values() {
+            let bounds = iso.bounds.unwrap_or(Rect {
+                x: 1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            });
+            out.push(DisplayInfo {
+                index: out.len() as u32,
+                id: iso.monitor_id.unwrap_or(out.len() as i64) as u32,
+                main: false,
+                bounds,
+                pixel_width: bounds.width.round().max(1.0) as u32,
+                pixel_height: bounds.height.round().max(1.0) as u32,
+                scale: 1.0,
+            });
+        }
         Ok(out)
     }
 
@@ -994,11 +1176,57 @@ impl PlatformBackend for MockBackend {
     }
 
     fn open_app(&self, app: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
+        let active_output = current_session_output();
         let all_wins = self.all_windows();
         let matched = best_matching_window(&all_wins, app).map(|w| w.app.clone());
         let mut st = self.state.lock().unwrap();
         st.open_app_calls.push((app.to_string(), focus_mode));
         st.actions_log.push(format!("open:{app}:{focus_mode:?}"));
+        st.isolated_output_actions.push((
+            active_output.as_ref().map(|o| o.name.clone()),
+            format!("open_app:{app}"),
+        ));
+        if let Some(out) = active_output {
+            if let Some(existing) = matched {
+                return Ok(existing);
+            }
+            let bounds = out.bounds.unwrap_or(Rect {
+                x: 1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            });
+            let list = st
+                .isolated_output_windows
+                .entry(out.name.clone())
+                .or_default();
+            let wid = 2000 + (out.monitor_id.unwrap_or(1) as u32) * 100 + (list.len() as u32) + 1;
+            let info = AppInfo {
+                name: app.into(),
+                bundle_id: Some(format!("com.example.{}", app.to_ascii_lowercase())),
+                pid: Some(5000 + wid),
+                path: None,
+                running: true,
+            };
+            list.push(WindowInfo {
+                id: wid,
+                title: format!("{app} on {}", out.name),
+                app: info.clone(),
+                bounds: Rect {
+                    x: bounds.x + 10.0,
+                    y: bounds.y + 10.0,
+                    width: 1280.0,
+                    height: 800.0,
+                },
+                layer: 0,
+                alpha: 1.0,
+                focused: true,
+                minimized: false,
+                on_screen: true,
+                display_index: Some(0),
+            });
+            return Ok(info);
+        }
         Ok(matched.unwrap_or(AppInfo {
             name: app.into(),
             bundle_id: None,
@@ -1191,12 +1419,18 @@ impl PlatformBackend for MockBackend {
     }
 
     fn alias_snapshot_refs(&self, snapshot_id: &str, aliases: &[(String, String)]) {
-        if let Some(lru) = self.state.lock().unwrap().lru_refs.as_mut() {
+        let mut st = self.state.lock().unwrap();
+        if let Some(out) = current_session_output() {
+            if let Some(lru) = st.isolated_output_refs.get_mut(&out.name) {
+                lru.alias_refs(snapshot_id, aliases);
+            }
+        } else if let Some(lru) = st.lru_refs.as_mut() {
             lru.alias_refs(snapshot_id, aliases);
         }
     }
 
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedRef, RpcError> {
+        let active_output = current_session_output();
         let mut st = self.state.lock().unwrap();
         if let Some(err) = st.resolve_ref_error.clone() {
             return Err(err);
@@ -1206,6 +1440,25 @@ impl PlatformBackend for MockBackend {
                 ErrorCode::StaleRef,
                 "@e3 is no longer present",
             ));
+        }
+        if let Some(ref out) = active_output {
+            let mut resolved = st
+                .isolated_output_refs
+                .get_mut(&out.name)
+                .and_then(|lru| lru.get(ref_id))
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::with_next(
+                        ErrorCode::StaleRef,
+                        format!(
+                            "unknown or expired element ref {ref_id:?} on output {:?}",
+                            out.name
+                        ),
+                        "Take a fresh snapshot or find call on this isolated session to obtain current @eN refs.",
+                    )
+                })?;
+            resolved.ref_id = ref_id.to_string();
+            return Ok(resolved);
         }
         if let Some(lru) = st.lru_refs.as_mut() {
             let mut resolved = lru.get(ref_id).cloned().ok_or_else(|| {
@@ -2689,7 +2942,7 @@ mod tests {
                 RpcMethod::SessionStart(SessionStartParams {
                     reason: Some("scoped".into()),
                     apps: Some(vec!["Safari".into()]),
-                    wait_for_lease_ms: None,
+                    ..SessionStartParams::default()
                 }),
             )
             .unwrap();
@@ -3951,7 +4204,7 @@ mod tests {
                 RpcMethod::SessionStart(SessionStartParams {
                     reason: Some("scoped".into()),
                     apps: Some(vec!["Notes".into()]),
-                    wait_for_lease_ms: None,
+                    ..SessionStartParams::default()
                 }),
             )
             .unwrap();
@@ -5012,7 +5265,7 @@ mod tests {
                 RpcMethod::SessionStart(SessionStartParams {
                     apps: Some(vec!["Google Chrome".into()]),
                     reason: Some("test scoped hint".into()),
-                    wait_for_lease_ms: None,
+                    ..SessionStartParams::default()
                 }),
             )
             .unwrap()
@@ -5201,7 +5454,7 @@ mod tests {
                 RpcMethod::SessionStart(SessionStartParams {
                     apps: None,
                     reason: Some("confirm-deny-check".into()),
-                    wait_for_lease_ms: None,
+                    ..SessionStartParams::default()
                 }),
             )
             .unwrap_err();
@@ -6094,7 +6347,7 @@ mod tests {
                 RpcMethod::SessionStart(desktop_proto::SessionStartParams {
                     reason: Some("notes only".into()),
                     apps: Some(vec!["Notes".into()]),
-                    wait_for_lease_ms: None,
+                    ..desktop_proto::SessionStartParams::default()
                 }),
             )
             .unwrap();
@@ -6750,7 +7003,7 @@ mod tests {
                         "org.gnome.Nautilus".into(),
                         "org.mozilla.firefox".into(),
                     ]),
-                    wait_for_lease_ms: None,
+                    ..desktop_proto::SessionStartParams::default()
                 }),
             )
             .unwrap();
@@ -6860,7 +7113,7 @@ mod tests {
                 RpcMethod::SessionStart(desktop_proto::SessionStartParams {
                     reason: Some("firefox only".into()),
                     apps: Some(vec!["Firefox".into()]),
-                    wait_for_lease_ms: None,
+                    ..desktop_proto::SessionStartParams::default()
                 }),
             )
             .unwrap();

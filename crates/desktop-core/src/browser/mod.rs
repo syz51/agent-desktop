@@ -465,6 +465,19 @@ impl PlatformBackend for BrowserFastLaneBackend {
     fn invalidate_caches(&self) {
         self.inner.invalidate_caches();
     }
+    fn create_session_output(
+        &self,
+        session_id: &str,
+        requested_name: Option<&str>,
+    ) -> Result<crate::backend::SessionOutput, RpcError> {
+        self.inner.create_session_output(session_id, requested_name)
+    }
+    fn remove_session_output(
+        &self,
+        output: &crate::backend::SessionOutput,
+    ) -> Result<(), RpcError> {
+        self.inner.remove_session_output(output)
+    }
     fn set_overlay(&self, text: Option<&str>) {
         self.inner.set_overlay(text);
     }
