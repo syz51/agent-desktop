@@ -32,6 +32,14 @@ struct Cli {
     /// Target host ("local" or configured Tailscale peer name).
     #[arg(long, global = true)]
     host: Option<String>,
+    /// Target explicit session ID (e.g. an active isolated session shown by `desktop status`).
+    #[arg(
+        long,
+        global = true,
+        env = "DESKTOP_SESSION_ID",
+        value_parser = parse_non_empty_session
+    )]
+    session: Option<String>,
     /// Override local desktopd Unix socket path.
     #[arg(long, global = true, env = "DESKTOP_SOCKET")]
     socket: Option<PathBuf>,
@@ -242,19 +250,11 @@ enum Command {
     },
     /// Release an active desktop control session lease without triggering a stop cooldown.
     #[command(alias = "session-end")]
-    Release {
-        /// Optional explicit session ID to release (as shown by `desktop status`).
-        #[arg(long)]
-        session: Option<String>,
-    },
+    Release,
     /// Immediately stop any active desktop control session.
     Stop,
     /// Resume a yield-paused desktop control session without re-acquiring the lease.
-    Resume {
-        /// Optional explicit session ID to resume (as shown by `desktop status`).
-        #[arg(long)]
-        session: Option<String>,
-    },
+    Resume,
     /// Show or update opt-in policy mode.
     Policy {
         #[command(subcommand)]
@@ -881,6 +881,14 @@ enum WaitAction {
     },
 }
 
+fn parse_non_empty_session(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--session cannot be empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn parse_non_empty_path(raw: &str) -> std::result::Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1231,6 +1239,22 @@ fn build_env_filter(rust_log_override: Option<&str>, command: &Command) -> EnvFi
     }
 }
 
+async fn apply_explicit_session(
+    client: &DesktopClient,
+    host: Option<&str>,
+    session: Option<&str>,
+) -> Result<bool> {
+    let Some(raw) = session else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--session cannot be empty");
+    }
+    client.set_session_id(host, trimmed.to_string()).await;
+    Ok(true)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let env_filter = build_env_filter(std::env::var("RUST_LOG").ok().as_deref(), &cli.command);
@@ -1243,6 +1267,7 @@ fn main() -> Result<()> {
     let fleet = cli.fleet.unwrap_or_else(default_fleet_path);
     let explicit_host = cli.host.clone();
     let target_host = explicit_host.as_deref().unwrap_or("local").to_string();
+    let explicit_session = cli.session.clone();
 
     // Launch native macOS HUD directly on the process main thread (AppKit requirement),
     // with the Tokio runtime hosted on a dedicated background thread inside `run_hud`.
@@ -1286,14 +1311,19 @@ fn main() -> Result<()> {
             fleet.clone(),
             "cli",
         ));
+        let has_explicit_session = apply_explicit_session(
+            &client,
+            Some(target_host.as_str()),
+            explicit_session.as_deref(),
+        )
+        .await?;
         let result = run_cli_command(
             &client,
             cli.json,
             cli.command,
-            &socket,
-            &fleet,
             Some(target_host.as_str()),
             explicit_host.as_deref(),
+            has_explicit_session,
         )
         .await;
         client.disconnect_all_remotes().await;
@@ -1380,10 +1410,9 @@ async fn run_cli_command(
     client: &Arc<DesktopClient>,
     json_out: bool,
     command: Command,
-    socket: &std::path::Path,
-    fleet: &std::path::Path,
     host: Option<&str>,
     explicit_host: Option<&str>,
+    has_explicit_session: bool,
 ) -> Result<()> {
     match command {
         Command::Mcp => unreachable!(),
@@ -1401,7 +1430,7 @@ async fn run_cli_command(
         Command::Fleet {
             action: FleetAction::Init { port, force },
         } => {
-            init_fleet(fleet, port, force)?;
+            init_fleet(client.fleet_path(), port, force)?;
         }
         Command::Status => {
             let res = client.call(host, RpcMethod::Status).await?;
@@ -1843,14 +1872,9 @@ async fn run_cli_command(
                 }
             }
         }
-        Command::Release { session } => {
-            if let Some(sid) = session {
-                let trimmed = sid.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!("--session cannot be empty");
-                }
-                client.set_session_id(host, trimmed.to_string()).await;
-            } else if let RpcResult::Status(st) = client.call(host, RpcMethod::Status).await?
+        Command::Release => {
+            if !has_explicit_session
+                && let RpcResult::Status(st) = client.call(host, RpcMethod::Status).await?
                 && let Some(lease) = st.active_lease
             {
                 // A fresh CLI process has a new client_id, so look up the currently active lease
@@ -1877,14 +1901,9 @@ async fn run_cli_command(
                 );
             }
         }
-        Command::Resume { session } => {
-            if let Some(sid) = session {
-                let trimmed = sid.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!("--session cannot be empty");
-                }
-                client.set_session_id(host, trimmed.to_string()).await;
-            } else if let RpcResult::Status(st) = client.call(host, RpcMethod::Status).await?
+        Command::Resume => {
+            if !has_explicit_session
+                && let RpcResult::Status(st) = client.call(host, RpcMethod::Status).await?
                 && let Some(lease) = st.active_lease
             {
                 // A fresh CLI process has a new client_id, so look up the currently active lease
@@ -1978,7 +1997,7 @@ async fn run_cli_command(
             }
         }
         Command::Doctor => {
-            println!("socket: {}", socket.display());
+            println!("socket: {}", client.socket_path().display());
             match client.call(host, RpcMethod::Status).await {
                 Ok(RpcResult::Status(st)) => {
                     println!(
@@ -2957,40 +2976,28 @@ mod tests {
             .is_err()
         );
 
-        // `release` and `session-end` alias parse with optional --session.
+        // `release` and `session-end` alias parse with global --session.
         let cli_rel =
             Cli::try_parse_from(["desktop", "--host", "air", "release", "--session", "sid-42"])
                 .unwrap();
         assert_eq!(cli_rel.host.as_deref(), Some("air"));
-        assert!(matches!(
-            cli_rel.command,
-            Command::Release {
-                session: Some(ref s)
-            } if s == "sid-42"
-        ));
+        assert_eq!(cli_rel.session.as_deref(), Some("sid-42"));
+        assert!(matches!(cli_rel.command, Command::Release));
 
         let cli_alias = Cli::try_parse_from(["desktop", "session-end"]).unwrap();
-        assert!(matches!(
-            cli_alias.command,
-            Command::Release { session: None }
-        ));
+        assert!(cli_alias.session.is_none());
+        assert!(matches!(cli_alias.command, Command::Release));
 
         let cli_resume =
             Cli::try_parse_from(["desktop", "--host", "air", "resume", "--session", "sid-99"])
                 .unwrap();
         assert_eq!(cli_resume.host.as_deref(), Some("air"));
-        assert!(matches!(
-            cli_resume.command,
-            Command::Resume {
-                session: Some(ref s)
-            } if s == "sid-99"
-        ));
+        assert_eq!(cli_resume.session.as_deref(), Some("sid-99"));
+        assert!(matches!(cli_resume.command, Command::Resume));
 
         let cli_resume_default = Cli::try_parse_from(["desktop", "resume"]).unwrap();
-        assert!(matches!(
-            cli_resume_default.command,
-            Command::Resume { session: None }
-        ));
+        assert!(cli_resume_default.session.is_none());
+        assert!(matches!(cli_resume_default.command, Command::Resume));
     }
 
     #[test]
@@ -4164,6 +4171,376 @@ mod tests {
                 "linux-box  ONLINE  ( 12 ms)  demo-linux              Unlocked       ax=true sc=true  lease=alice  isolated=2\n",
                 "peer-off   OFFLINE (500 ms)  https://100.64.0.11:7777  (connection refused)",
             )
+        );
+    }
+
+    #[test]
+    fn global_session_flag_parses_before_and_after_subcommands_and_rejects_blank() {
+        use clap::CommandFactory as _;
+
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+        let session_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "session")
+            .expect("global --session argument should be registered on Cli");
+        assert!(session_arg.is_global_set());
+        assert_eq!(
+            session_arg.get_env(),
+            Some(std::ffi::OsStr::new("DESKTOP_SESSION_ID"))
+        );
+
+        let before_cases: &[&[&str]] = &[
+            &["desktop", "--session", "sid-iso-1", "windows"],
+            &["desktop", "--session", "sid-iso-1", "snapshot"],
+            &["desktop", "--session", "sid-iso-1", "find", "Save"],
+            &["desktop", "--session", "sid-iso-1", "screenshot"],
+            &["desktop", "--session", "sid-iso-1", "stream"],
+            &["desktop", "--session", "sid-iso-1", "act", "[]"],
+            &["desktop", "--session", "sid-iso-1", "read-text"],
+            &[
+                "desktop",
+                "--session",
+                "sid-iso-1",
+                "menu",
+                "Notes",
+                "File",
+                "New",
+            ],
+            &[
+                "desktop",
+                "--session",
+                "sid-iso-1",
+                "wait",
+                "exists",
+                "Save",
+            ],
+            &["desktop", "--session", "sid-iso-1", "overlay", "--clear"],
+            &["desktop", "--session", "sid-iso-1", "release"],
+            &["desktop", "--session", "sid-iso-1", "session-end"],
+            &["desktop", "--session", "sid-iso-1", "resume"],
+        ];
+        for argv in before_cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                cli.session.as_deref(),
+                Some("sid-iso-1"),
+                "pre-subcommand --session failed for {argv:?}"
+            );
+        }
+
+        let after_cases: &[&[&str]] = &[
+            &["desktop", "windows", "--session", "sid-iso-2"],
+            &["desktop", "snapshot", "--session", "sid-iso-2"],
+            &["desktop", "find", "Save", "--session", "sid-iso-2"],
+            &["desktop", "screenshot", "--session", "sid-iso-2"],
+            &["desktop", "stream", "--fps", "4", "--session", "sid-iso-2"],
+            &["desktop", "act", "[]", "--session", "sid-iso-2"],
+            &["desktop", "read-text", "--session", "sid-iso-2"],
+            &[
+                "desktop",
+                "menu",
+                "Notes",
+                "File",
+                "New",
+                "--session",
+                "sid-iso-2",
+            ],
+            &[
+                "desktop",
+                "wait",
+                "exists",
+                "Save",
+                "--session",
+                "sid-iso-2",
+            ],
+            &["desktop", "overlay", "--clear", "--session", "sid-iso-2"],
+            &["desktop", "release", "--session", "sid-iso-2"],
+            &["desktop", "session-end", "--session", "sid-iso-2"],
+            &["desktop", "resume", "--session", "sid-iso-2"],
+        ];
+        for argv in after_cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                cli.session.as_deref(),
+                Some("sid-iso-2"),
+                "post-subcommand --session failed for {argv:?}"
+            );
+        }
+
+        // Surrounding whitespace is trimmed cleanly.
+        let trimmed =
+            Cli::try_parse_from(["desktop", "windows", "--session", "  sid-trimmed  "]).unwrap();
+        assert_eq!(trimmed.session.as_deref(), Some("sid-trimmed"));
+
+        // Blank or whitespace-only --session is rejected with `--session cannot be empty`.
+        for invalid in [
+            ["desktop", "--session", "", "windows"].as_slice(),
+            ["desktop", "--session", "   ", "stream"].as_slice(),
+            ["desktop", "windows", "--session", ""].as_slice(),
+            ["desktop", "release", "--session", "  "].as_slice(),
+            ["desktop", "resume", "--session", ""].as_slice(),
+        ] {
+            let err = Cli::try_parse_from(invalid)
+                .expect_err(&format!("expected blank --session to fail for {invalid:?}"));
+            assert!(
+                err.to_string().contains("--session cannot be empty"),
+                "unexpected error for {invalid:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_explicit_session_validates_and_propagates_session_id_over_uds() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock_path = dir.path().join("desktopd.sock");
+        let fleet_path = dir.path().join("fleet.toml");
+
+        // Direct validation check on `apply_explicit_session`.
+        let validation_client =
+            DesktopClient::new_with_fleet(sock_path.clone(), fleet_path.clone(), "cli-test");
+        assert!(
+            !apply_explicit_session(&validation_client, Some("local"), None)
+                .await
+                .unwrap()
+        );
+        for blank in ["", "   ", "\t\n"] {
+            let err = apply_explicit_session(&validation_client, Some("local"), Some(blank))
+                .await
+                .expect_err("blank session must fail");
+            assert!(
+                err.to_string().contains("--session cannot be empty"),
+                "unexpected error for {blank:?}: {err}"
+            );
+        }
+
+        // Mock UDS daemon recording `(session_id, method_name)` for each incoming RpcRequest.
+        type RecordedRpc = (Option<String>, &'static str);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let recorded: Arc<Mutex<Vec<RecordedRpc>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_conn = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let req: desktop_proto::RpcRequest =
+                            serde_json::from_str(line.trim()).unwrap();
+                        let kind = match &req.method {
+                            RpcMethod::Status => "status",
+                            RpcMethod::ListWindows(_) => "windows",
+                            RpcMethod::Stream(_) => "stream",
+                            RpcMethod::SessionEnd => "session_end",
+                            RpcMethod::Resume => "resume",
+                            _ => "other",
+                        };
+                        recorded_conn
+                            .lock()
+                            .unwrap()
+                            .push((req.session_id.clone(), kind));
+
+                        let is_stream = matches!(req.method, RpcMethod::Stream(_));
+                        let result = match req.method {
+                            RpcMethod::Status => RpcResult::Status(sample_host_status(
+                                Some(sample_lease("alice", "primary-lease-1", None, None)),
+                                vec![],
+                            )),
+                            RpcMethod::ListWindows(_) => RpcResult::Windows {
+                                displays: vec![],
+                                windows: vec![],
+                            },
+                            RpcMethod::Stream(params) => RpcResult::StreamStarted {
+                                subscriber_id: 1,
+                                target: params.target,
+                                max_fps: params.max_fps,
+                                format: params.format,
+                                metadata_only: params.metadata_only,
+                            },
+                            RpcMethod::SessionEnd => RpcResult::Released {
+                                message: "released".into(),
+                            },
+                            RpcMethod::Resume => RpcResult::Resumed {
+                                was_paused: false,
+                                message: "resumed".into(),
+                            },
+                            other => panic!("unexpected mock RPC method: {other:?}"),
+                        };
+                        let resp = desktop_proto::RpcResponse::ok(req.id, result);
+                        let mut encoded = serde_json::to_string(&resp).unwrap();
+                        encoded.push('\n');
+                        if write_half.write_all(encoded.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if is_stream {
+                            let ev = StreamEvent::Heartbeat {
+                                timestamp: chrono::Utc::now(),
+                                active_subscribers: 1,
+                                frames_emitted: 0,
+                            };
+                            let mut ev_line = serde_json::to_string(&ev).unwrap();
+                            ev_line.push('\n');
+                            let _ = write_half.write_all(ev_line.as_bytes()).await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Explicit `--session` propagates to RPC (`windows`), `stream`, and `release` without
+        //    overwriting with primary-lease `Status` lookup.
+        let client_iso = Arc::new(DesktopClient::new_with_fleet(
+            sock_path.clone(),
+            fleet_path.clone(),
+            "cli-test",
+        ));
+        let has_explicit =
+            apply_explicit_session(&client_iso, Some("local"), Some("  iso-sess-1  "))
+                .await
+                .unwrap();
+        assert!(has_explicit);
+
+        run_cli_command(
+            &client_iso,
+            true,
+            Command::Windows { app: None },
+            Some("local"),
+            None,
+            has_explicit,
+        )
+        .await
+        .unwrap();
+
+        run_cli_command(
+            &client_iso,
+            true,
+            Command::Stream {
+                target: None,
+                display: None,
+                window: None,
+                app: None,
+                fps: DEFAULT_STREAM_FPS,
+                format: CliImageFormat::Jpeg,
+                min_delta: DEFAULT_STREAM_MIN_DELTA,
+                out_dir: None,
+                metadata_only: true,
+                no_events: false,
+                heartbeat_ms: None,
+                max_events: Some(1),
+            },
+            Some("local"),
+            None,
+            has_explicit,
+        )
+        .await
+        .unwrap();
+
+        run_cli_command(
+            &client_iso,
+            true,
+            Command::Release,
+            Some("local"),
+            None,
+            has_explicit,
+        )
+        .await
+        .unwrap();
+
+        // 2. Omitted `--session` on `release` keeps backward-compatible primary-lease lookup.
+        let client_rel_default = Arc::new(DesktopClient::new_with_fleet(
+            sock_path.clone(),
+            fleet_path.clone(),
+            "cli-test",
+        ));
+        let has_explicit = apply_explicit_session(&client_rel_default, Some("local"), None)
+            .await
+            .unwrap();
+        assert!(!has_explicit);
+        run_cli_command(
+            &client_rel_default,
+            true,
+            Command::Release,
+            Some("local"),
+            None,
+            has_explicit,
+        )
+        .await
+        .unwrap();
+
+        // 3. Explicit `--session` on `resume` skips `Status` lookup; omitted `--session` looks up primary lease.
+        let client_res_iso = Arc::new(DesktopClient::new_with_fleet(
+            sock_path.clone(),
+            fleet_path.clone(),
+            "cli-test",
+        ));
+        let has_explicit =
+            apply_explicit_session(&client_res_iso, Some("local"), Some("iso-sess-2"))
+                .await
+                .unwrap();
+        run_cli_command(
+            &client_res_iso,
+            true,
+            Command::Resume,
+            Some("local"),
+            None,
+            has_explicit,
+        )
+        .await
+        .unwrap();
+
+        let client_res_default = Arc::new(DesktopClient::new_with_fleet(
+            sock_path.clone(),
+            fleet_path.clone(),
+            "cli-test",
+        ));
+        let has_explicit = apply_explicit_session(&client_res_default, Some("local"), None)
+            .await
+            .unwrap();
+        run_cli_command(
+            &client_res_default,
+            true,
+            Command::Resume,
+            Some("local"),
+            None,
+            has_explicit,
+        )
+        .await
+        .unwrap();
+
+        server.abort();
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                (Some("iso-sess-1".into()), "windows"),
+                (Some("iso-sess-1".into()), "stream"),
+                (Some("iso-sess-1".into()), "session_end"),
+                (None, "status"),
+                (Some("primary-lease-1".into()), "session_end"),
+                (Some("iso-sess-2".into()), "resume"),
+                (None, "status"),
+                (Some("primary-lease-1".into()), "resume"),
+            ]
         );
     }
 }
