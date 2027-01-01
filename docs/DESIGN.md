@@ -32,8 +32,8 @@ Legacy single-process pixel-click MCP servers proved local macOS clicking works,
 
 ```mermaid
 flowchart LR
-    subgraph Agents["Agent Hosts (T3 Code / Antigravity / Claude Code / CLI)"]
-        A1["Gemini 4 Neon / Claude / Codex"]
+    subgraph Agents["Agent Hosts (T3 Code / Antigravity / CLI / Claude Code - untested)"]
+        A1["Gemini 4 Neon / Codex / Claude (untested)"]
         MCP["MCP client (thin stdio, ~4 MB RSS)"]
         CLI["CLI (scripts & humans)"]
         A1 <--> MCP
@@ -69,6 +69,9 @@ flowchart LR
         D3 --> LIN
     end
 ```
+
+> [!NOTE]
+> **Claude / Claude Code (untested, as-is):** Listed only as standard stdio MCP examples. The maintainer does not use Claude, does not intend to test anything using Claude, and users can take any Claude references as they see fit.
 
 ### 2.2 Workspace & Crate Boundaries
 
@@ -148,7 +151,7 @@ Agents choose the cheapest perception level that answers their question:
 
 ```mermaid
 sequenceDiagram
-    participant LLM as Agent (Gemini 4 Neon / Claude)
+    participant LLM as Agent (Gemini 4 Neon / Claude, untested)
     participant MCP as MCP Client
     participant D as Daemon (target machine)
     participant OS as macOS / Linux Backend
@@ -164,6 +167,9 @@ sequenceDiagram
     D-->>MCP: {completed: 4/4, duration_ms: 118, snapshot: s43}
     MCP-->>LLM: Single compact tool result
 ```
+
+> [!NOTE]
+> **Claude (untested, as-is):** Shown only as an example MCP client. The maintainer does not use Claude, does not intend to test anything using Claude, and users can take it as they see fit.
 
 **Fastest tiered execution inside `act`:**
 
@@ -544,7 +550,7 @@ To make `desktop-copilot` operate as one unified collaborator across a multi-mac
 - **Phase 1 — Core + macOS Local (`proto`, `core`, `macos`, `daemon`, `cli+mcp`, packaging)**
   - Workspace scaffold, `PlatformBackend` trait, full `core` unit tests (injectable `Clock`, lease, batching, opt-in policy, AX pruning).
   - `macos` backend: `AXUIElement` snapshot/`find`/`menu`/`AXPress`/`AXSetValue`, Electron `AXManualAccessibility`, warm `ScreenCaptureKit` + ImageIO + `annotate: true` SoM, tiered `set_text` (AX → clipboard save/restore → `CGEvent`), `IOKit` display wake/keep-awake + lock detection, native `NSPanel` Stop overlay.
-  - `setup-signing.sh` + `build-app.sh` + LaunchAgent + live integration check script + drop-in MCP config replacement for Gemini/Antigravity & Claude Code.
+  - `setup-signing.sh` + `build-app.sh` + LaunchAgent + live integration check script + drop-in MCP config replacement for Gemini/Antigravity & Claude Code *(untested / as-is: the maintainer does not use Claude, does not intend to test anything using Claude, and users can take it as they see fit)*.
 - **Phase 2 — Multi-Machine Fleet (Tailscale RPC)**
   - Tailscale-bound HTTP/2 listener, Tailscale WhoIs + bearer token auth, `~/.config/<bin>/hosts.toml`, `list_hosts`, binary screenshot transfer, Pro ↔ Air end-to-end verification.
 - **Phase 3 — Linux & Headless Backend (`linux`)**
