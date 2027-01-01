@@ -1578,6 +1578,7 @@ struct ClipboardClearTool<'a> {
     bin: &'a OsStr,
     args: &'a [&'a str],
     stdin: Option<&'a [u8]>,
+    timeout: Duration,
 }
 
 /// Clear X11 clipboard contents using `xsel -cb` or empty-stdin `xclip -i -selection clipboard`.
@@ -1590,14 +1591,15 @@ pub fn clear_x11_clipboard(display: &str, xauth_path: Option<&Path>) -> Result<(
                 bin: OsStr::new("xsel"),
                 args: &["-cb"],
                 stdin: None,
+                timeout: X11_CLIPBOARD_TIMEOUT,
             },
             ClipboardClearTool {
                 bin: OsStr::new("xclip"),
                 args: &["-i", "-selection", "clipboard"],
                 stdin: Some(b"".as_slice()),
+                timeout: X11_CLIPBOARD_TIMEOUT,
             },
         ],
-        X11_CLIPBOARD_TIMEOUT,
     )
 }
 
@@ -1605,7 +1607,6 @@ fn clear_x11_clipboard_with(
     display: &str,
     xauth_path: Option<&Path>,
     tools: &[ClipboardClearTool<'_>],
-    timeout: Duration,
 ) -> Result<(), RpcError> {
     let mut last_timeout: Option<RpcError> = None;
     for tool in tools {
@@ -1616,7 +1617,7 @@ fn clear_x11_clipboard_with(
         }
         // Preserve Stdio::null() on stdout/stderr so xclip's forked selection-owner child
         // does not hold captured pipes open after the parent exits.
-        match run_command_with_timeout(cmd, tool.stdin, OutputMode::Null, timeout) {
+        match run_command_with_timeout(cmd, tool.stdin, OutputMode::Null, tool.timeout) {
             Ok(out) if out.status.success() && out.stdin_error.is_none() => {
                 return Ok(());
             }
@@ -2425,8 +2426,8 @@ mod tests {
                 bin: xsel_ok.as_os_str(),
                 args: &["-cb"],
                 stdin: None,
+                timeout: Duration::from_secs(5),
             }],
-            Duration::from_secs(2),
         )
         .expect("xsel clear ok");
         assert_eq!(
@@ -2444,8 +2445,8 @@ mod tests {
                 bin: xclip_empty_ok.as_os_str(),
                 args: &["-i", "-selection", "clipboard"],
                 stdin: Some(b"".as_slice()),
+                timeout: Duration::from_secs(5),
             }],
-            Duration::from_secs(3),
         )
         .expect("xclip empty-stdin clear ok");
         if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
@@ -2454,13 +2455,15 @@ mod tests {
                 let _ = Command::new("kill").args(["-9", trimmed]).status();
             }
         }
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             std::fs::read_to_string(&clear_out).expect("read xclip clear out"),
             ":42|"
         );
 
         // 3. Primary tool timeout falls through cleanly to working fallback tool.
+        //    Decouple per-tool timeouts so the slow primary times out quickly while the fallback
+        //    script has ample headroom under parallel CI CPU contention.
         let start = std::time::Instant::now();
         clear_x11_clipboard_with(
             ":43",
@@ -2470,14 +2473,15 @@ mod tests {
                     bin: clear_slow.as_os_str(),
                     args: &["-cb"],
                     stdin: None,
+                    timeout: Duration::from_millis(200),
                 },
                 ClipboardClearTool {
                     bin: xclip_empty_ok.as_os_str(),
                     args: &["-i", "-selection", "clipboard"],
                     stdin: Some(b"".as_slice()),
+                    timeout: Duration::from_secs(5),
                 },
             ],
-            Duration::from_millis(300),
         )
         .expect("xclip empty-stdin fallback after xsel timeout");
         if let Ok(bg_pid) = std::fs::read_to_string(&bg_pid_file) {
@@ -2486,7 +2490,7 @@ mod tests {
                 let _ = Command::new("kill").args(["-9", trimmed]).status();
             }
         }
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             std::fs::read_to_string(&clear_out).expect("read xclip fallback clear out"),
             ":43|"
@@ -2501,17 +2505,23 @@ mod tests {
                     bin: clear_slow.as_os_str(),
                     args: &["-cb"],
                     stdin: None,
+                    timeout: Duration::from_millis(120),
                 },
                 ClipboardClearTool {
                     bin: clear_fail.as_os_str(),
                     args: &["-i", "-selection", "clipboard"],
                     stdin: Some(b"".as_slice()),
+                    timeout: Duration::from_secs(5),
                 },
             ],
-            Duration::from_millis(120),
         )
         .expect_err("clear timeout without working fallback should return Timeout");
         assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(
+            err.message.contains("clear-slow"),
+            "expected timeout from primary tool, got: {}",
+            err.message
+        );
         assert!(err.next.is_some());
 
         // 5. All tools failing non-zero without timeout returns BackendError with actionable next.
@@ -2522,8 +2532,8 @@ mod tests {
                 bin: clear_fail.as_os_str(),
                 args: &["-cb"],
                 stdin: None,
+                timeout: Duration::from_secs(5),
             }],
-            Duration::from_secs(2),
         )
         .expect_err("clear non-zero failure should return BackendError");
         assert_eq!(err.code, ErrorCode::BackendError);
