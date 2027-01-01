@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
-use desktop_core::ActionBatchGuard;
+use desktop_core::{ActionBatchGuard, current_session_output};
 use desktop_proto::{FocusMode, Point};
 
 use crate::hyprland;
@@ -98,6 +100,16 @@ pub trait BatchFocusOps: Send + Sync {
     fn settle_delay(&self) -> Duration {
         DEFAULT_RESTORE_SETTLE
     }
+
+    /// Run the entire restore sequence under any platform serialization lock (e.g. Hyprland's
+    /// `seat_lock`) so cursor/focus restoration never races against a sibling isolated session's
+    /// in-flight HID step.
+    ///
+    /// Note: [`Self::capture`] must NOT acquire `seat_lock` because HID callers already hold
+    /// `seat_lock` when calling [`capture_if_needed`].
+    fn run_with_restore_lock(&self, f: &mut dyn FnMut()) {
+        f();
+    }
 }
 
 /// Live X11 implementation of [`BatchFocusOps`] reusing `LinuxBackend`'s cached `X11Session`.
@@ -180,7 +192,19 @@ impl BatchFocusOps for X11BatchFocusOps {
 }
 
 /// Live Hyprland Wayland implementation of [`BatchFocusOps`].
-pub(crate) struct HyprlandBatchFocusOps;
+///
+/// Serializes cursor/focus restore against `LinuxBackend::seat_lock` so concurrent isolated
+/// sessions never have an in-flight HID step interleaved with a sibling batch's restore, while
+/// leaving [`Self::capture`] lock-free because HID callers already hold `seat_lock` when capturing.
+pub(crate) struct HyprlandBatchFocusOps {
+    seat_lock: Arc<Mutex<()>>,
+}
+
+impl HyprlandBatchFocusOps {
+    pub(crate) fn new(seat_lock: Arc<Mutex<()>>) -> Self {
+        Self { seat_lock }
+    }
+}
 
 impl BatchFocusOps for HyprlandBatchFocusOps {
     fn capture(&self) -> CapturedFocusState {
@@ -213,6 +237,28 @@ impl BatchFocusOps for HyprlandBatchFocusOps {
         };
         let _ = hyprland::focus_window_address(addr);
     }
+
+    fn run_with_restore_lock(&self, f: &mut dyn FnMut()) {
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
+        f();
+    }
+}
+
+/// Scope key isolating active `FocusMode::Auto` action batches per execution thread and session
+/// output so concurrent isolated workers never overwrite each other's captured focus/cursor state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BatchFocusScopeKey {
+    thread_id: ThreadId,
+    output_name: Option<String>,
+}
+
+impl BatchFocusScopeKey {
+    fn current() -> Self {
+        Self {
+            thread_id: std::thread::current().id(),
+            output_name: current_session_output().map(|o| o.name),
+        }
+    }
 }
 
 /// Active batch-scoped `FocusMode::Auto` state held for the duration of a single `act` batch.
@@ -225,17 +271,47 @@ pub struct BatchFocusState {
     ops: Arc<dyn BatchFocusOps>,
 }
 
-pub type BatchFocusHandle = Arc<Mutex<Option<BatchFocusState>>>;
+/// Thread-safe handle storing active `FocusMode::Auto` batch focus state scoped per
+/// `(ThreadId, current_session_output)` so concurrent workers cannot clobber each other.
+#[derive(Clone, Default)]
+pub struct BatchFocusHandle(Arc<Mutex<HashMap<BatchFocusScopeKey, BatchFocusState>>>);
+
+impl BatchFocusHandle {
+    #[must_use]
+    pub fn has_active_batch_for_current_scope(&self) -> bool {
+        let key = BatchFocusScopeKey::current();
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    #[must_use]
+    pub fn active_batch_count(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_current_scope_saved(&self) -> bool {
+        let key = BatchFocusScopeKey::current();
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|bs| bs.saved)
+    }
+}
 
 #[must_use]
 pub fn new_batch_focus_handle() -> BatchFocusHandle {
-    Arc::new(Mutex::new(None))
+    BatchFocusHandle::default()
 }
 
 /// RAII guard returned by `LinuxBackend::begin_action_batch` for interactive `FocusMode::Auto`
 /// batches.
 pub struct BatchFocusGuard {
     id: u64,
+    scope_key: BatchFocusScopeKey,
     handle: BatchFocusHandle,
 }
 
@@ -249,19 +325,24 @@ pub fn begin_action_batch_with_ops(
     if focus_mode != FocusMode::Auto {
         return None;
     }
+    let scope_key = BatchFocusScopeKey::current();
     let id = NEXT_BATCH_FOCUS_ID.fetch_add(1, Ordering::Relaxed);
-    let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(BatchFocusState {
-        id,
-        focus_mode,
-        saved: false,
-        captured: None,
-        stop,
-        ops,
-    });
+    let mut guard = handle.0.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        scope_key.clone(),
+        BatchFocusState {
+            id,
+            focus_mode,
+            saved: false,
+            captured: None,
+            stop,
+            ops,
+        },
+    );
     Some(Box::new(BatchFocusGuard {
         id,
-        handle: Arc::clone(handle),
+        scope_key,
+        handle: handle.clone(),
     }))
 }
 
@@ -271,9 +352,10 @@ pub fn capture_if_needed(handle: &BatchFocusHandle, focus_mode: FocusMode) {
     if focus_mode != FocusMode::Auto {
         return;
     }
+    let scope_key = BatchFocusScopeKey::current();
     let (batch_id, ops, stop) = {
-        let guard = handle.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(bs) = guard.as_ref() else {
+        let guard = handle.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bs) = guard.get(&scope_key) else {
             return;
         };
         if bs.focus_mode != FocusMode::Auto || bs.saved || bs.stop.load(Ordering::Acquire) {
@@ -289,8 +371,8 @@ pub fn capture_if_needed(handle: &BatchFocusHandle, focus_mode: FocusMode) {
     }
     let captured = ops.capture();
 
-    let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(bs) = guard.as_mut()
+    let mut guard = handle.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bs) = guard.get_mut(&scope_key)
         && bs.id == batch_id
         && !bs.saved
     {
@@ -307,39 +389,44 @@ fn restore_captured_state(
     if captured.is_empty() || stop.load(Ordering::Acquire) {
         return;
     }
-    if let Some(pt) = captured.cursor {
-        ops.restore_cursor(pt);
-    }
-    if let Some(prev_win) = captured.window {
-        let settle = ops.settle_delay();
-        if !settle.is_zero() {
-            std::thread::sleep(settle);
-        }
+    ops.run_with_restore_lock(&mut || {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        if ops
-            .active_window()
-            .as_ref()
-            .is_some_and(|cur| cur.matches(&prev_win))
-        {
-            return;
+        if let Some(pt) = captured.cursor {
+            ops.restore_cursor(pt);
         }
-        if !ops.window_exists(&prev_win) {
-            return;
+        if let Some(ref prev_win) = captured.window {
+            let settle = ops.settle_delay();
+            if !settle.is_zero() {
+                std::thread::sleep(settle);
+            }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            if ops
+                .active_window()
+                .as_ref()
+                .is_some_and(|cur| cur.matches(prev_win))
+            {
+                return;
+            }
+            if !ops.window_exists(prev_win) {
+                return;
+            }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            ops.focus_window(prev_win);
         }
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        ops.focus_window(&prev_win);
-    }
+    });
 }
 
 impl ActionBatchGuard for BatchFocusGuard {
     fn flush_restore(&mut self) {
         let to_restore = {
-            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bs) = guard.as_mut()
+            let mut guard = self.handle.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bs) = guard.get_mut(&self.scope_key)
                 && bs.id == self.id
                 && bs.saved
             {
@@ -357,8 +444,8 @@ impl ActionBatchGuard for BatchFocusGuard {
     }
 
     fn discard_restore(&mut self) {
-        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(bs) = guard.as_mut()
+        let mut guard = self.handle.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bs) = guard.get_mut(&self.scope_key)
             && bs.id == self.id
         {
             bs.saved = false;
@@ -370,9 +457,12 @@ impl ActionBatchGuard for BatchFocusGuard {
 impl Drop for BatchFocusGuard {
     fn drop(&mut self) {
         let taken = {
-            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|bs| bs.id == self.id) {
-                guard.take()
+            let mut guard = self.handle.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.scope_key)
+                .is_some_and(|bs| bs.id == self.id)
+            {
+                guard.remove(&self.scope_key)
             } else {
                 None
             }
@@ -552,7 +642,7 @@ pub(crate) mod tests {
         }
 
         assert!(
-            handle.lock().unwrap().is_none(),
+            !handle.has_active_batch_for_current_scope(),
             "dropping BatchFocusGuard must clear the active batch slot"
         );
         assert_eq!(
@@ -895,13 +985,13 @@ pub(crate) mod tests {
         drop(guard_old);
 
         assert!(
-            handle.lock().unwrap().as_ref().is_some_and(|bs| bs.saved),
+            handle.is_current_scope_saved(),
             "stale guard must not clear or discard newer batch state"
         );
         assert!(ops_old.events().is_empty());
 
         drop(guard_new);
-        assert!(handle.lock().unwrap().is_none());
+        assert!(!handle.has_active_batch_for_current_scope());
         assert_eq!(
             ops_new.events(),
             vec![
@@ -912,5 +1002,261 @@ pub(crate) mod tests {
                 FakeEvent::FocusWindow(w),
             ]
         );
+    }
+
+    #[test]
+    fn concurrent_isolated_batches_never_clobber_and_serialize_restore_with_seat_lock() {
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+        use std::sync::Barrier;
+
+        struct SeatLockedFakeOps {
+            inner: Arc<FakeBatchFocusOps>,
+            seat_lock: Arc<Mutex<()>>,
+            restore_observed_lock_uncontended: AtomicBool,
+            timeline: Arc<Mutex<Vec<String>>>,
+            label: &'static str,
+        }
+
+        impl BatchFocusOps for SeatLockedFakeOps {
+            fn capture(&self) -> CapturedFocusState {
+                self.timeline
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:capture", self.label));
+                self.inner.capture()
+            }
+
+            fn restore_cursor(&self, point: Point) {
+                self.timeline
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:restore_cursor", self.label));
+                self.inner.restore_cursor(point);
+            }
+
+            fn active_window(&self) -> Option<SavedFocusWindow> {
+                self.inner.active_window()
+            }
+
+            fn window_exists(&self, window: &SavedFocusWindow) -> bool {
+                self.inner.window_exists(window)
+            }
+
+            fn focus_window(&self, window: &SavedFocusWindow) {
+                self.timeline
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:focus_window", self.label));
+                self.inner.focus_window(window);
+            }
+
+            fn settle_delay(&self) -> Duration {
+                Duration::ZERO
+            }
+
+            fn run_with_restore_lock(&self, f: &mut dyn FnMut()) {
+                let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.restore_observed_lock_uncontended
+                    .store(true, Ordering::Release);
+                self.timeline
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:restore_start", self.label));
+                f();
+                self.timeline
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:restore_end", self.label));
+            }
+        }
+
+        let make_output = |name: &str| SessionOutput {
+            name: name.to_string(),
+            monitor_id: Some(1),
+            display_index: Some(0),
+            workspace_id: Some(1),
+            workspace_name: Some("1".into()),
+            bounds: None,
+        };
+
+        let handle = new_batch_focus_handle();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seat_lock = Arc::new(Mutex::new(()));
+        let timeline = Arc::new(Mutex::new(Vec::new()));
+
+        let pt_a = Point { x: 111.0, y: 222.0 };
+        let win_a = SavedFocusWindow::Hyprland("0xaaa1".into());
+        let ops_a_inner = FakeBatchFocusOps::new(
+            Some(pt_a),
+            Some(win_a.clone()),
+            Some(SavedFocusWindow::Hyprland("0xother".into())),
+            vec![win_a.clone()],
+        );
+        let ops_a = Arc::new(SeatLockedFakeOps {
+            inner: Arc::clone(&ops_a_inner),
+            seat_lock: Arc::clone(&seat_lock),
+            restore_observed_lock_uncontended: AtomicBool::new(false),
+            timeline: Arc::clone(&timeline),
+            label: "A",
+        });
+
+        let pt_b = Point { x: 333.0, y: 444.0 };
+        let win_b = SavedFocusWindow::Hyprland("0xbbb2".into());
+        let ops_b_inner = FakeBatchFocusOps::new(
+            Some(pt_b),
+            Some(win_b.clone()),
+            Some(SavedFocusWindow::Hyprland("0xother".into())),
+            vec![win_b.clone()],
+        );
+        let ops_b = Arc::new(SeatLockedFakeOps {
+            inner: Arc::clone(&ops_b_inner),
+            seat_lock: Arc::clone(&seat_lock),
+            restore_observed_lock_uncontended: AtomicBool::new(false),
+            timeline: Arc::clone(&timeline),
+            label: "B",
+        });
+
+        let both_begun = Arc::new(Barrier::new(2));
+        let both_captured = Arc::new(Barrier::new(2));
+        let b_holding_seat = Arc::new(Barrier::new(2));
+
+        let handle_a = handle.clone();
+        let stop_a = Arc::clone(&stop);
+        let ops_a_thread = Arc::clone(&ops_a);
+        let seat_a = Arc::clone(&seat_lock);
+        let both_begun_a = Arc::clone(&both_begun);
+        let both_captured_a = Arc::clone(&both_captured);
+        let b_holding_seat_a = Arc::clone(&b_holding_seat);
+
+        let thread_a = std::thread::spawn(move || {
+            let _scope = enter_session_output_scope(Some(make_output("AD-worker-a")));
+            let guard = begin_action_batch_with_ops(
+                &handle_a,
+                FocusMode::Auto,
+                stop_a,
+                ops_a_thread as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            both_begun_a.wait();
+            // Simulate HID step capturing while holding seat_lock (must NOT deadlock).
+            {
+                let _seat = seat_a.lock().unwrap();
+                capture_if_needed(&handle_a, FocusMode::Auto);
+            }
+            both_captured_a.wait();
+            // Wait until Worker B is holding seat_lock for its in-flight HID step, then drop A's
+            // guard: A's restore must block until B releases seat_lock.
+            b_holding_seat_a.wait();
+            drop(guard);
+        });
+
+        let handle_b = handle.clone();
+        let stop_b = Arc::clone(&stop);
+        let ops_b_thread = Arc::clone(&ops_b);
+        let seat_b = Arc::clone(&seat_lock);
+        let timeline_b = Arc::clone(&timeline);
+
+        let thread_b = std::thread::spawn(move || {
+            let _scope = enter_session_output_scope(Some(make_output("AD-worker-b")));
+            let guard = begin_action_batch_with_ops(
+                &handle_b,
+                FocusMode::Auto,
+                stop_b,
+                ops_b_thread as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            both_begun.wait();
+            {
+                let _seat = seat_b.lock().unwrap();
+                capture_if_needed(&handle_b, FocusMode::Auto);
+            }
+            both_captured.wait();
+            {
+                let _seat = seat_b.lock().unwrap();
+                timeline_b.lock().unwrap().push("B:hid_start".into());
+                b_holding_seat.wait();
+                // Hold seat_lock briefly while Worker A is trying to restore on drop.
+                std::thread::sleep(Duration::from_millis(30));
+                timeline_b.lock().unwrap().push("B:hid_end".into());
+            }
+            drop(guard);
+        });
+
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+
+        assert_eq!(handle.active_batch_count(), 0);
+        assert!(
+            ops_a
+                .restore_observed_lock_uncontended
+                .load(Ordering::Acquire)
+        );
+        assert!(
+            ops_b
+                .restore_observed_lock_uncontended
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(
+            ops_a_inner.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(pt_a),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(win_a.clone()),
+                FakeEvent::FocusWindow(win_a),
+            ]
+        );
+        assert_eq!(
+            ops_b_inner.events(),
+            vec![
+                FakeEvent::Capture,
+                FakeEvent::RestoreCursor(pt_b),
+                FakeEvent::ActiveWindow,
+                FakeEvent::WindowExists(win_b.clone()),
+                FakeEvent::FocusWindow(win_b),
+            ]
+        );
+
+        // Verify A's restore did NOT interleave between B:hid_start and B:hid_end, and that
+        // neither restore interleaved with the other.
+        let events = timeline.lock().unwrap().clone();
+        let b_hid_start = events.iter().position(|e| e == "B:hid_start").unwrap();
+        let b_hid_end = events.iter().position(|e| e == "B:hid_end").unwrap();
+        let a_restore_start = events.iter().position(|e| e == "A:restore_start").unwrap();
+        let a_restore_end = events.iter().position(|e| e == "A:restore_end").unwrap();
+        let b_restore_start = events.iter().position(|e| e == "B:restore_start").unwrap();
+        let b_restore_end = events.iter().position(|e| e == "B:restore_end").unwrap();
+        assert!(
+            b_hid_start < b_hid_end && a_restore_start > b_hid_end,
+            "Worker A restore must wait for Worker B's in-flight HID seat_lock; timeline={events:?}"
+        );
+        assert!(
+            a_restore_end < b_restore_start || b_restore_end < a_restore_start,
+            "Worker A and Worker B restores must not interleave; timeline={events:?}"
+        );
+    }
+
+    #[test]
+    fn hyprland_batch_focus_ops_run_with_restore_lock_serializes_with_seat_lock() {
+        let seat_lock = Arc::new(Mutex::new(()));
+        let ops = HyprlandBatchFocusOps::new(Arc::clone(&seat_lock));
+        let held = seat_lock.lock().unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+
+        let worker = std::thread::spawn(move || {
+            ops.run_with_restore_lock(&mut || {
+                entered_clone.store(true, Ordering::Release);
+            });
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !entered.load(Ordering::Acquire),
+            "HyprlandBatchFocusOps restore must wait while seat_lock is held"
+        );
+        drop(held);
+        worker.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
     }
 }

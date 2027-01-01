@@ -1212,7 +1212,7 @@ Exec=/usr/bin/should-not-override --new-window
                 RpcMethod::SessionStart(SessionStartParams {
                     reason: Some("allow browser and files".into()),
                     apps: Some(vec!["Firefox".into(), "nautilus".into()]),
-                    wait_for_lease_ms: None,
+                    ..SessionStartParams::default()
                 }),
             )
             .unwrap();

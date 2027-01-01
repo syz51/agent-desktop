@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use desktop_core::{
     ActionBatchGuard, AnnotateBox, FastFindResult, PlatformBackend, RawFrame, RawScreenshot,
-    ResolvedRef, StepExecInfo, VisualSample,
+    ResolvedRef, SessionOutput, StepExecInfo, VisualSample, current_session_output,
 };
 use desktop_proto::{
     AppInfo, ClickMode, DisplayInfo, ElementAction, ErrorCode, FindParams, FocusMode, ImageFormat,
@@ -88,6 +88,11 @@ pub struct LinuxBackend {
     /// (such as `xvfb-run` or minimal headless sessions with no other clients).
     x11_session: Arc<Mutex<Option<X11Session>>>,
     managed_xvfb: Option<ManagedXvfb>,
+    /// RAII registry of dynamically created Hyprland headless outputs (removed on Drop).
+    hypr_outputs: hyprland::HyprlandOutputRegistry,
+    /// Serializes physical seat HID operations across concurrent isolated Hyprland sessions
+    /// without blocking semantic AT-SPI2 or capture calls.
+    seat_lock: Arc<Mutex<()>>,
     stop_flag: Arc<AtomicBool>,
     batch_focus: BatchFocusHandle,
     refs: LinuxRefStore,
@@ -135,6 +140,8 @@ impl LinuxBackend {
             session,
             x11_session: Arc::new(Mutex::new(initial_x11)),
             managed_xvfb,
+            hypr_outputs: hyprland::HyprlandOutputRegistry::new(),
+            seat_lock: Arc::new(Mutex::new(())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             batch_focus: new_batch_focus_handle(),
             refs: LinuxRefStore::new(),
@@ -156,7 +163,9 @@ impl LinuxBackend {
                         Arc::clone(&self.x11_session),
                     ))
                 }
-                BatchFocusPlatform::Hyprland => Arc::new(HyprlandBatchFocusOps),
+                BatchFocusPlatform::Hyprland => {
+                    Arc::new(HyprlandBatchFocusOps::new(Arc::clone(&self.seat_lock)))
+                }
             };
         begin_action_batch_with_ops(
             &self.batch_focus,
@@ -199,6 +208,12 @@ impl LinuxBackend {
                 .flatten();
         }
         if hyprland::is_hyprland() {
+            if let Some(out) = current_session_output() {
+                return hyprland::focused_window_for_output(&out)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.id);
+            }
             return hyprland::focused_window_id();
         }
         self.with_x11_read(|conn, _| Ok(conn.active_window_id()))
@@ -211,12 +226,58 @@ impl LinuxBackend {
             return self.with_x11_read(|conn, _| conn.focused_window());
         }
         if hyprland::is_hyprland() {
+            if let Some(out) = current_session_output() {
+                return hyprland::focused_window_for_output(&out);
+            }
             return hyprland::focused_window();
         }
         if let Ok(focused) = self.with_x11_read(|conn, _| conn.focused_window()) {
             return Ok(focused);
         }
         Ok(None)
+    }
+
+    fn focus_window_unlocked(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
+        if self.session.is_wayland() && hyprland::is_hyprland() {
+            if let Some(out) = current_session_output() {
+                return hyprland::focus_window_on_output(window_id, &out);
+            }
+            return hyprland::focus_window(window_id);
+        }
+        self.with_x11_action(|conn, _| conn.focus_window(window_id))
+    }
+
+    fn click_point_unlocked(
+        &self,
+        point: Point,
+        button: MouseButton,
+        count: u8,
+        mods: Modifiers,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        if self.session.is_wayland() {
+            return wayland::wayland_click_point(&self.stop_flag, point, button, count, mods);
+        }
+        self.with_x11_action(|conn, _| {
+            conn.click_point(&self.stop_flag, point, button, count, mods)
+        })
+    }
+
+    fn scroll_unlocked(
+        &self,
+        point: Point,
+        direction: ScrollDirection,
+        amount: u32,
+        focus_mode: FocusMode,
+    ) -> Result<StepExecInfo, RpcError> {
+        self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        if self.session.is_wayland() {
+            return wayland::wayland_scroll(&self.stop_flag, point, direction, amount);
+        }
+        self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, point, direction, amount))
     }
 
     fn require_x11_display(&self) -> Result<&str, RpcError> {
@@ -360,6 +421,20 @@ impl LinuxBackend {
 
     fn open_url_with(&self, launcher: &str, url: &str, background: bool) -> Result<(), RpcError> {
         let trimmed = desktop_proto::validate_open_url(url)?;
+        if self.session.is_wayland()
+            && hyprland::is_hyprland()
+            && let Some(out) = current_session_output()
+        {
+            if !command_exists(launcher) {
+                return Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    format!("{launcher} not found on PATH"),
+                    "Install xdg-utils or launch a browser explicitly with open_app.",
+                ));
+            }
+            hyprland::launch_on_output_workspace(&out, launcher, &[trimmed])?;
+            return Ok(());
+        }
         ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
         if !command_exists(launcher) {
             return Err(RpcError::with_next(
@@ -533,9 +608,15 @@ impl LinuxBackend {
     ) -> Result<image_encode::LinuxRawFrame, RpcError> {
         if self.session.is_wayland() {
             let plan = if hyprland::is_hyprland() {
-                Some(hyprland::resolve_grim_capture_plan_for_mode(
-                    target, focus_mode,
-                )?)
+                if let Some(out) = current_session_output() {
+                    Some(hyprland::resolve_grim_capture_plan_for_output(
+                        target, focus_mode, &out,
+                    )?)
+                } else {
+                    Some(hyprland::resolve_grim_capture_plan_for_mode(
+                        target, focus_mode,
+                    )?)
+                }
             } else {
                 None
             };
@@ -551,7 +632,14 @@ impl LinuxBackend {
         store_refs: bool,
     ) -> Result<Snapshot, RpcError> {
         let wayland_session = self.session.is_wayland();
-        let (wins, displays) = if wayland_session && hyprland::is_hyprland() {
+        let active_output = if wayland_session && hyprland::is_hyprland() {
+            current_session_output()
+        } else {
+            None
+        };
+        let (wins, displays) = if let Some(ref out) = active_output {
+            hyprland::windows_and_displays_for_output(out, None)?
+        } else if wayland_session && hyprland::is_hyprland() {
             hyprland::windows_and_displays(None).unwrap_or_default()
         } else {
             let wins = self.windows(None).unwrap_or_default();
@@ -568,6 +656,25 @@ impl LinuxBackend {
             .and_then(|r| self.refs.get(r).ok())
             .and_then(|e| e.window_id);
         let fallback_win = select_snapshot_window(&wins, params, root_ref_window_id);
+        // Never allow an isolated session with no matching window on its own output to wander
+        // into another session's AT-SPI2 application on the shared accessibility bus.
+        if let Some(ref out) = active_output
+            && fallback_win.is_none()
+            && params.root_ref.is_none()
+        {
+            if params.window_id.is_some() || params.app.is_some() {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("no matching window found on session output {:?}", out.name),
+                    "Launch an application in this isolated session with act(open_app) or call list_windows.",
+                ));
+            }
+            return Ok(if store_refs {
+                atspi::fallback_window_snapshot(&self.refs, &wins, params)
+            } else {
+                atspi::fallback_window_snapshot_ephemeral(&self.refs, &wins, params)
+            });
+        }
         let monitor_scale = if wayland_session {
             display_scale_for_window(&displays, fallback_win)
         } else {
@@ -626,7 +733,14 @@ impl LinuxBackend {
         ) -> Result<Option<FastFindResult>, RpcError>,
     {
         let wayland_session = self.session.is_wayland();
-        let (wins, displays) = if wayland_session && hyprland::is_hyprland() {
+        let active_output = if wayland_session && hyprland::is_hyprland() {
+            current_session_output()
+        } else {
+            None
+        };
+        let (wins, displays) = if let Some(ref out) = active_output {
+            hyprland::windows_and_displays_for_output(out, None)?
+        } else if wayland_session && hyprland::is_hyprland() {
             hyprland::windows_and_displays(None).unwrap_or_default()
         } else {
             let wins = self.windows(None).unwrap_or_default();
@@ -639,6 +753,18 @@ impl LinuxBackend {
         };
         let fallback_win =
             select_target_window(&wins, params.window_id, params.app.as_deref(), None);
+        if let Some(ref out) = active_output
+            && fallback_win.is_none()
+        {
+            if params.window_id.is_some() || params.app.is_some() {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("no matching window found on session output {:?}", out.name),
+                    "Launch an application in this isolated session with act(open_app) or call list_windows.",
+                ));
+            }
+            return Ok(None);
+        }
         let monitor_scale = if wayland_session {
             display_scale_for_window(&displays, fallback_win)
         } else {
@@ -653,6 +779,41 @@ impl LinuxBackend {
             redact_passwords,
             wayland_session,
         )
+    }
+
+    fn menu_with<FWindows, FInvoke>(
+        &self,
+        app: &str,
+        path: &[String],
+        is_hyprland: bool,
+        list_windows: FWindows,
+        invoke: FInvoke,
+    ) -> Result<String, RpcError>
+    where
+        FWindows: FnOnce() -> Result<Vec<WindowInfo>, RpcError>,
+        FInvoke: FnOnce(&str, Option<&WindowInfo>, &[String]) -> Result<String, RpcError>,
+    {
+        let isolated_output = if self.session.is_wayland() && is_hyprland {
+            current_session_output()
+        } else {
+            None
+        };
+        let wins = if isolated_output.is_some() {
+            list_windows()?
+        } else {
+            list_windows().unwrap_or_default()
+        };
+        let win_hint = select_target_window(&wins, None, Some(app), None);
+        if let Some(out) = isolated_output
+            && win_hint.is_none()
+        {
+            return Err(RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("no window for app {app:?} on session output {:?}", out.name),
+                "Launch the application in this isolated session or call list_windows.",
+            ));
+        }
+        invoke(app, win_hint, path)
     }
 }
 
@@ -722,6 +883,41 @@ impl PlatformBackend for LinuxBackend {
         // Headless Xvfb never sleeps; desktop DPMS keep-awake is handled via wake_display.
     }
 
+    fn create_session_output(
+        &self,
+        session_id: &str,
+        requested_name: Option<&str>,
+    ) -> Result<SessionOutput, RpcError> {
+        if !(self.session.is_wayland() && hyprland::is_hyprland()) {
+            return Err(RpcError::with_next(
+                ErrorCode::BackendError,
+                "per-session isolated headless outputs require a live Linux Hyprland session",
+                "Run desktopd inside Hyprland on Linux, or omit isolated_output to use the active display.",
+            ));
+        }
+        let name = match requested_name {
+            Some(raw) => desktop_proto::validate_output_name(raw)?,
+            None => hyprland::default_session_output_name(session_id),
+        };
+        let mon = hyprland::create_headless_output(&name)?;
+        let bounds = mon.logical_bounds();
+        self.hypr_outputs.register(mon.name.clone());
+        Ok(SessionOutput {
+            name: mon.name,
+            monitor_id: Some(mon.id),
+            display_index: Some(0),
+            workspace_id: (mon.active_workspace.id > 0).then_some(mon.active_workspace.id),
+            workspace_name: (!mon.active_workspace.name.is_empty())
+                .then_some(mon.active_workspace.name),
+            bounds: Some(bounds),
+        })
+    }
+
+    fn remove_session_output(&self, output: &SessionOutput) -> Result<(), RpcError> {
+        self.refs.remove_scope(&output.name);
+        self.hypr_outputs.remove(&output.name)
+    }
+
     fn set_overlay(&self, _text: Option<&str>) {
         // Headless/Linux daemon does not require a floating overlay window.
     }
@@ -753,10 +949,13 @@ impl PlatformBackend for LinuxBackend {
         if !self.session.is_wayland() {
             return self.with_x11_read(|conn, _| conn.displays());
         }
-        if hyprland::is_hyprland()
-            && let Ok(displays) = hyprland::displays()
-        {
-            return Ok(displays);
+        if hyprland::is_hyprland() {
+            if let Some(out) = current_session_output() {
+                return hyprland::displays_for_output(&out);
+            }
+            if let Ok(displays) = hyprland::displays() {
+                return Ok(displays);
+            }
         }
         if let Ok(displays) = self.with_x11_read(|conn, _| conn.displays()) {
             return Ok(displays);
@@ -783,6 +982,9 @@ impl PlatformBackend for LinuxBackend {
             return self.with_x11_read(|conn, _| conn.windows(app_filter));
         }
         if hyprland::is_hyprland() {
+            if let Some(out) = current_session_output() {
+                return hyprland::windows_for_output(&out, app_filter);
+            }
             return hyprland::windows(app_filter);
         }
         if let Ok(wins) = self.with_x11_read(|conn, _| conn.windows(app_filter)) {
@@ -819,6 +1021,47 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn open_app(&self, app: &str, focus_mode: FocusMode) -> Result<AppInfo, RpcError> {
+        if self.session.is_wayland()
+            && hyprland::is_hyprland()
+            && let Some(out) = current_session_output()
+        {
+            let trimmed = app.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidInput,
+                    "app name cannot be empty",
+                ));
+            }
+            if let Ok(wins) = self.windows(Some(trimmed))
+                && let Some(first) = wins.first()
+            {
+                if focus_mode == FocusMode::Foreground {
+                    let _ = self.focus_window(first.id);
+                }
+                return Ok(first.app.clone());
+            }
+            let (prog, args): (&str, &[&str]) = if command_exists(trimmed) {
+                (trimmed, &[])
+            } else if command_exists("gtk-launch") {
+                ("gtk-launch", &["--", trimmed])
+            } else {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!("application executable {trimmed:?} not found on PATH"),
+                    "Pass a binary name on PATH (e.g. firefox, chromium, xterm) or full path.",
+                ));
+            };
+            check_stop_flag(&self.stop_flag)?;
+            hyprland::launch_on_output_workspace(&out, prog, args)?;
+            wayland::sleep_abortable(&self.stop_flag, OPEN_APP_SETTLE_DELAY)?;
+            return Ok(AppInfo {
+                name: trimmed.to_string(),
+                bundle_id: Some(trimmed.to_string()),
+                pid: None,
+                path: None,
+                running: true,
+            });
+        }
         self.open_app_with(
             app,
             focus_mode,
@@ -852,7 +1095,14 @@ impl PlatformBackend for LinuxBackend {
         background: bool,
     ) -> Result<(), RpcError> {
         let resolved = xdg::expand_open_file_path(path)?;
-        ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
+        let isolated_output = if self.session.is_wayland() && hyprland::is_hyprland() {
+            current_session_output()
+        } else {
+            None
+        };
+        if isolated_output.is_none() {
+            ensure_open_url_allowed_in_focus_mode(&self.session, background)?;
+        }
         if !resolved.exists() {
             return Err(RpcError::with_next(
                 ErrorCode::NotFound,
@@ -868,6 +1118,31 @@ impl PlatformBackend for LinuxBackend {
         } else {
             resolved
         };
+        if let Some(out) = isolated_output {
+            let target_str = target.to_string_lossy();
+            if let Some(explicit_app) = app.map(str::trim).filter(|s| !s.is_empty())
+                && !reveal
+            {
+                if !command_exists(explicit_app) {
+                    return Err(RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("application executable {explicit_app:?} not found on PATH"),
+                        "Pass an executable on PATH or omit `app` to use xdg-open.",
+                    ));
+                }
+                hyprland::launch_on_output_workspace(&out, explicit_app, &["--", &target_str])?;
+            } else {
+                if !command_exists("xdg-open") {
+                    return Err(RpcError::with_next(
+                        ErrorCode::BackendError,
+                        "xdg-open not found on PATH",
+                        "Install xdg-utils or pass an explicit `app` binary.",
+                    ));
+                }
+                hyprland::launch_on_output_workspace(&out, "xdg-open", &[&target_str])?;
+            }
+            return Ok(());
+        }
         let cmd = if let Some(explicit_app) = app.map(str::trim).filter(|s| !s.is_empty())
             && !reveal
         {
@@ -904,10 +1179,8 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn focus_window(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
-        if self.session.is_wayland() && hyprland::is_hyprland() {
-            return hyprland::focus_window(window_id);
-        }
-        self.with_x11_action(|conn, _| conn.focus_window(window_id))
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.focus_window_unlocked(window_id)
     }
 
     fn move_window(
@@ -917,8 +1190,14 @@ impl PlatformBackend for LinuxBackend {
         size: Option<(f64, f64)>,
         focus_mode: FocusMode,
     ) -> Result<(WindowInfo, bool), RpcError> {
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.capture_batch_focus_if_needed(focus_mode);
         if self.session.is_wayland() && hyprland::is_hyprland() {
+            if let Some(out) = current_session_output() {
+                return hyprland::move_window_on_output(
+                    window_id, &out, position, size, focus_mode,
+                );
+            }
             return hyprland::move_window(window_id, position, size, focus_mode);
         }
         self.with_x11_action(|conn, _| conn.move_window(window_id, position, size, focus_mode))
@@ -970,9 +1249,15 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<RawScreenshot, RpcError> {
         if self.session.is_wayland() {
             let plan = if hyprland::is_hyprland() {
-                Some(hyprland::resolve_grim_capture_plan_for_mode(
-                    target, focus_mode,
-                )?)
+                if let Some(out) = current_session_output() {
+                    Some(hyprland::resolve_grim_capture_plan_for_output(
+                        target, focus_mode, &out,
+                    )?)
+                } else {
+                    Some(hyprland::resolve_grim_capture_plan_for_mode(
+                        target, focus_mode,
+                    )?)
+                }
             } else {
                 None
             };
@@ -1018,6 +1303,13 @@ impl PlatformBackend for LinuxBackend {
         click_mode: ClickMode,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        let seat_guard = std::cell::RefCell::new(None);
+        let acquire_seat = || {
+            let mut slot = seat_guard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.seat_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        };
         click_ref_with(
             &self.refs,
             &self.stop_flag,
@@ -1030,12 +1322,16 @@ impl PlatformBackend for LinuxBackend {
             atspi::do_action,
             || self.focused_window_id(),
             |wid| {
+                acquire_seat();
                 self.capture_batch_focus_if_needed(focus_mode);
-                self.focus_window(wid).map(|_| ())
+                self.focus_window_unlocked(wid).map(|_| ())
             },
             |dur| wayland::sleep_abortable(&self.stop_flag, dur),
             atspi::resolve_entry,
-            |pt| self.click_point(pt, button, count, mods, focus_mode),
+            |pt| {
+                acquire_seat();
+                self.click_point_unlocked(pt, button, count, mods, focus_mode)
+            },
         )
     }
 
@@ -1047,17 +1343,12 @@ impl PlatformBackend for LinuxBackend {
         mods: Modifiers,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
-        self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() {
-            return wayland::wayland_click_point(&self.stop_flag, point, button, count, mods);
-        }
-        self.with_x11_action(|conn, _| {
-            conn.click_point(&self.stop_flag, point, button, count, mods)
-        })
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.click_point_unlocked(point, button, count, mods, focus_mode)
     }
 
     fn hover_point(&self, point: Point, focus_mode: FocusMode) -> Result<StepExecInfo, RpcError> {
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
         self.capture_batch_focus_if_needed(focus_mode);
         if self.session.is_wayland() {
@@ -1073,6 +1364,7 @@ impl PlatformBackend for LinuxBackend {
         mods: Modifiers,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
         self.capture_batch_focus_if_needed(focus_mode);
         if self.session.is_wayland() {
@@ -1088,12 +1380,8 @@ impl PlatformBackend for LinuxBackend {
         amount: u32,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
-        self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
-        self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() {
-            return wayland::wayland_scroll(&self.stop_flag, point, direction, amount);
-        }
-        self.with_x11_action(|conn, _| conn.scroll(&self.stop_flag, point, direction, amount))
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.scroll_unlocked(point, direction, amount, focus_mode)
     }
 
     fn scroll_ref(
@@ -1103,6 +1391,13 @@ impl PlatformBackend for LinuxBackend {
         amount: u32,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        let seat_guard = std::cell::RefCell::new(None);
+        let acquire_seat = || {
+            let mut slot = seat_guard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.seat_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        };
         scroll_ref_with(
             &self.session,
             &self.refs,
@@ -1112,12 +1407,16 @@ impl PlatformBackend for LinuxBackend {
             ScrollRefHooks {
                 focused_window_id: || self.focused_window_id(),
                 focus_window: |wid| {
+                    acquire_seat();
                     self.capture_batch_focus_if_needed(focus_mode);
-                    self.focus_window(wid).map(|_| ())
+                    self.focus_window_unlocked(wid).map(|_| ())
                 },
                 settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
                 resolve_entry: atspi::resolve_entry,
-                scroll_point: |pt| self.scroll(pt, direction, amount, focus_mode),
+                scroll_point: |pt| {
+                    acquire_seat();
+                    self.scroll_unlocked(pt, direction, amount, focus_mode)
+                },
             },
         )
     }
@@ -1131,6 +1430,13 @@ impl PlatformBackend for LinuxBackend {
         method: TextMethod,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        let seat_guard = std::cell::RefCell::new(None);
+        let acquire_seat = || {
+            let mut slot = seat_guard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.seat_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        };
         set_text_with(
             &self.session,
             &self.refs,
@@ -1144,12 +1450,14 @@ impl PlatformBackend for LinuxBackend {
             atspi::set_editable_text,
             || self.focused_window_id(),
             |wid| {
+                acquire_seat();
                 self.capture_batch_focus_if_needed(focus_mode);
-                self.focus_window(wid).map(|_| ())
+                self.focus_window_unlocked(wid).map(|_| ())
             },
             |dur| wayland::sleep_abortable(&self.stop_flag, dur),
             atspi::resolve_entry,
             |focus_bounds| {
+                acquire_seat();
                 self.capture_batch_focus_if_needed(focus_mode);
                 if self.session.is_wayland() {
                     return run_hid_submit_sequence(
@@ -1190,6 +1498,7 @@ impl PlatformBackend for LinuxBackend {
                 })
             },
             |focus_bounds| {
+                acquire_seat();
                 self.capture_batch_focus_if_needed(focus_mode);
                 if self.session.is_wayland() {
                     return run_hid_text_sequence(
@@ -1253,6 +1562,7 @@ impl PlatformBackend for LinuxBackend {
         repeat: u8,
         focus_mode: FocusMode,
     ) -> Result<StepExecInfo, RpcError> {
+        let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.key_with(focus_mode, || {
             if self.session.is_wayland() {
                 return wayland::wayland_key_combo(&self.stop_flag, combo, repeat);
@@ -1262,7 +1572,13 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn menu(&self, app: &str, path: &[String]) -> Result<String, RpcError> {
-        atspi::invoke_menu(app, path)
+        self.menu_with(
+            app,
+            path,
+            hyprland::is_hyprland(),
+            || self.windows(None),
+            atspi::invoke_menu_for_window,
+        )
     }
 
     fn read_text(
@@ -2214,6 +2530,8 @@ mod x11_cache_tests {
             session,
             x11_session: Arc::new(Mutex::new(None)),
             managed_xvfb: None,
+            hypr_outputs: hyprland::HyprlandOutputRegistry::new(),
+            seat_lock: Arc::new(Mutex::new(())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             batch_focus: new_batch_focus_handle(),
             refs,
@@ -6367,9 +6685,9 @@ mod x11_cache_tests {
                 guard.is_some(),
                 "interactive X11 Auto batch must return a BatchFocusGuard"
             );
-            assert!(x11_backend.batch_focus.lock().unwrap().is_some());
+            assert!(x11_backend.batch_focus.has_active_batch_for_current_scope());
         }
-        assert!(x11_backend.batch_focus.lock().unwrap().is_none());
+        assert!(!x11_backend.batch_focus.has_active_batch_for_current_scope());
 
         let xvfb_backend = backend_with_session(SessionKind::HeadlessXvfb {
             display: ":99998".into(),
@@ -6414,9 +6732,17 @@ mod x11_cache_tests {
                 guard.is_some(),
                 "Hyprland Wayland Auto batch must return a BatchFocusGuard"
             );
-            assert!(wayland_backend.batch_focus.lock().unwrap().is_some());
+            assert!(
+                wayland_backend
+                    .batch_focus
+                    .has_active_batch_for_current_scope()
+            );
         }
-        assert!(wayland_backend.batch_focus.lock().unwrap().is_none());
+        assert!(
+            !wayland_backend
+                .batch_focus
+                .has_active_batch_for_current_scope()
+        );
     }
 
     #[test]
@@ -7079,6 +7405,82 @@ mod x11_cache_tests {
             .unwrap();
         assert!(res.is_none());
         assert_eq!(wayland_flag, Some(true));
+    }
+
+    #[test]
+    fn menu_with_passes_output_scoped_window_hint_and_rejects_missing_app_on_isolated_output() {
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: None,
+        };
+        let worker_b_win = WindowInfo {
+            id: 202,
+            title: "Worker B - Chromium".into(),
+            app: AppInfo {
+                name: "Chromium".into(),
+                bundle_id: Some("chromium".into()),
+                pid: Some(2002),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: true,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let menu_path = vec!["File".into(), "New Tab".into()];
+
+        let _scope = enter_session_output_scope(Some(out_b));
+
+        // 1. Passes the matched output-scoped WindowInfo (with PID 2002) into the menu invoker.
+        let res = backend
+            .menu_with(
+                "Chromium",
+                &menu_path,
+                true,
+                || Ok(vec![worker_b_win.clone()]),
+                |app, hint, path| {
+                    assert_eq!(app, "Chromium");
+                    assert_eq!(path, menu_path.as_slice());
+                    let hint = hint.expect("output-scoped window hint must be forwarded");
+                    assert_eq!(hint.id, 202);
+                    assert_eq!(hint.app.pid, Some(2002));
+                    Ok("invoked".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(res, "invoked");
+
+        // 2. Rejects when no window for the requested app exists on the isolated output.
+        let err = backend
+            .menu_with(
+                "Firefox",
+                &menu_path,
+                true,
+                || Ok(vec![worker_b_win]),
+                |_, _, _| unreachable!("missing app on isolated output must not invoke AT-SPI2"),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains("AD-worker-b"));
     }
 }
 

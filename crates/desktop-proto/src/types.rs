@@ -1025,6 +1025,13 @@ pub struct LeaseInfo {
     pub expires_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<Vec<String>>,
+    /// Dynamically created per-session isolated virtual output name (e.g. `"AD-a1b2c3d4"` on
+    /// Hyprland), present only when the session was started with `isolated_output: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    /// Session-scoped display index for `output_name` when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1038,6 +1045,9 @@ pub struct HostStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lease: Option<LeaseInfo>,
     pub displays: u32,
+    /// Active concurrent per-session isolated virtual output leases (e.g. Hyprland headless outputs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolated_sessions: Vec<LeaseInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

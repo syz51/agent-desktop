@@ -183,10 +183,14 @@ fn format_status_line(st: &HostStatus) -> String {
         Some(l) => format!("{} ({})", l.owner, l.session_id),
         None => "none".into(),
     };
-    format!(
+    let mut line = format!(
         "{} ({}) v{} · {} · displays={} · ax={} sc={} · policy={} · lease={}",
         st.host, st.os, st.version, screen, st.displays, ax, sc, policy, lease
-    )
+    );
+    if !st.isolated_sessions.is_empty() {
+        let _ = write!(line, " · isolated={}", st.isolated_sessions.len());
+    }
+    line
 }
 
 /// Render `list_hosts` concisely (1 line per host, omitting private socket paths on online peers).
@@ -246,6 +250,12 @@ pub fn render_result_with_options(
                 && !apps.is_empty()
             {
                 let _ = write!(line, " · apps=[{}]", apps.join(","));
+            }
+            if let Some(output) = &lease.output_name {
+                let _ = write!(line, " · output={output}");
+                if let Some(di) = lease.display_index {
+                    let _ = write!(line, " (d{di})");
+                }
             }
             if woke_display {
                 line.push_str(" · woke_display");
@@ -697,41 +707,43 @@ pub fn tools() -> Vec<Tool> {
     vec![
         make_tool(
             "list_hosts",
-            "List hosts and status.",
+            "List hosts.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
         make_tool(
             "status",
-            "Daemon health, permissions, lease.",
+            "Health, perms, lease.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "session_start",
-            "Acquire control lease.",
+            "Acquire lease.",
             json!({
                 "type": "object",
                 "properties": {
                     "host": host_prop,
                     "reason": { "type": "string" },
                     "apps": { "type": "array", "items": { "type": "string" } },
-                    "wait_for_lease_ms": { "type": "integer" }
+                    "wait_for_lease_ms": { "type": "integer" },
+                    "isolated_output": { "type": "boolean" },
+                    "output_name": { "type": "string" }
                 },
                 "additionalProperties": false
             }),
         ),
         make_tool(
             "session_end",
-            "Release control lease.",
+            "Release lease.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "resume",
-            "Resume paused session.",
+            "Resume session.",
             json!({ "type": "object", "properties": { "host": host_prop }, "additionalProperties": false }),
         ),
         make_tool(
             "list_windows",
-            "List displays/windows.",
+            "Displays/windows.",
             json!({
                 "type": "object",
                 "properties": {
@@ -744,7 +756,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "snapshot",
-            "AX tree with @eN refs.",
+            "AX tree (@eN).",
             json!({
                 "type": "object",
                 "properties": {
@@ -762,7 +774,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "find",
-            "Find @eN refs.",
+            "Find @eN.",
             json!({
                 "type": "object",
                 "required": ["query"],
@@ -779,7 +791,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "screenshot",
-            "Capture screenshot.",
+            "Screenshot.",
             json!({
                 "type": "object",
                 "properties": {
@@ -817,7 +829,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "read_text",
-            "Read value/selection/clipboard.",
+            "Read text/clipboard.",
             json!({
                 "type": "object",
                 "properties": {
@@ -831,7 +843,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "menu",
-            "Invoke menu-bar item.",
+            "Invoke menu.",
             json!({
                 "type": "object",
                 "required": ["app", "path"],
@@ -845,7 +857,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "wait",
-            "Wait for UI condition.",
+            "Wait UI.",
             json!({
                 "type": "object",
                 "required": ["condition"],
@@ -860,7 +872,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         make_tool(
             "overlay",
-            "Show/clear overlays.",
+            "Overlays.",
             json!({
                 "type": "object",
                 "properties": {

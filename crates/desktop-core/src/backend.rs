@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -264,7 +265,56 @@ impl SecretPromptCancel {
     }
 }
 
-/// Platform abstraction implemented by `desktop-macos`, future `desktop-linux`, and `MockBackend`.
+/// Metadata for a dynamically created per-session isolated virtual output
+/// (e.g. Linux/Hyprland `hyprctl output create headless <name>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionOutput {
+    /// Compositor output name (e.g. `"AD-a1b2c3d4"`).
+    pub name: String,
+    /// Compositor monitor numeric ID (Hyprland `monitor.id`), if available.
+    pub monitor_id: Option<i64>,
+    /// Session-scoped display index (`Some(0)` within the isolated session).
+    pub display_index: Option<u32>,
+    /// Initial workspace ID assigned to this output by the compositor, if available.
+    pub workspace_id: Option<i64>,
+    /// Initial workspace name assigned to this output by the compositor, if available.
+    pub workspace_name: Option<String>,
+    /// Logical coordinate bounds of this output in global compositor space.
+    pub bounds: Option<Rect>,
+}
+
+std::thread_local! {
+    static CURRENT_SESSION_OUTPUT: RefCell<Option<SessionOutput>> = const { RefCell::new(None) };
+}
+
+/// Return the per-session isolated virtual output bound to the current RPC execution thread, if any.
+#[must_use]
+pub fn current_session_output() -> Option<SessionOutput> {
+    CURRENT_SESSION_OUTPUT.with(|cell| cell.borrow().clone())
+}
+
+/// RAII guard restoring the previous thread-local [`SessionOutput`] binding on drop.
+pub struct SessionOutputScopeGuard {
+    prev: Option<SessionOutput>,
+}
+
+impl Drop for SessionOutputScopeGuard {
+    fn drop(&mut self) {
+        CURRENT_SESSION_OUTPUT.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Bind `output` as the active per-session isolated output for the current thread until the
+/// returned [`SessionOutputScopeGuard`] is dropped.
+#[must_use]
+pub fn enter_session_output_scope(output: Option<SessionOutput>) -> SessionOutputScopeGuard {
+    let prev = CURRENT_SESSION_OUTPUT.with(|cell| cell.replace(output));
+    SessionOutputScopeGuard { prev }
+}
+
+/// Platform abstraction implemented by `desktop-macos`, `desktop-linux`, and `MockBackend`.
 pub trait PlatformBackend: Send + Sync {
     fn os_name(&self) -> &'static str;
     fn is_macos(&self) -> bool;
@@ -290,6 +340,25 @@ pub trait PlatformBackend: Send + Sync {
     fn release_warm_stream(&self, _immediate: bool) {}
     /// Invalidate any backend-side warm capture/window caches after a mutating UI action.
     fn invalidate_caches(&self) {}
+    /// Create a dedicated per-session isolated virtual output (e.g. Linux/Hyprland
+    /// `hyprctl output create headless <name>`).
+    fn create_session_output(
+        &self,
+        _session_id: &str,
+        _requested_name: Option<&str>,
+    ) -> Result<SessionOutput, RpcError> {
+        Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "per-session isolated headless outputs are only supported on Linux Hyprland sessions",
+            "Omit isolated_output on macOS/X11/Xvfb, or run desktopd inside Hyprland on Linux.",
+        ))
+    }
+    /// Remove a previously created per-session isolated virtual output (e.g. Linux/Hyprland
+    /// `hyprctl output remove <name>`). Implementations should be idempotent when the output is
+    /// already gone.
+    fn remove_session_output(&self, _output: &SessionOutput) -> Result<(), RpcError> {
+        Ok(())
+    }
 
     /// Show, update, or hide the floating status + Stop pill.
     fn set_overlay(&self, text: Option<&str>);

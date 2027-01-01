@@ -2325,6 +2325,7 @@ mod tests {
             policy_mode: desktop_proto::PolicyMode::Open,
             active_lease: None,
             displays: 1,
+            isolated_sessions: vec![],
         }
     }
 

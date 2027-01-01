@@ -22,11 +22,12 @@ pub use audit::AuditLog;
 pub use backend::{
     ActionBatchGuard, AnnotateBox, FastFindResult, OccludingOverlay, PlatformBackend, RawFrame,
     RawScreenshot, ResolvedOverlayGeometry, ResolvedOverlayItem, ResolvedRef, SecretPromptCancel,
-    StepExecInfo, Timestamp, VisualSample, VisualSource,
+    SessionOutput, SessionOutputScopeGuard, StepExecInfo, Timestamp, VisualSample, VisualSource,
+    current_session_output, enter_session_output_scope,
 };
 pub use browser::BrowserFastLaneBackend;
 pub use clock::{Clock, SystemClock};
-pub use engine::{DesktopEngine, EXPLICIT_STOP_COOLDOWN_SECS};
+pub use engine::{DesktopEngine, EXPLICIT_STOP_COOLDOWN_SECS, MAX_ISOLATED_OUTPUTS};
 pub use frame_ring::{
     FrameKey, FrameRing, has_visual_change, max_visual_delta, visual_signature_from_pixels,
 };

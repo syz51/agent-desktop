@@ -219,7 +219,7 @@ To guide a human visually on screen without stealing focus, intercepting clicks,
 Every tool accepts an optional `host` parameter (default `"local"`).
 
 1. **`list_hosts`** — Local + configured Tailscale peers: reachability, OS, display/lock state (`unlocked` | `display_asleep` | `screen_locked`), TCC/permission health, active lease holder.
-2. **`session_start`** (or alias `request_access`) — `(host?, reason?, apps?, wait_for_lease_ms?)` — Acquires the single-writer control lease on `host` (instant in default `open` mode; auto-wakes a sleeping unlocked display if needed; shows optional non-blocking Stop indicator). `apps` is optional (omit = all apps allowed).
+2. **`session_start`** (or alias `request_access`) — `(host?, reason?, apps?, wait_for_lease_ms?, isolated_output?, output_name?)` — Acquires the single-writer control lease on `host` (instant in default `open` mode; auto-wakes a sleeping unlocked display if needed; shows optional non-blocking Stop indicator). `apps` is optional (omit = all apps allowed). On Linux/Hyprland, setting `isolated_output: true` (or passing `output_name`) allocates a dedicated per-session headless virtual output (`hyprctl output create headless <name>`, auto-cleaned on `session_end`, disconnect, timeout, stop, or daemon drop) so concurrent workers can run isolated GUI/browser automation without lease, focus, or window collisions.
 3. **`session_end`** (or alias `release`) — `(host?)` — Releases the lease, drops display-wake assertion, hides Stop indicator.
 4. **`resume`** — `(host?)` — Resumes a yield-paused control session after the user finishes using the mouse/keyboard without re-acquiring the lease.
 5. **`list_windows`** — `(host?, app?, include_displays?)` — Fast window & display inventory.
@@ -319,6 +319,8 @@ Behind the same `PlatformBackend` trait:
 | **Headless Linux VPS / Container** | Managed `Xvfb` or headless Wayland (`cage` / `mutter --headless`) | `x11rb` (`XTest`) or `reis` (`libei`) | `atspi` (session D-Bus) | `_NET_WM_PID` / AT-SPI + `/proc/<pid>/exe` |
 | **Interactive Wayland** (GNOME/KDE/COSMIC) | `ashpd` (`ScreenCast` portal) → PipeWire | `ashpd` (`RemoteDesktop` `ConnectToEIS`) → `reis` (`libei`) | `atspi` (D-Bus AT-SPI2) | Portal / AT-SPI app ID |
 | **Interactive X11** | `x11rb` (`MIT-SHM`) | `x11rb` (`XTest`) | `atspi` | `_NET_WM_PID` + `WM_CLASS` |
+
+- **Per-session dynamic Hyprland headless outputs:** On Linux/Hyprland, sessions started with `session_start(isolated_output: true, output_name?)` dynamically create an isolated virtual monitor (`hyprctl output create headless <name>`, default `AD-<short>`) tracked in `HyprlandOutputRegistry`. Within an isolated session, `displays`, `list_windows`, `grim` screenshots (`-o <name>`), `snapshot`/`find` (with per-output `LinuxRefStore` LRU slots so concurrent workers never evict or cross-resolve `@eN` refs), `open_app`/`open_url`/`open_file` (launched silently onto `[workspace <ws_id> silent]`), and `focus_window`/`move_window` stay scoped strictly to that session's output while physical seat HID fallbacks serialize safely behind `seat_lock` without blocking concurrent AT-SPI2 calls. Outputs are automatically removed (`hyprctl output remove <name>`) on `session_end`, client disconnect, lease timeout (`reap_expired_lease`), `stop`, daemon shutdown, or RAII drop.
 
 ---
 
