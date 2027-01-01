@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,11 +13,11 @@ use desktop::client::{DesktopClient, default_fleet_path, default_socket_path};
 use desktop_copilot::{LlmEffort, SandboxMode, StreamTurnOptions};
 use desktop_proto::{
     ActParams, ActionStep, DEFAULT_REMOTE_PORT, DEFAULT_STREAM_FPS, DEFAULT_STREAM_MIN_DELTA,
-    FindParams, FocusMode, ImageFormat, ListWindowsParams, MAX_SCREENSHOT_MAX_WIDTH,
-    MIN_SCREENSHOT_MAX_WIDTH, MenuParams, OverlayItem, OverlayParams, OverlayStyle, OverlayTarget,
-    PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod, RpcResult, ScreenshotParams,
-    ScreenshotTarget, SnapshotParams, SnapshotRenderOptions, StreamEvent, StreamParams,
-    WaitCondition, WaitParams,
+    FindParams, FocusMode, HostEntryStatus, HostStatus, ImageFormat, ListWindowsParams,
+    MAX_SCREENSHOT_MAX_WIDTH, MIN_SCREENSHOT_MAX_WIDTH, MenuParams, OverlayItem, OverlayParams,
+    OverlayStyle, OverlayTarget, PolicyMode, PostAction, ReadTextMode, ReadTextParams, RpcMethod,
+    RpcResult, ScreenshotParams, ScreenshotTarget, SnapshotParams, SnapshotRenderOptions,
+    StreamEvent, StreamParams, WaitCondition, WaitParams,
 };
 use rand::RngExt as _;
 use tracing_subscriber::EnvFilter;
@@ -1300,6 +1301,81 @@ fn main() -> Result<()> {
     })
 }
 
+fn format_hosts(hosts: &[HostEntryStatus]) -> String {
+    let mut out = String::new();
+    for (i, h) in hosts.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if let Some(st) = &h.status {
+            let _ = write!(
+                out,
+                "{:<10} ONLINE  ({:>3} ms)  {:<22}  {:<13}  ax={} sc={}  lease={}",
+                h.alias,
+                h.latency_ms,
+                st.host,
+                format!("{:?}", st.screen_state),
+                st.permissions.accessibility,
+                st.permissions.screen_recording,
+                st.active_lease
+                    .as_ref()
+                    .map_or("none", |l| l.owner.as_str())
+            );
+            if !st.isolated_sessions.is_empty() {
+                let _ = write!(out, "  isolated={}", st.isolated_sessions.len());
+            }
+        } else {
+            let _ = write!(
+                out,
+                "{:<10} OFFLINE ({:>3} ms)  {}  ({})",
+                h.alias,
+                h.latency_ms,
+                h.addr,
+                h.error.as_deref().unwrap_or("unreachable")
+            );
+        }
+    }
+    out
+}
+
+fn format_status(st: &HostStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "host: {} ({}) · desktopd {}",
+        st.host, st.os, st.version
+    );
+    let _ = writeln!(
+        out,
+        "screen: {:?} · displays: {}",
+        st.screen_state, st.displays
+    );
+    let _ = writeln!(
+        out,
+        "permissions: accessibility={}, screen_recording={}",
+        st.permissions.accessibility, st.permissions.screen_recording
+    );
+    let _ = writeln!(out, "policy: {:?}", st.policy_mode);
+    if let Some(lease) = &st.active_lease {
+        let _ = write!(out, "active lease: {} ({})", lease.owner, lease.session_id);
+    } else {
+        let _ = write!(out, "active lease: none");
+    }
+    if !st.isolated_sessions.is_empty() {
+        let _ = write!(out, "\nisolated sessions: {}", st.isolated_sessions.len());
+        for iso in &st.isolated_sessions {
+            let _ = write!(out, "\n  - {} ({})", iso.owner, iso.session_id);
+            if let Some(output) = &iso.output_name {
+                let _ = write!(out, " · output={output}");
+                if let Some(di) = iso.display_index {
+                    let _ = write!(out, " (d{di})");
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn run_cli_command(
     client: &Arc<DesktopClient>,
     json_out: bool,
@@ -1316,29 +1392,9 @@ async fn run_cli_command(
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&hosts)?);
             } else {
-                for h in hosts {
-                    if let Some(st) = h.status {
-                        println!(
-                            "{:<10} ONLINE  ({:>3} ms)  {:<22}  {:<13}  ax={} sc={}  lease={}",
-                            h.alias,
-                            h.latency_ms,
-                            st.host,
-                            format!("{:?}", st.screen_state),
-                            st.permissions.accessibility,
-                            st.permissions.screen_recording,
-                            st.active_lease
-                                .as_ref()
-                                .map_or("none", |l| l.owner.as_str())
-                        );
-                    } else {
-                        println!(
-                            "{:<10} OFFLINE ({:>3} ms)  {}  ({})",
-                            h.alias,
-                            h.latency_ms,
-                            h.addr,
-                            h.error.as_deref().unwrap_or("unreachable")
-                        );
-                    }
+                let out = format_hosts(&hosts);
+                if !out.is_empty() {
+                    println!("{out}");
                 }
             }
         }
@@ -1352,18 +1408,7 @@ async fn run_cli_command(
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else if let RpcResult::Status(st) = res {
-                println!("host: {} ({}) · desktopd {}", st.host, st.os, st.version);
-                println!("screen: {:?} · displays: {}", st.screen_state, st.displays);
-                println!(
-                    "permissions: accessibility={}, screen_recording={}",
-                    st.permissions.accessibility, st.permissions.screen_recording
-                );
-                println!("policy: {:?}", st.policy_mode);
-                if let Some(lease) = st.active_lease {
-                    println!("active lease: {} ({})", lease.owner, lease.session_id);
-                } else {
-                    println!("active lease: none");
-                }
+                println!("{}", format_status(&st));
             }
         }
         Command::Windows { app } => {
@@ -3962,5 +4007,163 @@ mod tests {
         );
         let default_status = build_env_filter(None, &status_cli.command);
         assert_eq!(default_status.to_string(), DEFAULT_CLI_LOG_FILTER);
+    }
+
+    fn sample_lease(
+        owner: &str,
+        session_id: &str,
+        output_name: Option<&str>,
+        display_index: Option<u32>,
+    ) -> desktop_proto::LeaseInfo {
+        let now = chrono::Utc::now();
+        desktop_proto::LeaseInfo {
+            session_id: session_id.into(),
+            owner: owner.into(),
+            acquired_at: now,
+            expires_at: now + chrono::Duration::minutes(10),
+            apps: None,
+            output_name: output_name.map(str::to_string),
+            display_index,
+        }
+    }
+
+    fn sample_host_status(
+        active_lease: Option<desktop_proto::LeaseInfo>,
+        isolated_sessions: Vec<desktop_proto::LeaseInfo>,
+    ) -> HostStatus {
+        HostStatus {
+            host: "demo-linux".into(),
+            os: "linux".into(),
+            version: "0.1.0".into(),
+            screen_state: desktop_proto::ScreenState::Unlocked,
+            permissions: desktop_proto::PermissionsStatus {
+                accessibility: true,
+                screen_recording: true,
+            },
+            policy_mode: PolicyMode::Open,
+            active_lease,
+            displays: 2,
+            isolated_sessions,
+        }
+    }
+
+    #[test]
+    fn format_status_omits_isolated_section_when_empty() {
+        let empty = sample_host_status(None, vec![]);
+        assert_eq!(
+            format_status(&empty),
+            concat!(
+                "host: demo-linux (linux) · desktopd 0.1.0\n",
+                "screen: Unlocked · displays: 2\n",
+                "permissions: accessibility=true, screen_recording=true\n",
+                "policy: Open\n",
+                "active lease: none",
+            )
+        );
+
+        let with_primary = sample_host_status(
+            Some(sample_lease("alice", "sess-primary", None, None)),
+            vec![],
+        );
+        assert_eq!(
+            format_status(&with_primary),
+            concat!(
+                "host: demo-linux (linux) · desktopd 0.1.0\n",
+                "screen: Unlocked · displays: 2\n",
+                "permissions: accessibility=true, screen_recording=true\n",
+                "policy: Open\n",
+                "active lease: alice (sess-primary)",
+            )
+        );
+    }
+
+    #[test]
+    fn format_status_lists_active_isolated_sessions() {
+        let status = sample_host_status(
+            None,
+            vec![
+                sample_lease("worker-1", "sess-iso-1", Some("AD-11111111"), Some(1)),
+                sample_lease("worker-2", "sess-iso-2", Some("AD-22222222"), None),
+                sample_lease("worker-3", "sess-iso-3", None, None),
+            ],
+        );
+        assert_eq!(
+            format_status(&status),
+            concat!(
+                "host: demo-linux (linux) · desktopd 0.1.0\n",
+                "screen: Unlocked · displays: 2\n",
+                "permissions: accessibility=true, screen_recording=true\n",
+                "policy: Open\n",
+                "active lease: none\n",
+                "isolated sessions: 3\n",
+                "  - worker-1 (sess-iso-1) · output=AD-11111111 (d1)\n",
+                "  - worker-2 (sess-iso-2) · output=AD-22222222\n",
+                "  - worker-3 (sess-iso-3)",
+            )
+        );
+    }
+
+    #[test]
+    fn format_hosts_appends_isolated_count_only_when_non_empty() {
+        assert_eq!(format_hosts(&[]), "");
+
+        let hosts = vec![
+            HostEntryStatus {
+                alias: "local".into(),
+                addr: "unix:///tmp/desktopd.sock".into(),
+                reachable: true,
+                latency_ms: 4,
+                status: Some(sample_host_status(None, vec![])),
+                error: None,
+            },
+            HostEntryStatus {
+                alias: "linux-iso".into(),
+                addr: "https://100.64.0.12:7777".into(),
+                reachable: true,
+                latency_ms: 8,
+                status: Some(sample_host_status(
+                    None,
+                    vec![sample_lease(
+                        "worker-1",
+                        "sess-iso-1",
+                        Some("AD-11111111"),
+                        Some(1),
+                    )],
+                )),
+                error: None,
+            },
+            HostEntryStatus {
+                alias: "linux-box".into(),
+                addr: "https://100.64.0.10:7777".into(),
+                reachable: true,
+                latency_ms: 12,
+                status: Some(sample_host_status(
+                    Some(sample_lease("alice", "sess-primary", None, None)),
+                    vec![
+                        sample_lease("worker-1", "sess-iso-1", Some("AD-11111111"), Some(1)),
+                        sample_lease("worker-2", "sess-iso-2", Some("AD-22222222"), None),
+                    ],
+                )),
+                error: None,
+            },
+            HostEntryStatus {
+                alias: "peer-off".into(),
+                addr: "https://100.64.0.11:7777".into(),
+                reachable: false,
+                latency_ms: 500,
+                status: None,
+                error: Some("connection refused".into()),
+            },
+        ];
+
+        assert_eq!(
+            format_hosts(&hosts),
+            concat!(
+                "local      ONLINE  (  4 ms)  demo-linux              Unlocked       ax=true sc=true  lease=none\n",
+                "linux-iso  ONLINE  (  8 ms)  demo-linux              Unlocked       ax=true sc=true  lease=none  isolated=1\n",
+                "linux-box  ONLINE  ( 12 ms)  demo-linux              Unlocked       ax=true sc=true  lease=alice  isolated=2\n",
+                "peer-off   OFFLINE (500 ms)  https://100.64.0.11:7777  (connection refused)",
+            )
+        );
     }
 }
