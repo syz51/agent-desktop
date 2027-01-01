@@ -1118,6 +1118,14 @@ impl LinuxBackend {
         }
         invoke(app, win_hint, path)
     }
+
+    fn isolated_hyprland_output(&self, is_hyprland: bool) -> Option<SessionOutput> {
+        if self.session.is_wayland() && is_hyprland {
+            current_session_output()
+        } else {
+            None
+        }
+    }
 }
 
 impl PlatformBackend for LinuxBackend {
@@ -1955,8 +1963,10 @@ impl PlatformBackend for LinuxBackend {
         mode: ReadTextMode,
         redact_passwords: bool,
     ) -> Result<ReadTextResult, RpcError> {
+        let isolated_output = self.isolated_hyprland_output(hyprland::is_hyprland());
         read_text_with(
             &self.refs,
+            isolated_output.as_ref(),
             ref_id,
             window_id,
             mode,
@@ -1993,6 +2003,7 @@ impl PlatformBackend for LinuxBackend {
 #[allow(clippy::too_many_arguments)]
 fn read_text_with<FClipboard, FRefText, FWindows, FFocusedWindow, FWindowText>(
     refs: &LinuxRefStore,
+    isolated_output: Option<&SessionOutput>,
     ref_id: Option<&str>,
     window_id: Option<u32>,
     mode: ReadTextMode,
@@ -2029,17 +2040,36 @@ where
             .into_iter()
             .find(|w| w.id == wid)
             .ok_or_else(|| {
-                RpcError::with_next(
-                    ErrorCode::NotFound,
-                    format!("window w{wid} not found"),
-                    "Call list_windows to inspect currently open window IDs.",
-                )
+                if let Some(out) = isolated_output {
+                    RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("window w{wid} not found on session output {:?}", out.name),
+                        "Launch an application in this isolated session with act(open_app) or call list_windows.",
+                    )
+                } else {
+                    RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("window w{wid} not found"),
+                        "Call list_windows to inspect currently open window IDs.",
+                    )
+                }
             })?;
         let source = format!("w{wid}");
         return read_window_text(Some(&win), mode, redact_passwords, &source);
     }
 
     let win = focused_window()?;
+    // Never allow an isolated session with no open window on its own output to wander
+    // into another session's AT-SPI2 application on the shared accessibility bus.
+    if let Some(out) = isolated_output
+        && win.is_none()
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("no window is open on session output {:?}", out.name),
+            "Launch an application in this isolated session with act(open_app) or call list_windows.",
+        ));
+    }
     read_window_text(win.as_ref(), mode, redact_passwords, "focused")
 }
 
@@ -8867,6 +8897,465 @@ mod x11_cache_tests {
         .expect("connect should succeed on non-Hyprland Wayland");
         assert!(backend.session_kind().is_wayland());
     }
+
+    #[test]
+    fn read_text_with_dispatches_clipboard_ref_window_focused_and_errors() {
+        let refs = LinuxRefStore::new();
+        let make_win = |id: u32, title: &str, focused: bool| WindowInfo {
+            id,
+            title: title.into(),
+            app: AppInfo {
+                name: "Editor".into(),
+                bundle_id: Some("editor".into()),
+                pid: Some(42),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "@e1".into(),
+            atspi::AtSpiRefEntry {
+                ref_id: "@e1".into(),
+                bus_name: ":1.42".into(),
+                object_path: "/org/a11y/atspi/accessible/1".into(),
+                app: make_win(10, "Notes", true).app,
+                window_id: Some(10),
+                bounds: None,
+                actions: Vec::new(),
+                is_password: true,
+                wayland_transform: None,
+            },
+        );
+        entries.insert(
+            "@e2".into(),
+            atspi::AtSpiRefEntry {
+                ref_id: "@e2".into(),
+                bus_name: String::new(),
+                object_path: String::new(),
+                app: make_win(10, "Notes", true).app,
+                window_id: Some(10),
+                bounds: None,
+                actions: Vec::new(),
+                is_password: false,
+                wayland_transform: None,
+            },
+        );
+        refs.insert("snap-1", entries);
+
+        // 1. Clipboard mode stays unchanged and ignores ref_id/window_id.
+        let clip = read_text_with(
+            &refs,
+            None,
+            Some("@missing"),
+            Some(999),
+            ReadTextMode::Clipboard,
+            true,
+            || Ok("copied".into()),
+            |_, _, _| unreachable!("clipboard mode must not call read_ref_text"),
+            || unreachable!("clipboard mode must not list windows"),
+            || unreachable!("clipboard mode must not query focused window"),
+            |_, _, _, _| unreachable!("clipboard mode must not call read_window_text"),
+        )
+        .unwrap();
+        assert_eq!(clip.text, "copied");
+        assert_eq!(clip.source, "clipboard");
+
+        // 2. ref_id takes precedence over window_id and redacts password refs offline.
+        let pw_ref = read_text_with(
+            &refs,
+            None,
+            Some("@e1"),
+            Some(10),
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            atspi::read_atspi_text,
+            || unreachable!(),
+            || unreachable!(),
+            |_, _, _, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(pw_ref.text, "<redacted>");
+        assert_eq!(pw_ref.source, "atspi:redacted");
+
+        // Non-AT-SPI2 fallback ref returns actionable BackendError with Next hint.
+        let no_handle = read_text_with(
+            &refs,
+            None,
+            Some("@e2"),
+            None,
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            atspi::read_atspi_text,
+            || unreachable!(),
+            || unreachable!(),
+            |_, _, _, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(no_handle.code, ErrorCode::BackendError);
+        assert!(no_handle.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        // Unknown/stale ref returns StaleRef.
+        let stale = read_text_with(
+            &refs,
+            None,
+            Some("@e999"),
+            None,
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || unreachable!(),
+            || unreachable!(),
+            |_, _, _, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::StaleRef);
+
+        // 3. ref_id=None + window_id=Some(wid) resolves the matching WindowInfo and source w{wid}.
+        let win_res = read_text_with(
+            &refs,
+            None,
+            None,
+            Some(42),
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || {
+                Ok(vec![
+                    make_win(10, "Other", true),
+                    make_win(42, "Target", false),
+                ])
+            },
+            || unreachable!("explicit window_id must not query focused_window"),
+            |win, mode, redact, source| {
+                let win = win.expect("window_id path must pass resolved WindowInfo");
+                assert_eq!(win.id, 42);
+                assert_eq!(win.title, "Target");
+                assert_eq!(mode, ReadTextMode::Value);
+                assert!(redact);
+                assert_eq!(source, "w42");
+                Ok(ReadTextResult {
+                    text: "window text".into(),
+                    source: source.into(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(win_res.text, "window text");
+        assert_eq!(win_res.source, "w42");
+
+        // 4. Missing window_id returns actionable NotFound with Next hint before touching AT-SPI2.
+        let missing_win = read_text_with(
+            &refs,
+            None,
+            None,
+            Some(777),
+            ReadTextMode::Selection,
+            true,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || Ok(vec![make_win(10, "Other", true)]),
+            || unreachable!(),
+            |_, _, _, _| unreachable!("missing window must fail before AT-SPI2 read"),
+        )
+        .unwrap_err();
+        assert_eq!(missing_win.code, ErrorCode::NotFound);
+        assert!(missing_win.message.contains("w777"));
+        assert!(missing_win.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        // 5. ref_id=None + window_id=None uses focused_window (Some on X11/Hyprland, None on
+        //    pure Wayland) and returns source "focused".
+        let focused_res = read_text_with(
+            &refs,
+            None,
+            None,
+            None,
+            ReadTextMode::Selection,
+            false,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || unreachable!("focused path must not list all windows"),
+            || Ok(Some(make_win(10, "Active", true))),
+            |win, mode, redact, source| {
+                assert_eq!(win.map(|w| w.id), Some(10));
+                assert_eq!(mode, ReadTextMode::Selection);
+                assert!(!redact);
+                assert_eq!(source, "focused");
+                Ok(ReadTextResult {
+                    text: "selected".into(),
+                    source: source.into(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(focused_res.text, "selected");
+        assert_eq!(focused_res.source, "focused");
+
+        // Pure Wayland / no-WM-focus still delegates win=None to AT-SPI2 with source "focused".
+        let wayland_focused = read_text_with(
+            &refs,
+            None,
+            None,
+            None,
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || unreachable!(),
+            || Ok(None),
+            |win, _, _, source| {
+                assert!(win.is_none());
+                assert_eq!(source, "focused");
+                Err(RpcError::with_next(
+                    ErrorCode::BackendError,
+                    "AT-SPI2 accessibility bus unavailable",
+                    "Use mode=\"clipboard\" or ensure at-spi2-core is running.",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(wayland_focused.code, ErrorCode::BackendError);
+        assert!(
+            wayland_focused
+                .next
+                .as_deref()
+                .is_some_and(|n| !n.is_empty())
+        );
+    }
+
+    #[test]
+    fn read_text_with_scopes_isolated_hyprland_output() {
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let refs = LinuxRefStore::new();
+        let out_b = SessionOutput {
+            name: "AD-worker-b".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(11),
+            workspace_name: Some("11".into()),
+            bounds: None,
+        };
+        let wayland_backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+        let x11_backend = backend_with_session(SessionKind::X11 {
+            display: ":0".into(),
+        });
+
+        // Verify active isolated output gating on Wayland + Hyprland only.
+        assert!(wayland_backend.isolated_hyprland_output(true).is_none());
+        {
+            let _scope = enter_session_output_scope(Some(out_b.clone()));
+            assert_eq!(
+                wayland_backend
+                    .isolated_hyprland_output(true)
+                    .map(|o| o.name),
+                Some("AD-worker-b".into())
+            );
+            assert!(wayland_backend.isolated_hyprland_output(false).is_none());
+            assert!(x11_backend.isolated_hyprland_output(true).is_none());
+        }
+
+        let worker_b_win = WindowInfo {
+            id: 202,
+            title: "Worker B - Notes".into(),
+            app: AppInfo {
+                name: "Editor".into(),
+                bundle_id: Some("editor".into()),
+                pid: Some(2002),
+                path: None,
+                running: true,
+            },
+            bounds: Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            alpha: 1.0,
+            focused: true,
+            minimized: false,
+            on_screen: true,
+            display_index: Some(0),
+        };
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "@e1".into(),
+            atspi::AtSpiRefEntry {
+                ref_id: "@e1".into(),
+                bus_name: ":1.202".into(),
+                object_path: "/org/a11y/atspi/accessible/1".into(),
+                app: worker_b_win.app.clone(),
+                window_id: Some(202),
+                bounds: None,
+                actions: Vec::new(),
+                is_password: true,
+                wayland_transform: None,
+            },
+        );
+        refs.insert("snap-isolated", entries);
+
+        // 1. Empty isolated output rejects Value and Selection without calling AT-SPI2.
+        for mode in [ReadTextMode::Value, ReadTextMode::Selection] {
+            let err = read_text_with(
+                &refs,
+                Some(&out_b),
+                None,
+                None,
+                mode,
+                true,
+                || unreachable!(),
+                |_, _, _| unreachable!(),
+                || unreachable!(),
+                || Ok(None),
+                |_, _, _, _| {
+                    unreachable!("empty isolated output must never call read_window_text / AT-SPI2")
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotFound);
+            assert!(
+                err.message.contains("AD-worker-b"),
+                "expected session output name in error: {}",
+                err.message
+            );
+            assert!(err.next.as_deref().is_some_and(|n| !n.is_empty()));
+        }
+
+        // 2. Isolated output with an open window forwards Some(&win) for Value and Selection.
+        for mode in [ReadTextMode::Value, ReadTextMode::Selection] {
+            let res = read_text_with(
+                &refs,
+                Some(&out_b),
+                None,
+                None,
+                mode,
+                true,
+                || unreachable!(),
+                |_, _, _| unreachable!(),
+                || unreachable!(),
+                || Ok(Some(worker_b_win.clone())),
+                |win, got_mode, redact, source| {
+                    let win = win.expect("isolated output window must be passed to AT-SPI2");
+                    assert_eq!(win.id, 202);
+                    assert_eq!(win.app.pid, Some(2002));
+                    assert_eq!(got_mode, mode);
+                    assert!(redact);
+                    assert_eq!(source, "focused");
+                    Ok(ReadTextResult {
+                        text: "worker-b text".into(),
+                        source: source.into(),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(res.text, "worker-b text");
+            assert_eq!(res.source, "focused");
+        }
+
+        // 3. Explicit foreign window_id not present on the isolated output fails with NotFound
+        //    naming both the window ID and the session output, without calling AT-SPI2.
+        let foreign_err = read_text_with(
+            &refs,
+            Some(&out_b),
+            None,
+            Some(999),
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || Ok(vec![worker_b_win.clone()]),
+            || unreachable!(),
+            |_, _, _, _| unreachable!("foreign window_id must fail before AT-SPI2 read"),
+        )
+        .unwrap_err();
+        assert_eq!(foreign_err.code, ErrorCode::NotFound);
+        assert!(foreign_err.message.contains("w999"));
+        assert!(foreign_err.message.contains("AD-worker-b"));
+        assert!(foreign_err.next.as_deref().is_some_and(|n| !n.is_empty()));
+
+        // 4. Explicit owned window_id on the isolated output forwards Some(&win).
+        let owned_res = read_text_with(
+            &refs,
+            Some(&out_b),
+            None,
+            Some(202),
+            ReadTextMode::Selection,
+            false,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || Ok(vec![worker_b_win]),
+            || unreachable!(),
+            |win, got_mode, redact, source| {
+                assert_eq!(win.map(|w| w.id), Some(202));
+                assert_eq!(got_mode, ReadTextMode::Selection);
+                assert!(!redact);
+                assert_eq!(source, "w202");
+                Ok(ReadTextResult {
+                    text: "owned selection".into(),
+                    source: source.into(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(owned_res.text, "owned selection");
+        assert_eq!(owned_res.source, "w202");
+
+        // 5. Clipboard and explicit ref_id paths stay unchanged inside an isolated output.
+        let clip = read_text_with(
+            &refs,
+            Some(&out_b),
+            None,
+            None,
+            ReadTextMode::Clipboard,
+            true,
+            || Ok("isolated clip".into()),
+            |_, _, _| unreachable!(),
+            || unreachable!(),
+            || unreachable!(),
+            |_, _, _, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(clip.text, "isolated clip");
+        assert_eq!(clip.source, "clipboard");
+
+        let ref_res = read_text_with(
+            &refs,
+            Some(&out_b),
+            Some("@e1"),
+            None,
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            atspi::read_atspi_text,
+            || unreachable!(),
+            || unreachable!(),
+            |_, _, _, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(ref_res.text, "<redacted>");
+        assert_eq!(ref_res.source, "atspi:redacted");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -9174,240 +9663,6 @@ mod linux_live_tests {
         assert_eq!(
             display_scale_for_window(&[], Some(&mk_win(Some(0), 0.0, 0.0))),
             None
-        );
-    }
-
-    #[test]
-    fn read_text_with_dispatches_clipboard_ref_window_focused_and_errors() {
-        let refs = LinuxRefStore::new();
-        let make_win = |id: u32, title: &str, focused: bool| WindowInfo {
-            id,
-            title: title.into(),
-            app: AppInfo {
-                name: "Editor".into(),
-                bundle_id: Some("editor".into()),
-                pid: Some(42),
-                path: None,
-                running: true,
-            },
-            bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 800.0,
-                height: 600.0,
-            },
-            layer: 0,
-            alpha: 1.0,
-            focused,
-            minimized: false,
-            on_screen: true,
-            display_index: Some(0),
-        };
-
-        let mut entries = std::collections::HashMap::new();
-        entries.insert(
-            "@e1".into(),
-            atspi::AtSpiRefEntry {
-                ref_id: "@e1".into(),
-                bus_name: ":1.42".into(),
-                object_path: "/org/a11y/atspi/accessible/1".into(),
-                app: make_win(10, "Notes", true).app,
-                window_id: Some(10),
-                bounds: None,
-                actions: Vec::new(),
-                is_password: true,
-                wayland_transform: None,
-            },
-        );
-        entries.insert(
-            "@e2".into(),
-            atspi::AtSpiRefEntry {
-                ref_id: "@e2".into(),
-                bus_name: String::new(),
-                object_path: String::new(),
-                app: make_win(10, "Notes", true).app,
-                window_id: Some(10),
-                bounds: None,
-                actions: Vec::new(),
-                is_password: false,
-                wayland_transform: None,
-            },
-        );
-        refs.insert("snap-1", entries);
-
-        // 1. Clipboard mode stays unchanged and ignores ref_id/window_id.
-        let clip = read_text_with(
-            &refs,
-            Some("@missing"),
-            Some(999),
-            ReadTextMode::Clipboard,
-            true,
-            || Ok("copied".into()),
-            |_, _, _| unreachable!("clipboard mode must not call read_ref_text"),
-            || unreachable!("clipboard mode must not list windows"),
-            || unreachable!("clipboard mode must not query focused window"),
-            |_, _, _, _| unreachable!("clipboard mode must not call read_window_text"),
-        )
-        .unwrap();
-        assert_eq!(clip.text, "copied");
-        assert_eq!(clip.source, "clipboard");
-
-        // 2. ref_id takes precedence over window_id and redacts password refs offline.
-        let pw_ref = read_text_with(
-            &refs,
-            Some("@e1"),
-            Some(10),
-            ReadTextMode::Value,
-            true,
-            || unreachable!(),
-            atspi::read_atspi_text,
-            || unreachable!(),
-            || unreachable!(),
-            |_, _, _, _| unreachable!(),
-        )
-        .unwrap();
-        assert_eq!(pw_ref.text, "<redacted>");
-        assert_eq!(pw_ref.source, "atspi:redacted");
-
-        // Non-AT-SPI2 fallback ref returns actionable BackendError with Next hint.
-        let no_handle = read_text_with(
-            &refs,
-            Some("@e2"),
-            None,
-            ReadTextMode::Value,
-            true,
-            || unreachable!(),
-            atspi::read_atspi_text,
-            || unreachable!(),
-            || unreachable!(),
-            |_, _, _, _| unreachable!(),
-        )
-        .unwrap_err();
-        assert_eq!(no_handle.code, ErrorCode::BackendError);
-        assert!(no_handle.next.as_deref().is_some_and(|n| !n.is_empty()));
-
-        // Unknown/stale ref returns StaleRef.
-        let stale = read_text_with(
-            &refs,
-            Some("@e999"),
-            None,
-            ReadTextMode::Value,
-            true,
-            || unreachable!(),
-            |_, _, _| unreachable!(),
-            || unreachable!(),
-            || unreachable!(),
-            |_, _, _, _| unreachable!(),
-        )
-        .unwrap_err();
-        assert_eq!(stale.code, ErrorCode::StaleRef);
-
-        // 3. ref_id=None + window_id=Some(wid) resolves the matching WindowInfo and source w{wid}.
-        let win_res = read_text_with(
-            &refs,
-            None,
-            Some(42),
-            ReadTextMode::Value,
-            true,
-            || unreachable!(),
-            |_, _, _| unreachable!(),
-            || {
-                Ok(vec![
-                    make_win(10, "Other", true),
-                    make_win(42, "Target", false),
-                ])
-            },
-            || unreachable!("explicit window_id must not query focused_window"),
-            |win, mode, redact, source| {
-                let win = win.expect("window_id path must pass resolved WindowInfo");
-                assert_eq!(win.id, 42);
-                assert_eq!(win.title, "Target");
-                assert_eq!(mode, ReadTextMode::Value);
-                assert!(redact);
-                assert_eq!(source, "w42");
-                Ok(ReadTextResult {
-                    text: "window text".into(),
-                    source: source.into(),
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(win_res.text, "window text");
-        assert_eq!(win_res.source, "w42");
-
-        // 4. Missing window_id returns actionable NotFound with Next hint before touching AT-SPI2.
-        let missing_win = read_text_with(
-            &refs,
-            None,
-            Some(777),
-            ReadTextMode::Selection,
-            true,
-            || unreachable!(),
-            |_, _, _| unreachable!(),
-            || Ok(vec![make_win(10, "Other", true)]),
-            || unreachable!(),
-            |_, _, _, _| unreachable!("missing window must fail before AT-SPI2 read"),
-        )
-        .unwrap_err();
-        assert_eq!(missing_win.code, ErrorCode::NotFound);
-        assert!(missing_win.message.contains("w777"));
-        assert!(missing_win.next.as_deref().is_some_and(|n| !n.is_empty()));
-
-        // 5. ref_id=None + window_id=None uses focused_window (Some on X11/Hyprland, None on
-        //    pure Wayland) and returns source "focused".
-        let focused_res = read_text_with(
-            &refs,
-            None,
-            None,
-            ReadTextMode::Selection,
-            false,
-            || unreachable!(),
-            |_, _, _| unreachable!(),
-            || unreachable!("focused path must not list all windows"),
-            || Ok(Some(make_win(10, "Active", true))),
-            |win, mode, redact, source| {
-                assert_eq!(win.map(|w| w.id), Some(10));
-                assert_eq!(mode, ReadTextMode::Selection);
-                assert!(!redact);
-                assert_eq!(source, "focused");
-                Ok(ReadTextResult {
-                    text: "selected".into(),
-                    source: source.into(),
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(focused_res.text, "selected");
-        assert_eq!(focused_res.source, "focused");
-
-        // Pure Wayland / no-WM-focus still delegates win=None to AT-SPI2 with source "focused".
-        let wayland_focused = read_text_with(
-            &refs,
-            None,
-            None,
-            ReadTextMode::Value,
-            true,
-            || unreachable!(),
-            |_, _, _| unreachable!(),
-            || unreachable!(),
-            || Ok(None),
-            |win, _, _, source| {
-                assert!(win.is_none());
-                assert_eq!(source, "focused");
-                Err(RpcError::with_next(
-                    ErrorCode::BackendError,
-                    "AT-SPI2 accessibility bus unavailable",
-                    "Use mode=\"clipboard\" or ensure at-spi2-core is running.",
-                ))
-            },
-        )
-        .unwrap_err();
-        assert_eq!(wayland_focused.code, ErrorCode::BackendError);
-        assert!(
-            wayland_focused
-                .next
-                .as_deref()
-                .is_some_and(|n| !n.is_empty())
         );
     }
 }
