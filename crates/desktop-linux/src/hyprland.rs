@@ -513,35 +513,99 @@ pub fn displays_from_monitors(monitors: &[HyprMonitor]) -> Vec<DisplayInfo> {
         .collect()
 }
 
-pub fn displays() -> Result<Vec<DisplayInfo>, RpcError> {
+fn is_output_excluded(name: &str, excluded_outputs: &HashSet<String>) -> bool {
+    !excluded_outputs.is_empty()
+        && excluded_outputs
+            .iter()
+            .any(|excluded| excluded.eq_ignore_ascii_case(name))
+}
+
+/// Filter out monitors whose names match `excluded_outputs` case-insensitively while preserving
+/// physical monitors and user-managed non-daemon headless outputs.
+#[must_use]
+pub fn filter_excluded_monitors(
+    monitors: &[HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> Vec<HyprMonitor> {
+    monitors
+        .iter()
+        .filter(|m| !is_output_excluded(&m.name, excluded_outputs))
+        .cloned()
+        .collect()
+}
+
+/// Convert Hyprland active monitors into `DisplayInfo`, excluding `excluded_outputs`
+/// case-insensitively.
+#[must_use]
+pub fn displays_from_monitors_excluding(
+    monitors: &[HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> Vec<DisplayInfo> {
+    let visible = filter_excluded_monitors(monitors, excluded_outputs);
+    displays_from_monitors(&visible)
+}
+
+pub fn displays_excluding(
+    excluded_outputs: &HashSet<String>,
+) -> Result<Vec<DisplayInfo>, RpcError> {
     let mons = monitors()?;
-    if mons.is_empty() {
+    let visible = filter_excluded_monitors(&mons, excluded_outputs);
+    if visible.is_empty() {
+        let message = if mons.is_empty() {
+            "Hyprland reported no enabled monitors"
+        } else {
+            "Hyprland reported no enabled non-isolated monitors"
+        };
         return Err(RpcError::with_next(
             ErrorCode::BackendError,
-            "Hyprland reported no enabled monitors",
+            message,
             "Create a virtual output (e.g. `hyprctl output create headless HEADLESS-1`) or wake an attached display.",
         ));
     }
-    Ok(displays_from_monitors(&mons))
+    Ok(displays_from_monitors(&visible))
 }
 
-/// Infer `ScreenState` from live Hyprland monitor lock and DPMS fields.
+pub fn displays() -> Result<Vec<DisplayInfo>, RpcError> {
+    displays_excluding(&HashSet::new())
+}
+
+/// Infer `ScreenState` from live Hyprland monitor lock and DPMS fields, checking session lock
+/// across all monitors while evaluating DPMS over non-excluded monitors when present.
 #[must_use]
-pub fn screen_state_from_monitors(monitors: &[HyprMonitor]) -> ScreenState {
+pub fn screen_state_from_monitors_excluding(
+    monitors: &[HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> ScreenState {
     if monitors.iter().any(HyprMonitor::is_session_locked) {
         return ScreenState::ScreenLocked;
     }
-    if monitors.is_empty() || monitors.iter().all(|m| !m.dpms_status) {
+    let visible = filter_excluded_monitors(monitors, excluded_outputs);
+    let dpms_monitors = if visible.is_empty() {
+        monitors
+    } else {
+        visible.as_slice()
+    };
+    if dpms_monitors.is_empty() || dpms_monitors.iter().all(|m| !m.dpms_status) {
         return ScreenState::DisplayAsleep;
     }
     ScreenState::Unlocked
 }
 
-pub fn screen_state() -> ScreenState {
+/// Infer `ScreenState` from live Hyprland monitor lock and DPMS fields.
+#[must_use]
+pub fn screen_state_from_monitors(monitors: &[HyprMonitor]) -> ScreenState {
+    screen_state_from_monitors_excluding(monitors, &HashSet::new())
+}
+
+pub fn screen_state_excluding(excluded_outputs: &HashSet<String>) -> ScreenState {
     match monitors() {
-        Ok(mons) => screen_state_from_monitors(&mons),
+        Ok(mons) => screen_state_from_monitors_excluding(&mons, excluded_outputs),
         Err(_) => ScreenState::Unlocked,
     }
+}
+
+pub fn screen_state() -> ScreenState {
+    screen_state_excluding(&HashSet::new())
 }
 
 /// Wake Hyprland DPMS across active monitors (supports Lua 0.57+ and classic dispatchers).
@@ -735,37 +799,102 @@ pub fn windows_from_clients(
     (result, addr_map)
 }
 
-/// List all mapped Hyprland windows (both native Wayland and XWayland) together with active
-/// displays from the same `hyprctl monitors -j` snapshot, refreshing the address cache.
-pub fn windows_and_displays(
+/// Convert Hyprland clients + monitors + active window address into `WindowInfo` list while
+/// excluding monitors named in `excluded_outputs` (case-insensitively) and any windows on them.
+#[must_use]
+pub fn windows_from_clients_excluding(
+    clients: &[HyprClient],
+    monitors: &[HyprMonitor],
+    active_address: Option<&str>,
     app_filter: Option<&str>,
+    excluded_outputs: &HashSet<String>,
+) -> (Vec<WindowInfo>, HashMap<u32, String>) {
+    if excluded_outputs.is_empty() {
+        return windows_from_clients(clients, monitors, active_address, app_filter);
+    }
+    let excluded_monitor_ids: HashSet<i64> = monitors
+        .iter()
+        .filter(|m| is_output_excluded(&m.name, excluded_outputs))
+        .map(|m| m.id)
+        .collect();
+    let visible_monitors = filter_excluded_monitors(monitors, excluded_outputs);
+    let visible_clients: Vec<HyprClient> = clients
+        .iter()
+        .filter(|c| !excluded_monitor_ids.contains(&c.monitor))
+        .cloned()
+        .collect();
+    windows_from_clients(
+        &visible_clients,
+        &visible_monitors,
+        active_address,
+        app_filter,
+    )
+}
+
+/// List mapped Hyprland windows together with active displays from the same `hyprctl monitors -j`
+/// snapshot, excluding monitors in `excluded_outputs` (case-insensitively) and windows on them,
+/// and refreshing the address cache for visible windows.
+pub fn windows_and_displays_excluding(
+    app_filter: Option<&str>,
+    excluded_outputs: &HashSet<String>,
 ) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError> {
     let clients_raw = run_hyprctl(&["clients", "-j"])?;
     let clients = parse_clients_json(&clients_raw)?;
-    let mons = monitors().unwrap_or_default();
+    let mons = if excluded_outputs.is_empty() {
+        monitors().unwrap_or_default()
+    } else {
+        monitors()?
+    };
     let active_addr = run_hyprctl(&["activewindow", "-j"])
         .ok()
         .and_then(|raw| parse_active_window_address(&raw));
-    let (wins, addr_map) =
-        windows_from_clients(&clients, &mons, active_addr.as_deref(), app_filter);
+    let (wins, addr_map) = windows_from_clients_excluding(
+        &clients,
+        &mons,
+        active_addr.as_deref(),
+        app_filter,
+        excluded_outputs,
+    );
     if !addr_map.is_empty() {
         let mut guard = HYPR_WINDOW_ADDRESSES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.extend(addr_map);
     }
-    let displays = displays_from_monitors(&mons);
+    let displays = displays_from_monitors_excluding(&mons, excluded_outputs);
     Ok((wins, displays))
+}
+
+/// List all mapped Hyprland windows (both native Wayland and XWayland) together with active
+/// displays from the same `hyprctl monitors -j` snapshot, refreshing the address cache.
+pub fn windows_and_displays(
+    app_filter: Option<&str>,
+) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError> {
+    windows_and_displays_excluding(app_filter, &HashSet::new())
+}
+
+/// List mapped Hyprland windows excluding any windows on `excluded_outputs` (case-insensitively).
+pub fn windows_excluding(
+    app_filter: Option<&str>,
+    excluded_outputs: &HashSet<String>,
+) -> Result<Vec<WindowInfo>, RpcError> {
+    windows_and_displays_excluding(app_filter, excluded_outputs).map(|(wins, _)| wins)
 }
 
 /// List all mapped Hyprland windows (both native Wayland and XWayland) and refresh address cache.
 pub fn windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
-    windows_and_displays(app_filter).map(|(wins, _)| wins)
+    windows_excluding(app_filter, &HashSet::new())
+}
+
+pub fn focused_window_excluding(
+    excluded_outputs: &HashSet<String>,
+) -> Result<Option<WindowInfo>, RpcError> {
+    let wins = windows_excluding(None, excluded_outputs)?;
+    Ok(wins.into_iter().find(|w| w.focused))
 }
 
 pub fn focused_window() -> Result<Option<WindowInfo>, RpcError> {
-    let wins = windows(None)?;
-    Ok(wins.into_iter().find(|w| w.focused))
+    focused_window_excluding(&HashSet::new())
 }
 
 /// Return the currently focused Hyprland window ID via a single `hyprctl activewindow -j` query.
@@ -831,6 +960,54 @@ where
     })
 }
 
+fn focus_window_excluding_with<FQuery, FDispatch>(
+    window_id: u32,
+    mut query_visible_windows: FQuery,
+    dispatch_focus: FDispatch,
+) -> Result<WindowInfo, RpcError>
+where
+    FQuery: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FDispatch: FnOnce(u32) -> Result<(), RpcError>,
+{
+    let wins = query_visible_windows()?;
+    if !wins.iter().any(|w| w.id == window_id) {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("window w{window_id} not found among non-isolated Hyprland windows"),
+            "Call list_windows to inspect currently open windows (windows on active isolated session outputs are excluded from unscoped sessions).",
+        ));
+    }
+    dispatch_focus(window_id)?;
+    let updated = query_visible_windows()?;
+    updated
+        .into_iter()
+        .find(|w| w.id == window_id)
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("window w{window_id} disappeared after focus"),
+                "Call list_windows to inspect currently open windows.",
+            )
+        })
+}
+
+pub fn focus_window_excluding(
+    window_id: u32,
+    excluded_outputs: &HashSet<String>,
+) -> Result<WindowInfo, RpcError> {
+    if excluded_outputs.is_empty() {
+        return focus_window(window_id);
+    }
+    focus_window_excluding_with(
+        window_id,
+        || windows_excluding(None, excluded_outputs),
+        |wid| {
+            let addr = lookup_window_address(wid)?;
+            focus_window_address(&addr)
+        },
+    )
+}
+
 pub fn focus_window(window_id: u32) -> Result<WindowInfo, RpcError> {
     focus_window_with(window_id, || windows(None))
 }
@@ -876,6 +1053,68 @@ fn move_window_dispatch(
         dispatch_lua_or_classic(&lua, &["resizewindowpixel", &classic])?;
     }
     Ok(())
+}
+
+fn move_window_excluding_with<FQuery, FDispatch>(
+    window_id: u32,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    focus_mode: FocusMode,
+    mut query_visible_windows: FQuery,
+    dispatch_move: FDispatch,
+) -> Result<(WindowInfo, bool), RpcError>
+where
+    FQuery: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FDispatch: FnOnce(u32, Option<Point>, Option<(f64, f64)>, FocusMode) -> Result<(), RpcError>,
+{
+    if focus_mode == FocusMode::Background {
+        return Err(RpcError::with_next(
+            ErrorCode::RequiresFocus,
+            "moving or resizing a window on interactive Hyprland requires focusing it",
+            "Use focus_mode=\"auto\" or \"foreground\".",
+        ));
+    }
+    let wins = query_visible_windows()?;
+    if !wins.iter().any(|w| w.id == window_id) {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            format!("window w{window_id} not found among non-isolated Hyprland windows"),
+            "Call list_windows to inspect currently open windows (windows on active isolated session outputs are excluded from unscoped sessions).",
+        ));
+    }
+    dispatch_move(window_id, position, size, focus_mode)?;
+    let updated = query_visible_windows()?;
+    let win = updated
+        .into_iter()
+        .find(|w| w.id == window_id)
+        .ok_or_else(|| {
+            RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("window w{window_id} closed during move_window"),
+                "Call list_windows to inspect currently open windows.",
+            )
+        })?;
+    Ok((win, false))
+}
+
+pub fn move_window_excluding(
+    window_id: u32,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    focus_mode: FocusMode,
+    excluded_outputs: &HashSet<String>,
+) -> Result<(WindowInfo, bool), RpcError> {
+    if excluded_outputs.is_empty() {
+        return move_window(window_id, position, size, focus_mode);
+    }
+    move_window_excluding_with(
+        window_id,
+        position,
+        size,
+        focus_mode,
+        || windows_excluding(None, excluded_outputs),
+        move_window_dispatch,
+    )
 }
 
 pub fn move_window(
@@ -989,6 +1228,53 @@ fn resolve_target_window<'a>(
         }
         ScreenshotTarget::Display { .. } | ScreenshotTarget::Region { .. } => Ok(None),
     }
+}
+
+/// Build an explicit `grim` capture plan while excluding active daemon-owned isolated outputs
+/// (`excluded_outputs`, matched case-insensitively).
+///
+/// Preserves session lock detection across all monitors (including excluded outputs), evaluates
+/// capture availability and display indexing over non-excluded monitors only, and rejects region
+/// captures that overlap an excluded isolated output.
+pub fn plan_grim_capture_excluding(
+    target: &ScreenshotTarget,
+    all_monitors: &[HyprMonitor],
+    windows: &[WindowInfo],
+    excluded_outputs: &HashSet<String>,
+) -> Result<GrimCapturePlan, RpcError> {
+    if excluded_outputs.is_empty() {
+        return plan_grim_capture(target, all_monitors, windows);
+    }
+    if all_monitors.iter().any(HyprMonitor::is_session_locked) {
+        return Err(RpcError::with_next(
+            ErrorCode::ScreenLocked,
+            "Hyprland session is locked (ext-session-lock active)",
+            "Unlock the session or disable lid-close/idle locking for headless fleet operation.",
+        ));
+    }
+    let visible_monitors = filter_excluded_monitors(all_monitors, excluded_outputs);
+    if visible_monitors.is_empty() && !all_monitors.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "no non-isolated Hyprland outputs are available for unscoped capture",
+            "Wake an attached display or create a non-isolated virtual output (e.g. `hyprctl output create headless HEADLESS-1`).",
+        ));
+    }
+    let plan = plan_grim_capture(target, &visible_monitors, windows)?;
+    if matches!(target, ScreenshotTarget::Region { .. })
+        && let Some(region) = plan.region
+        && all_monitors
+            .iter()
+            .filter(|m| is_output_excluded(&m.name, excluded_outputs))
+            .any(|m| rects_overlap(region, m.logical_bounds()))
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            "requested capture region overlaps an isolated session output",
+            "Pass display=<index> or choose a region wholly within visible displays (call list_windows with include_displays=true).",
+        ));
+    }
+    Ok(plan)
 }
 
 /// Build an explicit `grim` capture plan from Hyprland monitors and windows so:
@@ -1427,6 +1713,12 @@ impl HyprlandOutputRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(name)
+    }
+
+    /// Return a snapshot of all currently registered daemon-owned isolated output names.
+    #[must_use]
+    pub fn snapshot_names(&self) -> HashSet<String> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[must_use]
@@ -1974,6 +2266,15 @@ pub fn resolve_grim_capture_plan(target: &ScreenshotTarget) -> Result<GrimCaptur
     resolve_grim_capture_plan_for_mode(target, FocusMode::Auto)
 }
 
+/// Resolve a live Hyprland `GrimCapturePlan` for `target` without changing focus, excluding
+/// daemon-owned isolated outputs in `excluded_outputs` (case-insensitively).
+pub fn resolve_grim_capture_plan_excluding(
+    target: &ScreenshotTarget,
+    excluded_outputs: &HashSet<String>,
+) -> Result<GrimCapturePlan, RpcError> {
+    resolve_grim_capture_plan_for_mode_excluding(target, FocusMode::Auto, excluded_outputs)
+}
+
 /// Resolve a live Hyprland `GrimCapturePlan` for `target`, honoring `focus_mode`.
 ///
 /// When `focus_mode == FocusMode::Foreground` and `target` is `Window` or `App`, this resolves the
@@ -1985,12 +2286,23 @@ pub fn resolve_grim_capture_plan_for_mode(
     target: &ScreenshotTarget,
     focus_mode: FocusMode,
 ) -> Result<GrimCapturePlan, RpcError> {
-    resolve_grim_capture_plan_with(
+    resolve_grim_capture_plan_for_mode_excluding(target, focus_mode, &HashSet::new())
+}
+
+/// Resolve a live Hyprland `GrimCapturePlan` for `target`, honoring `focus_mode` while excluding
+/// active daemon-owned isolated outputs in `excluded_outputs` (case-insensitively).
+pub fn resolve_grim_capture_plan_for_mode_excluding(
+    target: &ScreenshotTarget,
+    focus_mode: FocusMode,
+    excluded_outputs: &HashSet<String>,
+) -> Result<GrimCapturePlan, RpcError> {
+    resolve_grim_capture_plan_excluding_with(
         target,
         focus_mode,
+        excluded_outputs,
         monitors,
-        || windows(None),
-        focus_window,
+        || windows_excluding(None, excluded_outputs),
+        |wid| focus_window_excluding(wid, excluded_outputs),
         || std::thread::sleep(FOREGROUND_FOCUS_SETTLE),
     )
 }
@@ -1998,6 +2310,32 @@ pub fn resolve_grim_capture_plan_for_mode(
 fn resolve_grim_capture_plan_with<FMons, FWins, FFocus, FSettle>(
     target: &ScreenshotTarget,
     focus_mode: FocusMode,
+    fetch_monitors: FMons,
+    fetch_windows: FWins,
+    focus_win: FFocus,
+    settle: FSettle,
+) -> Result<GrimCapturePlan, RpcError>
+where
+    FMons: FnMut() -> Result<Vec<HyprMonitor>, RpcError>,
+    FWins: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FFocus: FnMut(u32) -> Result<WindowInfo, RpcError>,
+    FSettle: FnMut(),
+{
+    resolve_grim_capture_plan_excluding_with(
+        target,
+        focus_mode,
+        &HashSet::new(),
+        fetch_monitors,
+        fetch_windows,
+        focus_win,
+        settle,
+    )
+}
+
+fn resolve_grim_capture_plan_excluding_with<FMons, FWins, FFocus, FSettle>(
+    target: &ScreenshotTarget,
+    focus_mode: FocusMode,
+    excluded_outputs: &HashSet<String>,
     mut fetch_monitors: FMons,
     mut fetch_windows: FWins,
     mut focus_win: FFocus,
@@ -2010,7 +2348,22 @@ where
     FSettle: FnMut(),
 {
     let mons = fetch_monitors()?;
-    ensure_monitors_capturable(&mons)?;
+    if mons.iter().any(HyprMonitor::is_session_locked) {
+        return Err(RpcError::with_next(
+            ErrorCode::ScreenLocked,
+            "Hyprland session is locked (ext-session-lock active)",
+            "Unlock the session or disable lid-close/idle locking for headless fleet operation.",
+        ));
+    }
+    let visible_mons = filter_excluded_monitors(&mons, excluded_outputs);
+    if !excluded_outputs.is_empty() && visible_mons.is_empty() && !mons.is_empty() {
+        return Err(RpcError::with_next(
+            ErrorCode::BackendError,
+            "no non-isolated Hyprland outputs are available for unscoped capture",
+            "Wake an attached display or create a non-isolated virtual output (e.g. `hyprctl output create headless HEADLESS-1`).",
+        ));
+    }
+    ensure_monitors_capturable(&visible_mons)?;
     let needs_windows = matches!(
         target,
         ScreenshotTarget::Window { .. } | ScreenshotTarget::App { .. }
@@ -2029,16 +2382,17 @@ where
         settle();
         let fresh_mons = fetch_monitors()?;
         let fresh_wins = fetch_windows()?;
-        return plan_grim_capture(
+        return plan_grim_capture_excluding(
             &ScreenshotTarget::Window {
                 window_id: target_id,
             },
             &fresh_mons,
             &fresh_wins,
+            excluded_outputs,
         );
     }
 
-    plan_grim_capture(target, &mons, &wins)
+    plan_grim_capture_excluding(target, &mons, &wins, excluded_outputs)
 }
 
 #[cfg(test)]
@@ -4820,5 +5174,669 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendError);
+    }
+
+    #[test]
+    fn output_registry_snapshot_names_reflects_live_registrations() {
+        let removed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let removed_clone = Arc::clone(&removed);
+        let reg = HyprlandOutputRegistry::with_remover(Arc::new(move |name| {
+            removed_clone.lock().unwrap().push(name.to_string());
+            Ok(())
+        }));
+
+        assert!(reg.snapshot_names().is_empty());
+
+        reg.register("AD-a1b2c3d4");
+        reg.register("AD-deadbeef");
+        let mut snap = reg.snapshot_names();
+        assert_eq!(snap.len(), 2);
+        assert!(snap.contains("AD-a1b2c3d4"));
+        assert!(snap.contains("AD-deadbeef"));
+
+        // Mutating the snapshot must not affect registry state.
+        snap.remove("AD-a1b2c3d4");
+        assert!(reg.contains("AD-a1b2c3d4"));
+
+        reg.remove("AD-a1b2c3d4").unwrap();
+        let after_remove = reg.snapshot_names();
+        assert_eq!(after_remove.len(), 1);
+        assert!(!after_remove.contains("AD-a1b2c3d4"));
+        assert!(after_remove.contains("AD-deadbeef"));
+
+        reg.remove_all();
+        assert!(reg.snapshot_names().is_empty());
+        assert_eq!(removed.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn excluded_outputs_filter_monitors_and_displays_case_insensitively() {
+        let json = r#"[
+          {
+            "id": 0,
+            "name": "eDP-1",
+            "width": 2880,
+            "height": 1800,
+            "x": 0,
+            "y": 0,
+            "scale": 2.0,
+            "focused": false,
+            "dpmsStatus": true,
+            "disabled": false,
+            "activeWorkspace": { "id": 1, "name": "1" }
+          },
+          {
+            "id": 1,
+            "name": "AD-a1b2c3d4",
+            "width": 1920,
+            "height": 1080,
+            "x": 1440,
+            "y": 0,
+            "scale": 1.0,
+            "focused": true,
+            "dpmsStatus": true,
+            "disabled": false,
+            "activeWorkspace": { "id": 2, "name": "2" }
+          },
+          {
+            "id": 2,
+            "name": "HEADLESS-1",
+            "width": 1920,
+            "height": 1080,
+            "x": 3360,
+            "y": 0,
+            "scale": 1.0,
+            "focused": false,
+            "dpmsStatus": true,
+            "disabled": false,
+            "activeWorkspace": { "id": 3, "name": "3" }
+          }
+        ]"#;
+        let mons = parse_monitors_json(json).unwrap();
+        let excluded = HashSet::from(["ad-A1B2C3D4".to_string()]);
+
+        let visible = filter_excluded_monitors(&mons, &excluded);
+        let names: Vec<&str> = visible.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["eDP-1", "HEADLESS-1"]);
+
+        let displays = displays_from_monitors_excluding(&mons, &excluded);
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0].index, 0);
+        assert_eq!(displays[0].id, 0);
+        assert!(displays[0].main, "first visible display becomes main");
+        assert_eq!(displays[1].index, 1);
+        assert_eq!(displays[1].id, 2);
+        assert!(!displays[1].main);
+    }
+
+    #[test]
+    fn screen_state_excluding_preserves_lock_and_user_headless_without_masking_physical_dpms() {
+        let excluded = HashSet::from(["ad-a1b2c3d4".to_string()]);
+
+        // 1. Physical DPMS-off + active isolated output -> DisplayAsleep (not masked).
+        let asleep_with_isolated = parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "dpmsStatus": false, "solitaryBlockedBy": [] },
+              { "id": 1, "name": "AD-a1b2c3d4", "dpmsStatus": true, "solitaryBlockedBy": [] }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            screen_state_from_monitors_excluding(&asleep_with_isolated, &excluded),
+            ScreenState::DisplayAsleep
+        );
+
+        // 2. Physical DPMS-off + user-managed HEADLESS-1 awake + isolated awake -> Unlocked.
+        let user_headless_awake = parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "dpmsStatus": false, "solitaryBlockedBy": [] },
+              { "id": 1, "name": "HEADLESS-1", "dpmsStatus": true, "solitaryBlockedBy": [] },
+              { "id": 2, "name": "AD-a1b2c3d4", "dpmsStatus": true, "solitaryBlockedBy": [] }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            screen_state_from_monitors_excluding(&user_headless_awake, &excluded),
+            ScreenState::Unlocked
+        );
+
+        // 3. Session lock reported only on an excluded isolated output -> still ScreenLocked.
+        let locked_on_isolated = parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "dpmsStatus": false, "solitaryBlockedBy": [] },
+              { "id": 1, "name": "AD-a1b2c3d4", "dpmsStatus": true, "solitaryBlockedBy": ["LOCK"] }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            screen_state_from_monitors_excluding(&locked_on_isolated, &excluded),
+            ScreenState::ScreenLocked
+        );
+
+        // 4. When no non-excluded monitors are present, falls back to evaluating all monitors.
+        let only_isolated_awake = parse_monitors_json(
+            r#"[
+              { "id": 1, "name": "AD-a1b2c3d4", "dpmsStatus": true, "solitaryBlockedBy": [] }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            screen_state_from_monitors_excluding(&only_isolated_awake, &excluded),
+            ScreenState::Unlocked
+        );
+    }
+
+    #[test]
+    fn windows_from_clients_excluding_hides_isolated_windows_and_preserves_user_headless() {
+        let mons = parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 3840,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = parse_clients_json(
+            r#"[
+              {
+                "address": "0x11110001",
+                "mapped": true,
+                "hidden": false,
+                "at": [10, 20],
+                "size": [800, 600],
+                "workspace": { "id": 1, "name": "1" },
+                "monitor": 0,
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "Physical Terminal",
+                "pid": 0,
+                "focusHistoryID": 1
+              },
+              {
+                "address": "0x22220002",
+                "mapped": true,
+                "hidden": false,
+                "at": [1930, 20],
+                "size": [1000, 700],
+                "workspace": { "id": 2, "name": "2" },
+                "monitor": 1,
+                "class": "isolated-secret-app",
+                "initialClass": "isolated-secret-app",
+                "title": "Isolated Worker Window",
+                "pid": 0,
+                "focusHistoryID": 0
+              },
+              {
+                "address": "0x33330003",
+                "mapped": true,
+                "hidden": false,
+                "at": [3850, 20],
+                "size": [900, 600],
+                "workspace": { "id": 3, "name": "3" },
+                "monitor": 2,
+                "class": "firefox",
+                "initialClass": "firefox",
+                "title": "User Headless Browser",
+                "pid": 0,
+                "focusHistoryID": 2
+              }
+            ]"#,
+        )
+        .unwrap();
+        let excluded = HashSet::from(["ad-A1B2C3D4".to_string()]);
+        let iso_wid = window_id_from_address("0x22220002");
+
+        // Globally focused isolated window is excluded from both windows and focused_window.
+        let (wins, addr_map) =
+            windows_from_clients_excluding(&clients, &mons, Some("0x22220002"), None, &excluded);
+        assert_eq!(wins.len(), 2);
+        assert!(!wins.iter().any(|w| w.id == iso_wid));
+        assert!(!addr_map.contains_key(&iso_wid));
+        assert!(wins.iter().all(|w| !w.focused));
+        let phys = wins
+            .iter()
+            .find(|w| w.title == "Physical Terminal")
+            .unwrap();
+        let user_hl = wins
+            .iter()
+            .find(|w| w.title == "User Headless Browser")
+            .unwrap();
+        assert_eq!(phys.display_index, Some(0));
+        assert_eq!(user_hl.display_index, Some(1));
+
+        // App filter targeting an isolated app returns nothing.
+        let (filtered, _) = windows_from_clients_excluding(
+            &clients,
+            &mons,
+            Some("0x22220002"),
+            Some("isolated-secret-app"),
+            &excluded,
+        );
+        assert!(filtered.is_empty());
+
+        // When the user-managed HEADLESS-1 window is focused, it is reported as focused.
+        let (wins_hl_focused, _) =
+            windows_from_clients_excluding(&clients, &mons, Some("0x33330003"), None, &excluded);
+        let focused = wins_hl_focused.into_iter().find(|w| w.focused).unwrap();
+        assert_eq!(focused.title, "User Headless Browser");
+        assert_eq!(focused.display_index, Some(1));
+    }
+
+    #[test]
+    fn capture_plan_excluding_blocks_isolated_outputs_windows_and_straddling_regions() {
+        let mons = parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "focused": false,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "focused": false,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 3840,
+                "y": 0,
+                "focused": true,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = parse_clients_json(
+            r#"[
+              {
+                "address": "0x11110001",
+                "mapped": true,
+                "hidden": false,
+                "at": [1950, 40],
+                "size": [800, 600],
+                "workspace": { "id": 2, "name": "2" },
+                "monitor": 1,
+                "class": "firefox",
+                "initialClass": "firefox",
+                "title": "Headless Window",
+                "pid": 0,
+                "focusHistoryID": 1
+              },
+              {
+                "address": "0x22220002",
+                "mapped": true,
+                "hidden": false,
+                "at": [3860, 40],
+                "size": [800, 600],
+                "workspace": { "id": 3, "name": "3" },
+                "monitor": 2,
+                "class": "secret-iso",
+                "initialClass": "secret-iso",
+                "title": "Isolated Window",
+                "pid": 0,
+                "focusHistoryID": 0
+              }
+            ]"#,
+        )
+        .unwrap();
+        let excluded = HashSet::from(["ad-a1b2c3d4".to_string()]);
+        let iso_wid = window_id_from_address("0x22220002");
+        let (visible_wins, _) =
+            windows_from_clients_excluding(&clients, &mons, Some("0x22220002"), None, &excluded);
+
+        // Default display skips the focused isolated output and chooses eDP-1.
+        let default_plan = resolve_grim_capture_plan_excluding_with(
+            &ScreenshotTarget::Display { index: None },
+            FocusMode::Auto,
+            &excluded,
+            || Ok(mons.clone()),
+            || Ok(visible_wins.clone()),
+            |_| panic!("display target must not focus"),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(default_plan.output.as_deref(), Some("eDP-1"));
+
+        // User-managed HEADLESS-1 remains capturable at display index 1.
+        let headless_plan = plan_grim_capture_excluding(
+            &ScreenshotTarget::Display { index: Some(1) },
+            &mons,
+            &visible_wins,
+            &excluded,
+        )
+        .unwrap();
+        assert_eq!(headless_plan.output.as_deref(), Some("HEADLESS-1"));
+
+        // Isolated output index 2 is invisible (NotFound).
+        let missing_disp = plan_grim_capture_excluding(
+            &ScreenshotTarget::Display { index: Some(2) },
+            &mons,
+            &visible_wins,
+            &excluded,
+        )
+        .unwrap_err();
+        assert_eq!(missing_disp.code, ErrorCode::NotFound);
+
+        // Isolated window/app targets fail with NotFound and never invoke focus in Foreground mode.
+        for target in [
+            ScreenshotTarget::Window { window_id: iso_wid },
+            ScreenshotTarget::App {
+                app: "secret-iso".into(),
+            },
+        ] {
+            let err = resolve_grim_capture_plan_excluding_with(
+                &target,
+                FocusMode::Foreground,
+                &excluded,
+                || Ok(mons.clone()),
+                || Ok(visible_wins.clone()),
+                |_| panic!("must not focus isolated window for {target:?}"),
+                || panic!("must not settle for {target:?}"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotFound);
+        }
+
+        // Region wholly on isolated output or straddling onto isolated output is rejected.
+        for region in [
+            ScreenshotTarget::Region {
+                x: 4000.0,
+                y: 100.0,
+                width: 300.0,
+                height: 200.0,
+                display: None,
+            },
+            ScreenshotTarget::Region {
+                x: 3700.0,
+                y: 100.0,
+                width: 300.0,
+                height: 200.0,
+                display: None,
+            },
+        ] {
+            let err =
+                plan_grim_capture_excluding(&region, &mons, &visible_wins, &excluded).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+
+        // Explicit display=1 clips the straddling region to HEADLESS-1 and succeeds.
+        let clipped = plan_grim_capture_excluding(
+            &ScreenshotTarget::Region {
+                x: 3700.0,
+                y: 100.0,
+                width: 300.0,
+                height: 200.0,
+                display: Some(1),
+            },
+            &mons,
+            &visible_wins,
+            &excluded,
+        )
+        .unwrap();
+        assert_eq!(
+            clipped.region,
+            Some(Rect {
+                x: 3700.0,
+                y: 100.0,
+                width: 140.0,
+                height: 200.0,
+            })
+        );
+
+        // Physical DPMS-off + awake isolated output fails fast (does not capture isolated output).
+        let asleep_mons = parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "width": 1920, "height": 1080, "dpmsStatus": false },
+              { "id": 1, "name": "AD-a1b2c3d4", "width": 1920, "height": 1080, "dpmsStatus": true }
+            ]"#,
+        )
+        .unwrap();
+        let dpms_err = resolve_grim_capture_plan_excluding_with(
+            &ScreenshotTarget::Display { index: None },
+            FocusMode::Auto,
+            &excluded,
+            || Ok(asleep_mons.clone()),
+            || Ok(Vec::new()),
+            |_| panic!("must not focus when DPMS off"),
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(dpms_err.code, ErrorCode::BackendError);
+
+        // Session lock on an excluded isolated output still returns ScreenLocked.
+        let locked_mons = parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "width": 1920, "height": 1080, "dpmsStatus": true },
+              {
+                "id": 1,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "dpmsStatus": true,
+                "solitaryBlockedBy": ["LOCK"]
+              }
+            ]"#,
+        )
+        .unwrap();
+        let lock_err = resolve_grim_capture_plan_excluding_with(
+            &ScreenshotTarget::Display { index: None },
+            FocusMode::Auto,
+            &excluded,
+            || Ok(locked_mons.clone()),
+            || Ok(Vec::new()),
+            |_| panic!("must not focus when session locked"),
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(lock_err.code, ErrorCode::ScreenLocked);
+
+        // Only excluded outputs present -> BackendError.
+        let only_iso = parse_monitors_json(
+            r#"[{ "id": 1, "name": "AD-a1b2c3d4", "width": 1920, "height": 1080, "dpmsStatus": true }]"#,
+        )
+        .unwrap();
+        let only_iso_err = plan_grim_capture_excluding(
+            &ScreenshotTarget::Display { index: None },
+            &only_iso,
+            &[],
+            &excluded,
+        )
+        .unwrap_err();
+        assert_eq!(only_iso_err.code, ErrorCode::BackendError);
+    }
+
+    #[test]
+    fn focus_and_move_window_excluding_reject_isolated_windows_before_dispatch() {
+        let mons = parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = parse_clients_json(
+            r#"[
+              {
+                "address": "0xaaaa0001",
+                "mapped": true,
+                "hidden": false,
+                "at": [50, 60],
+                "size": [800, 600],
+                "workspace": { "id": 1, "name": "1" },
+                "monitor": 0,
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "User Headless Terminal",
+                "pid": 0,
+                "focusHistoryID": 1
+              },
+              {
+                "address": "0xbbbb0002",
+                "mapped": true,
+                "hidden": false,
+                "at": [2000, 60],
+                "size": [800, 600],
+                "workspace": { "id": 2, "name": "2" },
+                "monitor": 1,
+                "class": "secret",
+                "initialClass": "secret",
+                "title": "Isolated Window",
+                "pid": 0,
+                "focusHistoryID": 0
+              }
+            ]"#,
+        )
+        .unwrap();
+        let excluded = HashSet::from(["AD-a1b2c3d4".to_string()]);
+        let visible_wid = window_id_from_address("0xaaaa0001");
+        let isolated_wid = window_id_from_address("0xbbbb0002");
+        let (visible_wins, _) =
+            windows_from_clients_excluding(&clients, &mons, Some("0xbbbb0002"), None, &excluded);
+
+        // Focusing an isolated window fails with NotFound + actionable next hint before dispatch.
+        let focus_err = focus_window_excluding_with(
+            isolated_wid,
+            || Ok(visible_wins.clone()),
+            |_| panic!("dispatch_focus must not run for an isolated window"),
+        )
+        .unwrap_err();
+        assert_eq!(focus_err.code, ErrorCode::NotFound);
+        assert!(
+            focus_err
+                .next
+                .as_deref()
+                .is_some_and(|n| n.contains("list_windows"))
+        );
+
+        // Focusing a visible user-managed HEADLESS-1 window dispatches and returns WindowInfo.
+        let mut focused_ids = Vec::new();
+        let focused = focus_window_excluding_with(
+            visible_wid,
+            || Ok(visible_wins.clone()),
+            |wid| {
+                focused_ids.push(wid);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(focused_ids, vec![visible_wid]);
+        assert_eq!(focused.id, visible_wid);
+
+        // Moving an isolated window fails with NotFound + actionable next hint before dispatch.
+        let move_err = move_window_excluding_with(
+            isolated_wid,
+            Some(Point { x: 100.0, y: 100.0 }),
+            None,
+            FocusMode::Auto,
+            || Ok(visible_wins.clone()),
+            |_, _, _, _| panic!("dispatch_move must not run for an isolated window"),
+        )
+        .unwrap_err();
+        assert_eq!(move_err.code, ErrorCode::NotFound);
+        assert!(
+            move_err
+                .next
+                .as_deref()
+                .is_some_and(|n| n.contains("list_windows"))
+        );
+
+        // FocusMode::Background still fails fast with RequiresFocus before querying windows.
+        let bg_err = move_window_excluding_with(
+            visible_wid,
+            Some(Point { x: 100.0, y: 100.0 }),
+            None,
+            FocusMode::Background,
+            || panic!("Background mode must reject before querying windows"),
+            |_, _, _, _| panic!("Background mode must reject before dispatch"),
+        )
+        .unwrap_err();
+        assert_eq!(bg_err.code, ErrorCode::RequiresFocus);
+
+        // Moving a visible user-managed HEADLESS-1 window dispatches and returns updated info.
+        let mut moved_calls = Vec::new();
+        let (moved, used_bg) = move_window_excluding_with(
+            visible_wid,
+            Some(Point { x: 120.0, y: 140.0 }),
+            Some((900.0, 700.0)),
+            FocusMode::Auto,
+            || Ok(visible_wins.clone()),
+            |wid, pos, sz, fm| {
+                moved_calls.push((wid, pos, sz, fm));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!used_bg);
+        assert_eq!(moved.id, visible_wid);
+        assert_eq!(
+            moved_calls,
+            vec![(
+                visible_wid,
+                Some(Point { x: 120.0, y: 140.0 }),
+                Some((900.0, 700.0)),
+                FocusMode::Auto
+            )]
+        );
     }
 }
