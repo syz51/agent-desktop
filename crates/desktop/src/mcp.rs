@@ -193,6 +193,29 @@ fn format_status_line(st: &HostStatus) -> String {
     line
 }
 
+fn render_status(st: &HostStatus) -> String {
+    let mut out = format_status_line(st);
+    for iso in &st.isolated_sessions {
+        let owner = sanitize_text(&iso.owner, 64);
+        let session_id = sanitize_text(&iso.session_id, 80);
+        let _ = write!(out, "\n  - {owner} ({session_id})");
+        if let Some(output) = iso
+            .output_name
+            .as_deref()
+            .map(|s| sanitize_text(s, 64))
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, " · output={output}");
+            if let Some(di) = iso.display_index {
+                let _ = write!(out, " (d{di})");
+            }
+        } else if let Some(di) = iso.display_index {
+            let _ = write!(out, " · d{di}");
+        }
+    }
+    out
+}
+
 /// Render `list_hosts` concisely (1 line per host, omitting private socket paths on online peers).
 #[must_use]
 pub fn render_hosts(hosts: &[HostEntryStatus]) -> String {
@@ -233,7 +256,7 @@ pub fn render_result_with_options(
     snap_opts: SnapshotRenderOptions,
 ) -> Vec<ContentBlock> {
     match result {
-        RpcResult::Status(st) => vec![ContentBlock::text(format_status_line(&st))],
+        RpcResult::Status(st) => vec![ContentBlock::text(render_status(&st))],
         RpcResult::Windows { displays, windows } => {
             vec![ContentBlock::text(render_windows(&displays, &windows))]
         }
@@ -1653,5 +1676,138 @@ mod tests {
             other => panic!("expected text block, got {other:?}"),
         };
         assert!(act_text.contains("\n    warning: click at (1700, 80) may hit layer=23 overlay"));
+    }
+
+    fn sample_status_lease(
+        owner: &str,
+        session_id: &str,
+        output_name: Option<&str>,
+        display_index: Option<u32>,
+    ) -> desktop_proto::LeaseInfo {
+        let now = chrono::Utc::now();
+        desktop_proto::LeaseInfo {
+            session_id: session_id.into(),
+            owner: owner.into(),
+            acquired_at: now,
+            expires_at: now + chrono::Duration::minutes(5),
+            apps: None,
+            output_name: output_name.map(str::to_string),
+            display_index,
+        }
+    }
+
+    fn sample_host_status(
+        active_lease: Option<desktop_proto::LeaseInfo>,
+        isolated_sessions: Vec<desktop_proto::LeaseInfo>,
+    ) -> HostStatus {
+        HostStatus {
+            host: "demo-linux".into(),
+            os: "linux".into(),
+            version: "0.1.0".into(),
+            screen_state: desktop_proto::ScreenState::Unlocked,
+            permissions: desktop_proto::PermissionsStatus {
+                accessibility: true,
+                screen_recording: true,
+            },
+            policy_mode: desktop_proto::PolicyMode::Open,
+            active_lease,
+            displays: 2,
+            isolated_sessions,
+        }
+    }
+
+    #[test]
+    fn render_status_omits_isolated_lines_when_empty() {
+        let empty = sample_host_status(None, vec![]);
+        let blocks =
+            render_result_with_options(RpcResult::Status(empty), SnapshotRenderOptions::default());
+        let text = blocks[0].as_text().unwrap().text.as_str();
+        assert_eq!(
+            text,
+            "demo-linux (linux) v0.1.0 · unlocked · displays=2 · ax=ok sc=ok · policy=open · lease=none"
+        );
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn render_status_lists_active_isolated_sessions_and_sanitizes_fields() {
+        let status = sample_host_status(
+            Some(sample_status_lease("alice", "sess-primary", None, None)),
+            vec![
+                sample_status_lease("worker-1", "sess-iso-1", Some("AD-11111111"), Some(1)),
+                sample_status_lease("worker-2", "sess-iso-2", Some("AD-22222222"), None),
+                sample_status_lease("worker-3", "sess-iso-3", None, None),
+                sample_status_lease("worker-4", "sess-iso-4", None, Some(2)),
+                sample_status_lease(
+                    "worker\n\u{202E}5",
+                    "sess\tiso-5",
+                    Some("AD-5\r\nx"),
+                    Some(3),
+                ),
+            ],
+        );
+        let blocks =
+            render_result_with_options(RpcResult::Status(status), SnapshotRenderOptions::default());
+        let text = blocks[0].as_text().unwrap().text.as_str();
+        assert_eq!(
+            text,
+            concat!(
+                "demo-linux (linux) v0.1.0 · unlocked · displays=2 · ax=ok sc=ok · policy=open · lease=alice (sess-primary) · isolated=5\n",
+                "  - worker-1 (sess-iso-1) · output=AD-11111111 (d1)\n",
+                "  - worker-2 (sess-iso-2) · output=AD-22222222\n",
+                "  - worker-3 (sess-iso-3)\n",
+                "  - worker-4 (sess-iso-4) · d2\n",
+                "  - worker 5 (sess iso-5) · output=AD-5 x (d3)",
+            )
+        );
+    }
+
+    #[test]
+    fn render_hosts_stays_single_line_per_host_with_isolated_count() {
+        let hosts = vec![
+            HostEntryStatus {
+                alias: "local".into(),
+                addr: "unix:///tmp/desktopd.sock".into(),
+                reachable: true,
+                latency_ms: 4,
+                status: Some(sample_host_status(None, vec![])),
+                error: None,
+            },
+            HostEntryStatus {
+                alias: "linux-box".into(),
+                addr: "https://100.64.0.10:7777".into(),
+                reachable: true,
+                latency_ms: 12,
+                status: Some(sample_host_status(
+                    Some(sample_status_lease("alice", "sess-primary", None, None)),
+                    vec![
+                        sample_status_lease("worker-1", "sess-iso-1", Some("AD-11111111"), Some(1)),
+                        sample_status_lease("worker-2", "sess-iso-2", Some("AD-22222222"), None),
+                    ],
+                )),
+                error: None,
+            },
+            HostEntryStatus {
+                alias: "peer-off".into(),
+                addr: "https://100.64.0.11:7777".into(),
+                reachable: false,
+                latency_ms: 500,
+                status: None,
+                error: Some("connection refused".into()),
+            },
+        ];
+
+        let rendered = render_hosts(&hosts);
+        assert_eq!(rendered.lines().count(), 3);
+        assert_eq!(
+            rendered,
+            concat!(
+                "local: online (4ms) · demo-linux (linux) v0.1.0 · unlocked · displays=2 · ax=ok sc=ok · policy=open · lease=none\n",
+                "linux-box: online (12ms) · demo-linux (linux) v0.1.0 · unlocked · displays=2 · ax=ok sc=ok · policy=open · lease=alice (sess-primary) · isolated=2\n",
+                "peer-off: offline (500ms) · connection refused",
+            )
+        );
+        assert!(!rendered.contains("sess-iso-1"));
+        assert!(!rendered.contains("AD-11111111"));
     }
 }
