@@ -11,6 +11,7 @@ pub mod x11;
 pub mod xdg;
 pub mod xvfb;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -281,30 +282,74 @@ impl LinuxBackend {
         )
     }
 
-    fn focused_window(&self) -> Result<Option<WindowInfo>, RpcError> {
+    fn focused_window_with<FForOutput, FExcluding, FX11>(
+        &self,
+        is_hyprland: bool,
+        focused_for_output: FForOutput,
+        focused_excluding: FExcluding,
+        x11_focused: FX11,
+    ) -> Result<Option<WindowInfo>, RpcError>
+    where
+        FForOutput: FnOnce(&SessionOutput) -> Result<Option<WindowInfo>, RpcError>,
+        FExcluding: FnOnce(&HashSet<String>) -> Result<Option<WindowInfo>, RpcError>,
+        FX11: FnOnce() -> Result<Option<WindowInfo>, RpcError>,
+    {
         if !self.session.is_wayland() {
-            return self.with_x11_read(|conn, _| conn.focused_window());
+            return x11_focused();
         }
-        if hyprland::is_hyprland() {
+        if is_hyprland {
             if let Some(out) = current_session_output() {
-                return hyprland::focused_window_for_output(&out);
+                return focused_for_output(&out);
             }
-            return hyprland::focused_window();
+            let excluded = self.hypr_outputs.snapshot_names();
+            return focused_excluding(&excluded);
         }
-        if let Ok(focused) = self.with_x11_read(|conn, _| conn.focused_window()) {
+        if let Ok(focused) = x11_focused() {
             return Ok(focused);
         }
         Ok(None)
     }
 
-    fn focus_window_unlocked(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
-        if self.session.is_wayland() && hyprland::is_hyprland() {
+    fn focused_window(&self) -> Result<Option<WindowInfo>, RpcError> {
+        self.focused_window_with(
+            hyprland::is_hyprland(),
+            hyprland::focused_window_for_output,
+            hyprland::focused_window_excluding,
+            || self.with_x11_read(|conn, _| conn.focused_window()),
+        )
+    }
+
+    fn focus_window_unlocked_with<FForOutput, FExcluding, FX11>(
+        &self,
+        window_id: u32,
+        is_hyprland: bool,
+        focus_on_output: FForOutput,
+        focus_excluding: FExcluding,
+        x11_focus: FX11,
+    ) -> Result<WindowInfo, RpcError>
+    where
+        FForOutput: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
+        FExcluding: FnOnce(u32, &HashSet<String>) -> Result<WindowInfo, RpcError>,
+        FX11: FnOnce(u32) -> Result<WindowInfo, RpcError>,
+    {
+        if self.session.is_wayland() && is_hyprland {
             if let Some(out) = current_session_output() {
-                return hyprland::focus_window_on_output(window_id, &out);
+                return focus_on_output(window_id, &out);
             }
-            return hyprland::focus_window(window_id);
+            let excluded = self.hypr_outputs.snapshot_names();
+            return focus_excluding(window_id, &excluded);
         }
-        self.with_x11_action(|conn, _| conn.focus_window(window_id))
+        x11_focus(window_id)
+    }
+
+    fn focus_window_unlocked(&self, window_id: u32) -> Result<WindowInfo, RpcError> {
+        self.focus_window_unlocked_with(
+            window_id,
+            hyprland::is_hyprland(),
+            hyprland::focus_window_on_output,
+            hyprland::focus_window_excluding,
+            |wid| self.with_x11_action(|conn, _| conn.focus_window(wid)),
+        )
     }
 
     fn confine_isolated_point_with<FBounds>(
@@ -903,26 +948,135 @@ fn display_scale_for_window(displays: &[DisplayInfo], win: Option<&WindowInfo>) 
     (display.scale.is_finite() && display.scale > 0.0).then_some(display.scale)
 }
 
+struct AxWindowContext {
+    active_output: Option<SessionOutput>,
+    has_excluded_outputs: bool,
+    windows: Vec<WindowInfo>,
+    displays: Vec<DisplayInfo>,
+}
+
 impl LinuxBackend {
+    fn resolve_wayland_capture_plan_with<FForOutput, FExcluding>(
+        &self,
+        target: &ScreenshotTarget,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        plan_for_output: FForOutput,
+        plan_excluding: FExcluding,
+    ) -> Result<Option<hyprland::GrimCapturePlan>, RpcError>
+    where
+        FForOutput: FnOnce(
+            &ScreenshotTarget,
+            FocusMode,
+            &SessionOutput,
+        ) -> Result<hyprland::GrimCapturePlan, RpcError>,
+        FExcluding: FnOnce(
+            &ScreenshotTarget,
+            FocusMode,
+            &HashSet<String>,
+        ) -> Result<hyprland::GrimCapturePlan, RpcError>,
+    {
+        if !is_hyprland {
+            return Ok(None);
+        }
+        if let Some(out) = current_session_output() {
+            return plan_for_output(target, focus_mode, &out).map(Some);
+        }
+        let excluded = self.hypr_outputs.snapshot_names();
+        plan_excluding(target, focus_mode, &excluded).map(Some)
+    }
+
+    fn resolve_wayland_capture_plan(
+        &self,
+        target: &ScreenshotTarget,
+        focus_mode: FocusMode,
+    ) -> Result<Option<hyprland::GrimCapturePlan>, RpcError> {
+        self.resolve_wayland_capture_plan_with(
+            target,
+            focus_mode,
+            hyprland::is_hyprland(),
+            hyprland::resolve_grim_capture_plan_for_output,
+            hyprland::resolve_grim_capture_plan_for_mode_excluding,
+        )
+    }
+
+    fn resolve_ax_windows_and_displays_with<FForOutput, FExcluding, FFallback>(
+        &self,
+        is_hyprland: bool,
+        for_output: FForOutput,
+        excluding: FExcluding,
+        fallback: FFallback,
+    ) -> Result<AxWindowContext, RpcError>
+    where
+        FForOutput: FnOnce(&SessionOutput) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError>,
+        FExcluding:
+            FnOnce(&HashSet<String>) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError>,
+        FFallback: FnOnce() -> (Vec<WindowInfo>, Vec<DisplayInfo>),
+    {
+        let wayland_session = self.session.is_wayland();
+        let active_output = if wayland_session && is_hyprland {
+            current_session_output()
+        } else {
+            None
+        };
+        if let Some(out) = active_output {
+            let (windows, displays) = for_output(&out)?;
+            return Ok(AxWindowContext {
+                active_output: Some(out),
+                has_excluded_outputs: false,
+                windows,
+                displays,
+            });
+        }
+        if wayland_session && is_hyprland {
+            let excluded = self.hypr_outputs.snapshot_names();
+            let has_excluded_outputs = !excluded.is_empty();
+            let (windows, displays) = if has_excluded_outputs {
+                excluding(&excluded)?
+            } else {
+                excluding(&excluded).unwrap_or_default()
+            };
+            return Ok(AxWindowContext {
+                active_output: None,
+                has_excluded_outputs,
+                windows,
+                displays,
+            });
+        }
+        let (windows, displays) = fallback();
+        Ok(AxWindowContext {
+            active_output: None,
+            has_excluded_outputs: false,
+            windows,
+            displays,
+        })
+    }
+
+    fn resolve_ax_windows_and_displays(&self) -> Result<AxWindowContext, RpcError> {
+        let wayland_session = self.session.is_wayland();
+        self.resolve_ax_windows_and_displays_with(
+            hyprland::is_hyprland(),
+            |out| hyprland::windows_and_displays_for_output(out, None),
+            |excluded| hyprland::windows_and_displays_excluding(None, excluded),
+            || {
+                let wins = self.windows(None).unwrap_or_default();
+                let displays = if wayland_session {
+                    self.displays().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (wins, displays)
+            },
+        )
+    }
+
     fn capture_raw_linux_frame(
         &self,
         target: &ScreenshotTarget,
         focus_mode: FocusMode,
     ) -> Result<image_encode::LinuxRawFrame, RpcError> {
         if self.session.is_wayland() {
-            let plan = if hyprland::is_hyprland() {
-                if let Some(out) = current_session_output() {
-                    Some(hyprland::resolve_grim_capture_plan_for_output(
-                        target, focus_mode, &out,
-                    )?)
-                } else {
-                    Some(hyprland::resolve_grim_capture_plan_for_mode(
-                        target, focus_mode,
-                    )?)
-                }
-            } else {
-                None
-            };
+            let plan = self.resolve_wayland_capture_plan(target, focus_mode)?;
             return wayland::capture_wayland_raw_with_plan(target, plan.as_ref());
         }
         self.with_x11_read(|conn, _| conn.capture_raw(target, focus_mode))
@@ -935,24 +1089,12 @@ impl LinuxBackend {
         store_refs: bool,
     ) -> Result<Snapshot, RpcError> {
         let wayland_session = self.session.is_wayland();
-        let active_output = if wayland_session && hyprland::is_hyprland() {
-            current_session_output()
-        } else {
-            None
-        };
-        let (wins, displays) = if let Some(ref out) = active_output {
-            hyprland::windows_and_displays_for_output(out, None)?
-        } else if wayland_session && hyprland::is_hyprland() {
-            hyprland::windows_and_displays(None).unwrap_or_default()
-        } else {
-            let wins = self.windows(None).unwrap_or_default();
-            let displays = if wayland_session {
-                self.displays().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (wins, displays)
-        };
+        let AxWindowContext {
+            active_output,
+            has_excluded_outputs,
+            windows: wins,
+            displays,
+        } = self.resolve_ax_windows_and_displays()?;
         let root_ref_window_id = params
             .root_ref
             .as_deref()
@@ -970,6 +1112,22 @@ impl LinuxBackend {
                     ErrorCode::NotFound,
                     format!("no matching window found on session output {:?}", out.name),
                     "Launch an application in this isolated session with act(open_app) or call list_windows.",
+                ));
+            }
+            return Ok(if store_refs {
+                atspi::fallback_window_snapshot(&self.refs, &wins, params)
+            } else {
+                atspi::fallback_window_snapshot_ephemeral(&self.refs, &wins, params)
+            });
+        }
+        // Never allow an unscoped Hyprland session with active isolated outputs to wander onto
+        // an isolated session's AT-SPI2 application when no visible non-isolated window matches.
+        if has_excluded_outputs && fallback_win.is_none() && params.root_ref.is_none() {
+            if params.window_id.is_some() || params.app.is_some() {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    "no matching window found among non-isolated Hyprland windows",
+                    "Call list_windows to inspect currently open windows (windows on active isolated session outputs are excluded from unscoped sessions).",
                 ));
             }
             return Ok(if store_refs {
@@ -1036,24 +1194,12 @@ impl LinuxBackend {
         ) -> Result<Option<FastFindResult>, RpcError>,
     {
         let wayland_session = self.session.is_wayland();
-        let active_output = if wayland_session && hyprland::is_hyprland() {
-            current_session_output()
-        } else {
-            None
-        };
-        let (wins, displays) = if let Some(ref out) = active_output {
-            hyprland::windows_and_displays_for_output(out, None)?
-        } else if wayland_session && hyprland::is_hyprland() {
-            hyprland::windows_and_displays(None).unwrap_or_default()
-        } else {
-            let wins = self.windows(None).unwrap_or_default();
-            let displays = if wayland_session {
-                self.displays().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (wins, displays)
-        };
+        let AxWindowContext {
+            active_output,
+            has_excluded_outputs,
+            windows: wins,
+            displays,
+        } = self.resolve_ax_windows_and_displays()?;
         let fallback_win =
             select_target_window(&wins, params.window_id, params.app.as_deref(), None);
         if let Some(ref out) = active_output
@@ -1064,6 +1210,16 @@ impl LinuxBackend {
                     ErrorCode::NotFound,
                     format!("no matching window found on session output {:?}", out.name),
                     "Launch an application in this isolated session with act(open_app) or call list_windows.",
+                ));
+            }
+            return Ok(None);
+        }
+        if has_excluded_outputs && fallback_win.is_none() {
+            if params.window_id.is_some() || params.app.is_some() {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    "no matching window found among non-isolated Hyprland windows",
+                    "Call list_windows to inspect currently open windows (windows on active isolated session outputs are excluded from unscoped sessions).",
                 ));
             }
             return Ok(None);
@@ -1101,7 +1257,11 @@ impl LinuxBackend {
         } else {
             None
         };
-        let wins = if isolated_output.is_some() {
+        let has_excluded_outputs = self.session.is_wayland()
+            && is_hyprland
+            && isolated_output.is_none()
+            && !self.hypr_outputs.is_empty();
+        let wins = if isolated_output.is_some() || has_excluded_outputs {
             list_windows()?
         } else {
             list_windows().unwrap_or_default()
@@ -1116,6 +1276,13 @@ impl LinuxBackend {
                 "Launch the application in this isolated session or call list_windows.",
             ));
         }
+        if has_excluded_outputs && win_hint.is_none() {
+            return Err(RpcError::with_next(
+                ErrorCode::NotFound,
+                format!("no window for app {app:?} found among non-isolated Hyprland windows"),
+                "Call list_windows to inspect currently open windows (windows on active isolated session outputs are excluded from unscoped sessions).",
+            ));
+        }
         invoke(app, win_hint, path)
     }
 
@@ -1125,6 +1292,162 @@ impl LinuxBackend {
         } else {
             None
         }
+    }
+
+    fn has_excluded_hyprland_outputs(&self, is_hyprland: bool) -> bool {
+        self.session.is_wayland()
+            && is_hyprland
+            && current_session_output().is_none()
+            && !self.hypr_outputs.is_empty()
+    }
+
+    fn screen_state_with<FScoped, FExcluding, FX11>(
+        &self,
+        is_hyprland: bool,
+        hypr_screen_state: FScoped,
+        hypr_screen_state_excluding: FExcluding,
+        x11_screen_state: FX11,
+    ) -> ScreenState
+    where
+        FScoped: FnOnce() -> ScreenState,
+        FExcluding: FnOnce(&HashSet<String>) -> ScreenState,
+        FX11: FnOnce() -> ScreenState,
+    {
+        match &self.session {
+            SessionKind::HeadlessXvfb { .. } => ScreenState::Unlocked,
+            SessionKind::Wayland { .. } => {
+                if is_hyprland {
+                    if current_session_output().is_some() {
+                        hypr_screen_state()
+                    } else {
+                        let excluded = self.hypr_outputs.snapshot_names();
+                        hypr_screen_state_excluding(&excluded)
+                    }
+                } else {
+                    ScreenState::Unlocked
+                }
+            }
+            SessionKind::X11 { .. } => x11_screen_state(),
+        }
+    }
+
+    fn displays_with<FForOutput, FExcluding, FX11>(
+        &self,
+        is_hyprland: bool,
+        displays_for_output: FForOutput,
+        displays_excluding: FExcluding,
+        x11_displays: FX11,
+    ) -> Result<Vec<DisplayInfo>, RpcError>
+    where
+        FForOutput: FnOnce(&SessionOutput) -> Result<Vec<DisplayInfo>, RpcError>,
+        FExcluding: FnOnce(&HashSet<String>) -> Result<Vec<DisplayInfo>, RpcError>,
+        FX11: FnOnce() -> Result<Vec<DisplayInfo>, RpcError>,
+    {
+        if !self.session.is_wayland() {
+            return x11_displays();
+        }
+        if is_hyprland {
+            if let Some(out) = current_session_output() {
+                return displays_for_output(&out);
+            }
+            let excluded = self.hypr_outputs.snapshot_names();
+            match displays_excluding(&excluded) {
+                Ok(displays) => return Ok(displays),
+                Err(err) if !excluded.is_empty() => return Err(err),
+                Err(_) => {}
+            }
+        }
+        if let Ok(displays) = x11_displays() {
+            return Ok(displays);
+        }
+        // Pure Wayland fallback: report logical primary display until portal/output query runs.
+        Ok(vec![DisplayInfo {
+            index: 0,
+            id: 0,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            pixel_width: 1920,
+            pixel_height: 1080,
+            scale: 1.0,
+            main: true,
+        }])
+    }
+
+    fn windows_with<FForOutput, FExcluding, FX11>(
+        &self,
+        app_filter: Option<&str>,
+        is_hyprland: bool,
+        windows_for_output: FForOutput,
+        windows_excluding: FExcluding,
+        x11_windows: FX11,
+    ) -> Result<Vec<WindowInfo>, RpcError>
+    where
+        FForOutput: FnOnce(&SessionOutput, Option<&str>) -> Result<Vec<WindowInfo>, RpcError>,
+        FExcluding: FnOnce(Option<&str>, &HashSet<String>) -> Result<Vec<WindowInfo>, RpcError>,
+        FX11: FnOnce(Option<&str>) -> Result<Vec<WindowInfo>, RpcError>,
+    {
+        if !self.session.is_wayland() {
+            return x11_windows(app_filter);
+        }
+        if is_hyprland {
+            if let Some(out) = current_session_output() {
+                return windows_for_output(&out, app_filter);
+            }
+            let excluded = self.hypr_outputs.snapshot_names();
+            return windows_excluding(app_filter, &excluded);
+        }
+        if let Ok(wins) = x11_windows(app_filter) {
+            return Ok(wins);
+        }
+        Ok(Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn move_window_with<FForOutput, FExcluding, FX11>(
+        &self,
+        window_id: u32,
+        position: Option<Point>,
+        size: Option<(f64, f64)>,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        move_on_output: FForOutput,
+        move_excluding: FExcluding,
+        x11_move: FX11,
+    ) -> Result<(WindowInfo, bool), RpcError>
+    where
+        FForOutput: FnOnce(
+            u32,
+            &SessionOutput,
+            Option<Point>,
+            Option<(f64, f64)>,
+            FocusMode,
+        ) -> Result<(WindowInfo, bool), RpcError>,
+        FExcluding: FnOnce(
+            u32,
+            Option<Point>,
+            Option<(f64, f64)>,
+            FocusMode,
+            &HashSet<String>,
+        ) -> Result<(WindowInfo, bool), RpcError>,
+        FX11: FnOnce(
+            u32,
+            Option<Point>,
+            Option<(f64, f64)>,
+            FocusMode,
+        ) -> Result<(WindowInfo, bool), RpcError>,
+    {
+        if self.session.is_wayland() && is_hyprland {
+            if let Some(out) = current_session_output() {
+                return move_on_output(window_id, &out, position, size, focus_mode);
+            }
+            let excluded = self.hypr_outputs.snapshot_names();
+            return move_excluding(window_id, position, size, focus_mode, &excluded);
+        }
+        x11_move(window_id, position, size, focus_mode)
     }
 }
 
@@ -1162,19 +1485,15 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn screen_state(&self) -> ScreenState {
-        match &self.session {
-            SessionKind::HeadlessXvfb { .. } => ScreenState::Unlocked,
-            SessionKind::Wayland { .. } => {
-                if hyprland::is_hyprland() {
-                    hyprland::screen_state()
-                } else {
-                    ScreenState::Unlocked
-                }
-            }
-            SessionKind::X11 { .. } => self
-                .with_x11_read(|conn, _| Ok(conn.screen_state()))
-                .unwrap_or(ScreenState::Unlocked),
-        }
+        self.screen_state_with(
+            hyprland::is_hyprland(),
+            hyprland::screen_state,
+            hyprland::screen_state_excluding,
+            || {
+                self.with_x11_read(|conn, _| Ok(conn.screen_state()))
+                    .unwrap_or(ScreenState::Unlocked)
+            },
+        )
     }
 
     fn wake_display(&self) -> Result<bool, RpcError> {
@@ -1257,51 +1576,22 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
-        if !self.session.is_wayland() {
-            return self.with_x11_read(|conn, _| conn.displays());
-        }
-        if hyprland::is_hyprland() {
-            if let Some(out) = current_session_output() {
-                return hyprland::displays_for_output(&out);
-            }
-            if let Ok(displays) = hyprland::displays() {
-                return Ok(displays);
-            }
-        }
-        if let Ok(displays) = self.with_x11_read(|conn, _| conn.displays()) {
-            return Ok(displays);
-        }
-        // Pure Wayland fallback: report logical primary display until portal/output query runs.
-        Ok(vec![DisplayInfo {
-            index: 0,
-            id: 0,
-            bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-            },
-            pixel_width: 1920,
-            pixel_height: 1080,
-            scale: 1.0,
-            main: true,
-        }])
+        self.displays_with(
+            hyprland::is_hyprland(),
+            hyprland::displays_for_output,
+            hyprland::displays_excluding,
+            || self.with_x11_read(|conn, _| conn.displays()),
+        )
     }
 
     fn windows(&self, app_filter: Option<&str>) -> Result<Vec<WindowInfo>, RpcError> {
-        if !self.session.is_wayland() {
-            return self.with_x11_read(|conn, _| conn.windows(app_filter));
-        }
-        if hyprland::is_hyprland() {
-            if let Some(out) = current_session_output() {
-                return hyprland::windows_for_output(&out, app_filter);
-            }
-            return hyprland::windows(app_filter);
-        }
-        if let Ok(wins) = self.with_x11_read(|conn, _| conn.windows(app_filter)) {
-            return Ok(wins);
-        }
-        Ok(Vec::new())
+        self.windows_with(
+            app_filter,
+            hyprland::is_hyprland(),
+            hyprland::windows_for_output,
+            hyprland::windows_excluding,
+            |filter| self.with_x11_read(|conn, _| conn.windows(filter)),
+        )
     }
 
     fn focused_app(&self) -> Result<Option<AppInfo>, RpcError> {
@@ -1503,15 +1793,16 @@ impl PlatformBackend for LinuxBackend {
     ) -> Result<(WindowInfo, bool), RpcError> {
         let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.capture_batch_focus_if_needed(focus_mode);
-        if self.session.is_wayland() && hyprland::is_hyprland() {
-            if let Some(out) = current_session_output() {
-                return hyprland::move_window_on_output(
-                    window_id, &out, position, size, focus_mode,
-                );
-            }
-            return hyprland::move_window(window_id, position, size, focus_mode);
-        }
-        self.with_x11_action(|conn, _| conn.move_window(window_id, position, size, focus_mode))
+        self.move_window_with(
+            window_id,
+            position,
+            size,
+            focus_mode,
+            hyprland::is_hyprland(),
+            hyprland::move_window_on_output,
+            hyprland::move_window_excluding,
+            |wid, pos, sz, fm| self.with_x11_action(|conn, _| conn.move_window(wid, pos, sz, fm)),
+        )
     }
 
     fn begin_action_batch(&self, focus_mode: FocusMode) -> Option<Box<dyn ActionBatchGuard>> {
@@ -1559,19 +1850,7 @@ impl PlatformBackend for LinuxBackend {
         max_width: Option<u32>,
     ) -> Result<RawScreenshot, RpcError> {
         if self.session.is_wayland() {
-            let plan = if hyprland::is_hyprland() {
-                if let Some(out) = current_session_output() {
-                    Some(hyprland::resolve_grim_capture_plan_for_output(
-                        target, focus_mode, &out,
-                    )?)
-                } else {
-                    Some(hyprland::resolve_grim_capture_plan_for_mode(
-                        target, focus_mode,
-                    )?)
-                }
-            } else {
-                None
-            };
+            let plan = self.resolve_wayland_capture_plan(target, focus_mode)?;
             return wayland::capture_wayland_with_plan(
                 target,
                 plan.as_ref(),
@@ -1963,10 +2242,13 @@ impl PlatformBackend for LinuxBackend {
         mode: ReadTextMode,
         redact_passwords: bool,
     ) -> Result<ReadTextResult, RpcError> {
-        let isolated_output = self.isolated_hyprland_output(hyprland::is_hyprland());
-        read_text_with(
+        let is_hypr = hyprland::is_hyprland();
+        let isolated_output = self.isolated_hyprland_output(is_hypr);
+        let has_excluded_outputs = self.has_excluded_hyprland_outputs(is_hypr);
+        read_text_with_excluded(
             &self.refs,
             isolated_output.as_ref(),
+            has_excluded_outputs,
             ref_id,
             window_id,
             mode,
@@ -2000,10 +2282,50 @@ impl PlatformBackend for LinuxBackend {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn read_text_with<FClipboard, FRefText, FWindows, FFocusedWindow, FWindowText>(
     refs: &LinuxRefStore,
     isolated_output: Option<&SessionOutput>,
+    ref_id: Option<&str>,
+    window_id: Option<u32>,
+    mode: ReadTextMode,
+    redact_passwords: bool,
+    read_clipboard: FClipboard,
+    read_ref_text: FRefText,
+    list_windows: FWindows,
+    focused_window: FFocusedWindow,
+    read_window_text: FWindowText,
+) -> Result<ReadTextResult, RpcError>
+where
+    FClipboard: FnOnce() -> Result<String, RpcError>,
+    FRefText: FnOnce(&atspi::AtSpiRefEntry, ReadTextMode, bool) -> Result<ReadTextResult, RpcError>,
+    FWindows: FnOnce() -> Result<Vec<WindowInfo>, RpcError>,
+    FFocusedWindow: FnOnce() -> Result<Option<WindowInfo>, RpcError>,
+    FWindowText:
+        FnOnce(Option<&WindowInfo>, ReadTextMode, bool, &str) -> Result<ReadTextResult, RpcError>,
+{
+    read_text_with_excluded(
+        refs,
+        isolated_output,
+        false,
+        ref_id,
+        window_id,
+        mode,
+        redact_passwords,
+        read_clipboard,
+        read_ref_text,
+        list_windows,
+        focused_window,
+        read_window_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_text_with_excluded<FClipboard, FRefText, FWindows, FFocusedWindow, FWindowText>(
+    refs: &LinuxRefStore,
+    isolated_output: Option<&SessionOutput>,
+    has_excluded_outputs: bool,
     ref_id: Option<&str>,
     window_id: Option<u32>,
     mode: ReadTextMode,
@@ -2068,6 +2390,13 @@ where
             ErrorCode::NotFound,
             format!("no window is open on session output {:?}", out.name),
             "Launch an application in this isolated session with act(open_app) or call list_windows.",
+        ));
+    }
+    if has_excluded_outputs && win.is_none() {
+        return Err(RpcError::with_next(
+            ErrorCode::NotFound,
+            "no focused non-isolated window found",
+            "Focus a visible window, pass window_id or ref_id, or use mode=\"clipboard\".",
         ));
     }
     read_window_text(win.as_ref(), mode, redact_passwords, "focused")
@@ -9355,6 +9684,477 @@ mod x11_cache_tests {
         .unwrap();
         assert_eq!(ref_res.text, "<redacted>");
         assert_eq!(ref_res.source, "atspi:redacted");
+    }
+
+    #[test]
+    fn unscoped_hyprland_paths_consult_hypr_outputs_registry_and_preserve_scoped_sessions() {
+        let mut backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-0".into(),
+            xwayland_display: Some(":0".into()),
+        });
+        backend.hypr_outputs = hyprland::HyprlandOutputRegistry::with_remover(Arc::new(|_| Ok(())));
+        backend.hypr_outputs.register("AD-a1b2c3d4");
+
+        let mons = hyprland::parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "focused": false,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "focused": false,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 3840,
+                "y": 0,
+                "focused": true,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = hyprland::parse_clients_json(
+            r#"[
+              {
+                "address": "0x11110001",
+                "mapped": true,
+                "hidden": false,
+                "at": [10, 20],
+                "size": [800, 600],
+                "workspace": { "id": 1, "name": "1" },
+                "monitor": 0,
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "Physical Term",
+                "pid": 0,
+                "focusHistoryID": 1
+              },
+              {
+                "address": "0x22220002",
+                "mapped": true,
+                "hidden": false,
+                "at": [1950, 20],
+                "size": [800, 600],
+                "workspace": { "id": 2, "name": "2" },
+                "monitor": 1,
+                "class": "firefox",
+                "initialClass": "firefox",
+                "title": "User Headless Browser",
+                "pid": 0,
+                "focusHistoryID": 2
+              },
+              {
+                "address": "0x33330003",
+                "mapped": true,
+                "hidden": false,
+                "at": [3860, 20],
+                "size": [800, 600],
+                "workspace": { "id": 3, "name": "3" },
+                "monitor": 2,
+                "class": "isolated-app",
+                "initialClass": "isolated-app",
+                "title": "Isolated Worker App",
+                "pid": 0,
+                "focusHistoryID": 0
+              }
+            ]"#,
+        )
+        .unwrap();
+        let iso_wid = hyprland::window_id_from_address("0x33330003");
+        let headless_wid = hyprland::window_id_from_address("0x22220002");
+
+        // 1. displays_with: unscoped excludes AD-a1b2c3d4 and preserves eDP-1 + HEADLESS-1.
+        let displays = backend
+            .displays_with(
+                true,
+                |_| panic!("unscoped displays must not use displays_for_output"),
+                |excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    Ok(hyprland::displays_from_monitors_excluding(&mons, excluded))
+                },
+                || panic!("must not fall back to X11 when Hyprland succeeds"),
+            )
+            .unwrap();
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0].id, 0);
+        assert_eq!(displays[1].id, 1);
+
+        // When all Hyprland monitors are excluded, displays_with propagates the error rather
+        // than leaking an XWayland display or synthetic fallback.
+        let disp_err = backend
+            .displays_with(
+                true,
+                |_| unreachable!(),
+                |excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    Err(RpcError::new(
+                        ErrorCode::BackendError,
+                        "Hyprland reported no enabled non-isolated monitors",
+                    ))
+                },
+                || panic!("must not fall back to X11 when active isolated outputs exist"),
+            )
+            .unwrap_err();
+        assert_eq!(disp_err.code, ErrorCode::BackendError);
+
+        // 2. screen_state_with: unscoped evaluates DPMS excluding AD-a1b2c3d4, keeps lock global.
+        let asleep_mons = hyprland::parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "dpmsStatus": false, "solitaryBlockedBy": [] },
+              { "id": 1, "name": "AD-a1b2c3d4", "dpmsStatus": true, "solitaryBlockedBy": [] }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            backend.screen_state_with(
+                true,
+                || panic!("unscoped screen_state must use excluding path"),
+                |excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    hyprland::screen_state_from_monitors_excluding(&asleep_mons, excluded)
+                },
+                || panic!("must not query X11"),
+            ),
+            ScreenState::DisplayAsleep
+        );
+
+        let locked_mons = hyprland::parse_monitors_json(
+            r#"[
+              { "id": 0, "name": "eDP-1", "dpmsStatus": false, "solitaryBlockedBy": [] },
+              { "id": 1, "name": "AD-a1b2c3d4", "dpmsStatus": true, "solitaryBlockedBy": ["LOCK"] }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            backend.screen_state_with(
+                true,
+                || unreachable!(),
+                |excluded| hyprland::screen_state_from_monitors_excluding(&locked_mons, excluded),
+                || unreachable!(),
+            ),
+            ScreenState::ScreenLocked
+        );
+
+        // 3. windows_with & focused_window_with exclude isolated windows and preserve HEADLESS-1.
+        let wins = backend
+            .windows_with(
+                None,
+                true,
+                |_, _| panic!("unscoped windows must not use windows_for_output"),
+                |filter, excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    Ok(hyprland::windows_from_clients_excluding(
+                        &clients,
+                        &mons,
+                        Some("0x33330003"),
+                        filter,
+                        excluded,
+                    )
+                    .0)
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(wins.len(), 2);
+        assert!(!wins.iter().any(|w| w.id == iso_wid));
+        assert!(wins.iter().any(|w| w.id == headless_wid));
+
+        let focused = backend
+            .focused_window_with(
+                true,
+                |_| panic!("unscoped focused_window must not use focused_window_for_output"),
+                |excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    let (w, _) = hyprland::windows_from_clients_excluding(
+                        &clients,
+                        &mons,
+                        Some("0x33330003"),
+                        None,
+                        excluded,
+                    );
+                    Ok(w.into_iter().find(|win| win.focused))
+                },
+                || unreachable!(),
+            )
+            .unwrap();
+        assert!(focused.is_none());
+
+        // 4. resolve_ax_windows_and_displays_with (used by snapshot_inner & find_elements_with).
+        let ax_ctx = backend
+            .resolve_ax_windows_and_displays_with(
+                true,
+                |_| panic!("unscoped AX query must not use for_output"),
+                |excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    let (w, _) = hyprland::windows_from_clients_excluding(
+                        &clients,
+                        &mons,
+                        Some("0x33330003"),
+                        None,
+                        excluded,
+                    );
+                    let d = hyprland::displays_from_monitors_excluding(&mons, excluded);
+                    Ok((w, d))
+                },
+                || unreachable!(),
+            )
+            .unwrap();
+        assert!(ax_ctx.active_output.is_none());
+        assert!(ax_ctx.has_excluded_outputs);
+        assert_eq!(ax_ctx.windows.len(), 2);
+        assert!(!ax_ctx.windows.iter().any(|w| w.id == iso_wid));
+        assert_eq!(ax_ctx.displays.len(), 2);
+
+        // 5. resolve_wayland_capture_plan_with (used by capture & capture_raw_linux_frame).
+        let plan = backend
+            .resolve_wayland_capture_plan_with(
+                &ScreenshotTarget::Display { index: None },
+                FocusMode::Auto,
+                true,
+                |_, _, _| panic!("unscoped capture must not use plan_for_output"),
+                |target, _fm, excluded| {
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    let (w, _) = hyprland::windows_from_clients_excluding(
+                        &clients,
+                        &mons,
+                        Some("0x33330003"),
+                        None,
+                        excluded,
+                    );
+                    hyprland::plan_grim_capture_excluding(target, &mons, &w, excluded)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.output.as_deref(), Some("eDP-1"));
+
+        let iso_shot_err = backend
+            .resolve_wayland_capture_plan_with(
+                &ScreenshotTarget::Window { window_id: iso_wid },
+                FocusMode::Auto,
+                true,
+                |_, _, _| unreachable!(),
+                |target, _fm, excluded| {
+                    let (w, _) = hyprland::windows_from_clients_excluding(
+                        &clients,
+                        &mons,
+                        Some("0x33330003"),
+                        None,
+                        excluded,
+                    );
+                    hyprland::plan_grim_capture_excluding(target, &mons, &w, excluded)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(iso_shot_err.code, ErrorCode::NotFound);
+
+        // 6. focus_window_unlocked_with & move_window_with pass excluded set from hypr_outputs.
+        let focus_err = backend
+            .focus_window_unlocked_with(
+                iso_wid,
+                true,
+                |_, _| unreachable!(),
+                |wid, excluded| {
+                    assert_eq!(wid, iso_wid);
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    Err(RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("window w{wid} not found"),
+                        "Call list_windows.",
+                    ))
+                },
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(focus_err.code, ErrorCode::NotFound);
+
+        let move_err = backend
+            .move_window_with(
+                iso_wid,
+                Some(Point { x: 100.0, y: 100.0 }),
+                None,
+                FocusMode::Auto,
+                true,
+                |_, _, _, _, _| unreachable!(),
+                |wid, _, _, _, excluded| {
+                    assert_eq!(wid, iso_wid);
+                    assert!(excluded.contains("AD-a1b2c3d4"));
+                    Err(RpcError::with_next(
+                        ErrorCode::NotFound,
+                        format!("window w{wid} not found"),
+                        "Call list_windows.",
+                    ))
+                },
+                |_, _, _, _| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(move_err.code, ErrorCode::NotFound);
+
+        // 7. menu_with & read_text_with_excluded block AT-SPI fallback when isolated outputs exist.
+        let menu_err = backend
+            .menu_with(
+                "isolated-app",
+                &["File".into()],
+                true,
+                || Ok(wins.clone()),
+                |_, _, _| panic!("menu must not invoke AT-SPI for excluded isolated app"),
+            )
+            .unwrap_err();
+        assert_eq!(menu_err.code, ErrorCode::NotFound);
+
+        let read_err = read_text_with_excluded(
+            &backend.refs,
+            None,
+            backend.has_excluded_hyprland_outputs(true),
+            None,
+            None,
+            ReadTextMode::Value,
+            true,
+            || unreachable!(),
+            |_, _, _| unreachable!(),
+            || unreachable!(),
+            || Ok(None),
+            |_, _, _, _| panic!("read_text must not fall back to shared AT-SPI focused window"),
+        )
+        .unwrap_err();
+        assert_eq!(read_err.code, ErrorCode::NotFound);
+
+        // 8. Scoped isolated sessions (current_session_output().is_some()) stay completely intact.
+        let scoped_out = SessionOutput {
+            name: "AD-a1b2c3d4".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(3),
+            workspace_name: Some("3".into()),
+            bounds: Some(Rect {
+                x: 3840.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }),
+        };
+        let _scope = desktop_core::enter_session_output_scope(Some(scoped_out));
+        assert!(!backend.has_excluded_hyprland_outputs(true));
+        assert_eq!(
+            backend.screen_state_with(
+                true,
+                || hyprland::screen_state_from_monitors(&asleep_mons),
+                |_| panic!("scoped session must not use excluding screen_state"),
+                || unreachable!(),
+            ),
+            ScreenState::Unlocked
+        );
+        let scoped_displays = backend
+            .displays_with(
+                true,
+                |out| hyprland::displays_from_monitors_for_output(&mons, out),
+                |_| panic!("scoped session must not use displays_excluding"),
+                || unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(scoped_displays.len(), 1);
+        assert_eq!(scoped_displays[0].id, 2);
+
+        let scoped_wins = backend
+            .windows_with(
+                None,
+                true,
+                |out, filter| {
+                    Ok(hyprland::windows_from_clients_for_output(
+                        &clients,
+                        &mons,
+                        out,
+                        Some("0x33330003"),
+                        filter,
+                    )?
+                    .0)
+                },
+                |_, _| panic!("scoped session must not use windows_excluding"),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(scoped_wins.len(), 1);
+        assert_eq!(scoped_wins[0].id, iso_wid);
+
+        let scoped_focused = backend
+            .focused_window_with(
+                true,
+                |out| {
+                    let (w, _) = hyprland::windows_from_clients_for_output(
+                        &clients,
+                        &mons,
+                        out,
+                        Some("0x33330003"),
+                        None,
+                    )?;
+                    Ok(hyprland::select_focused_window_on_output(&w))
+                },
+                |_| panic!("scoped session must not use focused_window_excluding"),
+                || unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(scoped_focused.map(|w| w.id), Some(iso_wid));
+
+        let scoped_ax = backend
+            .resolve_ax_windows_and_displays_with(
+                true,
+                |out| {
+                    let (w, _) = hyprland::windows_from_clients_for_output(
+                        &clients,
+                        &mons,
+                        out,
+                        Some("0x33330003"),
+                        None,
+                    )?;
+                    let d = hyprland::displays_from_monitors_for_output(&mons, out)?;
+                    Ok((w, d))
+                },
+                |_| panic!("scoped session must not use excluding AX query"),
+                || unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(
+            scoped_ax.active_output.map(|o| o.name),
+            Some("AD-a1b2c3d4".into())
+        );
+        assert!(!scoped_ax.has_excluded_outputs);
+        assert_eq!(scoped_ax.windows.len(), 1);
+        assert_eq!(scoped_ax.displays.len(), 1);
+
+        let scoped_plan = backend
+            .resolve_wayland_capture_plan_with(
+                &ScreenshotTarget::Display { index: None },
+                FocusMode::Auto,
+                true,
+                |target, _fm, out| {
+                    let mon = hyprland::resolve_session_monitor(&mons, out)?.clone();
+                    hyprland::plan_grim_capture(target, &[mon], &[])
+                },
+                |_, _, _| panic!("scoped session must not use excluding capture plan"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped_plan.output.as_deref(), Some("AD-a1b2c3d4"));
     }
 }
 
