@@ -409,7 +409,15 @@ impl DesktopClient {
                 }
                 other => other.into_rpc_error(),
             })?;
-        match resp.into_result()? {
+        let result = match resp.into_result() {
+            Ok(res) => res,
+            Err(err) => {
+                self.evict_dead_session_on_error("local", req.session_id.as_deref(), &err)
+                    .await;
+                return Err(err);
+            }
+        };
+        match result {
             RpcResult::StreamStarted { .. } => Ok(EventStream {
                 inner: EventStreamInner::Uds {
                     reader: conn.reader,
@@ -458,15 +466,15 @@ impl DesktopClient {
         let deadline = deadline_for(timeout);
         let url = format!("{}/v1/stream", peer.base_url());
         let session_id = self.sessions.lock().await.get(alias).and_then(Clone::clone);
+        let sent_session_id = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut req_builder = client
             .post(&url)
             .bearer_auth(&token)
             .header(CLIENT_ID_HEADER, self.remote_client_id.to_string());
-        if let Some(sid) = session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(sid) = sent_session_id {
             req_builder = req_builder.header(SESSION_ID_HEADER, sid);
         }
         // Bound only the initial HTTP handshake and any non-2xx error body read with a shared
@@ -515,6 +523,8 @@ impl DesktopClient {
             let body =
                 read_remote_stream_error_body(alias, status, resp, timeout, deadline).await?;
             if let Ok(rpc_err) = serde_json::from_str::<RpcError>(&body) {
+                self.evict_dead_session_on_error(alias, sent_session_id, &rpc_err)
+                    .await;
                 return Err(rpc_err);
             }
             return Err(RpcError::new(
@@ -773,7 +783,14 @@ impl DesktopClient {
         };
         *guard = Some(conn);
 
-        let result = resp.into_result()?;
+        let result = match resp.into_result() {
+            Ok(res) => res,
+            Err(err) => {
+                self.evict_dead_session_on_error("local", req.session_id.as_deref(), &err)
+                    .await;
+                return Err(err);
+            }
+        };
         self.update_session_cache("local", &result).await;
         Ok(result)
     }
@@ -960,7 +977,10 @@ impl DesktopClient {
         let result = match rpc_resp.into_result() {
             Ok(res) => res,
             Err(err) => {
-                if may_acquire && error_may_have_acquired_lease(&req.method, err.code) {
+                let evicted = self
+                    .evict_dead_session_on_error(alias, req.session_id.as_deref(), &err)
+                    .await;
+                if !evicted && may_acquire && error_may_have_acquired_lease(&req.method, err.code) {
                     self.remote_leases.lock().await.insert(alias.to_string());
                 }
                 return Err(err);
@@ -1039,10 +1059,15 @@ impl DesktopClient {
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             let text = resp.text().await.unwrap_or_default();
             if let Ok(rpc_err) = serde_json::from_str::<RpcError>(&text) {
-                if error_may_have_acquired_lease(
-                    &RpcMethod::Screenshot(params.clone()),
-                    rpc_err.code,
-                ) {
+                let evicted = self
+                    .evict_dead_session_on_error(alias, session_id.as_deref(), &rpc_err)
+                    .await;
+                if !evicted
+                    && error_may_have_acquired_lease(
+                        &RpcMethod::Screenshot(params.clone()),
+                        rpc_err.code,
+                    )
+                {
                     self.remote_leases.lock().await.insert(alias.to_string());
                 }
                 return Err(rpc_err);
@@ -1125,6 +1150,35 @@ impl DesktopClient {
         }
     }
 
+    /// Evict `self.sessions[alias]` when a request carrying a cached `session_id` fails with an
+    /// error proving that session itself is terminated (stopped by user, expired, or ended).
+    ///
+    /// Uses compare-and-remove under `self.sessions` so a concurrent newer `session_start` on the
+    /// same host alias is never clobbered by a late error from an older session.
+    async fn evict_dead_session_on_error(
+        &self,
+        alias: &str,
+        sent_session_id: Option<&str>,
+        err: &RpcError,
+    ) -> bool {
+        let Some(sent_sid) = sent_session_id else {
+            return false;
+        };
+        if !error_evicts_cached_session(sent_sid, err) {
+            return false;
+        }
+        let mut sessions = self.sessions.lock().await;
+        let matches = sessions
+            .get(alias)
+            .and_then(Option::as_deref)
+            .is_some_and(|current| current == sent_sid || current.trim() == sent_sid);
+        if matches {
+            sessions.remove(alias);
+            return true;
+        }
+        false
+    }
+
     async fn connect_uds_with_deadline(
         &self,
         timeout: Duration,
@@ -1192,6 +1246,22 @@ fn remote_call_holds_lease(method: &RpcMethod, result: &RpcResult) -> bool {
             !params.dry_run && !act.dry_run && !act.released
         }
         (m, _) => method_may_acquire_lease(m),
+    }
+}
+
+fn error_evicts_cached_session(sent_sid: &str, err: &RpcError) -> bool {
+    match err.code {
+        ErrorCode::StoppedByUser => true,
+        ErrorCode::NotFound => {
+            let prefix = format!("isolated session {sent_sid:?} ");
+            let Some(rest) = err.message.strip_prefix(&prefix) else {
+                return false;
+            };
+            rest.starts_with("expired")
+                || rest.starts_with("has already ended")
+                || rest.starts_with("ended")
+        }
+        _ => false,
     }
 }
 
@@ -4095,5 +4165,590 @@ mod tests {
                 .await
                 .contains_key(&DEFAULT_HTTPS_CONNECT_TIMEOUT_MS)
         );
+    }
+
+    #[test]
+    fn error_evicts_cached_session_matches_only_terminated_sent_session() {
+        let sid = "s-iso-42";
+
+        // StoppedByUser always evicts the sent session.
+        assert!(error_evicts_cached_session(
+            sid,
+            &RpcError::new(ErrorCode::StoppedByUser, "stopped by user")
+        ));
+
+        // Expired / ended isolated session errors naming `sid` evict it.
+        for msg in [
+            format!("isolated session {sid:?} expired and its headless output was cleaned up"),
+            format!(
+                "isolated session {sid:?} has already ended and its headless output was cleaned up"
+            ),
+            format!(
+                "isolated session {sid:?} ended (lease_expired) and output \"AD-1\" was removed"
+            ),
+        ] {
+            assert!(
+                error_evicts_cached_session(sid, &RpcError::new(ErrorCode::NotFound, msg)),
+                "expected dead-session NotFound to trigger eviction"
+            );
+        }
+
+        // NotFound naming a different isolated session must not evict `sid`.
+        assert!(!error_evicts_cached_session(
+            sid,
+            &RpcError::new(
+                ErrorCode::NotFound,
+                "isolated session \"s-other\" expired and its headless output was cleaned up",
+            )
+        ));
+
+        // Generic NotFound (window, display, element, or query text echoing an isolated session
+        // message) must never evict `sid`.
+        for msg in [
+            "window w42 not found".to_string(),
+            "element @e3 not found".to_string(),
+            "display 1 not found (1 active)".to_string(),
+            format!(
+                "query \"isolated session {sid:?} expired\" did not match any element within 500 ms"
+            ),
+        ] {
+            assert!(
+                !error_evicts_cached_session(sid, &RpcError::new(ErrorCode::NotFound, msg)),
+                "generic NotFound must preserve cached session"
+            );
+        }
+
+        // Transient and non-terminal error codes never evict `sid`.
+        for code in [
+            ErrorCode::LeaseBusy,
+            ErrorCode::Timeout,
+            ErrorCode::BackendError,
+            ErrorCode::PausedByUser,
+            ErrorCode::ScreenLocked,
+            ErrorCode::PolicyDenied,
+            ErrorCode::InvalidInput,
+            ErrorCode::StaleRef,
+        ] {
+            assert!(
+                !error_evicts_cached_session(
+                    sid,
+                    &RpcError::new(
+                        code,
+                        format!(
+                            "isolated session {sid:?} expired and its headless output was cleaned up"
+                        ),
+                    )
+                ),
+                "non-terminal error {code:?} must preserve cached session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn evict_dead_session_on_error_is_race_safe_and_ignores_unsent_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let client = DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "test-agent",
+        );
+
+        let expired_old = RpcError::new(
+            ErrorCode::NotFound,
+            "isolated session \"s-old\" expired and its headless output was cleaned up",
+        );
+        let stopped = RpcError::new(ErrorCode::StoppedByUser, "stopped by user");
+
+        // Request sent without a cached session_id must not touch a newly stored session.
+        client.set_session_id(None, "s-new".into()).await;
+        assert!(
+            !client
+                .evict_dead_session_on_error("local", None, &stopped)
+                .await
+        );
+        assert_eq!(
+            client
+                .sessions
+                .lock()
+                .await
+                .get("local")
+                .and_then(Clone::clone)
+                .as_deref(),
+            Some("s-new")
+        );
+
+        // Late error from `s-old` must not evict concurrently installed `s-new`.
+        assert!(
+            !client
+                .evict_dead_session_on_error("local", Some("s-old"), &expired_old)
+                .await
+        );
+        assert!(
+            !client
+                .evict_dead_session_on_error("local", Some("s-old"), &stopped)
+                .await
+        );
+        assert_eq!(
+            client
+                .sessions
+                .lock()
+                .await
+                .get("local")
+                .and_then(Clone::clone)
+                .as_deref(),
+            Some("s-new")
+        );
+
+        // Matching cached session_id is evicted.
+        assert!(
+            client
+                .evict_dead_session_on_error("local", Some("s-new"), &stopped)
+                .await
+        );
+        assert!(!client.sessions.lock().await.contains_key("local"));
+    }
+
+    #[tokio::test]
+    async fn dead_isolated_session_evicts_and_recovers_over_uds_and_remote_http() {
+        use std::sync::Arc;
+
+        use desktop_core::clock::MockClock;
+        use desktop_core::mock::MockBackend;
+        use desktop_core::{AuditLog, DesktopEngine, PolicyStore};
+        use desktop_daemon::remote::{bind_http, serve_http_listener};
+        use desktop_daemon::server::serve_uds;
+        use desktop_proto::{
+            ListWindowsParams, ListenConfig, ScreenshotParams, SessionStartParams, SnapshotParams,
+        };
+        use tokio::sync::watch;
+
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("desktopd.sock");
+        let token_path = tmp.path().join("token");
+        std::fs::write(&token_path, "evict-test-secret\n").unwrap();
+
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+
+        let engine = Arc::new(DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(tmp.path().join("policy.toml")),
+            AuditLog::new(&tmp.path().join("state")),
+        ));
+
+        let (tx, rx) = watch::channel(false);
+        let uds_sock = sock.clone();
+        let uds_engine = Arc::clone(&engine);
+        let uds_rx = rx.clone();
+        let uds_task = tokio::spawn(async move { serve_uds(uds_sock, uds_engine, uds_rx).await });
+        for _ in 0..80 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sock.exists(), "UDS socket did not appear");
+
+        let listen = ListenConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: None,
+            token_file: Some(token_path.display().to_string()),
+            require_tailscale: false,
+            allow_non_tailscale: false,
+        };
+        let (listener, addr, router) = bind_http(&listen, Arc::clone(&engine)).await.unwrap();
+        let http_task =
+            tokio::spawn(async move { serve_http_listener(listener, router, rx).await });
+
+        let fleet_path = tmp.path().join("fleet.toml");
+        std::fs::write(
+            &fleet_path,
+            format!(
+                "[hosts.peer]\naddr = \"{addr}\"\ntoken_file = \"{}\"\n",
+                token_path.display()
+            ),
+        )
+        .unwrap();
+
+        async fn start_isolated(client: &DesktopClient, host: Option<&str>, name: &str) -> String {
+            match client
+                .call(
+                    host,
+                    RpcMethod::SessionStart(SessionStartParams {
+                        isolated_output: true,
+                        output_name: Some(name.into()),
+                        ..SessionStartParams::default()
+                    }),
+                )
+                .await
+                .unwrap()
+            {
+                RpcResult::Session { lease, .. } => lease.session_id,
+                other => panic!("expected Session result, got {other:?}"),
+            }
+        }
+
+        // 1. Generic NotFound (missing window) over UDS and remote HTTP must preserve session_id.
+        let local_client =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "local-worker");
+        let local_sid = start_isolated(&local_client, None, "AD-evict-local-1").await;
+        let missing_local = local_client
+            .call(
+                None,
+                RpcMethod::Snapshot(SnapshotParams {
+                    window_id: Some(999_999),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing_local.code, ErrorCode::NotFound);
+        assert_eq!(
+            local_client
+                .sessions
+                .lock()
+                .await
+                .get("local")
+                .and_then(Clone::clone)
+                .as_deref(),
+            Some(local_sid.as_str()),
+            "generic NotFound over UDS must preserve cached session_id"
+        );
+
+        let remote_client =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "remote-worker");
+        let remote_sid = start_isolated(&remote_client, Some("peer"), "AD-evict-remote-1").await;
+        let missing_remote = remote_client
+            .call(
+                Some("peer"),
+                RpcMethod::Snapshot(SnapshotParams {
+                    window_id: Some(999_999),
+                    ..SnapshotParams::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing_remote.code, ErrorCode::NotFound);
+        assert_eq!(
+            remote_client
+                .sessions
+                .lock()
+                .await
+                .get("peer")
+                .and_then(Clone::clone)
+                .as_deref(),
+            Some(remote_sid.as_str()),
+            "generic NotFound over HTTP must preserve cached session_id"
+        );
+
+        // 2. Out-of-band external release over UDS & HTTP: next call fails closed with original
+        //    NotFound error AND evicts the dead session_id so the subsequent call recovers.
+        let releaser = DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "releaser");
+        releaser.set_session_id(None, local_sid.clone()).await;
+        releaser.call(None, RpcMethod::SessionEnd).await.unwrap();
+
+        let ended_local = local_client
+            .call(None, RpcMethod::ListWindows(ListWindowsParams::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(ended_local.code, ErrorCode::NotFound);
+        assert!(ended_local.message.contains(&local_sid));
+        assert!(
+            !local_client.sessions.lock().await.contains_key("local"),
+            "external UDS release must evict stale local session_id"
+        );
+        local_client
+            .call(None, RpcMethod::ListWindows(ListWindowsParams::default()))
+            .await
+            .expect("subsequent UDS call after eviction must recover");
+
+        releaser
+            .set_session_id(Some("peer"), remote_sid.clone())
+            .await;
+        releaser
+            .call(Some("peer"), RpcMethod::SessionEnd)
+            .await
+            .unwrap();
+
+        let ended_remote = remote_client
+            .call(
+                Some("peer"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(ended_remote.code, ErrorCode::NotFound);
+        assert!(ended_remote.message.contains(&remote_sid));
+        assert!(
+            !remote_client.sessions.lock().await.contains_key("peer"),
+            "external HTTP release must evict stale peer session_id"
+        );
+        remote_client
+            .call(
+                Some("peer"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .await
+            .expect("subsequent HTTP call after eviction must recover");
+
+        // 3. TTL expiry across UDS call_local, UDS subscribe_local_stream, HTTP binary
+        //    /v1/screenshot (422), and HTTP /v1/stream (422) — each returns NotFound, evicts
+        //    the dead session_id, and allows the next call to recover.
+        let uds_exp_client =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "uds-exp");
+        let uds_stream_client =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "uds-stream-exp");
+        let http_shot_client =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "http-shot-exp");
+        let http_stream_client =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "http-stream-exp");
+
+        let uds_exp_sid = start_isolated(&uds_exp_client, None, "AD-exp-uds-rpc").await;
+        let uds_stream_sid = start_isolated(&uds_stream_client, None, "AD-exp-uds-stream").await;
+        let http_shot_sid =
+            start_isolated(&http_shot_client, Some("peer"), "AD-exp-http-shot").await;
+        let http_stream_sid =
+            start_isolated(&http_stream_client, Some("peer"), "AD-exp-http-stream").await;
+
+        clock.advance(chrono::Duration::minutes(11));
+        assert!(engine.reap_expired_lease());
+
+        // 3a. UDS call_local
+        let err = uds_exp_client
+            .call(None, RpcMethod::ListWindows(ListWindowsParams::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains(&uds_exp_sid));
+        assert!(!uds_exp_client.sessions.lock().await.contains_key("local"));
+        uds_exp_client
+            .call(None, RpcMethod::ListWindows(ListWindowsParams::default()))
+            .await
+            .expect("UDS call_local should recover after expiry eviction");
+
+        // 3b. UDS subscribe_local_stream
+        let err = uds_stream_client
+            .subscribe_stream(None, StreamParams::default())
+            .await
+            .err()
+            .expect("expired UDS stream must fail closed");
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains(&uds_stream_sid));
+        assert!(
+            !uds_stream_client
+                .sessions
+                .lock()
+                .await
+                .contains_key("local")
+        );
+        let recovered_uds_stream = uds_stream_client
+            .subscribe_stream(None, StreamParams::default())
+            .await
+            .expect("subsequent UDS subscribe_stream after eviction must recover");
+        drop(recovered_uds_stream);
+
+        // 3c. Remote HTTP binary /v1/screenshot (HTTP 422 RpcError)
+        let err = http_shot_client
+            .call(
+                Some("peer"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains(&http_shot_sid));
+        assert!(!http_shot_client.sessions.lock().await.contains_key("peer"));
+        http_shot_client
+            .call(
+                Some("peer"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .await
+            .expect("subsequent HTTP binary screenshot after eviction must recover");
+
+        // 3d. Remote HTTP /v1/stream (HTTP 422 RpcError)
+        let err = http_stream_client
+            .subscribe_stream(Some("peer"), StreamParams::default())
+            .await
+            .err()
+            .expect("expired HTTP stream must fail closed");
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.message.contains(&http_stream_sid));
+        assert!(
+            !http_stream_client
+                .sessions
+                .lock()
+                .await
+                .contains_key("peer")
+        );
+        let recovered_http_stream = http_stream_client
+            .subscribe_stream(Some("peer"), StreamParams::default())
+            .await
+            .expect("subsequent HTTP subscribe_stream after eviction must recover");
+        drop(recovered_http_stream);
+
+        // 4. StoppedByUser eviction across UDS (RPC + stream) and HTTP (RPC + screenshot + stream).
+        let stop_uds_rpc =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "stop-uds-rpc");
+        let stop_uds_stream =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "stop-uds-stream");
+        let stop_http_rpc =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "stop-http-rpc");
+        let stop_http_shot =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "stop-http-shot");
+        let stop_http_stream =
+            DesktopClient::new_with_fleet(sock.clone(), fleet_path.clone(), "stop-http-stream");
+
+        let _ = start_isolated(&stop_uds_rpc, None, "AD-stop-uds-rpc").await;
+        let _ = start_isolated(&stop_uds_stream, None, "AD-stop-uds-stream").await;
+        let _ = start_isolated(&stop_http_rpc, Some("peer"), "AD-stop-http-rpc").await;
+        let _ = start_isolated(&stop_http_shot, Some("peer"), "AD-stop-http-shot").await;
+        let _ = start_isolated(&stop_http_stream, Some("peer"), "AD-stop-http-stream").await;
+
+        assert!(engine.trigger_stop(Some("owner")));
+
+        let err = stop_uds_rpc
+            .call(None, RpcMethod::ListWindows(ListWindowsParams::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!stop_uds_rpc.sessions.lock().await.contains_key("local"));
+
+        let err = stop_uds_stream
+            .subscribe_stream(None, StreamParams::default())
+            .await
+            .err()
+            .expect("stopped UDS stream must fail");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!stop_uds_stream.sessions.lock().await.contains_key("local"));
+
+        let err = stop_http_rpc
+            .call(
+                Some("peer"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!stop_http_rpc.sessions.lock().await.contains_key("peer"));
+
+        let err = stop_http_shot
+            .call(
+                Some("peer"),
+                RpcMethod::Screenshot(ScreenshotParams::default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!stop_http_shot.sessions.lock().await.contains_key("peer"));
+
+        let err = stop_http_stream
+            .subscribe_stream(Some("peer"), StreamParams::default())
+            .await
+            .err()
+            .expect("stopped HTTP stream must fail");
+        assert_eq!(err.code, ErrorCode::StoppedByUser);
+        assert!(!stop_http_stream.sessions.lock().await.contains_key("peer"));
+
+        // Clear stop latch + cooldown and verify subsequent calls recover without dead session_id.
+        clock.advance(chrono::Duration::seconds(10));
+        stop_uds_rpc
+            .call(None, RpcMethod::ListWindows(ListWindowsParams::default()))
+            .await
+            .expect("UDS client recovers after StoppedByUser eviction");
+        stop_http_rpc
+            .call(
+                Some("peer"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .await
+            .expect("HTTP client recovers after StoppedByUser eviction");
+
+        engine.shutdown_streams();
+        let _ = tx.send(true);
+        let _ = uds_task.await;
+        let _ = http_task.await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_dead_session_error_preserves_concurrent_newer_session_id() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+            let _ = seen_tx.send(());
+            let _ = reply_rx.await;
+
+            let rpc_resp = RpcResponse::err(
+                1,
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    "isolated session \"s-old\" expired and its headless output was cleaned up",
+                ),
+            );
+            let body = serde_json::to_string(&rpc_resp).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let client = Arc::new(DesktopClient::new_with_fleet(
+            tmp.path().join("desktopd.sock"),
+            tmp.path().join("fleet.toml"),
+            "race-test",
+        ));
+        let peer = peer_for_addr(addr);
+        client.set_session_id(Some("peer"), "s-old".into()).await;
+
+        let in_flight_client = Arc::clone(&client);
+        let in_flight_peer = peer.clone();
+        let call_task = tokio::spawn(async move {
+            in_flight_client
+                .call_peer(
+                    "peer",
+                    &in_flight_peer,
+                    RpcMethod::ListWindows(desktop_proto::ListWindowsParams::default()),
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+        });
+
+        // Wait until the request carrying `s-old` has been sent, then simulate a concurrent
+        // `session_start` installing `s-new` before the stale response returns.
+        seen_rx.await.unwrap();
+        client.set_session_id(Some("peer"), "s-new".into()).await;
+        let _ = reply_tx.send(());
+
+        let err = call_task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(
+            client
+                .sessions
+                .lock()
+                .await
+                .get("peer")
+                .and_then(Clone::clone)
+                .as_deref(),
+            Some("s-new"),
+            "stale s-old error must never evict concurrently cached s-new"
+        );
+        server.await.unwrap();
     }
 }
