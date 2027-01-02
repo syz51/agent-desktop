@@ -53,8 +53,8 @@ pub const EXPLICIT_STOP_COOLDOWN_SECS: i64 = 5;
 /// instance so runaway callers cannot exhaust compositor outputs.
 pub const MAX_ISOLATED_OUTPUTS: usize = 16;
 
-/// Maximum number of recently expired or stopped isolated session IDs remembered so stale callers
-/// receive a clear error instead of silently falling back onto the shared desktop.
+/// Maximum number of recently expired, stopped, or ended isolated session IDs remembered so stale
+/// callers receive a clear error instead of silently falling back onto the shared desktop.
 const MAX_REMEMBERED_TERMINATED_ISOLATED_SESSIONS: usize = 64;
 
 std::thread_local! {
@@ -266,6 +266,7 @@ struct EngineState {
     creating_isolated_count: usize,
     expired_isolated_sessions: VecDeque<String>,
     stopped_isolated_sessions: VecDeque<String>,
+    ended_isolated_sessions: VecDeque<String>,
     last_snapshot: Option<Snapshot>,
     last_snapshot_id: Option<String>,
     shots_by_display: HashMap<u32, CachedShot>,
@@ -299,6 +300,12 @@ impl EngineState {
                 .map(|(sid, _)| sid.clone());
         }
         None
+    }
+
+    fn is_terminated_isolated_session(&self, sid: &str) -> bool {
+        self.stopped_isolated_sessions.iter().any(|s| s == sid)
+            || self.expired_isolated_sessions.iter().any(|s| s == sid)
+            || self.ended_isolated_sessions.iter().any(|s| s == sid)
     }
 
     fn active_lease_for_scope(&self) -> Option<&ActiveLease> {
@@ -507,7 +514,14 @@ impl DesktopEngine {
         self.cancel_all_secret_prompts();
         let remaining_isolated: Vec<IsolatedSession> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.isolated_sessions.drain().map(|(_, s)| s).collect()
+            let isolated_pairs: Vec<(String, IsolatedSession)> =
+                st.isolated_sessions.drain().collect();
+            let mut drained = Vec::with_capacity(isolated_pairs.len());
+            for (sid, iso) in isolated_pairs {
+                remember_bounded_id(&mut st.ended_isolated_sessions, sid);
+                drained.push(iso);
+            }
+            drained
         };
         for iso in remaining_isolated {
             self.teardown_isolated_session(iso, "shutdown", None);
@@ -591,9 +605,10 @@ impl DesktopEngine {
     }
 
     /// Scoped variant of [`Self::subscribe_stream`] that resolves any active per-session isolated
-    /// output from `(client_id, session_id)`, rejects expired or stopped isolated sessions with
-    /// the same semantics as other RPCs, runs Window/App policy checks inside that scope, renews
-    /// the isolated session TTL, and subscribes [`StreamHub`] strictly inside that output scope.
+    /// output from `(client_id, session_id)`, rejects expired, stopped, or ended isolated sessions
+    /// with the same semantics as other RPCs, runs Window/App policy checks inside that scope,
+    /// renews the isolated session TTL, and subscribes [`StreamHub`] strictly inside that output
+    /// scope.
     pub fn subscribe_stream_for_request(
         &self,
         client_id: Option<u64>,
@@ -684,10 +699,14 @@ impl DesktopEngine {
                 .filter(|(_, iso)| iso.lease.client_id == Some(client_id))
                 .map(|(sid, _)| sid.clone())
                 .collect();
-            matching_sids
-                .into_iter()
-                .filter_map(|sid| st.isolated_sessions.remove(&sid))
-                .collect()
+            let mut drained = Vec::with_capacity(matching_sids.len());
+            for sid in matching_sids {
+                if let Some(iso) = st.isolated_sessions.remove(&sid) {
+                    remember_bounded_id(&mut st.ended_isolated_sessions, sid);
+                    drained.push(iso);
+                }
+            }
+            drained
         };
         for iso in disconnected_isolated {
             self.teardown_isolated_session(iso, "client_disconnect", None);
@@ -993,6 +1012,15 @@ impl DesktopEngine {
                     ErrorCode::NotFound,
                     format!(
                         "isolated session {sid:?} expired and its headless output was cleaned up"
+                    ),
+                    "Call session_start with isolated_output=true to create a fresh isolated session.",
+                ));
+            }
+            if st.ended_isolated_sessions.iter().any(|s| s == sid) {
+                return Err(RpcError::with_next(
+                    ErrorCode::NotFound,
+                    format!(
+                        "isolated session {sid:?} has already ended and its headless output was cleaned up"
                     ),
                     "Call session_start with isolated_output=true to create a fresh isolated session.",
                 ));
@@ -2253,8 +2281,16 @@ impl DesktopEngine {
         self.reap_expired_isolated_sessions();
         let removed_isolated = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.find_isolated_session_id(client_id, session_id)
-                .and_then(|sid| st.isolated_sessions.remove(&sid))
+            if let Some(sid) = st.find_isolated_session_id(client_id, session_id) {
+                if let Some(iso) = st.isolated_sessions.remove(&sid) {
+                    remember_bounded_id(&mut st.ended_isolated_sessions, sid);
+                    Some(iso)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         };
         if let Some(iso) = removed_isolated {
             let output_name = iso.output.name.clone();
@@ -2266,6 +2302,13 @@ impl DesktopEngine {
 
         let now = self.clock.now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sid) = session_id
+            && st.is_terminated_isolated_session(sid)
+        {
+            return Ok(RpcResult::Released {
+                message: "No matching active session was held.".into(),
+            });
+        }
         let matches = st.phase.active_lease().is_some_and(|l| {
             l.is_owned_by(client_id, session_id) || (session_id.is_none() && client_id.is_none())
         });
@@ -14619,8 +14662,17 @@ mod tests {
                 .active_isolated_outputs
                 .contains_key(out_b)
         );
+        let ended_a_err = engine
+            .handle(
+                Some(*cid_a),
+                Some(sid_a),
+                Some("worker-a"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(ended_a_err.code, ErrorCode::NotFound);
 
-        // 4b. Cleanup on client disconnect removes worker B's output immediately.
+        // 4b. Cleanup on client disconnect removes worker B's output immediately and rejects stale session_id.
         engine.on_client_disconnect(*cid_b);
         assert!(
             !backend
@@ -14630,6 +14682,15 @@ mod tests {
                 .active_isolated_outputs
                 .contains_key(out_b)
         );
+        let disc_b_err = engine
+            .handle(
+                Some(*cid_b),
+                Some(sid_b),
+                Some("worker-b"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(disc_b_err.code, ErrorCode::NotFound);
 
         // 4c. Cleanup on lease timeout removes worker C's output and rejects stale session_id.
         let (cid_c, sid_c, out_c) = &iso_sessions[2];
@@ -15613,5 +15674,441 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(stopped_err.code, ErrorCode::StoppedByUser);
+    }
+
+    #[tokio::test]
+    async fn ended_and_disconnected_isolated_sessions_fail_closed_across_rpcs_binary_screenshot_and_stream()
+     {
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+        let engine = DesktopEngine::new(
+            backend.clone(),
+            clock.clone(),
+            PolicyStore::new(dir.path().join("policy.toml")),
+            AuditLog::new(&dir.path().join("state")),
+        );
+
+        let assert_no_primary_lease = |engine: &DesktopEngine, ctx: &str| {
+            let RpcResult::Status(st) = engine.handle(None, None, None, RpcMethod::Status).unwrap()
+            else {
+                panic!("expected Status");
+            };
+            assert!(
+                st.active_lease.is_none(),
+                "{ctx}: stale isolated session_id must not auto-acquire a primary lease (got {:?})",
+                st.active_lease
+            );
+        };
+
+        let assert_rejected_not_found = |err: RpcError, ctx: &str| {
+            assert_eq!(
+                err.code,
+                ErrorCode::NotFound,
+                "{ctx}: expected NotFound, got {err:?}"
+            );
+            assert!(
+                err.next.as_deref().is_some_and(|n| !n.trim().is_empty()),
+                "{ctx}: expected actionable next hint, got {err:?}"
+            );
+        };
+
+        // 1. Explicit SessionEnd on an isolated session fails closed on all subsequent scoped calls.
+        let RpcResult::Session {
+            lease: ended_lease, ..
+        } = engine
+            .handle(
+                Some(401),
+                None,
+                Some("worker-end"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-fail-closed-end".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session");
+        };
+        let ended_sid = ended_lease.session_id.clone();
+
+        let RpcResult::Released { message } = engine
+            .handle(
+                Some(401),
+                Some(&ended_sid),
+                Some("worker-end"),
+                RpcMethod::SessionEnd,
+            )
+            .unwrap()
+        else {
+            panic!("expected Released");
+        };
+        assert!(message.contains("AD-fail-closed-end"));
+
+        // Scoped handle RPCs: Act, Snapshot, ListWindows all fail closed without acquiring primary lease.
+        let act_err = engine
+            .handle(
+                Some(401),
+                Some(&ended_sid),
+                Some("worker-end"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(act_err, "ended Act");
+        assert_no_primary_lease(&engine, "ended Act");
+
+        let snap_err = engine
+            .handle(
+                None,
+                Some(&ended_sid),
+                Some("http-worker-end"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(snap_err, "ended Snapshot");
+        assert_no_primary_lease(&engine, "ended Snapshot");
+
+        let wins_err = engine
+            .handle(
+                Some(401),
+                Some(&ended_sid),
+                Some("worker-end"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(wins_err, "ended ListWindows");
+        assert_no_primary_lease(&engine, "ended ListWindows");
+
+        // Binary screenshot endpoint fails closed.
+        let shot_err = engine
+            .capture_screenshot_binary(
+                Some(401),
+                Some(&ended_sid),
+                Some("worker-end"),
+                &ScreenshotParams::default(),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(shot_err, "ended capture_screenshot_binary");
+        assert_no_primary_lease(&engine, "ended capture_screenshot_binary");
+
+        // Stream subscription fails closed.
+        let stream_err = engine
+            .subscribe_stream_for_request(Some(401), Some(&ended_sid), StreamParams::default())
+            .err()
+            .expect("ended isolated session must reject subscribe_stream_for_request");
+        assert_rejected_not_found(stream_err, "ended subscribe_stream_for_request");
+        assert_no_primary_lease(&engine, "ended subscribe_stream_for_request");
+
+        // Repeated SessionEnd with the already-ended isolated session_id stays idempotent.
+        let RpcResult::Released { .. } = engine
+            .handle(
+                Some(401),
+                Some(&ended_sid),
+                Some("worker-end"),
+                RpcMethod::SessionEnd,
+            )
+            .unwrap()
+        else {
+            panic!("expected idempotent Released for repeated SessionEnd");
+        };
+
+        // 2. act(release_after = true) on an isolated session also records its ID as ended.
+        let RpcResult::Session {
+            lease: release_after_lease,
+            ..
+        } = engine
+            .handle(
+                Some(402),
+                None,
+                Some("worker-release-after"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-fail-closed-ra".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session");
+        };
+        let ra_sid = release_after_lease.session_id.clone();
+        let RpcResult::Act(act_res) = engine
+            .handle(
+                Some(402),
+                Some(&ra_sid),
+                Some("worker-release-after"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
+                    release_after: true,
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected Act result");
+        };
+        assert!(act_res.released);
+        let ra_err = engine
+            .handle(
+                Some(402),
+                Some(&ra_sid),
+                Some("worker-release-after"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(ra_err, "release_after Snapshot");
+        assert_no_primary_lease(&engine, "release_after Snapshot");
+
+        // 3. on_client_disconnect on an isolated session fails closed on all subsequent calls.
+        let RpcResult::Session {
+            lease: disc_lease, ..
+        } = engine
+            .handle(
+                Some(403),
+                None,
+                Some("worker-disc"),
+                RpcMethod::SessionStart(SessionStartParams {
+                    isolated_output: true,
+                    output_name: Some("AD-fail-closed-disc".into()),
+                    ..SessionStartParams::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected isolated Session");
+        };
+        let disc_sid = disc_lease.session_id.clone();
+        engine.on_client_disconnect(403);
+
+        let disc_act_err = engine
+            .handle(
+                None,
+                Some(&disc_sid),
+                Some("worker-disc-http"),
+                RpcMethod::Act(ActParams {
+                    steps: vec![ActionStep::Sleep {
+                        ms: 1,
+                        confirm: false,
+                    }],
+                    ..ActParams::default()
+                }),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(disc_act_err, "disconnected Act");
+        assert_no_primary_lease(&engine, "disconnected Act");
+
+        let disc_snap_err = engine
+            .handle(
+                Some(403),
+                Some(&disc_sid),
+                Some("worker-disc"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(disc_snap_err, "disconnected Snapshot");
+        assert_no_primary_lease(&engine, "disconnected Snapshot");
+
+        let disc_wins_err = engine
+            .handle(
+                Some(403),
+                Some(&disc_sid),
+                Some("worker-disc"),
+                RpcMethod::ListWindows(ListWindowsParams::default()),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(disc_wins_err, "disconnected ListWindows");
+        assert_no_primary_lease(&engine, "disconnected ListWindows");
+
+        let disc_shot_err = engine
+            .capture_screenshot_binary(
+                None,
+                Some(&disc_sid),
+                Some("worker-disc-http"),
+                &ScreenshotParams::default(),
+            )
+            .unwrap_err();
+        assert_rejected_not_found(disc_shot_err, "disconnected capture_screenshot_binary");
+        assert_no_primary_lease(&engine, "disconnected capture_screenshot_binary");
+
+        let disc_stream_err = engine
+            .subscribe_stream_for_request(None, Some(&disc_sid), StreamParams::default())
+            .err()
+            .expect("disconnected isolated session must reject subscribe_stream_for_request");
+        assert_rejected_not_found(disc_stream_err, "disconnected subscribe_stream_for_request");
+        assert_no_primary_lease(&engine, "disconnected subscribe_stream_for_request");
+
+        // Repeated SessionEnd with the disconnected isolated session_id remains idempotent.
+        let RpcResult::Released { .. } = engine
+            .handle(
+                Some(403),
+                Some(&disc_sid),
+                Some("worker-disc"),
+                RpcMethod::SessionEnd,
+            )
+            .unwrap()
+        else {
+            panic!("expected idempotent Released for disconnected isolated SessionEnd");
+        };
+
+        // 4. Primary-session PolicyMode::Open auto-reacquire behavior is unchanged, and a stale
+        //    repeated SessionEnd for an old isolated session_id must not tear down a primary lease
+        //    later held by the same client_id.
+        let RpcResult::Session {
+            lease: primary_lease,
+            ..
+        } = engine
+            .handle(
+                Some(401),
+                None,
+                Some("primary-owner"),
+                RpcMethod::SessionStart(SessionStartParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected primary Session");
+        };
+        let primary_sid = primary_lease.session_id.clone();
+
+        // Stale repeated SessionEnd with client 401's old isolated session_id must not drop primary.
+        let RpcResult::Released { .. } = engine
+            .handle(
+                Some(401),
+                Some(&ended_sid),
+                Some("worker-end"),
+                RpcMethod::SessionEnd,
+            )
+            .unwrap()
+        else {
+            panic!("expected idempotent Released");
+        };
+        let RpcResult::Status(st) = engine.handle(None, None, None, RpcMethod::Status).unwrap()
+        else {
+            panic!("expected Status");
+        };
+        assert_eq!(
+            st.active_lease.as_ref().map(|l| l.session_id.as_str()),
+            Some(primary_sid.as_str()),
+            "stale isolated SessionEnd must not release an unrelated primary lease"
+        );
+
+        // End the primary session normally, then verify PolicyMode::Open still auto-reacquires.
+        let RpcResult::Released { .. } = engine
+            .handle(
+                Some(401),
+                Some(&primary_sid),
+                Some("primary-owner"),
+                RpcMethod::SessionEnd,
+            )
+            .unwrap()
+        else {
+            panic!("expected primary Released");
+        };
+        let RpcResult::Snapshot(_) = engine
+            .handle(
+                Some(401),
+                Some(&primary_sid),
+                Some("primary-owner"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap()
+        else {
+            panic!("expected Snapshot to auto-reacquire primary session in PolicyMode::Open");
+        };
+        let RpcResult::Status(st_after) =
+            engine.handle(None, None, None, RpcMethod::Status).unwrap()
+        else {
+            panic!("expected Status");
+        };
+        assert!(
+            st_after.active_lease.is_some(),
+            "primary session should auto-reacquire in PolicyMode::Open"
+        );
+    }
+
+    #[test]
+    fn ended_isolated_sessions_queue_is_bounded() {
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(MockClock::new(chrono::Utc::now()));
+        let backend = Arc::new(MockBackend::with_clock(clock.clone()));
+        backend.state.lock().unwrap().supports_isolated_outputs = true;
+        let engine = DesktopEngine::new(
+            backend,
+            clock,
+            PolicyStore::new(dir.path().join("policy.toml")),
+            AuditLog::new(&dir.path().join("state")),
+        );
+
+        let total = MAX_REMEMBERED_TERMINATED_ISOLATED_SESSIONS + 5;
+        let mut sids = Vec::with_capacity(total);
+        for i in 0..total {
+            let cid = 1000 + i as u64;
+            let RpcResult::Session { lease, .. } = engine
+                .handle(
+                    Some(cid),
+                    None,
+                    Some("worker-bounded"),
+                    RpcMethod::SessionStart(SessionStartParams {
+                        isolated_output: true,
+                        ..SessionStartParams::default()
+                    }),
+                )
+                .unwrap()
+            else {
+                panic!("expected isolated Session");
+            };
+            sids.push(lease.session_id.clone());
+            if i % 2 == 0 {
+                engine
+                    .handle(
+                        Some(cid),
+                        Some(&lease.session_id),
+                        Some("worker-bounded"),
+                        RpcMethod::SessionEnd,
+                    )
+                    .unwrap();
+            } else {
+                engine.on_client_disconnect(cid);
+            }
+        }
+
+        {
+            let st = engine.state.lock().unwrap();
+            assert_eq!(
+                st.ended_isolated_sessions.len(),
+                MAX_REMEMBERED_TERMINATED_ISOLATED_SESSIONS
+            );
+            assert!(
+                !st.ended_isolated_sessions.iter().any(|s| s == &sids[0]),
+                "oldest ended isolated session ID should be evicted once capacity is exceeded"
+            );
+            assert!(
+                st.ended_isolated_sessions
+                    .iter()
+                    .any(|s| s == sids.last().unwrap()),
+                "newest ended isolated session ID should be retained"
+            );
+        }
+
+        // Most recently ended isolated session still fails closed with NotFound.
+        let latest_err = engine
+            .handle(
+                None,
+                Some(sids.last().unwrap()),
+                Some("worker-bounded"),
+                RpcMethod::Snapshot(SnapshotParams::default()),
+            )
+            .unwrap_err();
+        assert_eq!(latest_err.code, ErrorCode::NotFound);
     }
 }
