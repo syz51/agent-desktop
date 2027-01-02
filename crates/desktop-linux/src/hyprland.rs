@@ -887,13 +887,279 @@ pub fn windows_from_clients_excluding(
     )
 }
 
-/// List mapped Hyprland windows together with active displays from the same `hyprctl monitors -j`
-/// snapshot, excluding monitors in `excluded_outputs` (case-insensitively) and windows on them,
-/// and refreshing the address cache for visible windows.
-pub fn windows_and_displays_excluding(
+fn parse_active_window_monitor_id(raw: &str) -> Result<Option<(String, Option<i64>)>, RpcError> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        RpcError::new(
+            ErrorCode::BackendError,
+            format!("failed to parse hyprctl activewindow JSON: {e}"),
+        )
+    })?;
+    if val.get("mapped").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Ok(None);
+    }
+    let Some(addr) = val.get("address").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let addr = addr.trim();
+    if !is_valid_hypr_address(addr) {
+        return Ok(None);
+    }
+    let monitor_id = val.get("monitor").and_then(serde_json::Value::as_i64);
+    Ok(Some((addr.to_string(), monitor_id)))
+}
+
+/// If `active_address` names a mapped client residing on an active monitor in `excluded_outputs`
+/// (case-insensitively), return that excluded monitor's name.
+///
+/// Physical monitors and user-managed non-daemon `HEADLESS-*` outputs not listed in
+/// `excluded_outputs` always return `None`.
+#[must_use]
+pub fn active_window_excluded_output_from_clients(
+    clients: &[HyprClient],
+    monitors: &[HyprMonitor],
+    active_address: Option<&str>,
+    excluded_outputs: &HashSet<String>,
+) -> Option<String> {
+    if excluded_outputs.is_empty() {
+        return None;
+    }
+    let addr = active_address.filter(|a| is_valid_hypr_address(a))?;
+    let client = clients
+        .iter()
+        .find(|c| c.mapped && c.address.eq_ignore_ascii_case(addr))?;
+    monitors
+        .iter()
+        .find(|m| {
+            !m.disabled && m.id == client.monitor && is_output_excluded(&m.name, excluded_outputs)
+        })
+        .map(|m| m.name.clone())
+}
+
+fn active_window_excluded_output_with<FActive, FMonitors, FClients>(
+    excluded_outputs: &HashSet<String>,
+    query_active_json: FActive,
+    query_monitors: FMonitors,
+    query_clients: FClients,
+) -> Result<Option<String>, RpcError>
+where
+    FActive: FnOnce() -> Result<String, RpcError>,
+    FMonitors: FnOnce() -> Result<Vec<HyprMonitor>, RpcError>,
+    FClients: FnOnce() -> Result<Vec<HyprClient>, RpcError>,
+{
+    if excluded_outputs.is_empty() {
+        return Ok(None);
+    }
+    let active_raw = query_active_json()?;
+    let Some((addr, monitor_id)) = parse_active_window_monitor_id(&active_raw)? else {
+        return Ok(None);
+    };
+    let mons = query_monitors()?;
+    if let Some(mid) = monitor_id {
+        return Ok(mons
+            .iter()
+            .find(|m| !m.disabled && m.id == mid && is_output_excluded(&m.name, excluded_outputs))
+            .map(|m| m.name.clone()));
+    }
+    let clients = query_clients()?;
+    Ok(active_window_excluded_output_from_clients(
+        &clients,
+        &mons,
+        Some(&addr),
+        excluded_outputs,
+    ))
+}
+
+/// Report whether Hyprland's globally active window currently resides on an active monitor in
+/// `excluded_outputs` (case-insensitively), returning that excluded output's name if so.
+///
+/// Zero-overhead no-op returning `Ok(None)` when `excluded_outputs` is empty.
+pub fn active_window_excluded_output(
+    excluded_outputs: &HashSet<String>,
+) -> Result<Option<String>, RpcError> {
+    active_window_excluded_output_with(
+        excluded_outputs,
+        || run_hyprctl(&["activewindow", "-j"]),
+        monitors,
+        || {
+            let raw = run_hyprctl(&["clients", "-j"])?;
+            parse_clients_json(&raw)
+        },
+    )
+}
+
+fn find_excluded_monitor_containing_point<'a>(
+    point: Point,
+    monitors: &'a [HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> Option<(&'a HyprMonitor, Rect)> {
+    if excluded_outputs.is_empty() || !point.x.is_finite() || !point.y.is_finite() {
+        return None;
+    }
+    let rounded = Point {
+        x: point.x.round(),
+        y: point.y.round(),
+    };
+    for mon in monitors {
+        if mon.disabled || !is_output_excluded(&mon.name, excluded_outputs) {
+            continue;
+        }
+        let bounds = mon.logical_bounds();
+        if bounds.contains(point) || bounds.contains(rounded) {
+            return Some((mon, bounds));
+        }
+    }
+    None
+}
+
+/// Validate that a global logical pointer coordinate (checking both raw logical coordinates and
+/// the rounded integer coordinates used by `hyprctl movecursor`) does not land inside any active
+/// monitor named in `excluded_outputs` (case-insensitively).
+///
+/// Preserves physical monitors and user-managed non-daemon `HEADLESS-*` outputs, and acts as a
+/// zero-overhead pass-through when `excluded_outputs` is empty.
+pub fn reject_point_on_excluded_monitors(
+    op: &str,
+    point: Point,
+    monitors: &[HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> Result<Point, RpcError> {
+    if excluded_outputs.is_empty() {
+        return Ok(point);
+    }
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("{op} coordinate ({}, {}) must be finite", point.x, point.y),
+            "Use finite coordinates on a non-isolated display from list_windows(include_displays=true).",
+        ));
+    }
+    if let Some((mon, bounds)) =
+        find_excluded_monitor_containing_point(point, monitors, excluded_outputs)
+    {
+        let max_x = bounds.x + bounds.width;
+        let max_y = bounds.y + bounds.height;
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!(
+                "{op} coordinate ({}, {}) lands inside active isolated output {:?} bounds [{}, {}) x [{}, {})",
+                point.x, point.y, mon.name, bounds.x, max_x, bounds.y, max_y
+            ),
+            "Use coordinates on a non-isolated display from list_windows(include_displays=true), pass display=N with display-local coordinates, or use an @eN ref.",
+        ));
+    }
+    Ok(point)
+}
+
+/// Query live Hyprland monitors and reject `point` when it (or its rounded integer cursor
+/// coordinate) lands inside any active monitor named in `excluded_outputs` (case-insensitively).
+///
+/// Zero-overhead no-op when `excluded_outputs` is empty.
+pub fn reject_point_on_excluded_outputs(
+    op: &str,
+    point: Point,
+    excluded_outputs: &HashSet<String>,
+) -> Result<Point, RpcError> {
+    if excluded_outputs.is_empty() {
+        return Ok(point);
+    }
+    let mons = monitors()?;
+    reject_point_on_excluded_monitors(op, point, &mons, excluded_outputs)
+}
+
+/// Validate that an unscoped `move_window` destination position and resulting window center
+/// (checking both raw logical coordinates and the rounded integer coordinates dispatched to
+/// Hyprland) stay outside every active monitor named in `excluded_outputs` (case-insensitively).
+pub fn reject_window_move_on_excluded_monitors(
+    current_bounds: Rect,
+    position: Option<Point>,
+    size: Option<(f64, f64)>,
+    monitors: &[HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> Result<(), RpcError> {
+    if excluded_outputs.is_empty() {
+        return Ok(());
+    }
+    if let Some((w, h)) = size
+        && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
+    {
+        return Err(RpcError::with_next(
+            ErrorCode::InvalidInput,
+            format!("move_window size ({w}, {h}) must be positive and finite"),
+            "Choose positive finite dimensions on a non-isolated display from list_windows(include_displays=true).",
+        ));
+    }
+    if let Some(pos) = position {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "move_window target position ({}, {}) must be finite",
+                    pos.x, pos.y
+                ),
+                "Choose a finite position on a non-isolated display from list_windows(include_displays=true).",
+            ));
+        }
+        if let Some((mon, bounds)) =
+            find_excluded_monitor_containing_point(pos, monitors, excluded_outputs)
+        {
+            let max_x = bounds.x + bounds.width;
+            let max_y = bounds.y + bounds.height;
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "move_window target position ({}, {}) lands inside active isolated output {:?} bounds [{}, {}) x [{}, {})",
+                    pos.x, pos.y, mon.name, bounds.x, max_x, bounds.y, max_y
+                ),
+                "Choose a position and size on a non-isolated display from list_windows(include_displays=true), or pass display=N.",
+            ));
+        }
+    }
+
+    let target_rect = Rect {
+        x: position.map_or(current_bounds.x, |p| p.x),
+        y: position.map_or(current_bounds.y, |p| p.y),
+        width: size.map_or(current_bounds.width, |(w, _)| w),
+        height: size.map_or(current_bounds.height, |(_, h)| h),
+    };
+    let dispatched_rect = Rect {
+        x: position.map_or(current_bounds.x, |p| p.x.round()),
+        y: position.map_or(current_bounds.y, |p| p.y.round()),
+        width: size.map_or(current_bounds.width, |(w, _)| w.round().max(1.0)),
+        height: size.map_or(current_bounds.height, |(_, h)| h.round().max(1.0)),
+    };
+    for center in [target_rect.center(), dispatched_rect.center()] {
+        if !center.x.is_finite() || !center.y.is_finite() {
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "move_window target center ({}, {}) must be finite",
+                    center.x, center.y
+                ),
+                "Choose a finite position and size on a non-isolated display from list_windows(include_displays=true).",
+            ));
+        }
+        if let Some((mon, bounds)) =
+            find_excluded_monitor_containing_point(center, monitors, excluded_outputs)
+        {
+            let max_x = bounds.x + bounds.width;
+            let max_y = bounds.y + bounds.height;
+            return Err(RpcError::with_next(
+                ErrorCode::InvalidInput,
+                format!(
+                    "move_window target center ({}, {}) lands inside active isolated output {:?} bounds [{}, {}) x [{}, {})",
+                    center.x, center.y, mon.name, bounds.x, max_x, bounds.y, max_y
+                ),
+                "Choose a position and size whose window center stays on a non-isolated display from list_windows(include_displays=true), or pass display=N.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn windows_and_monitors_excluding(
     app_filter: Option<&str>,
     excluded_outputs: &HashSet<String>,
-) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError> {
+) -> Result<(Vec<WindowInfo>, Vec<HyprMonitor>), RpcError> {
     let clients_raw = run_hyprctl(&["clients", "-j"])?;
     let clients = parse_clients_json(&clients_raw)?;
     let mons = if excluded_outputs.is_empty() {
@@ -917,6 +1183,17 @@ pub fn windows_and_displays_excluding(
             .unwrap_or_else(|e| e.into_inner());
         guard.extend(addr_map);
     }
+    Ok((wins, mons))
+}
+
+/// List mapped Hyprland windows together with active displays from the same `hyprctl monitors -j`
+/// snapshot, excluding monitors in `excluded_outputs` (case-insensitively) and windows on them,
+/// and refreshing the address cache for visible windows.
+pub fn windows_and_displays_excluding(
+    app_filter: Option<&str>,
+    excluded_outputs: &HashSet<String>,
+) -> Result<(Vec<WindowInfo>, Vec<DisplayInfo>), RpcError> {
+    let (wins, mons) = windows_and_monitors_excluding(app_filter, excluded_outputs)?;
     let displays = displays_from_monitors_excluding(&mons, excluded_outputs);
     Ok((wins, displays))
 }
@@ -1116,11 +1393,12 @@ fn move_window_excluding_with<FQuery, FDispatch>(
     position: Option<Point>,
     size: Option<(f64, f64)>,
     focus_mode: FocusMode,
-    mut query_visible_windows: FQuery,
+    excluded_outputs: &HashSet<String>,
+    mut query_state: FQuery,
     dispatch_move: FDispatch,
 ) -> Result<(WindowInfo, bool), RpcError>
 where
-    FQuery: FnMut() -> Result<Vec<WindowInfo>, RpcError>,
+    FQuery: FnMut() -> Result<(Vec<WindowInfo>, Vec<HyprMonitor>), RpcError>,
     FDispatch: FnOnce(u32, Option<Point>, Option<(f64, f64)>, FocusMode) -> Result<(), RpcError>,
 {
     if focus_mode == FocusMode::Background {
@@ -1130,16 +1408,23 @@ where
             "Use focus_mode=\"auto\" or \"foreground\".",
         ));
     }
-    let wins = query_visible_windows()?;
-    if !wins.iter().any(|w| w.id == window_id) {
+    let (wins, mons) = query_state()?;
+    let Some(current) = wins.into_iter().find(|w| w.id == window_id) else {
         return Err(RpcError::with_next(
             ErrorCode::NotFound,
             format!("window w{window_id} not found among non-isolated Hyprland windows"),
             "Call list_windows to inspect currently open windows (windows on active isolated session outputs are excluded from unscoped sessions).",
         ));
-    }
+    };
+    reject_window_move_on_excluded_monitors(
+        current.bounds,
+        position,
+        size,
+        &mons,
+        excluded_outputs,
+    )?;
     dispatch_move(window_id, position, size, focus_mode)?;
-    let updated = query_visible_windows()?;
+    let (updated, _) = query_state()?;
     let win = updated
         .into_iter()
         .find(|w| w.id == window_id)
@@ -1168,7 +1453,8 @@ pub fn move_window_excluding(
         position,
         size,
         focus_mode,
-        || windows_excluding(None, excluded_outputs),
+        excluded_outputs,
+        || windows_and_monitors_excluding(None, excluded_outputs),
         move_window_dispatch,
     )
 }
@@ -5853,7 +6139,8 @@ mod tests {
             Some(Point { x: 100.0, y: 100.0 }),
             None,
             FocusMode::Auto,
-            || Ok(visible_wins.clone()),
+            &excluded,
+            || Ok((visible_wins.clone(), mons.clone())),
             |_, _, _, _| panic!("dispatch_move must not run for an isolated window"),
         )
         .unwrap_err();
@@ -5871,6 +6158,7 @@ mod tests {
             Some(Point { x: 100.0, y: 100.0 }),
             None,
             FocusMode::Background,
+            &excluded,
             || panic!("Background mode must reject before querying windows"),
             |_, _, _, _| panic!("Background mode must reject before dispatch"),
         )
@@ -5884,7 +6172,8 @@ mod tests {
             Some(Point { x: 120.0, y: 140.0 }),
             Some((900.0, 700.0)),
             FocusMode::Auto,
-            || Ok(visible_wins.clone()),
+            &excluded,
+            || Ok((visible_wins.clone(), mons.clone())),
             |wid, pos, sz, fm| {
                 moved_calls.push((wid, pos, sz, fm));
                 Ok(())
@@ -5902,5 +6191,522 @@ mod tests {
                 FocusMode::Auto
             )]
         );
+    }
+
+    #[test]
+    fn reject_point_on_excluded_monitors_checks_raw_and_rounded_bounds_and_preserves_headless() {
+        let mons = parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "scale": 1.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "scale": 1.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "AD-a1b2c3d4",
+                "width": 3840,
+                "height": 2160,
+                "x": 3840,
+                "y": 0,
+                "scale": 2.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              },
+              {
+                "id": 3,
+                "name": "AD-vertical",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 1080,
+                "scale": 1.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 4, "name": "4" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        // Lowercase names verify case-insensitive matching against Hyprland monitor names.
+        let excluded = HashSet::from(["ad-a1b2c3d4".to_string(), "ad-vertical".to_string()]);
+
+        // Physical monitor and user-managed HEADLESS-1 points are allowed.
+        for ok_pt in [
+            Point { x: 0.0, y: 0.0 },
+            Point {
+                x: 1919.4,
+                y: 1079.4,
+            },
+            Point {
+                x: 2000.0,
+                y: 500.0,
+            },
+            Point {
+                x: 3839.4,
+                y: 500.0,
+            },
+            Point {
+                x: 5760.0,
+                y: 500.0,
+            },
+        ] {
+            assert_eq!(
+                reject_point_on_excluded_monitors("click", ok_pt, &mons, &excluded).unwrap(),
+                ok_pt,
+                "point {ok_pt:?} should be allowed"
+            );
+        }
+
+        // Raw logical points inside AD-a1b2c3d4 [3840, 5760) x [0, 1080), including right edge
+        // whose rounded integer spills outside (5759.6 -> 5760), plus left/top rounding edges
+        // (3839.5 -> 3840, 1079.5 -> 1080) are all rejected with InvalidInput + actionable next.
+        for (bad_pt, expected_output) in [
+            (Point { x: 3840.0, y: 0.0 }, "AD-a1b2c3d4"),
+            (
+                Point {
+                    x: 4500.0,
+                    y: 500.0,
+                },
+                "AD-a1b2c3d4",
+            ),
+            (
+                Point {
+                    x: 5759.6,
+                    y: 500.0,
+                },
+                "AD-a1b2c3d4",
+            ),
+            (
+                Point {
+                    x: 3839.5,
+                    y: 500.0,
+                },
+                "AD-a1b2c3d4",
+            ),
+            (
+                Point {
+                    x: 3839.6,
+                    y: 500.0,
+                },
+                "AD-a1b2c3d4",
+            ),
+            (
+                Point {
+                    x: 500.0,
+                    y: 1079.5,
+                },
+                "AD-vertical",
+            ),
+            (
+                Point {
+                    x: 500.0,
+                    y: 1500.0,
+                },
+                "AD-vertical",
+            ),
+        ] {
+            let err =
+                reject_point_on_excluded_monitors("click", bad_pt, &mons, &excluded).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "point {bad_pt:?}: {err}");
+            assert!(
+                err.message.contains(expected_output),
+                "missing output {expected_output} in {}",
+                err.message
+            );
+            assert!(
+                err.next
+                    .as_deref()
+                    .is_some_and(|n| n.contains("list_windows(include_displays=true)")),
+                "missing actionable next hint: {:?}",
+                err.next
+            );
+        }
+
+        // Non-finite coordinates are rejected cleanly.
+        let nan_err = reject_point_on_excluded_monitors(
+            "hover",
+            Point {
+                x: f64::NAN,
+                y: 10.0,
+            },
+            &mons,
+            &excluded,
+        )
+        .unwrap_err();
+        assert_eq!(nan_err.code, ErrorCode::InvalidInput);
+        assert!(nan_err.next.is_some());
+
+        // Empty excluded set is a zero-overhead pass-through.
+        let pt_on_ad = Point {
+            x: 4000.0,
+            y: 500.0,
+        };
+        assert_eq!(
+            reject_point_on_excluded_monitors("click", pt_on_ad, &mons, &HashSet::new()).unwrap(),
+            pt_on_ad
+        );
+        assert_eq!(
+            reject_point_on_excluded_outputs("click", pt_on_ad, &HashSet::new()).unwrap(),
+            pt_on_ad
+        );
+    }
+
+    #[test]
+    fn move_window_excluding_rejects_destination_position_and_center_on_isolated_outputs() {
+        let mons = parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 3840,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = parse_clients_json(
+            r#"[
+              {
+                "address": "0xaaaa0001",
+                "mapped": true,
+                "hidden": false,
+                "at": [100, 100],
+                "size": [800, 600],
+                "workspace": { "id": 1, "name": "1" },
+                "monitor": 0,
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "Primary Terminal",
+                "pid": 0,
+                "focusHistoryID": 0
+              }
+            ]"#,
+        )
+        .unwrap();
+        let excluded = HashSet::from(["ad-a1b2c3d4".to_string()]);
+        let visible_wid = window_id_from_address("0xaaaa0001");
+        let (visible_wins, _) =
+            windows_from_clients_excluding(&clients, &mons, Some("0xaaaa0001"), None, &excluded);
+
+        let bad_moves = [
+            (
+                "raw position inside isolated output",
+                Some(Point {
+                    x: 3900.0,
+                    y: 100.0,
+                }),
+                None,
+            ),
+            (
+                "rounded position spilling into isolated output",
+                Some(Point {
+                    x: 3839.5,
+                    y: 100.0,
+                }),
+                Some((100.0, 100.0)),
+            ),
+            (
+                "position on HEADLESS-1 but logical center lands on isolated output",
+                Some(Point {
+                    x: 3500.0,
+                    y: 100.0,
+                }),
+                None,
+            ),
+            (
+                "logical center 3839.5 rounds to 3840 inside isolated output",
+                Some(Point {
+                    x: 3440.0,
+                    y: 100.0,
+                }),
+                Some((799.0, 600.0)),
+            ),
+            (
+                "dispatched integer position 3440 + width 800 puts center at 3840",
+                Some(Point {
+                    x: 3439.6,
+                    y: 100.0,
+                }),
+                Some((800.0, 600.0)),
+            ),
+            (
+                "resize-only pushes window center onto isolated output",
+                None,
+                Some((7600.0, 600.0)),
+            ),
+            (
+                "non-positive size rejected",
+                Some(Point { x: 200.0, y: 200.0 }),
+                Some((0.0, 600.0)),
+            ),
+        ];
+
+        for (label, pos, size) in bad_moves {
+            let err = move_window_excluding_with(
+                visible_wid,
+                pos,
+                size,
+                FocusMode::Auto,
+                &excluded,
+                || Ok((visible_wins.clone(), mons.clone())),
+                |_, _, _, _| panic!("{label}: dispatch_move must not run"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "{label}: {err}");
+            assert!(
+                err.next
+                    .as_deref()
+                    .is_some_and(|n| n.contains("list_windows(include_displays=true)")),
+                "{label}: missing actionable next hint: {:?}",
+                err.next
+            );
+        }
+
+        // Moving onto user-managed HEADLESS-1 (outside AD-a1b2c3d4) succeeds and dispatches.
+        let mut dispatched = Vec::new();
+        let (moved, used_bg) = move_window_excluding_with(
+            visible_wid,
+            Some(Point {
+                x: 2000.0,
+                y: 120.0,
+            }),
+            Some((800.0, 600.0)),
+            FocusMode::Auto,
+            &excluded,
+            || Ok((visible_wins.clone(), mons.clone())),
+            |wid, pos, sz, fm| {
+                dispatched.push((wid, pos, sz, fm));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!used_bg);
+        assert_eq!(moved.id, visible_wid);
+        assert_eq!(
+            dispatched,
+            vec![(
+                visible_wid,
+                Some(Point {
+                    x: 2000.0,
+                    y: 120.0
+                }),
+                Some((800.0, 600.0)),
+                FocusMode::Auto
+            )]
+        );
+    }
+
+    #[test]
+    fn active_window_excluded_output_detects_isolated_focus_and_preserves_non_isolated() {
+        let mons = parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 3840,
+                "y": 0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = parse_clients_json(
+            r#"[
+              {
+                "address": "0x11110001",
+                "mapped": true,
+                "hidden": false,
+                "at": [10, 10],
+                "size": [800, 600],
+                "workspace": { "id": 1, "name": "1" },
+                "monitor": 0,
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "Physical Terminal",
+                "pid": 0
+              },
+              {
+                "address": "0x22220002",
+                "mapped": true,
+                "hidden": false,
+                "at": [2000, 10],
+                "size": [800, 600],
+                "workspace": { "id": 2, "name": "2" },
+                "monitor": 1,
+                "class": "firefox",
+                "initialClass": "firefox",
+                "title": "User Headless Browser",
+                "pid": 0
+              },
+              {
+                "address": "0x33330003",
+                "mapped": true,
+                "hidden": false,
+                "at": [3900, 10],
+                "size": [800, 600],
+                "workspace": { "id": 3, "name": "3" },
+                "monitor": 2,
+                "class": "secret",
+                "initialClass": "secret",
+                "title": "Isolated Window",
+                "pid": 0
+              }
+            ]"#,
+        )
+        .unwrap();
+        let excluded = HashSet::from(["ad-a1b2c3d4".to_string()]);
+
+        // 1. Empty excluded set is a zero-overhead no-op (no hyprctl queries called).
+        assert_eq!(
+            active_window_excluded_output_with(
+                &HashSet::new(),
+                || panic!("empty excluded_outputs must not query activewindow"),
+                || panic!("empty excluded_outputs must not query monitors"),
+                || panic!("empty excluded_outputs must not query clients"),
+            )
+            .unwrap(),
+            None
+        );
+
+        // 2. activewindow JSON with monitor ID on AD-a1b2c3d4 detects excluded output directly
+        //    without querying clients.
+        assert_eq!(
+            active_window_excluded_output_with(
+                &excluded,
+                || Ok(r#"{"address":"0x33330003","mapped":true,"monitor":2}"#.into()),
+                || Ok(mons.clone()),
+                || panic!("clients query not needed when activewindow includes monitor"),
+            )
+            .unwrap(),
+            Some("AD-a1b2c3d4".into())
+        );
+
+        // 3. activewindow JSON without monitor ID falls back to clients lookup.
+        assert_eq!(
+            active_window_excluded_output_with(
+                &excluded,
+                || Ok(r#"{"address":"0x33330003"}"#.into()),
+                || Ok(mons.clone()),
+                || Ok(clients.clone()),
+            )
+            .unwrap(),
+            Some("AD-a1b2c3d4".into())
+        );
+
+        // 4. Physical eDP-1 and user-managed HEADLESS-1 active windows are allowed.
+        for (addr, mon_id) in [("0x11110001", 0), ("0x22220002", 1)] {
+            assert_eq!(
+                active_window_excluded_output_with(
+                    &excluded,
+                    || Ok(format!(
+                        r#"{{"address":"{addr}","mapped":true,"monitor":{mon_id}}}"#
+                    )),
+                    || Ok(mons.clone()),
+                    || panic!("clients query not needed"),
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                active_window_excluded_output_from_clients(&clients, &mons, Some(addr), &excluded),
+                None
+            );
+        }
+
+        // 5. Empty activewindow JSON ({}, e.g. empty workspace) returns None without querying monitors.
+        assert_eq!(
+            active_window_excluded_output_with(
+                &excluded,
+                || Ok("{}".into()),
+                || panic!("empty activewindow should not query monitors"),
+                || panic!("empty activewindow should not query clients"),
+            )
+            .unwrap(),
+            None
+        );
+
+        // 6. Query failures and malformed activewindow payloads propagate (fail-closed) when
+        //    excluded outputs are active.
+        let err = active_window_excluded_output_with(
+            &excluded,
+            || Err(RpcError::new(ErrorCode::BackendError, "hyprctl failed")),
+            || panic!("must fail immediately on activewindow error"),
+            || panic!("must fail immediately on activewindow error"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendError);
+
+        let parse_err = active_window_excluded_output_with(
+            &excluded,
+            || Ok("not valid json".into()),
+            || panic!("must fail immediately on malformed activewindow JSON"),
+            || panic!("must fail immediately on malformed activewindow JSON"),
+        )
+        .unwrap_err();
+        assert_eq!(parse_err.code, ErrorCode::BackendError);
     }
 }
