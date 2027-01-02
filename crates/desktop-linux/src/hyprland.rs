@@ -671,6 +671,38 @@ pub fn active_window_address() -> Option<String> {
         .and_then(|raw| parse_active_window_address(&raw))
 }
 
+/// Query Hyprland clients via `hyprctl clients -j`.
+pub fn clients() -> Result<Vec<HyprClient>, RpcError> {
+    let raw = run_hyprctl(&["clients", "-j"])?;
+    parse_clients_json(&raw)
+}
+
+/// Return `true` when `point` (or its integer-rounded `movecursor` target) lies within the
+/// logical bounds of any monitor named in `excluded_outputs` (case-insensitively).
+///
+/// Physical monitors and non-excluded user-managed headless outputs (such as `HEADLESS-1`)
+/// return `false`.
+#[must_use]
+pub fn point_on_excluded_output(
+    point: Point,
+    monitors: &[HyprMonitor],
+    excluded_outputs: &HashSet<String>,
+) -> bool {
+    if excluded_outputs.is_empty() || !point.x.is_finite() || !point.y.is_finite() {
+        return false;
+    }
+    let rounded = Point {
+        x: point.x.round(),
+        y: point.y.round(),
+    };
+    monitors.iter().any(|m| {
+        is_output_excluded(&m.name, excluded_outputs) && {
+            let bounds = m.logical_bounds();
+            bounds.contains(point) || bounds.contains(rounded)
+        }
+    })
+}
+
 /// Return `true` when `clients` contains a mapped window matching `addr` (case-insensitively).
 #[must_use]
 pub fn window_address_exists_in_clients(clients: &[HyprClient], addr: &str) -> bool {
@@ -680,16 +712,40 @@ pub fn window_address_exists_in_clients(clients: &[HyprClient], addr: &str) -> b
             .any(|c| c.mapped && c.address.eq_ignore_ascii_case(addr))
 }
 
+/// Return `true` when `clients` contains a mapped window matching `addr` (case-insensitively)
+/// that does NOT reside on any monitor named in `excluded_outputs` (case-insensitively).
+#[must_use]
+pub fn window_address_exists_excluding(
+    clients: &[HyprClient],
+    monitors: &[HyprMonitor],
+    addr: &str,
+    excluded_outputs: &HashSet<String>,
+) -> bool {
+    if !is_valid_hypr_address(addr) {
+        return false;
+    }
+    if excluded_outputs.is_empty() {
+        return window_address_exists_in_clients(clients, addr);
+    }
+    let excluded_monitor_ids: HashSet<i64> = monitors
+        .iter()
+        .filter(|m| is_output_excluded(&m.name, excluded_outputs))
+        .map(|m| m.id)
+        .collect();
+    clients.iter().any(|c| {
+        c.mapped
+            && c.address.eq_ignore_ascii_case(addr)
+            && !excluded_monitor_ids.contains(&c.monitor)
+    })
+}
+
 /// Return `true` when a mapped Hyprland client with hex `addr` currently exists.
 #[must_use]
 pub fn window_address_exists(addr: &str) -> bool {
     if !is_valid_hypr_address(addr) {
         return false;
     }
-    let Ok(raw) = run_hyprctl(&["clients", "-j"]) else {
-        return false;
-    };
-    let Ok(clients) = parse_clients_json(&raw) else {
+    let Ok(clients) = clients() else {
         return false;
     };
     window_address_exists_in_clients(&clients, addr)
@@ -1676,7 +1732,7 @@ pub type OutputRemover = Arc<dyn Fn(&str) -> Result<(), RpcError> + Send + Sync>
 /// Automatically removes every remaining registered output when dropped so crashes, panics, or
 /// backend shutdowns never leave orphan virtual monitors behind in Hyprland.
 pub struct HyprlandOutputRegistry {
-    owned: Mutex<HashSet<String>>,
+    owned: Arc<Mutex<HashSet<String>>>,
     remover: OutputRemover,
 }
 
@@ -1695,7 +1751,7 @@ impl HyprlandOutputRegistry {
     #[must_use]
     pub fn with_remover(remover: OutputRemover) -> Self {
         Self {
-            owned: Mutex::new(HashSet::new()),
+            owned: Arc::new(Mutex::new(HashSet::new())),
             remover,
         }
     }
@@ -1719,6 +1775,14 @@ impl HyprlandOutputRegistry {
     #[must_use]
     pub fn snapshot_names(&self) -> HashSet<String> {
         self.owned.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Return a shared read-only snapshot callback for currently registered daemon-owned
+    /// isolated output names without transferring ownership or drop cleanup.
+    #[must_use]
+    pub fn snapshot_names_fn(&self) -> Arc<dyn Fn() -> HashSet<String> + Send + Sync> {
+        let owned = Arc::clone(&self.owned);
+        Arc::new(move || owned.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     #[must_use]

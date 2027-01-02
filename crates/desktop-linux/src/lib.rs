@@ -232,9 +232,10 @@ impl LinuxBackend {
                         Arc::clone(&self.x11_session),
                     ))
                 }
-                BatchFocusPlatform::Hyprland => {
-                    Arc::new(HyprlandBatchFocusOps::new(Arc::clone(&self.seat_lock)))
-                }
+                BatchFocusPlatform::Hyprland => Arc::new(HyprlandBatchFocusOps::new(
+                    Arc::clone(&self.seat_lock),
+                    self.hypr_outputs.snapshot_names_fn(),
+                )),
             };
         begin_action_batch_with_ops(
             &self.batch_focus,
