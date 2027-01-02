@@ -108,11 +108,17 @@ struct OpenAppHooks<FWindows, FFocus, FExists, FSpawn, FSettle> {
     settle: FSettle,
 }
 
-struct IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle> {
+struct PointerGuardHooks<FOutputBounds, FMonitors> {
+    output_bounds: FOutputBounds,
+    monitors: FMonitors,
+}
+
+struct IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle, FExcludedActive> {
     list_output_windows: FWindows,
     global_focused_window_id: FGlobalFocused,
     focus_window_on_output: FFocus,
     settle: FSettle,
+    active_window_excluded_output: FExcludedActive,
 }
 
 struct MoveWindowHooks<FForOutput, FExcluding, FX11> {
@@ -373,66 +379,108 @@ impl LinuxBackend {
         )
     }
 
-    fn confine_isolated_point_with<FBounds>(
+    fn confine_isolated_point_with<FBounds, FMonitors>(
         &self,
         op: &str,
         point: Point,
         is_hyprland: bool,
-        output_bounds: FBounds,
+        hooks: PointerGuardHooks<FBounds, FMonitors>,
     ) -> Result<Point, RpcError>
     where
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
     {
         if !(self.session.is_wayland() && is_hyprland) {
             return Ok(point);
         }
-        let Some(out) = current_session_output() else {
+        if let Some(out) = current_session_output() {
+            let bounds = (hooks.output_bounds)(&out)?;
+            return hyprland::confine_point_to_output_bounds(op, point, &out, bounds);
+        }
+        let excluded = self.hypr_outputs.snapshot_names();
+        if excluded.is_empty() {
             return Ok(point);
-        };
-        let bounds = output_bounds(&out)?;
-        hyprland::confine_point_to_output_bounds(op, point, &out, bounds)
+        }
+        let mons = (hooks.monitors)()?;
+        hyprland::reject_point_on_excluded_monitors(op, point, &mons, &excluded)
     }
 
-    fn confine_isolated_point_pair_with<FBounds>(
+    fn confine_isolated_point_pair_with<FBounds, FMonitors>(
         &self,
         op_a: &str,
         a: Point,
         op_b: &str,
         b: Point,
         is_hyprland: bool,
-        output_bounds: FBounds,
+        hooks: PointerGuardHooks<FBounds, FMonitors>,
     ) -> Result<(Point, Point), RpcError>
     where
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
     {
         if !(self.session.is_wayland() && is_hyprland) {
             return Ok((a, b));
         }
-        let Some(out) = current_session_output() else {
+        if let Some(out) = current_session_output() {
+            let bounds = (hooks.output_bounds)(&out)?;
+            let a = hyprland::confine_point_to_output_bounds(op_a, a, &out, bounds)?;
+            let b = hyprland::confine_point_to_output_bounds(op_b, b, &out, bounds)?;
             return Ok((a, b));
-        };
-        let bounds = output_bounds(&out)?;
-        let a = hyprland::confine_point_to_output_bounds(op_a, a, &out, bounds)?;
-        let b = hyprland::confine_point_to_output_bounds(op_b, b, &out, bounds)?;
+        }
+        let excluded = self.hypr_outputs.snapshot_names();
+        if excluded.is_empty() {
+            return Ok((a, b));
+        }
+        let mons = (hooks.monitors)()?;
+        let a = hyprland::reject_point_on_excluded_monitors(op_a, a, &mons, &excluded)?;
+        let b = hyprland::reject_point_on_excluded_monitors(op_b, b, &mons, &excluded)?;
         Ok((a, b))
     }
 
-    fn ensure_isolated_keyboard_focus_with<FWindows, FGlobalFocused, FFocus, FSettle>(
+    fn ensure_isolated_keyboard_focus_with<
+        FWindows,
+        FGlobalFocused,
+        FFocus,
+        FSettle,
+        FExcludedActive,
+    >(
         &self,
+        op: &str,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        hooks: IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle>,
+        hooks: IsolatedKeyboardFocusHooks<
+            FWindows,
+            FGlobalFocused,
+            FFocus,
+            FSettle,
+            FExcludedActive,
+        >,
     ) -> Result<(), RpcError>
     where
         FWindows: FnOnce(&SessionOutput) -> Result<Vec<WindowInfo>, RpcError>,
         FGlobalFocused: FnOnce() -> Option<u32>,
         FFocus: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
         FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+        FExcludedActive: FnOnce(&HashSet<String>) -> Result<Option<String>, RpcError>,
     {
         if !(self.session.is_wayland() && is_hyprland) {
             return Ok(());
         }
         let Some(out) = current_session_output() else {
+            let excluded = self.hypr_outputs.snapshot_names();
+            if excluded.is_empty() {
+                return Ok(());
+            }
+            check_stop_flag(&self.stop_flag)?;
+            if let Some(output_name) = (hooks.active_window_excluded_output)(&excluded)? {
+                return Err(RpcError::with_next(
+                    ErrorCode::RequiresFocus,
+                    format!(
+                        "cannot dispatch unscoped {op} while Hyprland's globally active window is on active isolated output {output_name:?}"
+                    ),
+                    "Focus a non-isolated window first with focus_window (from list_windows), or pass an @eN ref to target a specific control.",
+                ));
+            }
             return Ok(());
         };
         check_stop_flag(&self.stop_flag)?;
@@ -454,55 +502,58 @@ impl LinuxBackend {
         check_stop_flag(&self.stop_flag)
     }
 
-    fn click_point_with<FBounds, FDispatch>(
+    fn click_point_with<FBounds, FMonitors, FDispatch>(
         &self,
         point: Point,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        output_bounds: FBounds,
+        pointer_hooks: PointerGuardHooks<FBounds, FMonitors>,
         dispatch: FDispatch,
     ) -> Result<StepExecInfo, RpcError>
     where
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
         FDispatch: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
     {
         self.ensure_hid_allowed_in_focus_mode("click", focus_mode)?;
         check_stop_flag(&self.stop_flag)?;
-        let point = self.confine_isolated_point_with("click", point, is_hyprland, output_bounds)?;
+        let point = self.confine_isolated_point_with("click", point, is_hyprland, pointer_hooks)?;
         self.capture_batch_focus_if_needed(focus_mode);
         dispatch(point)
     }
 
-    fn hover_point_with<FBounds, FDispatch>(
+    fn hover_point_with<FBounds, FMonitors, FDispatch>(
         &self,
         point: Point,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        output_bounds: FBounds,
+        pointer_hooks: PointerGuardHooks<FBounds, FMonitors>,
         dispatch: FDispatch,
     ) -> Result<StepExecInfo, RpcError>
     where
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
         FDispatch: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
     {
         self.ensure_hid_allowed_in_focus_mode("hover", focus_mode)?;
         check_stop_flag(&self.stop_flag)?;
-        let point = self.confine_isolated_point_with("hover", point, is_hyprland, output_bounds)?;
+        let point = self.confine_isolated_point_with("hover", point, is_hyprland, pointer_hooks)?;
         self.capture_batch_focus_if_needed(focus_mode);
         dispatch(point)
     }
 
-    fn drag_with<FBounds, FDispatch>(
+    fn drag_with<FBounds, FMonitors, FDispatch>(
         &self,
         from: Point,
         to: Point,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        output_bounds: FBounds,
+        pointer_hooks: PointerGuardHooks<FBounds, FMonitors>,
         dispatch: FDispatch,
     ) -> Result<StepExecInfo, RpcError>
     where
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
         FDispatch: FnOnce(Point, Point) -> Result<StepExecInfo, RpcError>,
     {
         self.ensure_hid_allowed_in_focus_mode("drag", focus_mode)?;
@@ -513,28 +564,29 @@ impl LinuxBackend {
             "drag (to)",
             to,
             is_hyprland,
-            output_bounds,
+            pointer_hooks,
         )?;
         self.capture_batch_focus_if_needed(focus_mode);
         dispatch(from, to)
     }
 
-    fn scroll_with<FBounds, FDispatch>(
+    fn scroll_with<FBounds, FMonitors, FDispatch>(
         &self,
         point: Point,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        output_bounds: FBounds,
+        pointer_hooks: PointerGuardHooks<FBounds, FMonitors>,
         dispatch: FDispatch,
     ) -> Result<StepExecInfo, RpcError>
     where
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
         FDispatch: FnOnce(Point) -> Result<StepExecInfo, RpcError>,
     {
         self.ensure_hid_allowed_in_focus_mode("scroll", focus_mode)?;
         check_stop_flag(&self.stop_flag)?;
         let point =
-            self.confine_isolated_point_with("scroll", point, is_hyprland, output_bounds)?;
+            self.confine_isolated_point_with("scroll", point, is_hyprland, pointer_hooks)?;
         self.capture_batch_focus_if_needed(focus_mode);
         dispatch(point)
     }
@@ -551,7 +603,10 @@ impl LinuxBackend {
             point,
             focus_mode,
             hyprland::is_hyprland(),
-            hyprland::output_logical_bounds,
+            PointerGuardHooks {
+                output_bounds: hyprland::output_logical_bounds,
+                monitors: hyprland::monitors,
+            },
             |pt| {
                 if self.session.is_wayland() {
                     return wayland::wayland_click_point(&self.stop_flag, pt, button, count, mods);
@@ -574,7 +629,10 @@ impl LinuxBackend {
             point,
             focus_mode,
             hyprland::is_hyprland(),
-            hyprland::output_logical_bounds,
+            PointerGuardHooks {
+                output_bounds: hyprland::output_logical_bounds,
+                monitors: hyprland::monitors,
+            },
             |pt| {
                 if self.session.is_wayland() {
                     return wayland::wayland_scroll(&self.stop_flag, pt, direction, amount);
@@ -710,11 +768,24 @@ impl LinuxBackend {
         })
     }
 
-    fn key_with_isolated_focus<FWindows, FGlobalFocused, FFocus, FSettle, FDispatch>(
+    fn key_with_isolated_focus<
+        FWindows,
+        FGlobalFocused,
+        FFocus,
+        FSettle,
+        FExcludedActive,
+        FDispatch,
+    >(
         &self,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        hooks: IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle>,
+        hooks: IsolatedKeyboardFocusHooks<
+            FWindows,
+            FGlobalFocused,
+            FFocus,
+            FSettle,
+            FExcludedActive,
+        >,
         dispatch: FDispatch,
     ) -> Result<StepExecInfo, RpcError>
     where
@@ -722,11 +793,12 @@ impl LinuxBackend {
         FGlobalFocused: FnOnce() -> Option<u32>,
         FFocus: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
         FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+        FExcludedActive: FnOnce(&HashSet<String>) -> Result<Option<String>, RpcError>,
         FDispatch: FnOnce() -> Result<StepExecInfo, RpcError>,
     {
         let _seat = self.seat_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_hid_allowed_in_focus_mode("key", focus_mode)?;
-        self.ensure_isolated_keyboard_focus_with(focus_mode, is_hyprland, hooks)?;
+        self.ensure_isolated_keyboard_focus_with("key", focus_mode, is_hyprland, hooks)?;
         self.capture_batch_focus_if_needed(focus_mode);
         dispatch()
     }
@@ -750,18 +822,57 @@ impl LinuxBackend {
                     unreachable!("non-Hyprland test helper")
                 },
                 settle: |_| Ok(()),
+                active_window_excluded_output: |_: &HashSet<String>| Ok(None),
             },
             dispatch,
         )
     }
 
-    fn run_set_text_hid_with<FWindows, FGlobalFocused, FFocus, FSettle, FBounds, FRun>(
+    fn run_set_text_submit_with<FBounds, FMonitors, FRun>(
+        &self,
+        focus_bounds: Rect,
+        focus_mode: FocusMode,
+        is_hyprland: bool,
+        pointer_hooks: PointerGuardHooks<FBounds, FMonitors>,
+        run: FRun,
+    ) -> Result<(), RpcError>
+    where
+        FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
+        FRun: FnOnce(Point) -> Result<(), RpcError>,
+    {
+        let click_pt = self.confine_isolated_point_with(
+            "set_text",
+            focus_bounds.center(),
+            is_hyprland,
+            pointer_hooks,
+        )?;
+        self.capture_batch_focus_if_needed(focus_mode);
+        run(click_pt)
+    }
+
+    fn run_set_text_hid_with<
+        FWindows,
+        FGlobalFocused,
+        FFocus,
+        FSettle,
+        FExcludedActive,
+        FBounds,
+        FMonitors,
+        FRun,
+    >(
         &self,
         focus_bounds: Option<Rect>,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        kb_hooks: IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle>,
-        output_bounds: FBounds,
+        kb_hooks: IsolatedKeyboardFocusHooks<
+            FWindows,
+            FGlobalFocused,
+            FFocus,
+            FSettle,
+            FExcludedActive,
+        >,
+        pointer_hooks: PointerGuardHooks<FBounds, FMonitors>,
         run: FRun,
     ) -> Result<StepExecInfo, RpcError>
     where
@@ -769,18 +880,25 @@ impl LinuxBackend {
         FGlobalFocused: FnOnce() -> Option<u32>,
         FFocus: FnOnce(u32, &SessionOutput) -> Result<WindowInfo, RpcError>,
         FSettle: FnOnce(Duration) -> Result<(), RpcError>,
+        FExcludedActive: FnOnce(&HashSet<String>) -> Result<Option<String>, RpcError>,
         FBounds: FnOnce(&SessionOutput) -> Result<Rect, RpcError>,
+        FMonitors: FnOnce() -> Result<Vec<hyprland::HyprMonitor>, RpcError>,
         FRun: FnOnce(Option<Point>) -> Result<StepExecInfo, RpcError>,
     {
         if focus_bounds.is_none() {
-            self.ensure_isolated_keyboard_focus_with(focus_mode, is_hyprland, kb_hooks)?;
+            self.ensure_isolated_keyboard_focus_with(
+                "set_text",
+                focus_mode,
+                is_hyprland,
+                kb_hooks,
+            )?;
         }
         let confined_click_pt = match focus_bounds {
             Some(bounds) => Some(self.confine_isolated_point_with(
                 "set_text",
                 bounds.center(),
                 is_hyprland,
-                output_bounds,
+                pointer_hooks,
             )?),
             None => None,
         };
@@ -1968,7 +2086,10 @@ impl PlatformBackend for LinuxBackend {
             point,
             focus_mode,
             hyprland::is_hyprland(),
-            hyprland::output_logical_bounds,
+            PointerGuardHooks {
+                output_bounds: hyprland::output_logical_bounds,
+                monitors: hyprland::monitors,
+            },
             |pt| {
                 if self.session.is_wayland() {
                     return wayland::wayland_hover_point(&self.stop_flag, pt);
@@ -1991,7 +2112,10 @@ impl PlatformBackend for LinuxBackend {
             to,
             focus_mode,
             hyprland::is_hyprland(),
-            hyprland::output_logical_bounds,
+            PointerGuardHooks {
+                output_bounds: hyprland::output_logical_bounds,
+                monitors: hyprland::monitors,
+            },
             |from_pt, to_pt| {
                 if self.session.is_wayland() {
                     return wayland::wayland_drag(&self.stop_flag, from_pt, to_pt, mods);
@@ -2092,51 +2216,57 @@ impl PlatformBackend for LinuxBackend {
             atspi::resolve_entry,
             |focus_bounds| {
                 acquire_seat();
-                if self.session.is_wayland() {
-                    let click_pt = self.confine_isolated_point_with(
-                        "set_text",
-                        focus_bounds.center(),
-                        hyprland::is_hyprland(),
-                        hyprland::output_logical_bounds,
-                    )?;
-                    self.capture_batch_focus_if_needed(focus_mode);
-                    return run_hid_submit_sequence(
-                        &self.stop_flag,
-                        focus_bounds,
-                        |_| {
-                            wayland::wayland_click_point(
+                self.run_set_text_submit_with(
+                    focus_bounds,
+                    focus_mode,
+                    hyprland::is_hyprland(),
+                    PointerGuardHooks {
+                        output_bounds: hyprland::output_logical_bounds,
+                        monitors: hyprland::monitors,
+                    },
+                    |click_pt| {
+                        if self.session.is_wayland() {
+                            return run_hid_submit_sequence(
                                 &self.stop_flag,
-                                click_pt,
-                                MouseButton::Left,
-                                1,
-                                Modifiers::default(),
-                            )
-                            .map(|_| ())
-                        },
-                        |combo| wayland::wayland_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
-                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
-                    );
-                }
+                                focus_bounds,
+                                |_| {
+                                    wayland::wayland_click_point(
+                                        &self.stop_flag,
+                                        click_pt,
+                                        MouseButton::Left,
+                                        1,
+                                        Modifiers::default(),
+                                    )
+                                    .map(|_| ())
+                                },
+                                |combo| {
+                                    wayland::wayland_key_combo(&self.stop_flag, combo, 1)
+                                        .map(|_| ())
+                                },
+                                |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                            );
+                        }
 
-                self.capture_batch_focus_if_needed(focus_mode);
-                self.with_x11_action(|conn, _| {
-                    run_hid_submit_sequence(
-                        &self.stop_flag,
-                        focus_bounds,
-                        |pt| {
-                            conn.click_point(
+                        self.with_x11_action(|conn, _| {
+                            run_hid_submit_sequence(
                                 &self.stop_flag,
-                                pt,
-                                MouseButton::Left,
-                                1,
-                                Modifiers::default(),
+                                focus_bounds,
+                                |pt| {
+                                    conn.click_point(
+                                        &self.stop_flag,
+                                        pt,
+                                        MouseButton::Left,
+                                        1,
+                                        Modifiers::default(),
+                                    )
+                                    .map(|_| ())
+                                },
+                                |combo| conn.press_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
+                                |dur| wayland::sleep_abortable(&self.stop_flag, dur),
                             )
-                            .map(|_| ())
-                        },
-                        |combo| conn.press_key_combo(&self.stop_flag, combo, 1).map(|_| ()),
-                        |dur| wayland::sleep_abortable(&self.stop_flag, dur),
-                    )
-                })
+                        })
+                    },
+                )
             },
             |focus_bounds| {
                 acquire_seat();
@@ -2151,8 +2281,12 @@ impl PlatformBackend for LinuxBackend {
                         global_focused_window_id: hyprland::focused_window_id,
                         focus_window_on_output: hyprland::focus_window_on_output,
                         settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                        active_window_excluded_output: hyprland::active_window_excluded_output,
                     },
-                    hyprland::output_logical_bounds,
+                    PointerGuardHooks {
+                        output_bounds: hyprland::output_logical_bounds,
+                        monitors: hyprland::monitors,
+                    },
                     |confined_click_pt| {
                         if self.session.is_wayland() {
                             return run_hid_text_sequence(
@@ -2237,6 +2371,7 @@ impl PlatformBackend for LinuxBackend {
                 global_focused_window_id: hyprland::focused_window_id,
                 focus_window_on_output: hyprland::focus_window_on_output,
                 settle: |dur| wayland::sleep_abortable(&self.stop_flag, dur),
+                active_window_excluded_output: hyprland::active_window_excluded_output,
             },
             || {
                 if self.session.is_wayland() {
@@ -8634,6 +8769,9 @@ mod x11_cache_tests {
                             unreachable!("empty output must not focus any window")
                         },
                         settle: |_| unreachable!("empty output must not settle"),
+                        active_window_excluded_output: |_: &HashSet<String>| {
+                            unreachable!("scoped session must not check unscoped excluded active")
+                        },
                     },
                     || unreachable!("empty output must not dispatch key"),
                 )
@@ -8692,6 +8830,9 @@ mod x11_cache_tests {
                             events.borrow_mut().push("settle".into());
                             Ok(())
                         },
+                        active_window_excluded_output: |_: &HashSet<String>| {
+                            unreachable!("scoped session must not check unscoped excluded active")
+                        },
                     },
                     || {
                         assert!(
@@ -8728,6 +8869,9 @@ mod x11_cache_tests {
                             unreachable!("already focused on output must skip refocus")
                         },
                         settle: |_| unreachable!("already focused on output must skip settle"),
+                        active_window_excluded_output: |_: &HashSet<String>| {
+                            unreachable!("scoped session must not check unscoped excluded active")
+                        },
                     },
                     || {
                         dispatched_second = true;
@@ -8800,8 +8944,12 @@ mod x11_cache_tests {
                                 global_focused_window_id: || unreachable!(),
                                 focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
                                 settle: |_| unreachable!(),
+                                active_window_excluded_output: |_: &HashSet<String>| unreachable!(),
                             },
-                            |_| unreachable!(),
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || unreachable!(),
+                            },
                             |_| unreachable!("empty output must not enter text"),
                         )
                     },
@@ -8866,8 +9014,20 @@ mod x11_cache_tests {
                                     events.borrow_mut().push("settle".into());
                                     Ok(())
                                 },
+                                active_window_excluded_output: |_: &HashSet<String>| {
+                                    unreachable!(
+                                        "scoped session must not check unscoped excluded active"
+                                    )
+                                },
                             },
-                            |_| unreachable!("ref_id=None has no pointer click bounds"),
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| {
+                                    unreachable!("ref_id=None has no pointer click bounds")
+                                },
+                                monitors: || {
+                                    unreachable!("scoped session must not query unscoped monitors")
+                                },
+                            },
                             |click_pt| {
                                 assert!(click_pt.is_none());
                                 assert!(
@@ -8993,7 +9153,10 @@ mod x11_cache_tests {
                             pt,
                             FocusMode::Auto,
                             true,
-                            |_| Ok(live_bounds),
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                                monitors: || unreachable!("scoped session must not query monitors"),
+                            },
                             |_| unreachable!("out-of-bounds click must not dispatch"),
                         )
                         .unwrap_err(),
@@ -9005,7 +9168,10 @@ mod x11_cache_tests {
                             pt,
                             FocusMode::Auto,
                             true,
-                            |_| Ok(live_bounds),
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                                monitors: || unreachable!("scoped session must not query monitors"),
+                            },
                             |_| unreachable!("out-of-bounds hover must not dispatch"),
                         )
                         .unwrap_err(),
@@ -9017,7 +9183,10 @@ mod x11_cache_tests {
                             pt,
                             FocusMode::Auto,
                             true,
-                            |_| Ok(live_bounds),
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                                monitors: || unreachable!("scoped session must not query monitors"),
+                            },
                             |_| unreachable!("out-of-bounds scroll must not dispatch"),
                         )
                         .unwrap_err(),
@@ -9031,7 +9200,10 @@ mod x11_cache_tests {
                     inside_a,
                     FocusMode::Auto,
                     true,
-                    |_| Ok(live_bounds),
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                        monitors: || unreachable!("scoped session must not query monitors"),
+                    },
                     |_, _| unreachable!("out-of-bounds drag(from) must not dispatch"),
                 )
                 .unwrap_err();
@@ -9043,7 +9215,10 @@ mod x11_cache_tests {
                     sibling_pt,
                     FocusMode::Auto,
                     true,
-                    |_| Ok(live_bounds),
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                        monitors: || unreachable!("scoped session must not query monitors"),
+                    },
                     |_, _| unreachable!("out-of-bounds drag(to) must not dispatch"),
                 )
                 .unwrap_err();
@@ -9079,7 +9254,10 @@ mod x11_cache_tests {
                     inside_b,
                     FocusMode::Auto,
                     true,
-                    |_| Ok(live_bounds),
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                        monitors: || unreachable!("scoped session must not query monitors"),
+                    },
                     |pt| {
                         assert_eq!(ops_ok.events(), vec![FakeEvent::Capture]);
                         saw_click = Some(pt);
@@ -9104,7 +9282,10 @@ mod x11_cache_tests {
                     inside_a,
                     FocusMode::Auto,
                     true,
-                    |_| Ok(live_bounds),
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                        monitors: || unreachable!("scoped session must not query monitors"),
+                    },
                     |pt| {
                         saw_hover = Some(pt);
                         Ok(StepExecInfo {
@@ -9123,7 +9304,10 @@ mod x11_cache_tests {
                     inside_b,
                     FocusMode::Auto,
                     true,
-                    |_| Ok(live_bounds),
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                        monitors: || unreachable!("scoped session must not query monitors"),
+                    },
                     |from, to| {
                         saw_drag = Some((from, to));
                         Ok(StepExecInfo {
@@ -9150,7 +9334,10 @@ mod x11_cache_tests {
                     inside_a,
                     FocusMode::Auto,
                     true,
-                    |_| Ok(live_bounds),
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(live_bounds),
+                        monitors: || unreachable!("scoped session must not query monitors"),
+                    },
                     |pt| {
                         saw_scroll = Some(pt);
                         Ok(StepExecInfo {
@@ -9173,7 +9360,8 @@ mod x11_cache_tests {
             ]
         );
 
-        // 3. Outside an isolated session scope, coordinates pass through without output lookup.
+        // 3. Outside an isolated session scope with no active isolated outputs, coordinates pass
+        //    through without any output or monitor lookup.
         drop(_scope);
         let mut saw_unscoped = None;
         backend
@@ -9181,7 +9369,14 @@ mod x11_cache_tests {
                 owner_pt,
                 FocusMode::Auto,
                 true,
-                |_| unreachable!("non-isolated session must not query isolated output bounds"),
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| {
+                        unreachable!("non-isolated session must not query isolated output bounds")
+                    },
+                    monitors: || {
+                        unreachable!("empty hypr_outputs must not query monitors (zero overhead)")
+                    },
+                },
                 |pt| {
                     saw_unscoped = Some(pt);
                     Ok(StepExecInfo {
@@ -10185,6 +10380,685 @@ mod x11_cache_tests {
             .unwrap()
             .unwrap();
         assert_eq!(scoped_plan.output.as_deref(), Some("AD-a1b2c3d4"));
+    }
+
+    #[test]
+    fn unscoped_hyprland_pointer_and_keyboard_guards_reject_isolated_outputs_and_preserve_scoped() {
+        use crate::batch_focus::SavedFocusWindow;
+        use crate::batch_focus::tests::{FakeBatchFocusOps, FakeEvent};
+        use desktop_core::{SessionOutput, enter_session_output_scope};
+
+        let mons = hyprland::parse_monitors_json(
+            r#"[
+              {
+                "id": 0,
+                "name": "eDP-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 0,
+                "y": 0,
+                "scale": 1.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" }
+              },
+              {
+                "id": 1,
+                "name": "HEADLESS-1",
+                "width": 1920,
+                "height": 1080,
+                "x": 1920,
+                "y": 0,
+                "scale": 1.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" }
+              },
+              {
+                "id": 2,
+                "name": "AD-a1b2c3d4",
+                "width": 1920,
+                "height": 1080,
+                "x": 3840,
+                "y": 0,
+                "scale": 1.0,
+                "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let clients = hyprland::parse_clients_json(
+            r#"[
+              {
+                "address": "0x11110001",
+                "mapped": true,
+                "hidden": false,
+                "at": [100, 100],
+                "size": [800, 600],
+                "workspace": { "id": 1, "name": "1" },
+                "monitor": 0,
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "Physical Window",
+                "pid": 0,
+                "focusHistoryID": 2
+              },
+              {
+                "address": "0x22220002",
+                "mapped": true,
+                "hidden": false,
+                "at": [2000, 100],
+                "size": [800, 600],
+                "workspace": { "id": 2, "name": "2" },
+                "monitor": 1,
+                "class": "firefox",
+                "initialClass": "firefox",
+                "title": "User Headless Window",
+                "pid": 0,
+                "focusHistoryID": 1
+              },
+              {
+                "address": "0x33330003",
+                "mapped": true,
+                "hidden": false,
+                "at": [3900, 100],
+                "size": [800, 600],
+                "workspace": { "id": 3, "name": "3" },
+                "monitor": 2,
+                "class": "secret",
+                "initialClass": "secret",
+                "title": "Isolated Window",
+                "pid": 0,
+                "focusHistoryID": 0
+              }
+            ]"#,
+        )
+        .unwrap();
+
+        let backend = backend_with_session(SessionKind::Wayland {
+            wayland_display: "wayland-test-0".into(),
+            xwayland_display: None,
+        });
+
+        let physical_pt = Point { x: 400.0, y: 300.0 };
+        let headless_pt = Point {
+            x: 2400.0,
+            y: 300.0,
+        };
+        let isolated_pt = Point {
+            x: 4200.0,
+            y: 300.0,
+        };
+        let rounded_edge_pt = Point {
+            x: 3839.5,
+            y: 300.0,
+        };
+        let isolated_bounds = Rect {
+            x: 4100.0,
+            y: 250.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let rounded_edge_bounds = Rect {
+            x: 3839.0,
+            y: 250.0,
+            width: 1.0,
+            height: 100.0,
+        };
+        let headless_bounds = Rect {
+            x: 2300.0,
+            y: 250.0,
+            width: 200.0,
+            height: 100.0,
+        };
+
+        // 1. Zero-overhead fast path when hypr_outputs is empty: neither monitors nor
+        //    active_window_excluded_output hooks are invoked.
+        let mut dispatched_empty = 0usize;
+        backend
+            .click_point_with(
+                isolated_pt,
+                FocusMode::Auto,
+                true,
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| unreachable!(),
+                    monitors: || panic!("empty hypr_outputs must not query monitors"),
+                },
+                |pt| {
+                    assert_eq!(pt, isolated_pt);
+                    dispatched_empty += 1;
+                    Ok(StepExecInfo {
+                        detail: "ok".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        backend
+            .key_with_isolated_focus(
+                FocusMode::Auto,
+                true,
+                IsolatedKeyboardFocusHooks {
+                    list_output_windows: |_: &SessionOutput| unreachable!(),
+                    global_focused_window_id: || unreachable!(),
+                    focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                    settle: |_| unreachable!(),
+                    active_window_excluded_output: |_: &HashSet<String>| {
+                        panic!("empty hypr_outputs must not query active window")
+                    },
+                },
+                || {
+                    dispatched_empty += 1;
+                    Ok(StepExecInfo {
+                        detail: "key".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        backend
+            .run_set_text_hid_with(
+                None,
+                FocusMode::Auto,
+                true,
+                IsolatedKeyboardFocusHooks {
+                    list_output_windows: |_: &SessionOutput| unreachable!(),
+                    global_focused_window_id: || unreachable!(),
+                    focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                    settle: |_| unreachable!(),
+                    active_window_excluded_output: |_: &HashSet<String>| {
+                        panic!("empty hypr_outputs must not query active window")
+                    },
+                },
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| unreachable!(),
+                    monitors: || panic!("empty hypr_outputs must not query monitors"),
+                },
+                |pt| {
+                    assert!(pt.is_none());
+                    dispatched_empty += 1;
+                    Ok(StepExecInfo {
+                        detail: "text".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(dispatched_empty, 3);
+
+        // Register an active daemon-owned isolated output.
+        let mut backend = backend;
+        backend.hypr_outputs = hyprland::HyprlandOutputRegistry::with_remover(Arc::new(|_| Ok(())));
+        backend.hypr_outputs.register("AD-a1b2c3d4");
+
+        let prev = SavedFocusWindow::Hyprland("0x11110001".into());
+        let iso_addr = SavedFocusWindow::Hyprland("0x33330003".into());
+        let ops_reject = FakeBatchFocusOps::new(
+            Some(physical_pt),
+            Some(prev.clone()),
+            Some(iso_addr.clone()),
+            vec![prev.clone()],
+        );
+
+        // 2. Unscoped pointer actions reject raw & rounded-edge coordinates inside AD-a1b2c3d4
+        //    with InvalidInput + actionable next hint, WITHOUT capturing batch focus or dispatching.
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_reject) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+
+            let assert_pointer_rejected = |label: &str, err: RpcError| {
+                assert_eq!(err.code, ErrorCode::InvalidInput, "{label}: {err}");
+                assert!(
+                    err.message.contains("AD-a1b2c3d4"),
+                    "{label}: missing output name in {}",
+                    err.message
+                );
+                assert!(
+                    err.next
+                        .as_deref()
+                        .is_some_and(|n| n.contains("list_windows(include_displays=true)")),
+                    "{label}: missing actionable next hint: {:?}",
+                    err.next
+                );
+            };
+
+            for pt in [isolated_pt, rounded_edge_pt] {
+                assert_pointer_rejected(
+                    "click",
+                    backend
+                        .click_point_with(
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_| panic!("rejected unscoped click must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                assert_pointer_rejected(
+                    "hover",
+                    backend
+                        .hover_point_with(
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_| panic!("rejected unscoped hover must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                assert_pointer_rejected(
+                    "scroll",
+                    backend
+                        .scroll_with(
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_| panic!("rejected unscoped scroll must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                assert_pointer_rejected(
+                    "drag(from)",
+                    backend
+                        .drag_with(
+                            pt,
+                            physical_pt,
+                            FocusMode::Auto,
+                            true,
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_, _| panic!("rejected unscoped drag(from) must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                assert_pointer_rejected(
+                    "drag(to)",
+                    backend
+                        .drag_with(
+                            physical_pt,
+                            pt,
+                            FocusMode::Auto,
+                            true,
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_, _| panic!("rejected unscoped drag(to) must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+            }
+
+            // set_text focus-click (both HID text fallback and AT-SPI submit-only) rejects
+            // bounds whose center (raw or rounded integer) lands inside AD-a1b2c3d4.
+            for bad_bounds in [isolated_bounds, rounded_edge_bounds] {
+                assert_pointer_rejected(
+                    "set_text(hid focus-click)",
+                    backend
+                        .run_set_text_hid_with(
+                            Some(bad_bounds),
+                            FocusMode::Auto,
+                            true,
+                            IsolatedKeyboardFocusHooks {
+                                list_output_windows: |_: &SessionOutput| unreachable!(),
+                                global_focused_window_id: || unreachable!(),
+                                focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                                settle: |_| unreachable!(),
+                                active_window_excluded_output: |_: &HashSet<String>| unreachable!(),
+                            },
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_| panic!("rejected set_text focus-click must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+                assert_pointer_rejected(
+                    "set_text(submit focus-click)",
+                    backend
+                        .run_set_text_submit_with(
+                            bad_bounds,
+                            FocusMode::Auto,
+                            true,
+                            PointerGuardHooks {
+                                output_bounds: |_: &SessionOutput| unreachable!(),
+                                monitors: || Ok(mons.clone()),
+                            },
+                            |_| panic!("rejected set_text submit focus-click must not dispatch"),
+                        )
+                        .unwrap_err(),
+                );
+            }
+
+            // 3. Unscoped key and ref-less set_text reject with RequiresFocus + actionable next
+            //    hint when Hyprland's globally active window resides on AD-a1b2c3d4.
+            let key_err = backend
+                .key_with_isolated_focus(
+                    FocusMode::Auto,
+                    true,
+                    IsolatedKeyboardFocusHooks {
+                        list_output_windows: |_: &SessionOutput| unreachable!(),
+                        global_focused_window_id: || unreachable!(),
+                        focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                        settle: |_| unreachable!(),
+                        active_window_excluded_output: |excluded: &HashSet<String>| {
+                            assert!(excluded.contains("AD-a1b2c3d4"));
+                            assert!(
+                                backend.seat_lock.try_lock().is_err(),
+                                "seat_lock must be held during unscoped key check"
+                            );
+                            Ok(hyprland::active_window_excluded_output_from_clients(
+                                &clients,
+                                &mons,
+                                Some("0x33330003"),
+                                excluded,
+                            ))
+                        },
+                    },
+                    || panic!("rejected unscoped key must not dispatch"),
+                )
+                .unwrap_err();
+            assert_eq!(key_err.code, ErrorCode::RequiresFocus);
+            assert!(key_err.message.contains("AD-a1b2c3d4"));
+            assert!(
+                key_err
+                    .next
+                    .as_deref()
+                    .is_some_and(|n| n.contains("focus_window"))
+            );
+
+            let text_err = backend
+                .run_set_text_hid_with(
+                    None,
+                    FocusMode::Auto,
+                    true,
+                    IsolatedKeyboardFocusHooks {
+                        list_output_windows: |_: &SessionOutput| unreachable!(),
+                        global_focused_window_id: || unreachable!(),
+                        focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                        settle: |_| unreachable!(),
+                        active_window_excluded_output: |excluded: &HashSet<String>| {
+                            assert!(excluded.contains("AD-a1b2c3d4"));
+                            Ok(hyprland::active_window_excluded_output_from_clients(
+                                &clients,
+                                &mons,
+                                Some("0x33330003"),
+                                excluded,
+                            ))
+                        },
+                    },
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| unreachable!(),
+                        monitors: || unreachable!(),
+                    },
+                    |_| panic!("rejected ref-less set_text must not dispatch"),
+                )
+                .unwrap_err();
+            assert_eq!(text_err.code, ErrorCode::RequiresFocus);
+            assert!(text_err.message.contains("AD-a1b2c3d4"));
+            assert!(
+                text_err
+                    .next
+                    .as_deref()
+                    .is_some_and(|n| n.contains("focus_window"))
+            );
+
+            assert!(
+                ops_reject.events().is_empty(),
+                "rejected unscoped pointer/keyboard actions must not capture batch focus"
+            );
+        }
+        assert!(ops_reject.events().is_empty());
+
+        // 4. Physical eDP-1 and user-managed HEADLESS-1 remain fully usable for unscoped
+        //    pointer, set_text focus-click, key, and ref-less set_text actions.
+        let mut ok_events = Vec::new();
+        backend
+            .click_point_with(
+                headless_pt,
+                FocusMode::Auto,
+                true,
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| unreachable!(),
+                    monitors: || Ok(mons.clone()),
+                },
+                |pt| {
+                    assert_eq!(pt, headless_pt);
+                    ok_events.push("click_headless");
+                    Ok(StepExecInfo {
+                        detail: "ok".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        backend
+            .drag_with(
+                physical_pt,
+                headless_pt,
+                FocusMode::Auto,
+                true,
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| unreachable!(),
+                    monitors: || Ok(mons.clone()),
+                },
+                |from, to| {
+                    assert_eq!((from, to), (physical_pt, headless_pt));
+                    ok_events.push("drag_phys_to_headless");
+                    Ok(StepExecInfo {
+                        detail: "ok".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        backend
+            .run_set_text_submit_with(
+                headless_bounds,
+                FocusMode::Auto,
+                true,
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| unreachable!(),
+                    monitors: || Ok(mons.clone()),
+                },
+                |pt| {
+                    assert_eq!(pt, headless_bounds.center());
+                    ok_events.push("submit_headless");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        backend
+            .key_with_isolated_focus(
+                FocusMode::Auto,
+                true,
+                IsolatedKeyboardFocusHooks {
+                    list_output_windows: |_: &SessionOutput| unreachable!(),
+                    global_focused_window_id: || unreachable!(),
+                    focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                    settle: |_| unreachable!(),
+                    active_window_excluded_output: |excluded: &HashSet<String>| {
+                        Ok(hyprland::active_window_excluded_output_from_clients(
+                            &clients,
+                            &mons,
+                            Some("0x22220002"),
+                            excluded,
+                        ))
+                    },
+                },
+                || {
+                    ok_events.push("key_headless");
+                    Ok(StepExecInfo {
+                        detail: "key".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        backend
+            .run_set_text_hid_with(
+                None,
+                FocusMode::Auto,
+                true,
+                IsolatedKeyboardFocusHooks {
+                    list_output_windows: |_: &SessionOutput| unreachable!(),
+                    global_focused_window_id: || unreachable!(),
+                    focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                    settle: |_| unreachable!(),
+                    active_window_excluded_output: |excluded: &HashSet<String>| {
+                        Ok(hyprland::active_window_excluded_output_from_clients(
+                            &clients,
+                            &mons,
+                            Some("0x11110001"),
+                            excluded,
+                        ))
+                    },
+                },
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| unreachable!(),
+                    monitors: || unreachable!(),
+                },
+                |pt| {
+                    assert!(pt.is_none());
+                    ok_events.push("text_physical");
+                    Ok(StepExecInfo {
+                        detail: "text".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ok_events,
+            vec![
+                "click_headless",
+                "drag_phys_to_headless",
+                "submit_headless",
+                "key_headless",
+                "text_physical",
+            ]
+        );
+
+        // 5. Scoped isolated session targeting AD-a1b2c3d4 remains unchanged even while
+        //    AD-a1b2c3d4 is registered in backend.hypr_outputs.
+        let scoped_bounds = Rect {
+            x: 3840.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let scoped_out = SessionOutput {
+            name: "AD-a1b2c3d4".into(),
+            monitor_id: Some(2),
+            display_index: Some(0),
+            workspace_id: Some(3),
+            workspace_name: Some("3".into()),
+            bounds: Some(scoped_bounds),
+        };
+        let _scope = enter_session_output_scope(Some(scoped_out));
+        let iso_wid = hyprland::window_id_from_address("0x33330003");
+        let (iso_wins, _) = hyprland::windows_from_clients_for_output(
+            &clients,
+            &mons,
+            &current_session_output().unwrap(),
+            Some("0x33330003"),
+            None,
+        )
+        .unwrap();
+
+        let mut scoped_events = Vec::new();
+        backend
+            .click_point_with(
+                isolated_pt,
+                FocusMode::Auto,
+                true,
+                PointerGuardHooks {
+                    output_bounds: |_: &SessionOutput| Ok(scoped_bounds),
+                    monitors: || panic!("scoped click must not query unscoped monitors"),
+                },
+                |pt| {
+                    assert_eq!(pt, isolated_pt);
+                    scoped_events.push("scoped_click");
+                    Ok(StepExecInfo {
+                        detail: "ok".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        backend
+            .key_with_isolated_focus(
+                FocusMode::Auto,
+                true,
+                IsolatedKeyboardFocusHooks {
+                    list_output_windows: |_: &SessionOutput| Ok(iso_wins.clone()),
+                    global_focused_window_id: || Some(iso_wid),
+                    focus_window_on_output: |_: u32, _: &SessionOutput| unreachable!(),
+                    settle: |_| unreachable!(),
+                    active_window_excluded_output: |_: &HashSet<String>| {
+                        panic!("scoped key must not invoke unscoped excluded active check")
+                    },
+                },
+                || {
+                    scoped_events.push("scoped_key");
+                    Ok(StepExecInfo {
+                        detail: "ok".into(),
+                        used_background: false,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(scoped_events, vec!["scoped_click", "scoped_key"]);
+
+        let ops_ok = FakeBatchFocusOps::new(
+            Some(physical_pt),
+            Some(prev.clone()),
+            Some(iso_addr),
+            vec![prev.clone()],
+        );
+        {
+            let _guard = begin_action_batch_with_ops(
+                &backend.batch_focus,
+                FocusMode::Auto,
+                Arc::clone(&backend.stop_flag),
+                Arc::clone(&ops_ok) as Arc<dyn BatchFocusOps>,
+            )
+            .unwrap();
+            backend
+                .run_set_text_submit_with(
+                    isolated_bounds,
+                    FocusMode::Auto,
+                    true,
+                    PointerGuardHooks {
+                        output_bounds: |_: &SessionOutput| Ok(scoped_bounds),
+                        monitors: || panic!("scoped submit must not query unscoped monitors"),
+                    },
+                    |pt| {
+                        assert_eq!(pt, isolated_bounds.center());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(ops_ok.events()[0], FakeEvent::Capture);
     }
 }
 
