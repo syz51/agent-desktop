@@ -115,6 +115,27 @@ struct IsolatedKeyboardFocusHooks<FWindows, FGlobalFocused, FFocus, FSettle> {
     settle: FSettle,
 }
 
+struct MoveWindowHooks<FForOutput, FExcluding, FX11> {
+    move_on_output: FForOutput,
+    move_excluding: FExcluding,
+    x11_move: FX11,
+}
+
+struct ReadTextRequest<'a> {
+    ref_id: Option<&'a str>,
+    window_id: Option<u32>,
+    mode: ReadTextMode,
+    redact_passwords: bool,
+}
+
+struct ReadTextHooks<FClipboard, FRefText, FWindows, FFocusedWindow, FWindowText> {
+    read_clipboard: FClipboard,
+    read_ref_text: FRefText,
+    list_windows: FWindows,
+    focused_window: FFocusedWindow,
+    read_window_text: FWindowText,
+}
+
 impl LinuxBackend {
     /// Connect to an existing X11/Wayland session or launch a managed headless `Xvfb` server.
     pub fn connect(config: LinuxConfig) -> Result<Self, RpcError> {
@@ -1406,7 +1427,6 @@ impl LinuxBackend {
         Ok(Vec::new())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn move_window_with<FForOutput, FExcluding, FX11>(
         &self,
         window_id: u32,
@@ -1414,9 +1434,7 @@ impl LinuxBackend {
         size: Option<(f64, f64)>,
         focus_mode: FocusMode,
         is_hyprland: bool,
-        move_on_output: FForOutput,
-        move_excluding: FExcluding,
-        x11_move: FX11,
+        hooks: MoveWindowHooks<FForOutput, FExcluding, FX11>,
     ) -> Result<(WindowInfo, bool), RpcError>
     where
         FForOutput: FnOnce(
@@ -1442,12 +1460,12 @@ impl LinuxBackend {
     {
         if self.session.is_wayland() && is_hyprland {
             if let Some(out) = current_session_output() {
-                return move_on_output(window_id, &out, position, size, focus_mode);
+                return (hooks.move_on_output)(window_id, &out, position, size, focus_mode);
             }
             let excluded = self.hypr_outputs.snapshot_names();
-            return move_excluding(window_id, position, size, focus_mode, &excluded);
+            return (hooks.move_excluding)(window_id, position, size, focus_mode, &excluded);
         }
-        x11_move(window_id, position, size, focus_mode)
+        (hooks.x11_move)(window_id, position, size, focus_mode)
     }
 }
 
@@ -1799,9 +1817,13 @@ impl PlatformBackend for LinuxBackend {
             size,
             focus_mode,
             hyprland::is_hyprland(),
-            hyprland::move_window_on_output,
-            hyprland::move_window_excluding,
-            |wid, pos, sz, fm| self.with_x11_action(|conn, _| conn.move_window(wid, pos, sz, fm)),
+            MoveWindowHooks {
+                move_on_output: hyprland::move_window_on_output,
+                move_excluding: hyprland::move_window_excluding,
+                x11_move: |wid, pos, sz, fm| {
+                    self.with_x11_action(|conn, _| conn.move_window(wid, pos, sz, fm))
+                },
+            },
         )
     }
 
@@ -2249,25 +2271,29 @@ impl PlatformBackend for LinuxBackend {
             &self.refs,
             isolated_output.as_ref(),
             has_excluded_outputs,
-            ref_id,
-            window_id,
-            mode,
-            redact_passwords,
-            || {
-                if self.session.is_wayland()
-                    && wayland::WaylandCapabilities::probe().has_wl_clipboard
-                {
-                    wayland::read_wayland_clipboard()
-                } else if let Some(dpy) = self.session.x11_display() {
-                    x11::read_x11_clipboard(dpy, self.xauth_path())
-                } else {
-                    wayland::read_wayland_clipboard()
-                }
+            ReadTextRequest {
+                ref_id,
+                window_id,
+                mode,
+                redact_passwords,
             },
-            atspi::read_atspi_text,
-            || self.windows(None),
-            || self.focused_window(),
-            atspi::read_atspi_window_text,
+            ReadTextHooks {
+                read_clipboard: || {
+                    if self.session.is_wayland()
+                        && wayland::WaylandCapabilities::probe().has_wl_clipboard
+                    {
+                        wayland::read_wayland_clipboard()
+                    } else if let Some(dpy) = self.session.x11_display() {
+                        x11::read_x11_clipboard(dpy, self.xauth_path())
+                    } else {
+                        wayland::read_wayland_clipboard()
+                    }
+                },
+                read_ref_text: atspi::read_atspi_text,
+                list_windows: || self.windows(None),
+                focused_window: || self.focused_window(),
+                read_window_text: atspi::read_atspi_window_text,
+            },
         )
     }
 
@@ -2309,32 +2335,28 @@ where
         refs,
         isolated_output,
         false,
-        ref_id,
-        window_id,
-        mode,
-        redact_passwords,
-        read_clipboard,
-        read_ref_text,
-        list_windows,
-        focused_window,
-        read_window_text,
+        ReadTextRequest {
+            ref_id,
+            window_id,
+            mode,
+            redact_passwords,
+        },
+        ReadTextHooks {
+            read_clipboard,
+            read_ref_text,
+            list_windows,
+            focused_window,
+            read_window_text,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_text_with_excluded<FClipboard, FRefText, FWindows, FFocusedWindow, FWindowText>(
     refs: &LinuxRefStore,
     isolated_output: Option<&SessionOutput>,
     has_excluded_outputs: bool,
-    ref_id: Option<&str>,
-    window_id: Option<u32>,
-    mode: ReadTextMode,
-    redact_passwords: bool,
-    read_clipboard: FClipboard,
-    read_ref_text: FRefText,
-    list_windows: FWindows,
-    focused_window: FFocusedWindow,
-    read_window_text: FWindowText,
+    req: ReadTextRequest<'_>,
+    hooks: ReadTextHooks<FClipboard, FRefText, FWindows, FFocusedWindow, FWindowText>,
 ) -> Result<ReadTextResult, RpcError>
 where
     FClipboard: FnOnce() -> Result<String, RpcError>,
@@ -2344,21 +2366,21 @@ where
     FWindowText:
         FnOnce(Option<&WindowInfo>, ReadTextMode, bool, &str) -> Result<ReadTextResult, RpcError>,
 {
-    if mode == ReadTextMode::Clipboard {
-        let raw = read_clipboard()?;
+    if req.mode == ReadTextMode::Clipboard {
+        let raw = (hooks.read_clipboard)()?;
         return Ok(ReadTextResult {
             text: raw,
             source: "clipboard".into(),
         });
     }
 
-    if let Some(rid) = ref_id {
+    if let Some(rid) = req.ref_id {
         let entry = refs.get(rid)?;
-        return read_ref_text(&entry, mode, redact_passwords);
+        return (hooks.read_ref_text)(&entry, req.mode, req.redact_passwords);
     }
 
-    if let Some(wid) = window_id {
-        let win = list_windows()?
+    if let Some(wid) = req.window_id {
+        let win = (hooks.list_windows)()?
             .into_iter()
             .find(|w| w.id == wid)
             .ok_or_else(|| {
@@ -2377,10 +2399,10 @@ where
                 }
             })?;
         let source = format!("w{wid}");
-        return read_window_text(Some(&win), mode, redact_passwords, &source);
+        return (hooks.read_window_text)(Some(&win), req.mode, req.redact_passwords, &source);
     }
 
-    let win = focused_window()?;
+    let win = (hooks.focused_window)()?;
     // Never allow an isolated session with no open window on its own output to wander
     // into another session's AT-SPI2 application on the shared accessibility bus.
     if let Some(out) = isolated_output
@@ -2399,7 +2421,7 @@ where
             "Focus a visible window, pass window_id or ref_id, or use mode=\"clipboard\".",
         ));
     }
-    read_window_text(win.as_ref(), mode, redact_passwords, "focused")
+    (hooks.read_window_text)(win.as_ref(), req.mode, req.redact_passwords, "focused")
 }
 
 fn build_gtk_launch_command(app: &str) -> Command {
@@ -9995,17 +10017,19 @@ mod x11_cache_tests {
                 None,
                 FocusMode::Auto,
                 true,
-                |_, _, _, _, _| unreachable!(),
-                |wid, _, _, _, excluded| {
-                    assert_eq!(wid, iso_wid);
-                    assert!(excluded.contains("AD-a1b2c3d4"));
-                    Err(RpcError::with_next(
-                        ErrorCode::NotFound,
-                        format!("window w{wid} not found"),
-                        "Call list_windows.",
-                    ))
+                MoveWindowHooks {
+                    move_on_output: |_, _: &SessionOutput, _, _, _| unreachable!(),
+                    move_excluding: |wid, _, _, _, excluded: &HashSet<String>| {
+                        assert_eq!(wid, iso_wid);
+                        assert!(excluded.contains("AD-a1b2c3d4"));
+                        Err(RpcError::with_next(
+                            ErrorCode::NotFound,
+                            format!("window w{wid} not found"),
+                            "Call list_windows.",
+                        ))
+                    },
+                    x11_move: |_, _, _, _| unreachable!(),
                 },
-                |_, _, _, _| unreachable!(),
             )
             .unwrap_err();
         assert_eq!(move_err.code, ErrorCode::NotFound);
@@ -10026,15 +10050,21 @@ mod x11_cache_tests {
             &backend.refs,
             None,
             backend.has_excluded_hyprland_outputs(true),
-            None,
-            None,
-            ReadTextMode::Value,
-            true,
-            || unreachable!(),
-            |_, _, _| unreachable!(),
-            || unreachable!(),
-            || Ok(None),
-            |_, _, _, _| panic!("read_text must not fall back to shared AT-SPI focused window"),
+            ReadTextRequest {
+                ref_id: None,
+                window_id: None,
+                mode: ReadTextMode::Value,
+                redact_passwords: true,
+            },
+            ReadTextHooks {
+                read_clipboard: || unreachable!(),
+                read_ref_text: |_: &atspi::AtSpiRefEntry, _, _| unreachable!(),
+                list_windows: || unreachable!(),
+                focused_window: || Ok(None),
+                read_window_text: |_: Option<&WindowInfo>, _, _, _: &str| {
+                    panic!("read_text must not fall back to shared AT-SPI focused window")
+                },
+            },
         )
         .unwrap_err();
         assert_eq!(read_err.code, ErrorCode::NotFound);
